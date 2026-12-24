@@ -146,6 +146,26 @@ DIVERGENCES = {
         "integers of different widths widen, as in every other operation",
         "one widening rule",
     ),
+    "join-drops-right-keys": Divergence(
+        "an inner or left join drops the right keys only if every key on both sides is a plain column",
+        "it drops each right key that is a plain column",
+        "what happens to one key shouldn't depend on another",
+    ),
+    "join-keys-may-aggregate": Divergence(
+        "a join key that is more than an operation on each row is an error",
+        "any expression with a value for each row is a key",
+        "with_columns() would compute it before the join, and so does this",
+    ),
+    "join-float-widths": Divergence(
+        "Float32 keys join with Float64 keys",
+        "TypeMismatchError",
+        "0.1 as Float32 isn't 0.1 as Float64, so the join would quietly find almost nothing",
+    ),
+    "no-right-join": Divergence(
+        'how="right" keeps the rows of the other frame',
+        'UnsupportedError, with a hint to start from the other frame and use how="left"',
+        "it is a left join written backwards",
+    ),
     "errors-at-the-call": Divergence(
         "a wrong name or type raises at collect()",
         "it raises in the method that was called wrongly",

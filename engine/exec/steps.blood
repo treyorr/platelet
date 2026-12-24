@@ -20,6 +20,15 @@ struct Found { fields: Vec<base.Field>, single: bool }
 
 fn apply(mut f: Flow, mut st: Store, step: Node, want: Wanted, found: Found) -> bool needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let .Call { name, args, options } = step else { fail garbled() }
+    // Steps with other frames in them come back here, see `evaluate`.
+    if name == "join" { join(mut f, mut st, args, options, want)? }
+    else if name == "concat" { concat(mut f, mut st, args, want)? }
+    else { return apply_alone(mut f, mut st, step, want, found)? }
+    false
+}
+@inline(never)
+fn apply_alone(mut f: Flow, mut st: Store, step: Node, want: Wanted, found: Found) -> bool needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let .Call { name, args, options } = step else { fail garbled() }
     match name {
         "filter" => filter(mut f, mut st, args)?,
         "select" => return project(mut f, mut st, args, want, found, false)?,
@@ -39,7 +48,6 @@ fn apply(mut f: Flow, mut st: Store, step: Node, want: Wanted, found: Found) -> 
             if keys < 0 || keys.to_u64() > args.len() { fail garbled() }
             group_by(mut f, mut st, args, keys.to_u64(), want, found)?
         },
-        "concat" => concat(mut f, mut st, args, want)?,
         "write_parquet" | "write_csv" => write(mut f, mut st, step)?,
         _ => fail base.unsupported("platelet has no step \"$name\" yet"),
     }
@@ -141,6 +149,7 @@ fn project(mut f: Flow, mut st: Store, args: [Node], want: Wanted, found: Found,
     } else if args.len() == 0 && !more {
         f.kind = if st.dry { .Nothing } else { .Table }
         f.rel = Rel.none()
+        f.width = 0
         f.tests = []
     }
     single

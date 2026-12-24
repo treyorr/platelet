@@ -2,14 +2,16 @@
 namespace exec
 
 /// All frames have the same names in the same order. Types widen to one that holds both.
+@inline(never)
 fn concat(mut f: Flow, mut st: Store, args: [Node], want: Wanted) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    let fields = f.cols.fields.clone()
     let more = Vec.with_capacity<Flow>(args.len())
-    for k in 0..args.len() {
-        let g = other(args[k], mut st, want)?
-        for i in 0..std.num.max(fields.len(), g.cols.fields.len()) { fields[i] = joint(fields, g.cols.fields, i)? }
-        more.push(move g)
-    }
+    for k in 0..args.len() { other(args[k], mut st, want, mut more)? }
+    stack(mut f, mut st, move more)?
+}
+@inline(never)
+fn stack(mut f: Flow, mut st: Store, move more: Vec<Flow>) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let fields = f.cols.fields.clone()
+    for g in more { for i in 0..std.num.max(fields.len(), g.cols.fields.len()) { fields[i] = joint(fields, g.cols.fields, i)? } }
     f.align(fields)
     for k in 0..more.len() { more[k].align(fields) }
     if st.dry {

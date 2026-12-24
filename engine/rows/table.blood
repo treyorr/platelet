@@ -18,6 +18,8 @@ pub trait Key {
     /// Keys as the values that they are; one of the two is empty.
     fn words(ks: [Self]) -> Vec<u64> from {};
     fn views(ks: [Self]) -> Vec<base.View> from {};
+    /// A key that is a number.
+    fn number(k: Self) -> u64;
 }
 impl Key for u64 {
     @inline(always)
@@ -32,6 +34,8 @@ impl Key for u64 {
     fn store(ks: [u64], from: [u8], mut to: Vec<u64>, mut heap: Vec<u8>) { base.append<u64>(mut to, ks) }
     fn words(ks: [u64]) -> Vec<u64> { ks.to_vec() }
     fn views(ks: [u64]) -> Vec<base.View> { [] }
+    @inline(always)
+    fn number(k: u64) -> u64 { k }
 }
 impl Key for base.View {
     @inline(always)
@@ -46,6 +50,7 @@ impl Key for base.View {
     fn store(ks: [base.View], from: [u8], mut to: Vec<base.View>, mut heap: Vec<u8>) { for k in ks { to.push(base.View.keep(k, from, mut heap)) } }
     fn words(ks: [base.View]) -> Vec<u64> { [] }
     fn views(ks: [base.View]) -> Vec<base.View> { ks.to_vec() }
+    fn number(k: base.View) -> u64 { 0 }
 }
 
 /// Whether bit `i` is set, for bitmaps that aren't empty.

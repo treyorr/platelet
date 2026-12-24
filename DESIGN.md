@@ -98,6 +98,10 @@ is a column name, keyword arguments included: `select(total="revenue")` renames.
 - `concat` widens types by the rules above. Different names or a different order raise.
 - `head`, `tail` and `slice` lengths can't be negative.
 - A bare column in `agg` raises: there is no list type to return.
+- An inner or left join drops each right key that is a plain column. Polars does so only if all keys of both sides are.
+- Join keys of two float widths raise: 0.1 as `Float32` never equals 0.1 as `Float64`.
+- `how="right"` raises, with the hint to swap the frames.
+- A broken `validate` raises at `collect()` and names the keys. Null keys count only with `nulls_equal`.
 - Timestamps in milliseconds are read as microseconds. Nanoseconds are too if nothing is lost, and raise `CastError` otherwise.
 - CSV values with leading zeros are text.
 - CSV integers beyond `Int64` are inferred as `UInt64` if they fit, else String.
@@ -105,7 +109,7 @@ is a column name, keyword arguments included: `select(total="revenue")` renames.
 - The mean and median of a Date, Datetime or Duration are exact, rounded down to a microsecond.
 
 **Order is part of the result.** Filters and projections keep row order. A join keeps the left frame's order,
-then the right's within a match. `group_by` and `unique` keep first-seen order. `sort` is stable. The
+then the right's within a match; `how="full"` ends with the right rows that matched nothing. `group_by` and `unique` keep first-seen order. `sort` is stable. The
 planner may drop an order that a later step hides.
 
 **Float sums** may differ in the last bits from Polars' (which aren't stable between its own runs), but
@@ -269,8 +273,17 @@ share a word. The rows are cut into ranges of about equal count by their first w
 and each range is radix-sorted by one worker. Rows that tie are ordered by the words after it, and last by position. Text gives
 its first eight bytes, and only ties look at the rest.
 
-**Join.** Small builds use one shared read-only table, large ones partition both sides. Output is assembled in
-probe order.
+**Join.** The right side is indexed and the left one looks its keys up, whichever is larger: that gives the order for free, and is
+faster than Polars asked for the same order. Integer keys that lie close together, as ids do, index a table directly. Others are
+hashed with the seed. An index of more than 131,072 keys is cut into shards that fit the cache, built side by side; the left side isn't
+cut. If a key has several rows, their numbers lie next to each other in ascending order.
+
+What comes out is a list of row numbers for each side, and no column is touched until a step reads it. A left join in which every row finds
+at most one has no list for the left. The lists' length is counted before they are allocated, so a join with more rows
+than a `u32` can number fails with `UnsupportedError` at once.
+
+What a join costs beyond that is mostly fresh memory for its result: a join of 10M rows with ten columns takes 50,000 page
+faults, a third of its CPU time. Polars keeps what it frees and takes hardly any. We give it back.
 
 **Out of core.** Scans, filters, projections and low-cardinality aggregates run in memory that doesn't grow with
 the input. High-cardinality group-by, join builds and sort hold their data, and `explain()` says so. We

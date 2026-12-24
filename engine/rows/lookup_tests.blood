@@ -1,0 +1,49 @@
+namespace rows
+
+/// A table of one Int64 column.
+fn poured(xs: [i64]) -> base.Table {
+    let c = base.Column.sized(.Int64, xs.len())
+    for i in 0..xs.len() { std.bytes.store_u64_le(mut c.data.items, i * 8, xs[i].to_u64()) }
+    base.Table { fields: [base.Field.of("k", .Int64)], blocks: [base.Block { rows: xs.len(), cols: [move c] }] }
+}
+fn matched(left: [i64], right: [i64], how: How) -> Pairs needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let (l, r) = (poured(left), poured(right))
+    let types: Vec<base.Type> = [.Int64]
+    let sink = Hold.new<u64>(types, false)
+    let v = base.TableView { width: 1, rows: [right.len()], cols: [r.blocks[0].cols[0].view()] }
+    let index: Vec<Lookup<u64>> = [lookup<u64>(sink, base.pour<HoldWorker<u64>, Held<u64>, Hold<u64>>(v, sink)?, true)?]
+    let w = base.TableView { width: 1, rows: [left.len()], cols: [l.blocks[0].cols[0].view()] }
+    let probe = Probe<u64> { types, nulls_equal: false, how, index }
+    pairs<u64>(how, index[0], base.pour<ProbeWorker, Met, Probe<u64>>(w, probe)?)?
+}
+/// `far` spreads the keys so much that they are hashed.
+fn holds(far: i64, seed: u64) -> bool needs { std.tasks.Tasks } fails { base.Error } {
+    let left: Vec<i64> = [(i % 7) * far for i in 0i64..300_000]
+    let right: Vec<i64> = [(i % 5 + 3) * far for i in 0i64..9]
+    let p = provide { base.Alone(seed) } { matched(left, right, .Left)? }
+    let .Some(a) = p.left else { return false }
+    let .Some(b) = p.right else { return false }
+    let at: u64 = 0
+    for i in 0..left.len() {
+        let some = false
+        for j in 0..right.len() {
+            if left[i] != right[j] { continue }
+            if a[at].to_u64() != i || b[at].to_u64() != j { return false }
+            some = true
+            at += 1
+        }
+        if !some {
+            if a[at].to_u64() != i || b[at] != base.NOWHERE { return false }
+            at += 1
+        }
+    }
+    at == p.rows && a.len() == at && b.len() == at
+}
+
+test "a left join pairs rows in order, whether keys index a table or are hashed" {
+    provide { std.tasks.PoolTasks } {
+        assert holds(1, 1)?
+        assert holds(1_000_000_007_000, 1)?
+        assert holds(1_000_000_007_000, 2)?
+    }
+}

@@ -96,6 +96,40 @@ on_sales("wrong type", "TypeMismatchError", {
     "join int with float": (lambda pl, f: f.t.join(f.u, left_on="revenue", right_on="units"), '"revenue"', "Float64", "Int64"),
     "when on int": (lambda pl, f: f.t.select(pl.when(pl.col("units")).then(1)), '"units"', "Int64"),
 }, polars="SchemaError")
+on_sales("join", "ValueError", {
+    "how": (lambda pl, f: f.t.join(f.u, on="store", how="sideways"), "sideways", "inner"),
+    "validate": (lambda pl, f: f.t.join(f.u.select("store"), on="store", validate="1:2"), "1:2", "m:1"),
+    "cross with keys": (lambda pl, f: f.t.join(f.u, on="store", how="cross"), "keys"),
+    "no keys": (lambda pl, f: f.t.join(f.u), "left_on"),
+}, polars="ValueError", polars_at="call")
+on_sales("join", "ValueError", {
+    f"validate, {how}": (lambda pl, f, how=how: f.t.join(f.u, on="store", how=how, validate="1:1"), "validate", f'"{how}"') for how in ("semi", "anti")
+}, polars="ComputeError")
+on_sales("join", "TypeMismatchError", {
+    "an alias among the keys": (lambda pl, f: f.t.join(f.u.select("store"), on=pl.col("store").alias("x")), "name"),
+}, polars="InvalidOperationError")
+on_sales("join", "TypeMismatchError", {
+    "keys are Date and Datetime": (lambda pl, f: f.t.join(f.t.select("at"), left_on="day", right_on="at"), '"day"', '"at"', "Date", "Datetime"),
+    "keys are Boolean and Int64": (lambda pl, f: f.t.join(f.u.select("units"), left_on="open", right_on="units"), '"open"', '"units"', "Boolean", "Int64"),
+    "the second key": (lambda pl, f: f.t.join(f.u, left_on=["store", "units"], right_on=["store", "store"]), '"units"', '"store"'),
+}, polars="SchemaError")
+error("join/keys in different time zones", lambda pl, f: f.t.join(f.u, on="a"), "TypeMismatchError", '"a"', "UTC", polars="SchemaError",
+      tables={"t": {"a": pa.array([1], pa.timestamp("us", "UTC"))}, "u": {"a": pa.array([1], pa.timestamp("us"))}})
+error("join/a right join", lambda pl, f: f.t.join(f.u.select("store"), on="store", how="right"), "UnsupportedError", 'how="left"', tables=SALES, diverges="no-right-join")
+error("join/keys are floats of different widths", lambda pl, f: f.t.join(f.u, on="a"), "TypeMismatchError", '"a"', "Float32", "Float64", diverges="join-float-widths",
+      tables={"t": {"a": pa.array([0.1], pa.float32())}, "u": {"a": [0.1]}})
+error("join/UInt64 with signed", lambda pl, f: f.t.join(f.u, on="a"), "TypeMismatchError", '"a"', "UInt64", "Int64", diverges="no-int128",
+      tables={"t": {"a": pa.array([1], pa.uint64())}, "u": {"a": [1]}})
+DOUBLE = {"t": {"k": [1, 2, 2], "s": ["a", "b", "b"]}, "u": {"k": [1, 1, 2], "s": ["a", "a", "b"]}, "one": {"k": [1, 2], "s": ["a", "b"]}}
+for how in ("inner", "left", "full"):
+    for name, query, *says in (
+        ("m:1", lambda pl, f, how=how: f.t.join(f.u, on="k", how=how, validate="m:1"), "right", '"k"'),
+        ("1:m", lambda pl, f, how=how: f.t.join(f.u, on="k", how=how, validate="1:m"), "left", '"k"'),
+        ("1:1, left", lambda pl, f, how=how: f.t.join(f.one, on="k", how=how, validate="1:1"), "left", '"k"'),
+        ("1:1, right", lambda pl, f, how=how: f.one.join(f.u, on="s", how=how, validate="1:1"), "right", '"s"'),
+        ("two keys", lambda pl, f, how=how: f.t.join(f.one, on=["k", "s"], how=how, validate="1:1"), "left", '"k"', '"s"'),
+    ):
+        error(f"join {how} violates validate/{name}", query, "PlateletError", "validate", *says, at="collect", polars="ComputeError", tables=DOUBLE)
 
 for name, query in {
     "names": lambda pl, f: pl.concat([f.t.select("units"), f.t.select(pl.col("units").alias("count"))]),

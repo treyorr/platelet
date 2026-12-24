@@ -1,0 +1,552 @@
+/// Joins: an index of one side's keys, and the pairs of rows that it finds for the keys of the other.
+///
+/// Rows are numbered from the start of their side. Keys that are integers close to each other index a table directly, and others are
+/// hashed. A large index is cut into shards by key or hash, which are built side by side. The rows of a key are kept in ascending order,
+/// so the pairs come out by the row of the side that probes, then by that of the index, for any number of threads and any seed.
+namespace rows
+
+/// Rows that a shard should have, so that its table fits the cache.
+const SHARD_ROWS: u64 = 32768
+const MAX_SHARD_BITS: u64 = 10
+/// Up to this many rows, an index is one shard.
+const SMALL: u64 = 131072
+/// In a table that keys index directly, the places for each row there may be, and the places that never are too many.
+const SPARSE: u64 = 8
+const NARROW: u64 = 65536
+
+/// The sink that keeps the keys of one side, a lane each. Unless `nulls_equal`, rows with a null among their keys match nothing.
+pub struct Hold<K> { pub types: Vec<base.Type>, pub nulls_equal: bool, pub blank: K }
+/// `K` is `u64` for one key that isn't text, else `View`.
+pub fn Hold.new<K: Key + std.Copy>(types: [base.Type], nulls_equal: bool) -> Hold<K> { Hold<K> { types: types.to_vec(), nulls_equal, blank: Key.blank<K>() } }
+/// The keys of one unit that can match. `at` are their rows in the unit, or empty if all rows are there.
+pub struct Held<K> { rows: u64, keys: Vec<K>, heap: Vec<u8>, at: Vec<u32>, nulls: Vec<u32>, low: u64, high: u64 }
+pub struct HoldWorker<K> { loaded: Vec<base.Register>, now: Held<K> }
+
+const TOP: u64 = 9223372036854775808
+fn Held.new<K: std.Copy>() -> Held<K> { Held<K> { rows: 0, keys: [], heap: [], at: [], nulls: [], low: std.u64.MAX, high: 0 } }
+
+/// Loads the keys of a batch. They end up in the register that is answered, with flags for those that can't match, or that are null.
+fn load_keys(types: [base.Type], nulls_equal: bool, lanes: [base.Lane], n: u64, mut to: Vec<base.Register>) -> u64 {
+    for i in 0..types.len() { lanes[i].load(mut to[i]) }
+    if types.len() == 1 {
+        if types[0].kind() is .Float { for i in 0..n { to[0].words[i] = base.canonical(to[0].words[i]) } }
+        return 0
+    }
+    let out = std.mem.replace(mut to[types.len()], base.Register.new())
+    pack(lanes[0..types.len()], to, n, mut out)
+    if !nulls_equal {
+        for i in 0..types.len() {
+            if !to[i].nulls { continue }
+            if !out.nulls {
+                base.grow(mut out.valid, base.words(base.BATCH) + 1, 0)
+                for w in 0..base.words(n) { out.valid[w] = base.low_bits(n - w * 64) }
+                out.nulls = true
+            }
+            for w in 0..base.words(n) { out.valid[w] &= to[i].valid[w] }
+        }
+    }
+    to[types.len()] = move out
+    types.len()
+}
+
+impl<K: Key + std.Copy + std.Storable> base.Sink<HoldWorker<K>, Held<K>> for Hold<K> {
+    fn start(s: Hold<K>) -> HoldWorker<K> { HoldWorker<K> { loaded: [base.Register.new() for _ in 0..s.types.len() + 1], now: Held.new<K>() } }
+    fn open(s: Hold<K>, mut w: HoldWorker<K>) { w.now = Held.new<K>() }
+    fn take(s: Hold<K>, mut w: HoldWorker<K>, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } {
+        let k = load_keys(s.types, s.nulls_equal, lanes, n, mut w.loaded)
+        let heap = if k == 0 { lanes[0].heap } else { w.loaded[k].heap.view_of() }
+        let from = w.now.rows
+        w.now.rows += n
+        if !w.loaded[k].nulls && w.now.nulls.len() == 0 { Key.store<K>(Key.loaded<K>(w.loaded[k]), heap, mut w.now.keys, mut w.now.heap) }
+        else { hold_some<K>(Key.loaded<K>(w.loaded[k]), heap, w.loaded[k].flags(), from, mut w.now) }
+        check_keys(w.now.heap.len())?
+        if s.types.len() == 1 && !(s.types[0].kind() is .Text) {
+            let (low, high) = spread_of(w.loaded[0].words.view_of()[0..n], w.loaded[0].flags(), if s.types[0].kind() is .Int { TOP } else { 0 })
+            w.now.low = std.num.min(w.now.low, low)
+            w.now.high = std.num.max(w.now.high, high)
+        }
+    }
+    fn close(s: Hold<K>, mut w: HoldWorker<K>) -> Held<K> fails { base.Error } { std.mem.replace(mut w.now, Held.new<K>()) }
+}
+fn check_keys(len: u64) fails { base.Error } {
+    if len > base.MAX_HEAP { fail base.unsupported("the text of the keys of a join takes more than 2 GiB in one part of the input, which platelet can't handle yet") }
+}
+/// Keeps the keys whose flags are set, and the rows of the others.
+fn hold_some<K: Key + std.Copy>(keys: [K], heap: [u8], valid: [u64], from: u64, mut h: Held<K>) {
+    if h.nulls.len() == 0 { for i in h.at.len()..from { h.at.push(i.to_u32()) } }
+    for i in 0..keys.len() {
+        let row = (from + i).to_u32()
+        if base.has(valid, i) {
+            h.keys.push(Key.keep<K>(keys[i], heap, mut h.heap))
+            h.at.push(row)
+        } else { h.nulls.push(row) }
+    }
+}
+/// The least and the greatest of the numbers that are there, with `flip` making signed ones compare as unsigned.
+@inline(never)
+fn spread_of(xs: [u64], valid: [u64], flip: u64) -> (u64, u64) {
+    let low = std.u64.MAX
+    let high: u64 = 0
+    if valid.len() == 0 {
+        for x in xs {
+            low = std.num.min(low, x ^ flip)
+            high = std.num.max(high, x ^ flip)
+        }
+        return (low, high)
+    }
+    for i in 0..xs.len() {
+        if !set(valid, i) { continue }
+        low = std.num.min(low, xs[i] ^ flip)
+        high = std.num.max(high, xs[i] ^ flip)
+    }
+    (low, high)
+}
+
+/// What `seek` finds for a key: a shard in the high half, and in the low one a place there, or a row if the shard has every key once.
+const LOST: u64 = 18446744073709551615
+
+/// The keys of one side, and the rows of each. `direct`: a key's distance from `low` is its place, and the bits from `shift` on are the
+/// shard. Otherwise the hash from `shift` on is. The last shard is that of the null key.
+pub struct Lookup<K> { rows: u64, unique: bool, direct: bool, low: u64, span: u64, shift: u64, seed: base.Seed, shards: Vec<Shard<K>> }
+/// `heads` has a row for each place, or `NOWHERE`. If a key has several rows, they are numbers instead, and those of number `i` are
+/// `list[starts[i]..starts[i + 1]]`. Hashed keys are at their places in `keys`.
+struct Shard<K> { heads: Vec<u32>, keys: Vec<K>, heap: Vec<u8>, starts: Vec<u32>, list: Vec<u32> }
+
+/// Whether no key has two rows. Null keys count if they are equal.
+pub fn Lookup.once<K>(ix: Lookup<K>) -> bool { ix.unique }
+
+/// The keys of a unit by shard, and where each shard ends.
+struct Dealt<K> { keys: Vec<K>, at: Vec<u32>, ends: Vec<u32> }
+
+/// Builds the index. Without `lists`, it only knows whether a key is there.
+pub fn lookup<K: Key + std.Copy + std.Storable>(s: Hold<K>, sides: [Held<K>], lists: bool) -> Lookup<K> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let begins: Vec<u64> = []
+    let rows: u64 = 0
+    let keys: u64 = 0
+    let low = std.u64.MAX
+    let high: u64 = 0
+    let nulls: Vec<u32> = []
+    for h in sides {
+        begins.push(rows)
+        if s.nulls_equal { for r in h.nulls { nulls.push((rows + r.to_u64()).to_u32()) } }
+        rows += h.rows
+        keys += h.keys.len()
+        low = std.num.min(low, h.low)
+        high = std.num.max(high, h.high)
+    }
+    if rows >= NONE.to_u64() { fail too_long(rows) }
+    let number = s.types.len() == 1 && !(s.types[0].kind() is .Text) && !(s.types[0].kind() is .Float)
+    let direct = number && keys > 0 && high - low < std.num.max(keys * SPARSE, NARROW)
+    let ix = Lookup<K> { rows, unique: true, direct, low: 0, span: 0, shift: 63, seed: base.Caller.seed(), shards: [] }
+    let count: u64 = 1
+    if direct {
+        ix.low = low ^ (if s.types[0].kind() is .Int { TOP } else { 0 })
+        ix.span = high - low + 1
+        let want = if keys > SMALL { std.num.min(keys / SHARD_ROWS, 1u64 << MAX_SHARD_BITS) } else { 1 }
+        ix.shift = 0
+        while (1u64 << ix.shift) * want < ix.span { ix.shift += 1 }
+        count = ((ix.span - 1) >> ix.shift) + 1
+    } else if keys > SMALL {
+        let bits: u64 = 1
+        while bits < MAX_SHARD_BITS && (keys >> bits) > SHARD_ROWS { bits += 1 }
+        ix.shift = 64 - bits
+        count = 1u64 << bits
+    }
+    let dealt: Vec<Dealt<K>> = []
+    if count > 1 {
+        let units = base.Queue.of(sides.len())
+        dealt = base.in_order(std.tasks.run_workers(units.width()) { _ => deal_worker<K>(ix, count, sides, units) })?
+    }
+    let q = base.Queue.of(count)
+    let made = base.in_order(std.tasks.run_workers(q.width()) { _ => shard_worker<K>(ix, count, sides, dealt, begins, lists, q) })?
+    for m in move made {
+        let (shard, once) = move m
+        ix.unique = ix.unique && once
+        ix.shards.push(move shard)
+    }
+    let null = Shard<K> { heads: [], keys: [], heap: [], starts: [], list: [] }
+    if nulls.len() == 1 { null.heads = [nulls[0]] }
+    if nulls.len() > 1 {
+        ix.unique = false
+        null.heads = [0]
+        null.starts = [0, nulls.len().to_u32()]
+        null.list = move nulls
+    }
+    ix.shards.push(move null)
+    ix
+}
+fn too_long(rows: u64) -> base.Error { base.unsupported("the join has to hold $rows rows, and platelet can't hold more than 4,294,967,294 in memory at once") }
+
+/// The shard of a key. A direct index takes only keys within its span here.
+@inline(always)
+@overflow(wrap)
+fn shard_of<K: Key + std.Copy>(ix: Lookup<K>, k: K, heap: [u8]) -> u64 {
+    if ix.direct { (Key.number<K>(k) - ix.low) >> (ix.shift & 63) } else { Key.hash<K>(k, heap, ix.seed) >> (ix.shift & 63) }
+}
+
+fn deal_worker<K: Key + std.Copy>(ix: Lookup<K>, count: u64, sides: [Held<K>], q: base.Queue) -> base.Lot<Dealt<K>> needs { base.Caller } {
+    let out = base.Lot.new<Dealt<K>>()
+    let to: Vec<u16> = []
+    while q.take() is .Some(u) {
+        let n = sides[u].keys.len()
+        base.grow(mut to, n, 0)
+        for i in 0..n { to[i] = shard_of<K>(ix, sides[u].keys[i], sides[u].heap).to_u16() }
+        let counts: Vec<u32> = Vec.filled(count, 0)
+        for i in 0..n { counts[to[i].to_u64()] += 1 }
+        let ends = starts(mut counts)
+        let d = Dealt<K> { keys: Vec.filled(n, Key.blank<K>()), at: Vec.filled(n, 0), ends: move ends }
+        deal<K>(sides[u].keys, sides[u].at, to.view_of()[0..n], mut counts.view_of_mut(), mut d.keys.view_of_mut(), mut d.at.view_of_mut())
+        out.put(q, u, .Ok(move d))
+    }
+    out
+}
+@inline(never)
+fn deal<K: std.Copy>(keys: [K], at: [u32], to: [u16], mut next: [u32], mut out: [K], mut rows: [u32]) requires keys.len == to.len && out.len == to.len && rows.len == to.len {
+    for i in 0..to.len() {
+        let s = to[i].to_u64()
+        let j = next[s].to_u64()
+        next[s] = next[s].wrapping_add(1)
+        out[j] = keys[i]
+        rows[j] = if at.len() == 0 { i.to_u32() } else { at[i] }
+    }
+}
+
+fn shard_worker<K: Key + std.Copy + std.Storable>(ix: Lookup<K>, count: u64, sides: [Held<K>], dealt: [Dealt<K>], begins: [u64], lists: bool, q: base.Queue) -> base.Lot<(Shard<K>, bool)> needs { base.Caller } {
+    let out = base.Lot.new<(Shard<K>, bool)>()
+    let spots: Vec<u32> = []
+    while q.take() is .Some(p) { out.put(q, p, .Ok(build_shard<K>(ix, p, sides, dealt, begins, lists, mut spots))) }
+    out
+}
+
+fn build_shard<K: Key + std.Copy + std.Storable>(ix: Lookup<K>, p: u64, sides: [Held<K>], dealt: [Dealt<K>], begins: [u64], lists: bool, mut spots: Vec<u32>) -> (Shard<K>, bool) {
+    let t = Shard<K> { heads: [], keys: [], heap: [], starts: [], list: [] }
+    let first: Vec<u32> = []        // of a hashed key: its first row
+    if ix.direct { t.heads = Vec.filled(std.num.min(1u64 << ix.shift, ix.span - (p << ix.shift)), NONE) } else { enlarge<K>(ix, first.len(), 1024, mut t) }
+    let rows: u64 = 0
+    for u in 0..sides.len() {
+        let (a, b) = if dealt.len() > 0 { range(dealt[u].ends, p) } else { (0u64, sides[u].keys.len()) }
+        rows += b - a
+    }
+    base.grow(mut spots, rows, 0)
+    let once = true
+    let from: u64 = 0
+    for u in 0..sides.len() {
+        let (a, b) = if dealt.len() > 0 { range(dealt[u].ends, p) } else { (0u64, sides[u].keys.len()) }
+        let keys = if dealt.len() > 0 { dealt[u].keys.view_of()[a..b] } else { sides[u].keys.view_of() }
+        let at = if dealt.len() > 0 { dealt[u].at.view_of()[a..b] } else { sides[u].at.view_of() }
+        let fresh = if ix.direct { lay<K>(keys, at, begins[u], ix.low.wrapping_add(p << ix.shift), mut t.heads.view_of_mut(), mut spots.slice_mut(from, from + (b - a))) }
+            else { root<K>(ix, keys, sides[u].heap, at, begins[u], mut t, mut first, mut spots.slice_mut(from, from + (b - a))) }
+        once = once && fresh
+        from += b - a
+    }
+    if once {
+        if !ix.direct { for h in mut t.heads { if h != NONE { h = first[h.to_u64()] } } }
+        return (move t, true)
+    }
+    if !lists { return (move t, false) }
+    // Places become numbers, in the order in which their keys first appear.
+    let counts: Vec<u32> = []
+    if ix.direct {
+        for h in mut t.heads { h = NONE }
+        for i in 0..rows {
+            let at = spots[i].to_u64()
+            if t.heads[at] == NONE {
+                t.heads[at] = counts.len().to_u32()
+                counts.push(0)
+            }
+            spots[i] = t.heads[at]
+        }
+    } else { counts = Vec.filled(first.len(), 0) }
+    for s in spots.view_of()[0..rows] { counts[s.to_u64()] += 1 }
+    let next: Vec<u32> = []
+    let sum: u32 = 0
+    for c in counts {
+        next.push(sum)
+        sum += c
+    }
+    t.starts = next.clone()
+    t.starts.push(sum)
+    t.list = Vec.filled(rows, 0)
+    let i: u64 = 0
+    for u in 0..sides.len() {
+        let (a, b) = if dealt.len() > 0 { range(dealt[u].ends, p) } else { (0u64, sides[u].keys.len()) }
+        let at = if dealt.len() > 0 { dealt[u].at.view_of()[a..b] } else { sides[u].at.view_of() }
+        for j in 0..b - a {
+            let s = spots[i].to_u64()
+            t.list[next[s].to_u64()] = (begins[u] + (if at.len() == 0 { j } else { at[j].to_u64() })).to_u32()
+            next[s] += 1
+            i += 1
+        }
+    }
+    (move t, false)
+}
+
+/// Enters keys that are places themselves. Answers whether all were new.
+@inline(never)
+@overflow(wrap)
+fn lay<K: Key + std.Copy>(keys: [K], at: [u32], begin: u64, low: u64, mut heads: [u32], mut spots: [u32]) -> bool requires keys.len == spots.len {
+    let old: u64 = 0
+    for i in 0..keys.len() {
+        let place = Key.number<K>(keys[i]) - low
+        spots[i] = place.to_u32()
+        if heads[place] == NONE { heads[place] = (begin + (if at.len() == 0 { i } else { at[i].to_u64() })).to_u32() } else { old += 1 }
+    }
+    old == 0
+}
+
+/// Enters keys by their hash. Answers whether all were new.
+@inline(never)
+@overflow(wrap)
+fn root<K: Key + std.Copy + std.Storable>(ix: Lookup<K>, keys: [K], heap: [u8], at: [u32], begin: u64, mut t: Shard<K>, mut first: Vec<u32>, mut spots: [u32]) -> bool requires keys.len == spots.len {
+    let old: u64 = 0
+    for i in 0..keys.len() {
+        if (first.len() + 1) * 2 > t.heads.len() { enlarge<K>(ix, first.len(), t.heads.len() * 2, mut t) }
+        let mask = t.heads.len() - 1
+        let h = slot_of(Key.hash<K>(keys[i], heap, ix.seed)) & mask
+        while t.heads[h] != NONE && !Key.same<K>(t.keys[h], t.heap, keys[i], heap) { h = (h + 1) & mask }
+        if t.heads[h] == NONE {
+            t.heads[h] = first.len().to_u32()
+            t.keys[h] = Key.keep<K>(keys[i], heap, mut t.heap)
+            first.push((begin + (if at.len() == 0 { i } else { at[i].to_u64() })).to_u32())
+        } else { old += 1 }
+        spots[i] = t.heads[h]
+    }
+    old == 0
+}
+/// The highest bits of a hash choose the shard, so these don't take part.
+@inline(always)
+fn slot_of(hash: u64) -> u64 { hash >> 12 }
+/// Moves the keys of a shard to a table of `size` places.
+fn enlarge<K: Key + std.Copy + std.Storable>(ix: Lookup<K>, keys: u64, size: u64, mut t: Shard<K>) {
+    let heads = std.mem.replace(mut t.heads, Vec.filled(size, NONE))
+    let old = std.mem.replace(mut t.keys, Vec.filled(size, Key.blank<K>()))
+    if keys == 0 { return }
+    for i in 0..heads.len() {
+        if heads[i] == NONE { continue }
+        let h = slot_of(Key.hash<K>(old[i], t.heap, ix.seed)) & (size - 1)
+        while t.heads[h] != NONE { h = (h + 1) & (size - 1) }
+        t.heads[h] = heads[i]
+        t.keys[h] = old[i].clone()
+    }
+}
+
+/// Finds a batch of keys. Those whose flag isn't set are null.
+fn seek<K: Key + std.Copy>(ix: Lookup<K>, keys: [K], heap: [u8], valid: [u64], mut out: [u64]) requires keys.len == out.len {
+    if ix.direct {
+        if ix.shards.len() == 2 { seek_near<K>(keys, ix.low, ix.shards[0].heads, mut out) } else { seek_direct<K>(ix, keys, mut out) }
+    } else { seek_hashed<K>(ix, keys, heap, mut out) }
+    if valid.len() == 0 { return }
+    let last = ix.shards.len() - 1
+    let null = if ix.shards[last].heads.len() == 0 { LOST } else { (last << 32) | ix.shards[last].heads[0].to_u64() }
+    for i in 0..out.len() { if !set(valid, i) { out[i] = null } }
+}
+@inline(always)
+fn found(shard: u64, head: u32) -> u64 { if head == NONE { LOST } else { (shard << 32) | head.to_u64() } }
+@inline(never)
+@overflow(wrap)
+fn seek_near<K: Key + std.Copy>(keys: [K], low: u64, heads: [u32], mut out: [u64]) requires keys.len == out.len {
+    for i in 0..keys.len() {
+        let place = Key.number<K>(keys[i]) - low
+        out[i] = if place < heads.len() { found(0, heads[place]) } else { LOST }
+    }
+}
+@inline(never)
+@overflow(wrap)
+fn seek_direct<K: Key + std.Copy>(ix: Lookup<K>, keys: [K], mut out: [u64]) requires keys.len == out.len {
+    let (low, span, shift) = (ix.low, ix.span, ix.shift & 63)
+    let mask = (1u64 << shift) - 1
+    let shards = ix.shards.view_of()
+    for i in 0..keys.len() {
+        let place = Key.number<K>(keys[i]) - low
+        out[i] = if place < span { found(place >> shift, shards[place >> shift].heads[place & mask]) } else { LOST }
+    }
+}
+@inline(never)
+@overflow(wrap)
+fn seek_hashed<K: Key + std.Copy>(ix: Lookup<K>, keys: [K], heap: [u8], mut out: [u64]) requires keys.len == out.len {
+    let shards = ix.shards.view_of()
+    let single = shards.len() == 2
+    // First all hashes, so that the machine can wait for several places at a time.
+    for i in 0..keys.len() { out[i] = Key.hash<K>(keys[i], heap, ix.seed) }
+    for i in 0..keys.len() {
+        let s = if single { 0 } else { out[i] >> (ix.shift & 63) }
+        let mask = shards[s].heads.len() - 1
+        let h = slot_of(out[i]) & mask
+        while shards[s].heads[h] != NONE && !Key.same<K>(shards[s].keys[h], shards[s].heap, keys[i], heap) { h = (h + 1) & mask }
+        out[i] = found(s, shards[s].heads[h])
+    }
+}
+
+/// How many rows `seek` found.
+@inline(always)
+fn Lookup.count<K>(ix: Lookup<K>, hit: u64) -> u64 {
+    if hit == LOST { return 0 }
+    let s = hit >> 32
+    if ix.shards[s].starts.len() == 0 { return 1 }
+    let i = hit & 0xffffffff
+    (ix.shards[s].starts[i + 1] - ix.shards[s].starts[i]).to_u64()
+}
+
+/// Which rows a join answers. `Left` keeps rows that match nothing, `Full` those of the index too, and `Semi` and `Anti` are about
+/// the side that probes only.
+@derive(Copy, Eq)
+pub enum How { Inner, Left, Full, Semi, Anti }
+
+/// The sink that looks for the keys of the other side, which are of the same types. `index` has one element.
+pub struct Probe<K> { pub types: Vec<base.Type>, pub nulls_equal: bool, pub how: How, pub index: [Lookup<K>] }
+/// What one unit found. `out` counts the rows of the result. If a key may have several rows, `hits` has what `seek` answered, for each
+/// row. Else `left` and `right` are rows of the result already, where `left` counts from the start of the unit; the one that would only
+/// repeat all rows of the unit stays empty.
+pub struct Met { rows: u64, out: u64, left: Vec<u32>, right: Vec<u32>, hits: Vec<u64> }
+pub struct ProbeWorker { loaded: Vec<base.Register>, hits: Vec<u64>, rows: Vec<u32>, others: Vec<u32>, now: Met }
+fn Met.new() -> Met { Met { rows: 0, out: 0, left: [], right: [], hits: [] } }
+
+impl<K: Key + std.Copy + std.Storable> base.Sink<ProbeWorker, Met> for Probe<K> {
+    fn start(s: Probe<K>) -> ProbeWorker { ProbeWorker { loaded: [base.Register.new() for _ in 0..s.types.len() + 1], hits: Vec.filled(base.BATCH, 0), rows: Vec.filled(base.BATCH, 0), others: Vec.filled(base.BATCH, 0), now: Met.new() } }
+    fn open(s: Probe<K>, mut w: ProbeWorker) { w.now = Met.new() }
+    fn take(s: Probe<K>, mut w: ProbeWorker, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } {
+        let k = load_keys(s.types, s.nulls_equal, lanes, n, mut w.loaded)
+        let heap = if k == 0 { lanes[0].heap } else { w.loaded[k].heap.view_of() }
+        seek<K>(s.index[0], Key.loaded<K>(w.loaded[k]), heap, w.loaded[k].flags(), mut w.hits.slice_mut(0, n))
+        let from = w.now.rows
+        w.now.rows += n
+        let only = s.how is .Semi || s.how is .Anti
+        if !only && !s.index[0].unique {
+            for h in w.hits.view_of()[0..n] {
+                let c = s.index[0].count(h)
+                w.now.out += if c == 0 && !(s.how is .Inner) { 1 } else { c }
+            }
+            base.append<u64>(mut w.now.hits, w.hits.view_of()[0..n])
+            return
+        }
+        if s.how is .Left || s.how is .Full {
+            for i in 0..n { w.others[i] = (w.hits[i] & 0xffffffff).to_u32() }
+            base.append<u32>(mut w.now.right, w.others.view_of()[0..n])
+            w.now.out += n
+            return
+        }
+        let kept = sift(w.hits.view_of()[0..n], from, s.how is .Anti, mut w.rows.view_of_mut(), mut w.others.view_of_mut())
+        // A unit whose rows all stay needs no list of them.
+        if kept < n && w.now.out == from { for i in 0..from { w.now.left.push(i.to_u32()) } }
+        if kept < n || w.now.out < from { base.append<u32>(mut w.now.left, w.rows.view_of()[0..kept]) }
+        if !only { base.append<u32>(mut w.now.right, w.others.view_of()[0..kept]) }
+        w.now.out += kept
+    }
+    fn close(s: Probe<K>, mut w: ProbeWorker) -> Met fails { base.Error } { std.mem.replace(mut w.now, Met.new()) }
+}
+
+/// The rows that found something, or nothing if `lost`, and what. Answers how many.
+@inline(never)
+@overflow(wrap)
+fn sift(hits: [u64], from: u64, lost: bool, mut rows: [u32], mut others: [u32]) -> u64 requires rows.len == 16384 && others.len == 16384 {
+    let j: u64 = 0
+    for i in 0..hits.len() {
+        rows[j & 16383] = (from + i).to_u32()
+        others[j & 16383] = (hits[i] & 0xffffffff).to_u32()
+        j += if (hits[i] == LOST) == lost { 1 } else { 0 }
+    }
+    j
+}
+
+/// The rows of a join: of each side the row for every row of the result, or `NOWHERE`. A side without a list has all its rows, in order.
+pub struct Pairs { pub rows: u64, pub left: Option<Vec<u32>>, pub right: Option<Vec<u32>> }
+
+/// Puts the units of the probing side together. For `Semi` and `Anti` there is no list on the right.
+pub fn pairs<K: Key + std.Copy>(how: How, ix: Lookup<K>, move parts: Vec<Met>) -> Pairs needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let begins: Vec<u64> = [0]       // the first row of each unit
+    let ends: Vec<u64> = [0]         // and where its rows of the result begin
+    let whole = true
+    for m in parts {
+        begins.push(begins[begins.len() - 1] + m.rows)
+        ends.push(ends[ends.len() - 1] + m.out)
+        whole = whole && m.hits.len() == 0 && m.out == m.rows
+    }
+    let total = ends[parts.len()]
+    if total >= NONE.to_u64() || begins[parts.len()] >= NONE.to_u64() { fail too_long(total) }
+    let only = how is .Semi || how is .Anti
+    let right: Vec<u32> = []
+    if !only {
+        right = Vec.filled(total, 0)
+        std.tasks.par_for_chunks_mut(mut right.view_of_mut(), base.UNIT) { k, mut out => fill<K>(ix, parts, begins, ends, how, true, k * base.UNIT, mut out) }
+    }
+    let lone: Vec<u32> = if how is .Full { unmet(ix.rows, right) } else { [] }
+    let rows = total + lone.len()
+    if rows >= NONE.to_u64() { fail too_long(rows) }
+    let left: Option<Vec<u32>> = .None
+    if !whole || lone.len() > 0 {
+        let list: Vec<u32> = Vec.filled(rows, NONE)
+        std.tasks.par_for_chunks_mut(mut list.slice_mut(0, total), base.UNIT) { k, mut out => fill<K>(ix, parts, begins, ends, how, false, k * base.UNIT, mut out) }
+        left = .Some(move list)
+    }
+    base.append<u32>(mut right, lone)
+    if base.Caller.stopped() { fail base.stopped() }
+    Pairs { rows, left, right: if only { .None } else { .Some(move right) } }
+}
+/// The rows of the index that nothing met.
+fn unmet(rows: u64, right: [u32]) -> Vec<u32> {
+    let met: Vec<u64> = Vec.filled(base.words(rows), 0)
+    for r in right { if r != NONE { met[(r >> 6).to_u64()] |= 1u64 << (r & 63).to_u64() } }
+    let out: Vec<u32> = []
+    for i in 0..rows { if !set(met, i) { out.push(i.to_u32()) } }
+    out
+}
+
+/// Writes the rows from `from` on of one side's list.
+fn fill<K>(ix: Lookup<K>, parts: [Met], begins: [u64], ends: [u64], how: How, right: bool, from: u64, mut out: [u32]) needs { base.Caller } {
+    if base.Caller.stopped() { return }
+    let u = home(ends, from).0
+    let j: u64 = 0
+    while j < out.len() {
+        let skip = from + j - ends[u]
+        let n = std.num.min(parts[u].out - skip, out.len() - j)
+        if n > 0 {
+            if parts[u].hits.len() > 0 { fill_runs<K>(ix, parts[u].hits, begins[u], !(how is .Inner), right, skip, mut out[j..j + n]) }
+            else if right { copy_rows(parts[u].right.view_of()[skip..skip + n], 0, mut out[j..j + n]) }
+            else if parts[u].left.len() > 0 { copy_rows(parts[u].left.view_of()[skip..skip + n], begins[u], mut out[j..j + n]) }
+            else { for i in 0..n { out[j + i] = (begins[u] + skip + i).to_u32() } }
+        }
+        j += n
+        u += 1
+    }
+}
+@inline(never)
+fn copy_rows(from: [u32], add: u64, mut out: [u32]) requires from.len == out.len { for i in 0..out.len() { out[i] = from[i].wrapping_add(add.to_u32()) } }
+
+/// The same for a unit where keys may have several rows, after the first `skip` rows of its result.
+priv fn fill_runs<K>(ix: Lookup<K>, hits: [u64], begin: u64, keep: bool, right: bool, skip: u64, mut out: [u32]) {
+    let row: u64 = 0
+    let inner = skip
+    loop {
+        let c = std.num.max(ix.count(hits[row]), if keep { 1u64 } else { 0u64 })
+        if inner < c { break }
+        inner -= c
+        row += 1
+    }
+    let at: u64 = 0
+    while at < out.len() {
+        let h = hits[row]
+        let have = std.num.max(ix.count(h), if keep { 1u64 } else { 0u64 })
+        let k = std.num.min(have - inner, out.len() - at)
+        if !right { for i in at..at + k { out[i] = (begin + row).to_u32() } }
+        else if h == LOST { if k > 0 { out[at] = NONE } }
+        else if ix.shards[h >> 32].starts.len() == 0 { out[at] = (h & 0xffffffff).to_u32() }
+        else {
+            let first = ix.shards[h >> 32].starts[h & 0xffffffff].to_u64() + inner
+            copy_rows(ix.shards[h >> 32].list.view_of()[first..first + k], 0, mut out[at..at + k])
+        }
+        at += k
+        inner = 0
+        row += 1
+    }
+}
+
+/// Every row of one side with every row of the other.
+pub fn cross(left: u64, right: u64) -> Pairs needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if left >= NONE.to_u64() || right >= NONE.to_u64() || left * right >= NONE.to_u64() { fail base.unsupported("a cross join of $left with $right rows has more than the 4,294,967,294 rows that platelet can hold in memory at once") }
+    let a: Vec<u32> = Vec.filled(left * right, 0)
+    let b: Vec<u32> = Vec.filled(left * right, 0)
+    std.tasks.par_for_chunks_mut(mut a.view_of_mut(), base.UNIT) { k, mut out => if !base.Caller.stopped() { for i in 0..out.len() { out[i] = ((k * base.UNIT + i) / right).to_u32() } } }
+    std.tasks.par_for_chunks_mut(mut b.view_of_mut(), base.UNIT) { k, mut out => if !base.Caller.stopped() { for i in 0..out.len() { out[i] = ((k * base.UNIT + i) % right).to_u32() } } }
+    if base.Caller.stopped() { fail base.stopped() }
+    Pairs { rows: left * right, left: .Some(move a), right: .Some(move b) }
+}

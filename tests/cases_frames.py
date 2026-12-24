@@ -124,6 +124,71 @@ frame("join/self", lambda pl, f: f.t.select("id", "i").join(f.t.select("id", "j"
 case("join/zeros and NaNs match", lambda pl, f: f.t.join(f.u, on="a", how="left"),
      tables={"t": {"a": [0.0, -0.0, NAN, 1.0, None]}, "u": {"a": [-0.0, NAN, None], "w": [1, 2, 3]}})
 
+HOWS = ("inner", "left", "full", "semi", "anti")
+for how in HOWS:
+    frame(f"join {how}/empty left", lambda pl, f, how=how: f.t.select("id", "k").head(0).join(f.r, on="k", how=how), shapes=("65",))
+    frame(f"join {how}/both empty", lambda pl, f, how=how: f.t.select("id", "s").head(0).join(f.r.head(0), on="s", how=how), shapes=("65",))
+    frame(f"join {how}/after filters", lambda pl, f, how=how: (
+        f.t.filter(pl.col("i") > 0).select("id", "k", "s").join(f.r.filter(pl.col("i") > 10), on="k", how=how)))
+    frame(f"join {how}/nulls_equal, several null keys", lambda pl, f, how=how: (
+        f.t.select("id", "k").join(f.t.select("k", "s").head(40), on="k", how=how, nulls_equal=True)), shapes=("65", "1025", "all_null"))
+    frame(f"join {how}/nulls_equal, two keys", lambda pl, f, how=how: (
+        f.t.select("id", "k", "s").join(f.r, on=["k", "s"], how=how, nulls_equal=True)), shapes=("65", "1025", "all_null"))
+    frame(f"join {how}/then other steps", lambda pl, f, how=how: (
+        f.t.select("id", "k").join(f.r.select("k", "i"), on="k", how=how).with_columns((pl.col("id") + 1).alias("n")).filter(pl.col("n") > 3).tail(20)))
+    # A Boolean and a text of the other side, which have nulls of their own beside those of rows without a match.
+    frame(f"join {how}/every dtype beside", lambda pl, f, how=how: f.t.select("id", "k").join(f.t.with_columns(pl.col("id") * 2), on="id", how=how))
+for key in ("b", "d", "f", "x", "s", "i8", "i16", "i32", "u8", "u16", "u32", "u64", "f32", "ts", "dur"):
+    for how in ("inner", "full"):
+        frame(f"join {how}/key {key}", lambda pl, f, k=key, how=how: (
+            f.t.select("id", k).join(f.t.select(k, pl.col("id").alias("other")).tail(30), on=k, how=how)), shapes=("65", "1025"))
+for a, b in (("i8", "i64"), ("u8", "i16"), ("i32", "u16"), ("u32", "i32"), ("u32", "u64"), ("i64", "u32")):
+    names = {"i64": "i"}
+    frame(f"join/{a} with {b}", lambda pl, f, a=names.get(a, a), b=names.get(b, b): (
+        f.t.select("id", pl.col(a).alias("a")).join(f.t.select(pl.col(b).alias("b"), pl.col("id").alias("other")).head(50), left_on="a", right_on="b", how="semi")),
+        shapes=("65", "1025"))
+for how in ("left", "full"):
+    frame(f"join {how}/keys that are far apart", lambda pl, f, how=how: (
+        f.t.select("id", (pl.col("id") * 10**15 - 5 * 10**17).alias("far"))
+        .join(f.big.select((pl.col("id") * 10**15 - 5 * 10**17).alias("far"), "w"), on="far", how=how)), shapes=("65", "1025"))
+case("join/keys at the ends of their type", lambda pl, f: f.t.join(f.u, on="a", how="full"),
+     tables={"t": {"a": [2**63 - 1, -(2**63), 0, -1]}, "u": {"a": [-(2**63), 2**63 - 1, 1], "w": [1, 2, 3]}})
+case("join/unsigned keys at the ends of their type", lambda pl, f: f.t.join(f.u, on="a", how="full"),
+     tables={"t": {"a": pa.array([2**64 - 1, 0, 2**63], pa.uint64())}, "u": {"a": pa.array([2**63, 2**64 - 1, 1], pa.uint64()), "w": [1, 2, 3]}})
+case("join/texts that differ late", lambda pl, f: f.t.join(f.u, on="a", how="left"),
+     tables={"t": {"a": ["twelve bytes", "twelve bytes, and more", "twelve bytes, and mor", "", None, "twelve byte"]},
+             "u": {"a": ["twelve bytes, and mora", "twelve bytes, and more", "twelve bytes", ""], "w": [1, 2, 3, 4]}})
+case("join/texts that only together are the same", lambda pl, f: f.t.join(f.u, on=["a", "b"]),
+     tables={"t": {"a": ["ab", "a", ""], "b": ["c", "bc", "abc"], "n": [1, 2, 3]}, "u": {"a": ["a", "", "abc"], "b": ["bc", "abc", ""], "w": [1, 2, 3]}})
+
+frame("join semi/a key that is an expression", lambda pl, f: f.t.select("id", "i").join(f.r, left_on=pl.col("i") % 5, right_on=pl.col("k") + 1, how="semi"))
+frame("join full/keys that are expressions", lambda pl, f: f.t.select("id", "i").join(f.r, left_on=pl.col("i") % 5, right_on=pl.col("k") + 1, how="full"))
+frame("join inner/keys that are expressions", lambda pl, f: f.t.select("id", "i").join(f.r, left_on=pl.col("i") % 5, right_on=pl.col("k") + 1))
+frame("join/a text that is computed", lambda pl, f: f.t.select("id", "s").join(f.r, left_on=pl.col("s") + "!", right_on=pl.col("s") + "!", how="left"))
+case("join/an aggregate among the keys", lambda pl, f: f.t.join(f.u, left_on=pl.col("a").max() - pl.col("a"), right_on="b"),
+     tables={"t": {"a": [1, 2, 3, None]}, "u": {"b": [0, 1, 1], "w": [1, 2, 3]}},
+     polars_raises=("InvalidOperationError",), diverges="join-keys-may-aggregate", expect=exactly(a=[2, 2, 3], w=[2, 3, 1]))
+frame("join/a column of the right side that is a key", lambda pl, f: f.t.select("id", "i").join(f.r, left_on=pl.col("i") % 5, right_on="k").drop("i_right"),
+      shapes=("65", "1025"), diverges="join-drops-right-keys", expect=lambda table: table.drop_columns(["k"]))
+
+for how in ("inner", "left", "full"):
+    frame(f"join {how}/validate m:1", lambda pl, f, how=how: f.t.select("id", "x").join(f.big, on="id", how=how, validate="m:1"), shapes=("0", "65", "200000"))
+    frame(f"join {how}/validate 1:1", lambda pl, f, how=how: f.t.select("id", "x").join(f.big, on="id", how=how, validate="1:1"), shapes=("0", "65", "200000"))
+    frame(f"join {how}/validate 1:m", lambda pl, f, how=how: f.big.join(f.t.select("i", "s"), left_on="id", right_on="i", how=how, validate="1:m"), shapes=("65", "200000"))
+frame("join/validate doesn't count null keys", lambda pl, f: f.t.select("id", "k").join(f.r.filter(pl.col("w").is_null() | (pl.col("k") != 2)), on="k", validate="m:1"), shapes=("65",))
+
+for how in HOWS:
+    case(f"join {how}/a left side without columns", lambda pl, f, how=how: f.t.drop("a").join(f.u, left_on=pl.lit(2), right_on="b", how=how).select(pl.len()),
+         tables={"t": {"a": [1, 2, 3]}, "u": {"b": [2, 2, 5]}}, **{"diverges": "counts-are-int64", "expect": retyped(len=pa.int64())})
+case("join cross/a left side without columns", lambda pl, f: f.t.drop("a").join(f.u.select("b"), how="cross").sort("b"), tables={"t": {"a": [1, 2, 3]}, "u": {"b": [2, 2, 5]}})
+case("join cross/nothing selected on the left", lambda pl, f: f.t.select([]).join(f.u, how="cross"), tables={"t": {"a": [1, 2, 3]}, "u": {"b": [2, 2, 5]}})
+frame("join cross/a name twice", lambda pl, f: f.r.join(f.r.select("w", "i"), how="cross", suffix="_2"), shapes=("65",))
+frame("join cross/an empty side", lambda pl, f: f.t.select("id").join(f.r.head(0), how="cross"), shapes=("65",))
+frame("join/three frames", lambda pl, f: f.t.select("id", "k", "s").join(f.r, on="k", how="left").join(f.big, on="id", how="left").join(f.r.select("s", "i"), on="s", suffix="_2"))
+frame("join/after a sort", lambda pl, f: f.t.select("id", "k").sort("k", descending=True).join(f.r.sort("w"), on="k", how="left"))
+frame("join/an aggregate after it is about its rows", lambda pl, f: (
+    f.t.select("id", "k").filter(pl.col("id") >= pl.col("id").min()).join(f.r, on="k").filter(pl.col("id") == pl.col("id").max())))
+
 # --- Concat --------------------------------------------------------------------------------------
 
 frame("concat/two", lambda pl, f: pl.concat([f.t, f.t]))
