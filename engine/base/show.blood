@@ -1,0 +1,101 @@
+/// Numbers and times as text, as Polars writes them.
+namespace base
+
+const DAY: i64 = 86400000000
+
+/// The shortest digits that read back as the same number. Polars has an exponent from 1e16 on and below 1e-5, and for
+/// Float32, which `small` says it is, from 1e13 on and below 1e-6. `raw` is a buffer.
+pub fn push_float(mut to: std.bytes.Bytes, x: f64, small: bool, mut raw: str) {
+    if x != x { return to.push_str("NaN") }
+    raw.clear()
+    if small { std.text.push_f32_shortest(mut raw, x.to_f32()) } else { std.text.push_f64_shortest(mut raw, x) }
+    let y = x.abs()
+    if y == 0.0 || (y >= 0.001 && y < 1e12) || !y.is_finite() { return to.push_str(raw) }
+    // std has an exponent below 1e-4 and from 1e16 on. Take the number apart: its digits, and the exponent of the first.
+    let b = std.bytes.of_str(raw)
+    let from: u64 = if b[0] == '-' { 1 } else { 0 }
+    if from == 1 { to.push_byte('-') }
+    let digits: Vec<u8> = []
+    let whole: i64 = 0
+    let e: i64 = 0
+    let point = false
+    let i = from
+    while i < b.len() && b[i] != 'e' {
+        if b[i] == '.' { point = true } else {
+            // Zeros that lead only move the point.
+            if digits.len() > 0 || b[i] != '0' {
+                digits.push(b[i])
+                if !point { whole += 1 }
+            } else if point { whole -= 1 }
+        }
+        i += 1
+    }
+    if i < b.len() {
+        let down = b[i + 1] == '-'
+        for k in i + 1..b.len() { if b[k] >= '0' && b[k] <= '9' { e = e * 10 + (b[k] - '0').to_i64() } }
+        if down { e = -e }
+    }
+    e += whole - 1
+    while digits.len() > 1 && digits[digits.len() - 1] == '0' { digits.truncate(digits.len() - 1) }
+    if e < 0 && e >= (if small { -6 } else { -5 }) {
+        to.push_str("0.")
+        for _ in 1..(-e).to_u64() { to.push_byte('0') }
+        return to.push_bytes(digits)
+    }
+    if e >= 0 && e < (if small { 13 } else { 16 }) { return to.push_bytes(b.view_of()[from..]) }
+    to.push_byte(digits[0])
+    if digits.len() > 1 {
+        to.push_byte('.')
+        to.push_bytes(digits.view_of()[1..])
+    }
+    to.push_str(if e < 0 { "e" } else { "e+" })
+    to.push_i64(e)
+}
+
+/// `x` in at least `width` digits, 6 at most.
+@overflow(wrap)
+fn push_padded(mut to: std.bytes.Bytes, x: u64, width: u64) {
+    let least: u64 = 1
+    for _ in 1..width { least *= 10 }
+    while least > 1 && x < least {
+        to.push_byte('0')
+        least /= 10
+    }
+    to.push_u64(x)
+}
+
+/// Year, month and day of a day counted from 1970.
+@overflow(wrap)
+fn civil(day: i64) -> (i64, u64, u64) {
+    // Eras of 400 years that begin on the first of March.
+    let z = day + 719468
+    let era = z.div_floor(146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + (if m <= 2 { 1 } else { 0 }), m.to_u64(), (doy - (153 * mp + 2) / 5 + 1).to_u64())
+}
+pub fn push_date(mut to: std.bytes.Bytes, day: i64) {
+    let (y, m, d) = civil(day)
+    if y < 0 { to.push_byte('-') } else if y > 9999 { to.push_byte('+') }
+    push_padded(mut to, y.abs().to_u64(), 4)
+    to.push_byte('-')
+    push_padded(mut to, m, 2)
+    to.push_byte('-')
+    push_padded(mut to, d, 2)
+}
+/// A time in microseconds from 1970, with `between` after the date.
+pub fn push_time(mut to: std.bytes.Bytes, us: i64, between: u8) {
+    push_date(mut to, us.div_floor(DAY))
+    let rest = us.rem_floor(DAY).to_u64()
+    to.push_byte(between)
+    push_padded(mut to, rest / 3600000000, 2)
+    to.push_byte(':')
+    push_padded(mut to, rest / 60000000 % 60, 2)
+    to.push_byte(':')
+    push_padded(mut to, rest / 1000000 % 60, 2)
+    to.push_byte('.')
+    push_padded(mut to, rest % 1000000, 6)
+}

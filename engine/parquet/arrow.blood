@@ -75,3 +75,91 @@ fn slot(f: [u8], at: u64, i: u64) -> Option<u64> fails { NoHints } {
     if at + off >= f.len() { fail NoHints {} }
     .Some(at + off)
 }
+
+/// The value of the key `ARROW:schema` for these fields: what `read_hints` reads, and Polars and pyarrow too. A table of
+/// a flatbuffer comes after what points to it, so places are filled in once they are known.
+fn write_hints(fields: [base.Field]) -> str {
+    let f = std.bytes.Bytes.new()
+    f.push_u32_le(0)
+    let message = put_table(mut f, 0, [.Small(4), .Byte(1), .Place])
+    let schema = put_table(mut f, message[0], [.None, .Place])
+    lead(mut f, schema[0])
+    f.push_u32_le(fields.len().to_u32())
+    let first = f.len()
+    for _ in fields { f.push_u32_le(0) }
+    for i in 0..fields.len() {
+        let kind: u8 = match fields[i].ty {
+            .Boolean => 6, .Float32 | .Float64 => 3, .String | .Other => 20, .Date => 8, .Datetime => 10, .Duration => 18, _ => 2
+        }
+        let at = put_table(mut f, first + i * 4, [.Place, .Byte(1), .Byte(kind), .Place, .None, .Place])
+        put_name(mut f, at[0], fields[i].name)
+        let ty = fields[i].ty
+        match kind {
+            2 => {
+                let _ = put_table(mut f, at[1], [.Word((ty.width() * 8).to_u32()), .Byte(if ty.kind() is .Int { 1 } else { 0 })])
+            },
+            3 => {
+                let _ = put_table(mut f, at[1], [.Small(if ty is .Float64 { 2 } else { 1 })])
+            },
+            // Days, and microseconds.
+            8 => {
+                let _ = put_table(mut f, at[1], [.Small(0)])
+            },
+            18 => {
+                let _ = put_table(mut f, at[1], [.Small(2)])
+            },
+            10 => if fields[i].note == "" {
+                let _ = put_table(mut f, at[1], [.Small(2)])
+            } else {
+                let zone = put_table(mut f, at[1], [.Small(2), .Place])
+                put_name(mut f, zone[0], fields[i].note)
+            },
+            _ => {
+                let _ = put_table(mut f, at[1], [])
+            },
+        }
+        // No children.
+        lead(mut f, at[2])
+        f.push_u32_le(0)
+    }
+    while f.len() % 8 != 0 { f.push_byte(0) }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(0xffffffff)
+    out.push_u32_le(f.len().to_u32())
+    out.push_bytes(f)
+    std.enc.base64_str(out, .Standard)
+}
+
+/// A field of a flatbuffer table. `Place` is the offset of something that follows.
+@derive(Copy)
+enum Slot { None, Byte(u8), Small(u16), Word(u32), Place }
+
+/// Makes the offset at `at` lead to the end.
+fn lead(mut f: std.bytes.Bytes, at: u64) {
+    let ahead = (f.len() - at).to_u32()
+    store_word(mut f.slice_mut(at, at + 4), ahead)
+}
+fn store_word(mut to: [u8], x: u32) { std.bytes.store_u32_le_slice(mut to, 0, x) }
+/// Appends a table that the offset at `from` leads to, each field in four bytes. Answers where its places are.
+fn put_table(mut f: std.bytes.Bytes, from: u64, slots: [Slot]) -> Vec<u64> {
+    let fields = f.len()
+    f.push_u16_le((4 + slots.len() * 2).to_u16())
+    f.push_u16_le((4 + slots.len() * 4).to_u16())
+    for i in 0..slots.len() { f.push_u16_le(if slots[i] is .None { 0 } else { (4 + i * 4).to_u16() }) }
+    if f.len() % 4 != 0 { f.push_u16_le(0) }
+    lead(mut f, from)
+    f.push_u32_le((f.len() - fields).to_u32())
+    let places: Vec<u64> = []
+    for s in slots {
+        if s is .Place { places.push(f.len()) }
+        f.push_u32_le(match s { .Byte(x) => x.to_u32(), .Small(x) => x.to_u32(), .Word(x) => x, _ => 0 })
+    }
+    places
+}
+fn put_name(mut f: std.bytes.Bytes, from: u64, name: str) {
+    lead(mut f, from)
+    f.push_u32_le(name.len().to_u32())
+    f.push_str(name)
+    f.push_byte(0)
+    while f.len() % 4 != 0 { f.push_byte(0) }
+}

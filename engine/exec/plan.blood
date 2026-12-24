@@ -65,6 +65,7 @@ pub fn check(schema: [u8], step: [u8]) -> Vec<u8> needs { base.Caller } fails { 
 /// Adds one step to the query and moves the schema past it.
 fn apply(mut q: Query, mut s: State, step: Node) needs { base.Caller } fails { base.Error } {
     let .Call { name, args, options } = step else { fail garbled() }
+    if target_of(step)? is .Some(t) { return t.check(s.cols.fields)? }
     if s.grouped { fail base.unsupported("a step after group_by().agg() isn't supported yet") }
     match name {
         "filter" => for e in args { add_filter(mut q, s.cols, e)? },

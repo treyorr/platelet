@@ -4,6 +4,9 @@ namespace parquet
 const PAGE_V1: i64 = 0
 const PAGE_DICT: i64 = 2
 const PAGE_V2: i64 = 3
+const PLAIN: i64 = 0
+const RLE: i64 = 3
+const RLE_DICTIONARY: i64 = 8
 const MAX_PAGE: u64 = 1073741824
 
 @derive(Copy)

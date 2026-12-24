@@ -51,3 +51,35 @@ fn errno_of(kind: std.sys.IoKind) -> i32 {
 
 /// A path as errors write it.
 pub fn show_path(path: [u8]) -> str { std.text.from_utf8_lossy(path) }
+
+/// A file that is written beside the one it will replace, which stays as it was until `place`. Whoever has one gives it
+/// either to `place` or to `drop`.
+pub linear struct NewFile { file: std.sys.AtomicFile, path: Vec<u8> }
+
+pub fn NewFile.create(path: [u8]) -> NewFile needs { std.sys.Fs } fails { Error } {
+    let to = std.path.OsPath.from_bytes(path)
+    let mode: u32 = 0o666
+    // What isn't there yet has no mode to keep. Any other trouble shows when the file is created.
+    if (try std.sys.Fs.stat_follow_os(to)) is .Ok(old) {
+        if old.kind is .Dir { fail os_error(std.os.EISDIR, path) }
+        mode = (old.mode & 0o777).to_u32()
+        // Replaces what a link points to, not the link.
+        if (try std.sys.Fs.stat_os(to)) is .Ok(own) {
+            if own.kind is .Symlink { to = std.path.OsPath.from_str(std.sys.Fs.resolve(show_path(path)) catch { std.sys.IoError { .. } => show_path(path) }) }
+        }
+    }
+    let file = std.sys.AtomicFile.create_os(to, mode) catch { std.sys.IoError { kind, .. } => fail os_error(errno_of(kind), path) }
+    NewFile { file: move file, path: path.to_vec() }
+}
+pub fn NewFile.write(f: NewFile, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    std.sys.AtomicFile.write_all(f.file, bytes) catch { std.sys.IoError { kind, .. } => fail os_error(errno_of(kind), f.path) }
+}
+/// Puts the file in its place, or removes it if that fails.
+pub fn NewFile.place(move f: NewFile) needs { std.sys.Fs } fails { Error } {
+    let NewFile { file, path } = move f
+    std.sys.AtomicFile.commit(move file) catch { std.sys.IoError { kind, .. } => fail os_error(errno_of(kind), path) }
+}
+pub fn NewFile.drop(move f: NewFile) needs { std.sys.Fs } {
+    let NewFile { file, .. } = move f
+    std.sys.AtomicFile.abort(move file)
+}

@@ -84,7 +84,7 @@ pub fn collect(plan: [u8], given: [Given], cols: [base.ColumnView]) -> base.Tabl
                 let (q, fields) = compile(steps, found)?
                 file.project(q.columns, q.filter.bounds)?
                 let s = Input { kind: .Parquet, parquet: move file, csv: platelet.csv.Scan.none(), table: base.TableScan.new(NO_TABLE, []) }
-                let blocks = try execute(q, s)
+                let blocks = try deliver(q, fields, s, steps)
                 let Input { parquet: back, .. } = move s
                 file = move back
                 base.Table { fields: move fields, blocks: (move blocks)? }
@@ -99,7 +99,7 @@ pub fn collect(plan: [u8], given: [Given], cols: [base.ColumnView]) -> base.Tabl
                 let (q, fields) = compile(steps, found)?
                 file.project(q.columns)
                 let s = Input { kind: .Csv, parquet: parquet.Scan.none(), csv: move file, table: base.TableScan.new(NO_TABLE, []) }
-                let blocks = try execute(q, s)
+                let blocks = try deliver(q, fields, s, steps)
                 let Input { csv: back, .. } = move s
                 file = move back
                 base.Table { fields: move fields, blocks: (move blocks)? }
@@ -114,7 +114,8 @@ pub fn collect(plan: [u8], given: [Given], cols: [base.ColumnView]) -> base.Tabl
                 let width = g.fields.len()
                 let table = base.TableView { width, rows: g.rows.clone(), cols: cols[g.at..g.at + width * g.rows.len()].to_vec() }
                 let s = Input { kind: .Table, parquet: parquet.Scan.none(), csv: platelet.csv.Scan.none(), table: base.TableScan.new(table, q.columns) }
-                return base.Table { fields: move fields, blocks: execute(q, s)? }
+                let blocks = deliver(q, fields, s, steps)?
+                return base.Table { fields: move fields, blocks: move blocks }
             }
             fail base.broken("a plan refers to a frame that is gone")
         },
@@ -130,6 +131,17 @@ fn same_schema(move fields: Vec<base.Field>, schema: [u8], path: [u8]) -> Vec<ba
         fail base.Error { class: "ParseError", text: "${base.show_path(path)} changed after it was scanned: its columns are different now\n  scan it again" }
     }
     found.fields
+}
+
+/// Runs a query into what its last step says: a file, and then no rows are left, or a frame.
+fn deliver(q: Query, fields: [base.Field], s: Input, steps: [Node]) -> Vec<base.Block> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if steps.len() > 0 {
+        if target_of(steps[steps.len() - 1])? is .Some(t) {
+            write(q, fields, s, t)?
+            return []
+        }
+    }
+    execute(q, s)?
 }
 
 fn execute(q: Query, s: Input) -> Vec<base.Block> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {

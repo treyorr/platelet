@@ -1,0 +1,370 @@
+/// Turns columns into pages.
+namespace parquet
+
+/// The most rows in a page, and the bytes after which one ends. Both are looked at every `STEP` rows.
+const PAGE_ROWS: u64 = 65536
+const PAGE_BYTES: u64 = 1048576
+const STEP: u64 = 64
+/// The most entries of a dictionary. After `TRIAL` values, one with more than half as many entries is given up.
+const ENTRIES: u64 = 65536
+const TRIAL: u64 = 8192
+/// Longer text isn't kept in statistics.
+const LONG: u64 = 128
+
+/// How pages are compressed, by Parquet's numbers.
+@derive(Copy, Eq)
+pub enum Codec { None, Snappy, Gzip, Zstd, Lz4 }
+fn Codec.id(c: Codec) -> i64 { match c { .None => 0, .Snappy => 1, .Gzip => 2, .Zstd => 6, .Lz4 => 7 } }
+/// By the names that Polars has for them.
+pub fn Codec.of(name: str) -> Codec fails { base.Error } {
+    match name {
+        "zstd" => .Zstd, "snappy" => .Snappy, "gzip" => .Gzip, "lz4" => .Lz4, "uncompressed" => .None,
+        "brotli" => fail base.unsupported("platelet can read brotli but not write it\n  use compression=\"zstd\""),
+        _ => fail base.unsupported("platelet can't write \"$name\" compression"),
+    }
+}
+
+struct Deflater { zstd: std.compress.zstd.CompressScratch, gzip: std.compress.deflate.CompressScratch, snappy: snappy.CompressScratch, lz4: lz4.CompressScratch }
+fn Deflater.new() -> Deflater { Deflater { zstd: std.compress.zstd.CompressScratch.new(), gzip: std.compress.deflate.CompressScratch.new(), snappy: snappy.CompressScratch.new(), lz4: lz4.CompressScratch.new() } }
+fn deflate(mut z: Deflater, codec: Codec, src: [u8], mut out: Vec<u8>) fails { base.Error } {
+    let _ = match codec {
+        .Zstd => std.compress.zstd.compress_with_scratch_into(src, mut z.zstd, mut out),
+        .Gzip => std.compress.gzip.compress_with_scratch_into(src, mut z.gzip, mut out),
+        .Snappy => snappy.compress_into(src, mut z.snappy, mut out) catch { _ => fail base.broken("snappy refused a page") },
+        .Lz4 => lz4.compress_block_into(src, mut z.lz4, mut out) catch { _ => fail base.broken("lz4 refused a page") },
+        .None => 0,
+    }
+}
+
+/// What the footer says about a column in a row group. Places count from the group's first byte.
+struct Written { codes: bool, values: u64, nulls: u64, dict: u64, data: u64, len: u64, raw: u64, low: Option<Vec<u8>>, high: Option<Vec<u8>> }
+
+/// Buffers that a worker reuses. `words` or `views` are the values that aren't null, in turn.
+struct Encoder {
+    codec: Codec
+    seed: base.Seed
+    deflater: Deflater
+    words: Vec<u64>
+    views: Vec<base.View>
+    valid: Vec<u64>
+    codes: Vec<u32>
+    seats: Vec<u32>       // of the hash table: an entry plus one, or zero
+    entries: Vec<u32>     // of the dictionary: the first value that is it
+    levels: Vec<u32>
+    page: Vec<u8>
+    small: Vec<u8>        // the page compressed
+}
+fn Encoder.new(codec: Codec, seed: base.Seed) -> Encoder { Encoder { codec, seed, deflater: Deflater.new(), words: [], views: [], valid: [], codes: [], seats: [], entries: [], levels: [], page: [], small: [] } }
+
+/// Appends the pages of a column to a row group.
+fn Encoder.column(mut e: Encoder, c: base.Column, mut out: Vec<u8>) -> Written fails { base.Error } {
+    let rows = c.rows
+    base.grow(mut e.valid, base.words(rows), 0)
+    if c.nulls > 0 { let _ = base.read_bits(c.valid, 0, rows, mut e.valid.view_of_mut()) }
+    let n = e.values(c)
+    let text = c.ty is .String
+    let w = Written { codes: false, values: rows, nulls: c.nulls, dict: 0, data: 0, len: 0, raw: 0, low: .None, high: .None }
+    if c.ty is .Boolean { e.entries.clear() }
+    else if text { w.codes = find_entries<base.View>(e.views.view_of()[0..n], c.heap, e.seed, mut e.seats, mut e.entries, mut e.codes) }
+    else { w.codes = find_entries<u64>(e.words.view_of()[0..n], c.heap, e.seed, mut e.seats, mut e.entries, mut e.codes) }
+    w.codes = w.codes && e.pays(c, n)
+    e.limits(c, n, mut w)
+    let from = out.len()
+    let width = plain_width(c.ty)
+    if w.codes {
+        e.page.clear()
+        for i in 0..e.entries.len() { e.put_plain(c, e.entries[i].to_u64(), e.entries[i].to_u64() + 1) }
+        w.dict = out.len()
+        w.raw += e.finish_page(e.entries.len(), .Dictionary, mut out)?
+    }
+    w.data = out.len()
+    let bits = code_bits(e.entries.len())
+    let row: u64 = 0
+    let value: u64 = 0
+    while row < rows {
+        // The rows of the page, and the values among them.
+        let end = row
+        let last = value
+        let bytes: u64 = 0
+        while end < rows && end - row < PAGE_ROWS && bytes < PAGE_BYTES {
+            let k = std.num.min(rows - end, STEP)
+            let have = if c.nulls > 0 { e.valid[end / 64].popcount() } else { k }
+            if text && !w.codes { for i in last..last + have { bytes += e.views[i].len() + 4 } } else { bytes += have * width }
+            end += k
+            last += have
+        }
+        e.page.clear()
+        e.put_levels(c.nulls > 0, row, end)
+        if w.codes {
+            e.page.push(bits.to_u8())
+            write_codes(e.codes.view_of()[value..last], bits, mut e.page)
+        } else { e.put_plain(c, value, last) }
+        w.raw += e.finish_page(end - row, if w.codes { .Codes } else { .Plain }, mut out)?
+        row = end
+        value = last
+    }
+    w.len = out.len() - from
+    w
+}
+
+/// Bytes of a value in PLAIN, but for text and Booleans.
+fn plain_width(ty: base.Type) -> u64 { if ty.width() == 8 { 8 } else { 4 } }
+
+/// Takes the values that aren't null out of a column. Whole numbers are widened, floats keep their bits.
+fn Encoder.values(mut e: Encoder, c: base.Column) -> u64 {
+    let sel = e.valid.view_of()[0..if c.nulls > 0 { base.words(c.rows) } else { 0 }]
+    if c.ty is .String {
+        base.grow(mut e.views, c.rows + 64, base.NO_VIEW)
+        return base.compact<base.View, base.Bytes16>(base.Bytes16 { b: c.data }, c.rows, sel, mut e.views.view_of_mut())
+    }
+    base.grow(mut e.words, c.rows + 64, 0)
+    if c.ty is .Boolean {
+        let n: u64 = 0
+        for i in 0..c.rows {
+            if !base.has(sel, i) { continue }
+            e.words[n] = ((c.data[i / 8] >> (i % 8).to_u8()) & 1).to_u64()
+            n += 1
+        }
+        return n
+    }
+    let signed = c.ty.kind() is .Int
+    match c.ty.width() {
+        8 => base.compact<u64, base.Bytes8>(base.Bytes8 { b: c.data }, c.rows, sel, mut e.words.view_of_mut()),
+        4 => if signed { base.compact<u64, base.Signed4>(base.Signed4 { b: c.data }, c.rows, sel, mut e.words.view_of_mut()) } else { base.compact<u64, base.Plain4>(base.Plain4 { b: c.data }, c.rows, sel, mut e.words.view_of_mut()) },
+        2 => if signed { base.compact<u64, base.Signed2>(base.Signed2 { b: c.data }, c.rows, sel, mut e.words.view_of_mut()) } else { base.compact<u64, base.Plain2>(base.Plain2 { b: c.data }, c.rows, sel, mut e.words.view_of_mut()) },
+        _ => if signed { base.compact<u64, base.Signed1>(base.Signed1 { b: c.data }, c.rows, sel, mut e.words.view_of_mut()) } else { base.compact<u64, base.Plain1>(base.Plain1 { b: c.data }, c.rows, sel, mut e.words.view_of_mut()) },
+    }
+}
+
+/// A value that a dictionary can hold.
+trait Entry {
+    fn hash(x: Self, heap: [u8], seed: base.Seed) -> u64;
+    fn same(x: Self, y: Self, heap: [u8]) -> bool;
+}
+impl Entry for u64 {
+    @inline(always) fn hash(x: u64, heap: [u8], seed: base.Seed) -> u64 { std.hash.wymix(x ^ seed.a, seed.b) }
+    @inline(always) fn same(x: u64, y: u64, heap: [u8]) -> bool { x == y }
+}
+impl Entry for base.View {
+    @inline(always) fn hash(x: base.View, heap: [u8], seed: base.Seed) -> u64 { base.View.hash(x, heap, seed) }
+    @inline(always) fn same(x: base.View, y: base.View, heap: [u8]) -> bool { base.View.same(x, heap, y, heap) }
+}
+
+/// Looks for the different values among `xs`. `codes` gets the entry of each, unless there are too many: then a
+/// dictionary doesn't pay, and the answer is false. Entries are in the order they come, whatever the seed.
+@inline(never)
+@overflow(wrap)
+fn find_entries<T: Entry + std.Copy>(xs: [T], heap: [u8], seed: base.Seed, mut seats: Vec<u32>, mut entries: Vec<u32>, mut codes: Vec<u32>) -> bool {
+    entries.clear()
+    base.grow(mut codes, xs.len(), 0)
+    let size: u64 = 1024
+    seats = Vec.filled(size, 0)
+    for i in 0..xs.len() {
+        let at = Entry.hash<T>(xs[i], heap, seed) & (size - 1)
+        while seats[at] != 0 && !Entry.same<T>(xs[entries[seats[at].to_u64() - 1].to_u64()], xs[i], heap) { at = (at + 1) & (size - 1) }
+        if seats[at] == 0 {
+            if entries.len() == ENTRIES || (i < TRIAL * 2 && entries.len() > TRIAL / 2) { return false }
+            entries.push(i.to_u32())
+            seats[at] = entries.len().to_u32()
+            if entries.len() * 2 > size {
+                codes[i] = entries.len().to_u32() - 1
+                size *= 4
+                seats = Vec.filled(size, 0)
+                for k in 0..entries.len() {
+                    let to = Entry.hash<T>(xs[entries[k].to_u64()], heap, seed) & (size - 1)
+                    while seats[to] != 0 { to = (to + 1) & (size - 1) }
+                    seats[to] = k.to_u32() + 1
+                }
+                continue
+            }
+        }
+        codes[i] = seats[at] - 1
+    }
+    entries.len() > 0
+}
+
+/// Whether a dictionary and codes take less room than the values.
+fn Encoder.pays(e: Encoder, c: base.Column, n: u64) -> bool {
+    let width = plain_width(c.ty)
+    let plain = n * width
+    let dict = e.entries.len() * width
+    if c.ty is .String {
+        plain = n * 4
+        for v in e.views.view_of()[0..n] { plain += v.len() }
+        dict = e.entries.len() * 4
+        for i in e.entries { dict += e.views[i.to_u64()].len() }
+    }
+    dict < PAGE_BYTES * 4 && dict + n * code_bits(e.entries.len()) / 8 < plain
+}
+/// Bits of a code into so many entries.
+fn code_bits(entries: u64) -> u64 { if entries < 2 { 0 } else { 64 - (entries - 1).leading_zeros() } }
+
+/// Appends values `from..to` to the page as they are.
+fn Encoder.put_plain(mut e: Encoder, c: base.Column, from: u64, to: u64) {
+    let at = e.page.len()
+    if c.ty is .String {
+        for v in e.views.view_of()[from..to] {
+            let n = v.len()
+            e.page.reserve_u8(4 + n)
+            e.page.resize_u8(at + 4, 0)
+            std.bytes.store_u32_le(mut e.page.items, at, n.to_u32())
+            if n > base.INLINE { e.page.push_bytes(c.heap.view_of()[v.at()..v.at() + n]) } else {
+                let short = v.bytes()
+                e.page.push_bytes(short[0..n])
+            }
+            at += 4 + n
+        }
+        return
+    }
+    let xs = e.words.view_of()[from..to]
+    if c.ty is .Boolean {
+        e.page.resize_u8(at + (xs.len() + 7) / 8, 0)
+        for i in 0..xs.len() { e.page[at + i / 8] |= xs[i].to_u8() << (i % 8).to_u8() }
+        return
+    }
+    if plain_width(c.ty) == 8 {
+        e.page.resize_u8(at + xs.len() * 8, 0)
+        for i in 0..xs.len() { std.bytes.store_u64_le(mut e.page.items, at + i * 8, xs[i]) }
+    } else {
+        e.page.resize_u8(at + xs.len() * 4, 0)
+        for i in 0..xs.len() { std.bytes.store_u32_le(mut e.page.items, at + i * 4, (xs[i] & 0xffffffff).to_u32()) }
+    }
+}
+
+/// Which of the rows `from..to` aren't null, with its length in front.
+fn Encoder.put_levels(mut e: Encoder, nulls: bool, from: u64, to: u64) {
+    e.page.resize_u8(4, 0)
+    if !nulls { put_run(1, to - from, 1, mut e.page) }
+    else {
+        e.levels.clear()
+        for i in from..to { e.levels.push(if base.has(e.valid, i) { 1 } else { 0 }) }
+        write_codes(e.levels, 1, mut e.page)
+    }
+    let n = e.page.len() - 4
+    std.bytes.store_u32_le(mut e.page.items, 0, n.to_u32())
+}
+
+/// Codes of `width` bits as runs of one code or bit-packed groups of eight, whichever is shorter.
+fn write_codes(codes: [u32], width: u64, mut out: Vec<u8>) {
+    let i: u64 = 0
+    let packed: u64 = 0       // where the codes that will be packed begin
+    while i < codes.len() {
+        let end = i + 1
+        while end < codes.len() && codes[end] == codes[i] { end += 1 }
+        // Packed groups are whole, so they take the beginning of a run that is long enough to follow them.
+        let from = i + (8 - (i - packed) % 8) % 8
+        if (end == codes.len() && packed == i) || end >= from + 16 {
+            if from > packed { pack_codes(codes[packed..from], width, mut out) }
+            put_run(codes[i], end - from, width, mut out)
+            packed = end
+        }
+        i = end
+    }
+    if packed < codes.len() { pack_codes(codes[packed..], width, mut out) }
+}
+fn put_run(code: u32, n: u64, width: u64, mut out: Vec<u8>) {
+    push_varint(mut out, n << 1)
+    for k in 0..(width + 7) / 8 { out.push(((code >> (k * 8).to_u32()) & 0xff).to_u8()) }
+}
+/// Only the last codes of a page may be less than a whole group, which zeros fill up.
+@overflow(wrap)
+fn pack_codes(codes: [u32], width: u64, mut out: Vec<u8>) {
+    let groups = (codes.len() + 7) / 8
+    push_varint(mut out, groups << 1 | 1)
+    let end = out.len() + groups * width
+    out.reserve_u8(groups * width + 8)
+    let word: u64 = 0
+    let have: u64 = 0
+    for c in codes {
+        word |= c.to_u64() << have
+        have += width
+        while have >= 8 {
+            out.push((word & 0xff).to_u8())
+            word >>= 8
+            have -= 8
+        }
+    }
+    if have > 0 { out.push((word & 0xff).to_u8()) }
+    out.resize_u8(end, 0)
+}
+
+@derive(Copy)
+enum Body { Plain, Codes, Dictionary }
+/// Compresses the page and appends it with its head. Answers how long both are without compression.
+fn Encoder.finish_page(mut e: Encoder, values: u64, kind: Body, mut out: Vec<u8>) -> u64 fails { base.Error } {
+    if e.page.len() > MAX_PAGE { fail base.unsupported("${STEP} rows with more than 1 GiB of text can't be written to Parquet yet") }
+    e.small.clear()
+    if !(e.codec is .None) { deflate(mut e.deflater, e.codec, e.page, mut e.small)? }
+    let body = if e.codec is .None { e.page.view_of() } else { e.small.view_of() }
+    let t = Thrift.new()
+    let dictionary = kind is .Dictionary
+    t.i32(1, if dictionary { PAGE_DICT } else { PAGE_V1 })
+    t.i32(2, e.page.len().to_i64())
+    t.i32(3, body.len().to_i64())
+    t.open(if dictionary { 7 } else { 5 })
+    t.i32(1, values.to_i64())
+    t.i32(2, if kind is .Codes { RLE_DICTIONARY } else { PLAIN })
+    if !dictionary {
+        t.i32(3, RLE)
+        t.i32(4, RLE)
+    }
+    t.close()
+    t.close()
+    out.push_bytes(t.b)
+    out.push_bytes(body)
+    t.b.len() + e.page.len()
+}
+
+/// Finds the least and the greatest value. There are none if a value is NaN, which some readers take for the largest
+/// float and others leave out, nor if text is too long to keep.
+fn Encoder.limits(e: Encoder, c: base.Column, n: u64, mut w: Written) {
+    // A dictionary has every value.
+    let k = if w.codes { e.entries.len() } else { n }
+    if k == 0 { return }
+    let low = if w.codes { e.entries[0].to_u64() } else { 0 }
+    let high = low
+    for i in 1..k {
+        let at = if w.codes { e.entries[i].to_u64() } else { i }
+        if c.ty is .String {
+            if e.views[at].less(c.heap, e.views[low], c.heap) { low = at }
+            if e.views[high].less(c.heap, e.views[at], c.heap) { high = at }
+        } else {
+            if below(c.ty, e.words[at], e.words[low]) { low = at }
+            if below(c.ty, e.words[high], e.words[at]) { high = at }
+        }
+    }
+    if c.ty.kind() is .Float {
+        for i in 0..k { if is_nan(c.ty, e.words[if w.codes { e.entries[i].to_u64() } else { i }]) { return } }
+    }
+    w.low = e.at_rest(c, low, false)
+    w.high = e.at_rest(c, high, true)
+    if w.low.is_none() || w.high.is_none() {
+        w.low = .None
+        w.high = .None
+    }
+}
+fn as_float(ty: base.Type, x: u64) -> f64 { if ty is .Float32 { std.f32.from_bits((x & 0xffffffff).to_u32()).to_f64() } else { std.f64.from_bits(x) } }
+fn is_nan(ty: base.Type, x: u64) -> bool {
+    let f = as_float(ty, x)
+    f != f
+}
+@inline(always)
+fn below(ty: base.Type, x: u64, y: u64) -> bool { match ty.kind() { .Int => x.to_i64() < y.to_i64(), .Float => as_float(ty, x) < as_float(ty, y), _ => x < y } }
+/// A value as statistics hold it. A zero gets the sign that includes the other one.
+fn Encoder.at_rest(e: Encoder, c: base.Column, i: u64, top: bool) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    if c.ty is .String {
+        let v = e.views[i]
+        if v.len() > LONG { return .None }
+        if v.len() > base.INLINE { out.push_bytes(c.heap.view_of()[v.at()..v.at() + v.len()]) } else {
+            let short = v.bytes()
+            out.push_bytes(short[0..v.len()])
+        }
+        return .Some(out)
+    }
+    let x = e.words[i]
+    let width = if c.ty is .Boolean { 1 } else { plain_width(c.ty) }
+    if c.ty.kind() is .Float { if as_float(c.ty, x) == 0.0 { x = if top { 0 } else { 1u64 << (width * 8 - 1) } } }
+    for k in 0..width { out.push(((x >> (k * 8)) & 0xff).to_u8()) }
+    .Some(out)
+}

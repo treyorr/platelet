@@ -1,14 +1,5 @@
 namespace parquet
 
-fn push_varint(mut b: Vec<u8>, x: u64) {
-    let left = x
-    while left >= 0x80 {
-        b.push((left & 0x7f).to_u8() | 0x80)
-        left = left >> 7
-    }
-    b.push(left.to_u8())
-}
-
 /// Numbers as DELTA_BINARY_PACKED, in blocks of 128 with four miniblocks.
 @overflow(wrap)
 fn packed(xs: [u64]) -> Vec<u8> {

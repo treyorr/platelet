@@ -51,6 +51,11 @@ open_file(path: [u8]) -> i32 needs F !                  a number that is valid u
 file_size(fd) -> u64 needs F fails { Refused }
 read_file(fd, at, n, mut to: Bytes) -> u64 needs F fails { Refused }             appends; fewer than n only at the end
 struct Refused { errno: i32 }   show_path(path: [u8]) -> str                     for os_error; for messages
+NewFile.create(path: [u8]) -> NewFile needs F !         linear; written beside the file it will replace
+NewFile.write(f, bytes: [u8]) needs F !                 then one of the two:
+NewFile.place(move f) needs F !   NewFile.drop(move f) needs F
+push_float(mut to: Bytes, x, small: bool, mut raw: str)                          as Polars writes numbers; small: a Float32
+push_date(mut to, day: i64)   push_time(mut to, us: i64, between: u8)            2024-01-02, and with 03:04:05.000000 after `between`
 
 words(n) -> u64   low_bits(n) -> u64   count_bits(bits) -> u64   set_bits(mut bits, from, n)
 has(bits: [u64], i) -> bool                             true for an empty bitmap
@@ -65,6 +70,7 @@ trait Rows<T> { at(r, i) -> T }                         Words Codes Views Bytes8
 struct View { a: u64, b: u64 }   const NO_VIEW INLINE MAX_HEAP SLACK             text, as Arrow's Utf8View
 view_at(b: [u8], off, len) -> View                      12 bytes must be readable from off on
 view_of_text(s: str) -> (View, Vec<u8>)
+View.bytes() -> [u8; 16]                                text of at most INLINE bytes, then zeros
 View.len() .at() .hash(heap, seed: Seed) .same(xh, y, yh) .less(xh, y, yh) .keep(from, mut to) -> View   .text(heap) -> str
 
 const UNIT = 262144   struct Unit { group, from, rows }
@@ -109,12 +115,19 @@ trait Sink<W, P> {                                      W: what a worker reuses.
 struct Keep { types: Vec<Type> }                        implements Sink<KeepWorker, Vec<Block>>: a frame
 ```
 
-What becomes of the parts, in unit order, is a function of the sink's own: `rows.finish`.
+What becomes of the parts, in unit order, is a function of the sink's own: `rows.finish`, or `Write.finish`, which writes a file.
+
+```
+pour<W, P, S>(t: TableView, sink: S) -> Vec<P> needs T, C !                      the parts of a table that is in memory
+```
 
 ## parquet
 
 ```
 Scan   Cursor                                           the source
+Codec.of(name: str) -> Codec !                          by Polars' names for compression
+Write.new(fields: [Field], codec: Codec) -> Write needs C                        implements Sink<WriteWorker, Vec<Part>>
+Write.finish(s, move file: NewFile, move parts: Vec<Vec<Part>>) needs F, T, C !
 ```
 
 ## platelet.csv
@@ -124,6 +137,8 @@ Scan   Cursor                                           the source, but for two 
 Scan.open(path: [u8], o: Options) -> Scan needs F, C !  infers the types from samples
 Scan.project(mut s, columns: [u64])                     nothing to skip rows by
 struct Options { separator: str, has_header: bool, nulls: Vec<str> }             separator: one byte, no quote or newline
+Write.new(fields: [Field], separator: str, header: bool) -> Write !              implements Sink<WriteWorker, Vec<u8>>
+Write.finish(s, move file: NewFile, move parts: Vec<Vec<u8>>) needs F, C !
 ```
 
 ## rows
@@ -185,6 +200,9 @@ steps     filter(predicate..)                 select(expr..)                 wit
           concat(plan..)                      rows of this frame, then of the others
           join(plan, left key.., right key..; how, suffix, nulls_equal, validate)
                                               how: inner left full semi anti cross. validate: m:m 1:m m:1 1:1
+
+          write_parquet(; path, compression)                                 the last step, and only in collect does it write;
+          write_csv(; path, separator, include_header)                       the frame that comes back has no rows
 
 naming    alias(x; name)
 number    add sub mul truediv floordiv mod (x, y)   neg(x)   abs(x)   round(x; decimals)   clip(x, low or null, high or null)

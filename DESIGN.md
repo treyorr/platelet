@@ -286,6 +286,20 @@ checked, and a value whose quotes hide a separator or a newline is an error.
 First a batch's fields are found, then the columns that the query needs are parsed, one after the other. Text isn't copied
 but points into the bytes read.
 
+**Writing.** A sink encodes each unit in the worker that has it, and a last step writes the parts in order. Until then the
+whole encoded file is in memory. It is written beside its target and renamed, so a failure leaves no half-written file and
+an old one stays as it was, and a query may write to the file it reads. The file is created before the query runs, so that
+a bad path fails first.
+
+A Parquet row group is one unit. Units that a filter left with fewer than 65,536 rows are joined first. A column gets a
+dictionary if that takes less room than its values, up to 65,536 entries; one that shows more than 4,096 in its first 16,384
+values isn't tried further. Types are Parquet's logical ones, and Arrow's schema in the footer adds durations and the names
+of time zones. Least and greatest values are left out for a column with NaN, about which readers disagree, or with text of more than 128
+bytes; zeros are widened to -0.0 and 0.0. Blood's brotli only decompresses, so we don't write it.
+
+CSV looks as Polars writes it, with quotes only where a value would be read as something else without them. Durations have
+no form there, in Polars neither. Times in a zone other than UTC wait for the time zone database.
+
 **Reading.** Files are read into worker buffers rather than mapped. Mapping saved less than 10% of the time in the group-by
 benchmarks and added 100 to 190 MiB of peak memory. A mapped file that another process truncates also kills the
 Python process.
