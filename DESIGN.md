@@ -138,6 +138,7 @@ number and file name. An argument of a wrong Python type is a `TypeError`, unles
 ```
 src/platelet/     Python: DataFrame, Expr, errors. Builds plans as bytes; holds no query logic
 csrc/_engine.c    CPython stable ABI: capsules, exceptions, GIL release
+csrc/values.c     Python values in and out of frames
 csrc/shim.c       the few things Blood can't express: slice addresses, the Arrow structs and their release calls
 engine/ffi        exports, handles, the places of a frame's buffers. The only package that may use std.Unsafe
 engine/exec       plans, type rules, optimizer, expression programs, pipelines, explain

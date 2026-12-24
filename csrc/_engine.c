@@ -154,12 +154,19 @@ static PyObject *frame_schema(PyObject *self, PyObject *Py_UNUSED(none)) {
     return answer(status, &r);
 }
 
+static PyObject *frame_values(PyObject *self, PyObject *args) {
+    unsigned long long column, from, n;
+    if (!PyArg_ParseTuple(args, "KKK", &column, &from, &n)) return NULL;
+    return plc_values(((Frame *)self)->handle, column, from, n);
+}
+
 /* As the signed number that the option of a `frame` node is. */
 static PyObject *frame_handle(PyObject *self, void *Py_UNUSED(closure)) { return PyLong_FromLongLong((long long)((Frame *)self)->handle); }
 
 static PyMethodDef frame_methods[] = {
     {"stream", frame_stream, METH_NOARGS, "An Arrow C stream capsule over the frame's memory."},
     {"schema", frame_schema, METH_NOARGS, "The frame's schema."},
+    {"values", frame_values, METH_VARARGS, "values(column, from, n) -> a list, with dates, times and durations as whole numbers"},
     {0}};
 static PyGetSetDef frame_getset[] = {{"handle", frame_handle, NULL, "Names the frame in a plan while this object is alive.", NULL}, {0}};
 static PyType_Slot frame_slots[] = {
@@ -189,6 +196,16 @@ static PyObject *check(PyObject *Py_UNUSED(module), PyObject *args) {
     return answer(status, &r);
 }
 
+static PyObject *explain(PyObject *Py_UNUSED(module), PyObject *args) {
+    PyObject *plan;
+    if (!PyArg_ParseTuple(args, "S", &plan)) return NULL;
+    Reply r = {0};
+    int status = pl_explain(BYTES(view(plan)), TO(&r));
+    PyObject *bytes = answer(status, &r), *out = bytes ? PyUnicode_FromEncodedObject(bytes, "utf-8", "replace") : NULL;
+    Py_XDECREF(bytes);
+    return out;
+}
+
 /* A Frame for a handle, or the error that came instead of one. */
 static PyObject *wrap(uint64_t handle, Reply *r) {
     if (!handle) return fail(r);
@@ -215,6 +232,15 @@ static PyObject *collect(PyObject *Py_UNUSED(module), PyObject *args) {
     return wrap(handle, &r);
 }
 
+static PyObject *import(struct ArrowArrayStream stream) {
+    Reply r = {0};
+    uint64_t handle;
+    Py_BEGIN_ALLOW_THREADS
+    handle = pl_from_arrow(TO(&stream), TO(&r));
+    Py_END_ALLOW_THREADS
+    return wrap(handle, &r);
+}
+
 static PyObject *from_arrow(PyObject *Py_UNUSED(module), PyObject *capsule) {
     struct ArrowArrayStream *from = PyCapsule_GetPointer(capsule, "arrow_array_stream");
     if (!from) return NULL;
@@ -224,19 +250,24 @@ static PyObject *from_arrow(PyObject *Py_UNUSED(module), PyObject *capsule) {
     }
     struct ArrowArrayStream stream = *from;
     from->release = NULL;
-    Reply r = {0};
-    uint64_t handle;
-    Py_BEGIN_ALLOW_THREADS
-    handle = pl_from_arrow(TO(&stream), TO(&r));
-    Py_END_ALLOW_THREADS
-    return wrap(handle, &r);
+    return import(stream);
+}
+
+static PyObject *from_lists(PyObject *Py_UNUSED(module), PyObject *args) {
+    PyObject *schema, *columns;
+    Py_ssize_t rows;
+    struct ArrowArrayStream stream;
+    if (!PyArg_ParseTuple(args, "SOn", &schema, &columns, &rows) || plc_lists(schema, columns, rows, &stream)) return NULL;
+    return import(stream);
 }
 
 static PyMethodDef methods[] = {
     {"scan", scan, METH_VARARGS, "scan(source) -> the schema of the file that a source node names"},
     {"check", check, METH_VARARGS, "check(schema, step) -> the schema after the step"},
+    {"explain", explain, METH_VARARGS, "explain(plan) -> how it would run, as text"},
     {"collect", collect, METH_VARARGS, "collect(plan) -> Frame"},
     {"from_arrow", from_arrow, METH_O, "from_arrow(capsule) -> Frame over the memory of an Arrow C stream"},
+    {"from_lists", from_lists, METH_VARARGS, "from_lists(schema, columns, rows) -> Frame of lists, or of bytes that hold a column's values"},
     {0}};
 
 /* The seed of all hashes. Results don't depend on it; PLATELET_HASH_SEED fixes it for tests of that. */

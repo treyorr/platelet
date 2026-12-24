@@ -43,6 +43,7 @@ fn function(name: str) -> Function fails { base.Error } {
 /// Looks up a call and checks how many arguments it has.
 fn called(name: str, args: [Node]) -> Function fails { base.Error } {
     let f = function(name)?
+    if name == "len" && args.len() == 1 { fail base.unsupported("platelet can't compute the len of an expression yet") }
     if args.len() != f.args { fail garbled() }
     f
 }

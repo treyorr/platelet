@@ -1,136 +1,400 @@
-"""Expressions, as nodes of a plan. engine/exec/decode.blood specifies the bytes; the engine gives them meaning."""
+"""Expressions: nodes of a plan. The engine gives them meaning."""
 
-from datetime import date, datetime, timedelta
-from struct import pack
+from __future__ import annotations
 
-from ._errors import TypeMismatchError, UnsupportedError
+from . import _plan
+from ._args import a_flag, a_length, a_number, a_text, an_int, flat, is_expr, refuse, selected, value
+from ._types import DataType
 
-_EPOCH = date(1970, 1, 1).toordinal()
-_US = timedelta(microseconds=1)
-
-
-class DataType:
-    """A column type, such as `platelet.Int64`."""
-
-    __slots__ = ("name",)
-
-    def __init__(self, name):
-        self.name = name
-
-    def __eq__(self, other):
-        return self.name == other.name if isinstance(other, DataType) else NotImplemented
-
-    def __hash__(self):
-        return hash(self.name)
-
-    def __repr__(self):
-        return self.name
-
-
-def _text(s):
-    try:
-        b = s.encode() if isinstance(s, str) else s
-    except UnicodeEncodeError:
-        raise ValueError(f"{s!a} is not valid text: it holds half of a surrogate pair") from None
-    return pack("<I", len(b)) + b
-
-
-def literal(value):
-    """The bytes of a plain value."""
-    if value is None:
-        return b"\x00"
-    if isinstance(value, bool):
-        return b"\x01" + bytes([value])
-    if isinstance(value, int):
-        return b"\x02" + pack("<q", value) if -(2**63) <= value < 2**63 else b"\x05" + _text(str(value) if value.bit_length() < 4096 else hex(value))
-    if isinstance(value, float):
-        return b"\x03" + pack("<d", value)
-    if isinstance(value, str):
-        return b"\x04" + _text(value)
-    if isinstance(value, bytes):
-        return b"\x09" + _text(value)
-    if isinstance(value, datetime) and not value.tzinfo:
-        return b"\x07" + pack("<q", (value - datetime(1970, 1, 1)) // _US) + _text("")
-    if isinstance(value, date) and not isinstance(value, datetime):
-        return b"\x06" + pack("<q", value.toordinal() - _EPOCH)
-    if isinstance(value, timedelta):
-        return b"\x08" + pack("<q", value // _US)
-    return b"\x0a" + _text(type(value).__name__)
-
-
-def nodes(items):
-    return pack("<I", len(items)) + b"".join(items)
-
-
-def call(name, *args, options=()):
-    """The bytes of a call. Arguments are nodes or plain values, options plain values."""
-    return b"\x03" + _text(name) + nodes([node(a) for a in args]) + nodes([literal(o) for o in options])
-
-
-def node(value):
-    if isinstance(value, bytes):
-        return value
-    return value._node if isinstance(value, Expr) else b"\x02" + literal(value)
-
-
-def named(value):
-    """The node of an argument where a plain string means a column."""
-    return node(col(value) if isinstance(value, str) else value)
-
-
-def _method(name):
-    return lambda self, *args: Expr(call(name, self, *(_plain(a) for a in args)))
-
-
-def _swapped(name):
-    return lambda self, other: Expr(call(name, _plain(other), self))
-
-
-def _plain(value):
-    # `call` takes bytes for a finished node, so a bytes value is wrapped here.
-    return b"\x02" + literal(value) if isinstance(value, bytes) else value
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any, Iterable
 
 
 class Expr:
+    """What to compute from the columns of a frame. Start from `pl.col`, `pl.lit`, `pl.when` or `pl.len`."""
+
     __slots__ = ("_node",)
-    __hash__ = None
+    __hash__ = None  # == makes an expression
+    __array_ufunc__ = None  # numpy leaves operators to us
 
-    def __init__(self, node):
-        self._node = node
+    _node: bytes
 
-    def alias(self, name):
-        if not isinstance(name, str):
-            raise TypeError(f"alias takes a name, not {type(name).__name__}")
-        return Expr(call("alias", self, options=[name]))
+    def __init__(self) -> None:
+        raise TypeError("expressions start with pl.col(name), pl.lit(value), pl.when(condition) or pl.len()")
 
-    sum, count, mean, min, max = map(_method, ("sum", "count", "mean", "min", "max"))
-    __eq__, __ne__, __lt__, __le__, __gt__, __ge__ = map(_method, ("eq", "ne", "lt", "le", "gt", "ge"))
-    __and__, __or__, __invert__, __neg__ = map(_method, ("and", "or", "not", "neg"))
-    __rand__, __ror__ = map(_swapped, ("and", "or"))
-    __add__, __sub__, __mul__, __truediv__, __floordiv__, __mod__ = map(_method, ("add", "sub", "mul", "truediv", "floordiv", "mod"))
-    __radd__, __rsub__, __rmul__, __rtruediv__, __rfloordiv__, __rmod__ = map(_swapped, ("add", "sub", "mul", "truediv", "floordiv", "mod"))
+    def _then(self, name: str, *args: bytes, options=()) -> Expr:
+        return make(_plan.call(name, (self._node, *args), options))
 
-    def __bool__(self):
-        raise TypeMismatchError("an expression has no truth value; combine conditions with & and |, not with and, or, not")
+    # --- Naming and types
 
-    def __repr__(self):
-        return "<platelet.Expr>"
+    def alias(self, name: str) -> Expr:
+        """The same values under another name."""
+        return self._then("alias", options=[a_text("alias", name, "a name")])
+
+    def cast(self, dtype: DataType, *, strict: bool = True) -> Expr:
+        """The values as another type. One that doesn't fit raises, or becomes null if `strict` is False."""
+        if not isinstance(dtype, DataType):
+            raise refuse("cast", "a type such as pl.Int64", dtype, polars=isinstance(dtype, type))
+        return self._then("cast", options=[dtype.name, a_flag("strict", strict), dtype.note])
+
+    # --- Operators
+
+    def __add__(self, other: Any) -> Expr:
+        return self._then("add", value(other))
+
+    def __radd__(self, other: Any) -> Expr:
+        return make(_plan.call("add", (value(other), self._node)))
+
+    def __sub__(self, other: Any) -> Expr:
+        return self._then("sub", value(other))
+
+    def __rsub__(self, other: Any) -> Expr:
+        return make(_plan.call("sub", (value(other), self._node)))
+
+    def __mul__(self, other: Any) -> Expr:
+        return self._then("mul", value(other))
+
+    def __rmul__(self, other: Any) -> Expr:
+        return make(_plan.call("mul", (value(other), self._node)))
+
+    def __truediv__(self, other: Any) -> Expr:
+        return self._then("truediv", value(other))
+
+    def __rtruediv__(self, other: Any) -> Expr:
+        return make(_plan.call("truediv", (value(other), self._node)))
+
+    def __floordiv__(self, other: Any) -> Expr:
+        return self._then("floordiv", value(other))
+
+    def __rfloordiv__(self, other: Any) -> Expr:
+        return make(_plan.call("floordiv", (value(other), self._node)))
+
+    def __mod__(self, other: Any) -> Expr:
+        return self._then("mod", value(other))
+
+    def __rmod__(self, other: Any) -> Expr:
+        return make(_plan.call("mod", (value(other), self._node)))
+
+    def __neg__(self) -> Expr:
+        return self._then("neg")
+
+    def __eq__(self, other: Any) -> Expr:  # type: ignore[override]
+        return self._then("eq", value(other))
+
+    def __ne__(self, other: Any) -> Expr:  # type: ignore[override]
+        return self._then("ne", value(other))
+
+    def __lt__(self, other: Any) -> Expr:
+        return self._then("lt", value(other))
+
+    def __le__(self, other: Any) -> Expr:
+        return self._then("le", value(other))
+
+    def __gt__(self, other: Any) -> Expr:
+        return self._then("gt", value(other))
+
+    def __ge__(self, other: Any) -> Expr:
+        return self._then("ge", value(other))
+
+    def __and__(self, other: Any) -> Expr:
+        return self._then("and", value(other))
+
+    def __rand__(self, other: Any) -> Expr:
+        return make(_plan.call("and", (value(other), self._node)))
+
+    def __or__(self, other: Any) -> Expr:
+        return self._then("or", value(other))
+
+    def __ror__(self, other: Any) -> Expr:
+        return make(_plan.call("or", (value(other), self._node)))
+
+    def __invert__(self) -> Expr:
+        return self._then("not")
+
+    def __bool__(self) -> bool:
+        raise TypeError(
+            "an expression is neither true nor false until a query runs\n"
+            "  combine conditions with & | ~, not with and, or, not, and use is_between() for a < x < b")
+
+    # --- Aggregates
+
+    def sum(self) -> Expr:
+        """The total of the values. Nulls are skipped; no values add up to 0."""
+        return self._then("sum")
+
+    def mean(self) -> Expr:
+        """The average of the values, without nulls."""
+        return self._then("mean")
+
+    def min(self) -> Expr:
+        """The smallest value."""
+        return self._then("min")
+
+    def max(self) -> Expr:
+        """The largest value. NaN is larger than any other float."""
+        return self._then("max")
+
+    def count(self) -> Expr:
+        """How many values aren't null."""
+        return self._then("count")
+
+    def len(self) -> Expr:
+        """How many values there are, nulls included."""
+        return self._then("len")
+
+    def n_unique(self) -> Expr:
+        """How many different values there are. Null is one of them."""
+        return self._then("n_unique")
+
+    def std(self, ddof: int = 1) -> Expr:
+        """The standard deviation, dividing by the number of values less `ddof`."""
+        return self._then("std", options=[a_length("ddof", ddof)])
+
+    def var(self, ddof: int = 1) -> Expr:
+        """The variance, dividing by the number of values less `ddof`."""
+        return self._then("var", options=[a_length("ddof", ddof)])
+
+    def median(self) -> Expr:
+        """The middle value, or the average of the two in the middle."""
+        return self._then("median")
+
+    def quantile(self, quantile: float, interpolation: str = "linear") -> Expr:
+        """The value below which this share of the values lies, between 0 and 1, interpolated linearly."""
+        if a_text("interpolation", interpolation) != "linear":
+            raise refuse_choice("quantile interpolates", "linear", interpolation, ("nearest", "higher", "lower", "midpoint", "equiprobable"))
+        return self._then("quantile", options=[a_number("quantile", quantile)])
+
+    def first(self) -> Expr:
+        """The first value, which may be null."""
+        return self._then("first")
+
+    def last(self) -> Expr:
+        """The last value, which may be null."""
+        return self._then("last")
+
+    # --- Missing values and membership
+
+    def is_null(self) -> Expr:
+        """Whether a value is missing."""
+        return self._then("is_null")
+
+    def is_not_null(self) -> Expr:
+        """Whether there is a value."""
+        return self._then("is_not_null")
+
+    def is_nan(self) -> Expr:
+        """Whether a float is NaN."""
+        return self._then("is_nan")
+
+    def is_in(self, other: Iterable[Any]) -> Expr:
+        """Whether the value is one of these."""
+        if isinstance(other, (str, bytes)) or not hasattr(type(other), "__iter__"):
+            raise refuse("is_in", "a list of values", other, polars=is_expr(other))
+        return self._then("is_in", options=other.tolist() if hasattr(other, "dtype") and other.dtype.kind not in "Mm" else other)
+
+    def is_between(self, lower_bound: Any, upper_bound: Any, closed: str = "both") -> Expr:
+        """Whether the value lies between two others. `closed` says which ends count: "both", "left", "right" or "none"."""
+        return self._then("is_between", value(lower_bound), value(upper_bound), options=[a_text("closed", closed)])
+
+    def fill_null(self, value: Any) -> Expr:
+        """This value or column wherever there is a null."""
+        return self._then("fill_null", _value(value))
+
+    def fill_nan(self, value: Any) -> Expr:
+        """This value or column wherever there is a NaN. `fill_nan(None)` turns NaN into null."""
+        return self._then("fill_nan", _value(value))
+
+    # --- Numbers
+
+    def abs(self) -> Expr:
+        """The value without its sign."""
+        return self._then("abs")
+
+    def round(self, decimals: int = 0) -> Expr:
+        """The value rounded to this many decimals, halves to the even neighbour."""
+        return self._then("round", options=[a_length("decimals", decimals)])
+
+    def clip(self, lower_bound: Any = None, upper_bound: Any = None) -> Expr:
+        """The value, or the bound that it exceeds."""
+        return self._then("clip", value(lower_bound), value(upper_bound))
+
+    # --- Windows
+
+    def over(self, *partition_by: str | Expr | Iterable[str | Expr]) -> Expr:
+        """The expression computed for each group of rows with the same keys, with a result on every row."""
+        return self._then("over", *map(selected, flat(partition_by)))
+
+    def shift(self, n: int = 1, *, fill_value: Any = None) -> Expr:
+        """The value `n` rows earlier, or later if `n` is negative."""
+        return self._then("shift", value(fill_value), options=[an_int("shift", n)])
+
+    def cum_sum(self) -> Expr:
+        """The total up to and including each row. A null stays null and adds nothing."""
+        return self._then("cum_sum")
+
+    def rank(self, method: str = "average", *, descending: bool = False) -> Expr:
+        """The place in sorted order, from 1. `method` settles ties: "average", "min", "max", "dense" or "ordinal"."""
+        return self._then("rank", options=[a_text("method", method), a_flag("descending", descending)])
+
+    # --- Namespaces
+
+    @property
+    def str(self) -> Text:
+        """Functions of text."""
+        return Text(self)
+
+    @property
+    def dt(self) -> Time:
+        """Functions of dates and times."""
+        return Time(self)
+
+    def __repr__(self) -> str:
+        from ._show import expression
+
+        return expression(self._node)
 
 
-def col(name):
-    """The column called `name`."""
-    if isinstance(name, (list, tuple, DataType)):
-        raise UnsupportedError(f"col takes one column name for now, not a {type(name).__name__}")
-    if not isinstance(name, str):
-        raise TypeError(f"col takes a column name, not {type(name).__name__}")
-    return Expr(b"\x01" + _text(name))
+_value = value  # two methods have an argument of this name
 
 
-def lit(value):
-    """A value rather than a column."""
-    return value if isinstance(value, Expr) else Expr(b"\x02" + literal(value))
+def make(node: bytes) -> Expr:
+    e = object.__new__(Expr)
+    e._node = node
+    return e
 
 
-def rows():
-    """The number of rows."""
-    return Expr(call("len"))
+def refuse_choice(what: str, ours: str, got: str, theirs=()) -> Exception:
+    from ._errors import UnsupportedError
+
+    return (UnsupportedError if got in theirs else ValueError)(f'{what} "{ours}" only, not {got!r}')
+
+
+class Text:
+    """What `Expr.str` offers."""
+
+    __slots__ = ("_of",)
+
+    def __init__(self, of: Expr) -> None:
+        self._of = of
+
+    def contains(self, pattern: str, *, literal: bool = False) -> Expr:
+        """Whether a regular expression matches anywhere, or, with `literal=True`, whether the text occurs."""
+        return self._of._then("str.contains", options=[a_text("contains", pattern), a_flag("literal", literal)])
+
+    def starts_with(self, prefix: str) -> Expr:
+        """Whether the text begins with this."""
+        return self._of._then("str.starts_with", options=[a_text("starts_with", prefix)])
+
+    def ends_with(self, suffix: str) -> Expr:
+        """Whether the text ends with this."""
+        return self._of._then("str.ends_with", options=[a_text("ends_with", suffix)])
+
+    def replace(self, pattern: str, value: str, *, literal: bool = False) -> Expr:
+        """The text with the first match of a regular expression replaced. `$1` in `value` is the first group."""
+        return self._replace("str.replace", pattern, value, literal)
+
+    def replace_all(self, pattern: str, value: str, *, literal: bool = False) -> Expr:
+        """The text with every match of a regular expression replaced. `$1` in `value` is the first group."""
+        return self._replace("str.replace_all", pattern, value, literal)
+
+    def _replace(self, name, pattern, value, literal):
+        what = name[4:]
+        return self._of._then(name, options=[a_text(what, pattern), a_text(what, value), a_flag("literal", literal)])
+
+    def slice(self, offset: int, length: int | None = None) -> Expr:
+        """The characters from `offset` on, counted from the end if negative; at most `length` of them."""
+        return self._of._then("str.slice", options=[an_int("slice", offset), None if length is None else a_length("length", length)])
+
+    def to_lowercase(self) -> Expr:
+        """The text in lower case."""
+        return self._of._then("str.to_lowercase")
+
+    def to_uppercase(self) -> Expr:
+        """The text in upper case."""
+        return self._of._then("str.to_uppercase")
+
+    def strip_chars(self, characters: str | None = None) -> Expr:
+        """The text without these characters at its ends; without whitespace if None."""
+        return self._of._then("str.strip_chars", options=[None if characters is None else a_text("strip_chars", characters)])
+
+    def len_chars(self) -> Expr:
+        """The number of characters, that is, Unicode code points."""
+        return self._of._then("str.len_chars")
+
+    def to_date(self, format: str | None = None) -> Expr:
+        """The text read as a date, such as `"%d/%m/%Y"`; without a format, as one of the usual ones."""
+        return self._of._then("str.to_date", options=[None if format is None else a_text("to_date", format)])
+
+
+class Time:
+    """What `Expr.dt` offers."""
+
+    __slots__ = ("_of",)
+
+    def __init__(self, of: Expr) -> None:
+        self._of = of
+
+    def year(self) -> Expr:
+        """The year."""
+        return self._of._then("dt.year")
+
+    def month(self) -> Expr:
+        """The month, from 1 to 12."""
+        return self._of._then("dt.month")
+
+    def day(self) -> Expr:
+        """The day of the month, from 1."""
+        return self._of._then("dt.day")
+
+    def hour(self) -> Expr:
+        """The hour, from 0 to 23."""
+        return self._of._then("dt.hour")
+
+    def weekday(self) -> Expr:
+        """The day of the week, from 1 for Monday to 7 for Sunday."""
+        return self._of._then("dt.weekday")
+
+    def truncate(self, every: str) -> Expr:
+        """The start of the period the time lies in, such as `"15m"`, `"1h"`, `"1d"`, `"1w"`, `"1mo"`, `"1q"` or `"1y"`."""
+        return self._of._then("dt.truncate", options=[a_text("truncate", every)])
+
+
+class When:
+    """`pl.when(condition)`, which `then` completes."""
+
+    __slots__ = ("_condition", "_before")
+
+    def __init__(self, conditions, before=()) -> None:
+        nodes = [value(c) for c in flat(conditions)]
+        if not nodes:
+            raise TypeError("when takes at least one condition")
+        node = nodes[0]
+        for other in nodes[1:]:
+            node = _plan.call("and", (node, other))
+        self._condition, self._before = node, before
+
+    def then(self, value: Any) -> Then:
+        """The value where the condition holds. A string is a value, not a column."""
+        return Then((*self._before, self._condition, _value(value)))
+
+
+class Then(Expr):
+    """An expression that `when` continues with another branch and `otherwise` ends. Without that, the rest is null."""
+
+    __slots__ = ("_branches",)
+
+    def __init__(self, branches) -> None:
+        self._branches = branches
+        self._node = _plan.call("when", (*branches, _plan.constant(None)))
+
+    def when(self, *conditions: Any) -> When:
+        """Another condition, for rows where none before it holds."""
+        return When(conditions, self._branches)
+
+    def otherwise(self, value: Any) -> Expr:
+        """The value where no condition holds. A string is a value, not a column."""
+        return make(_plan.call("when", (*self._branches, _value(value))))
+
+
+Expr.__module__ = "platelet"

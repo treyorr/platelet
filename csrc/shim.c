@@ -48,6 +48,7 @@ static const struct {
 } types[] = {{"b", 0},  {"c", 1}, {"s", 2}, {"i", 4}, {"l", 8},  {"C", 1},   {"S", 2},    {"I", 4},
              {"L", 8},  {"f", 4}, {"g", 8}, {"vu", 16}, {"tdD", 4}, {"tsu:", 8}, {"tDu", 8}};
 enum { BOOLEAN = 0, STRING = 11, DATETIME = 13, OTHER = 15 };
+int plc_width(int type) { return types[type].width; }
 
 /* --- Schema: every node owns its name and format, the root owns its children. --- */
 
@@ -71,7 +72,7 @@ static uint32_t read_u32(const char **p) {
 }
 
 /* `bytes` is `Schema.encode` from engine/exec/decode.blood. */
-static int build_schema(const char *bytes, struct ArrowSchema *out) {
+int plc_schema(const char *bytes, struct ArrowSchema *out) {
     const char *p = bytes + 1;
     uint32_t n = read_u32(&p);
     struct ArrowSchema **ptrs = calloc(n + 1, sizeof(*ptrs) + sizeof(**ptrs));
@@ -196,7 +197,7 @@ static int get_schema(struct ArrowArrayStream *stream, struct ArrowSchema *out) 
     Stream *s = stream->private_data;
     Reply r = {0};
     int rc = EIO;
-    if (pl_frame_schema(s->frame, (uint64_t)(uintptr_t)&r) == 1) rc = r.data ? build_schema(r.data, out) : ENOMEM;
+    if (pl_frame_schema(s->frame, (uint64_t)(uintptr_t)&r) == 1) rc = r.data ? plc_schema(r.data, out) : ENOMEM;
     free(r.data);
     s->error = rc ? "platelet could not export the schema" : NULL;
     return rc;

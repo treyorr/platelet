@@ -1,0 +1,9 @@
+/// What `explain()` prints.
+namespace exec
+
+/// The steps of a plan, one a line.
+pub fn explain(plan: [u8]) -> str needs { base.Caller } fails { base.Error } {
+    let out: Vec<str> = []
+    for n in take_plan(plan)? { if n is .Call { name, .. } { out.push(name.clone()) } }
+    std.text.join(out, "\n")
+}

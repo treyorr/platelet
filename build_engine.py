@@ -29,7 +29,7 @@ def build():
     # -x drops local symbols while linking. Running strip afterwards would break the signature.
     subprocess.run(
         ["clang", "-O2", "-Wall", "-Wextra", "-bundle", "-undefined", "dynamic_lookup", "-fvisibility=hidden",
-         f"-I{sysconfig.get_path('include')}", f"-I{work}", str(ROOT / "csrc/_engine.c"), str(ROOT / "csrc/shim.c"), str(work / "libplatelet.a"),
+         f"-I{sysconfig.get_path('include')}", f"-I{work}", *(str(ROOT / "csrc" / name) for name in ("_engine.c", "values.c", "shim.c")), str(work / "libplatelet.a"),
          "-Wl,-exported_symbol,_PyInit__engine", "-Wl,-dead_strip", "-Wl,-x", "-o", str(OUT)],
         env=env, check=True)
 

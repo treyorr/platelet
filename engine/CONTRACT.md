@@ -142,6 +142,7 @@ Rows where it failed go to a bitmap, and `exec` decides whether they count.
 scan(source: [u8]) -> Schema needs F, C !                  the schema of a file; source is one node
 check(schema: [u8], step: [u8]) -> Vec<u8> needs C !            the schema after a step
 frames(plan: [u8]) -> Vec<u64> !                        the handles in a plan
+explain(plan: [u8]) -> str needs C !                    how it would run
 collect(plan: [u8], given: [Given], cols: [ColumnView]) -> Table needs F, T, C !
 struct Given { handle, fields: Vec<Field>, rows: Vec<u64>, at }                  a frame; its columns are cols[at..]
 struct Schema { grouped: bool, fields: Vec<Field> }     .encode() -> Vec<u8>   Schema.decode(b: [u8]) -> Schema !
@@ -154,7 +155,10 @@ The bytes of plans and schemas: `exec/decode.blood`. The names of functions: `ex
 ```
 scan(source: bytes) -> bytes   check(schema: bytes, step: bytes) -> bytes   collect(plan: bytes) -> Frame
 from_arrow(capsule) -> Frame                            takes an "arrow_array_stream" capsule
+from_lists(schema: bytes, columns: list, rows: int) -> Frame                     columns are lists, or bytes of values
+explain(plan: bytes) -> str
 Frame.handle: int   Frame.schema() -> bytes   Frame.stream() -> capsule   len(Frame)
+Frame.values(column, from, n) -> list                   dates, times and durations are whole numbers, both ways
 ```
 
 ## Names in plans

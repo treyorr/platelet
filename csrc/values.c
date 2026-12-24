@@ -1,0 +1,239 @@
+/* Python values out of frames and into them. Dates, times and durations are whole numbers here; _values.py turns them into
+ * Python's own. Stable ABI, like _engine.c. */
+#define Py_LIMITED_API 0x030a0000
+#include <Python.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "platelet_ffi.h"
+#include "shim.h"
+
+enum { BOOLEAN, INT8, INT16, INT32, INT64, UINT8, UINT16, UINT32, UINT64, FLOAT32, FLOAT64, STRING, DATE };
+
+static int bit(const uint8_t *bits, uint64_t i) { return bits[i >> 3] >> (i & 7) & 1; }
+
+/* --- Out --- */
+
+static PyObject *none(void) {
+    Py_INCREF(Py_None);
+    return Py_None;
+}
+
+static PyObject *value_at(const platelet_ffi_Place *p, uint64_t i) {
+    const char *b = (const char *)(uintptr_t)p->values;
+    const char *heap = (const char *)(uintptr_t)p->heap;
+#define NUMBER(T, make) { T x; memcpy(&x, b + i * sizeof x, sizeof x); return make(x); }
+    switch (p->ty) {
+    case BOOLEAN: return PyBool_FromLong(bit((const uint8_t *)b, i + p->shift));
+    case INT8: NUMBER(int8_t, PyLong_FromLong)
+    case INT16: NUMBER(int16_t, PyLong_FromLong)
+    case INT32: case DATE: NUMBER(int32_t, PyLong_FromLong)
+    case UINT8: NUMBER(uint8_t, PyLong_FromLong)
+    case UINT16: NUMBER(uint16_t, PyLong_FromLong)
+    case UINT32: NUMBER(uint32_t, PyLong_FromUnsignedLong)
+    case UINT64: NUMBER(uint64_t, PyLong_FromUnsignedLongLong)
+    case FLOAT32: NUMBER(float, PyFloat_FromDouble)
+    case FLOAT64: NUMBER(double, PyFloat_FromDouble)
+    case STRING: {
+        uint32_t view[4];
+        memcpy(view, b + i * 16, 16);
+        return PyUnicode_FromStringAndSize(view[0] > 12 ? heap + view[3] : b + i * 16 + 4, view[0]);
+    }
+    default: NUMBER(int64_t, PyLong_FromLongLong)
+    }
+#undef NUMBER
+}
+
+/* The values `from..from + n` of a column, as a list. */
+PyObject *plc_values(uint64_t frame, uint64_t column, uint64_t from, uint64_t n) {
+    platelet_ffi_Shape shape = {0};
+    pl_frame_shape(frame, &shape);
+    if (from > shape.rows) from = shape.rows;
+    if (n > shape.rows - from) n = shape.rows - from;
+    PyObject *out = PyList_New((Py_ssize_t)n);
+    uint64_t at = 0;
+    for (uint64_t block = 0; out && at < n && block < shape.blocks; block++) {
+        platelet_ffi_Place p = {0};
+        if (pl_frame_place(frame, block, column, &p) != 1) {
+            Py_CLEAR(out);
+            PyErr_SetString(PyExc_IndexError, "no such column");
+            break;
+        }
+        if (from >= p.rows) {
+            from -= p.rows;
+            continue;
+        }
+        const uint8_t *valid = (const uint8_t *)(uintptr_t)p.valid;
+        for (uint64_t i = from; out && i < p.rows && at < n; i++, at++) {
+            PyObject *v = valid && !bit(valid, i + p.shift) ? none() : value_at(&p, i);
+            if (v) PyList_SetItem(out, (Py_ssize_t)at, v);
+            else Py_CLEAR(out);
+        }
+        from = 0;
+    }
+    return out;
+}
+
+/* --- In: a stream of one batch, whose memory goes with it. --- */
+
+typedef struct {
+    struct ArrowArray array;
+    const void *buffers[4]; /* null flags, values, and for text its heap and the heap's length */
+    int64_t heap_len;
+} Kid;
+typedef struct {
+    char *schema;
+    uint64_t rows, cols, sent;
+    const void *no_buffer[1];
+    struct ArrowArray **ptrs;
+    Kid kids[];
+} Lists;
+
+static void keep_quiet(struct ArrowArray *a) { a->release = NULL; }
+
+static void free_lists(Lists *l) {
+    for (uint64_t i = 0; i < l->cols; i++)
+        for (int k = 0; k < 3; k++) free((void *)l->kids[i].buffers[k]);
+    free(l->schema);
+    free(l);
+}
+static void release_all(struct ArrowArray *a) {
+    a->release = NULL;
+    free_lists(a->private_data);
+}
+static int lists_schema(struct ArrowArrayStream *s, struct ArrowSchema *out) { return plc_schema(((Lists *)s->private_data)->schema, out); }
+static int lists_next(struct ArrowArrayStream *s, struct ArrowArray *out) {
+    Lists *l = s->private_data;
+    memset(out, 0, sizeof *out);
+    if (l->sent) return 0;
+    l->sent = 1;
+    *out = (struct ArrowArray){.length = (int64_t)l->rows, .n_buffers = 1, .n_children = (int64_t)l->cols, .buffers = l->no_buffer, .children = l->ptrs,
+                               .release = release_all, .private_data = l};
+    return 0;
+}
+static const char *lists_error(struct ArrowArrayStream *s) { return ((Lists *)s->private_data)->sent ? NULL : "no memory"; }
+static void lists_release(struct ArrowArrayStream *s) {
+    if (!((Lists *)s->private_data)->sent) free_lists(s->private_data);
+    s->release = NULL;
+}
+
+static int fits(long long x, int type) {
+    static const long long low[] = {0, INT8_MIN, INT16_MIN, INT32_MIN, 0, 0, 0, 0}, high[] = {0, INT8_MAX, INT16_MAX, INT32_MAX, 0, UINT8_MAX, UINT16_MAX, UINT32_MAX};
+    return type == DATE ? x >= INT32_MIN && x <= INT32_MAX : type == INT64 || type > STRING || (x >= low[type] && x <= high[type]);
+}
+
+/* A text as a view: its length, then either all of it, or four bytes and its place in the heap. */
+static int put_text(Kid *k, char *data, Py_ssize_t i, PyObject *v, size_t *room) {
+    Py_ssize_t n;
+    const char *s = PyUnicode_AsUTF8AndSize(v, &n);
+    if (!s) return -1;
+    uint32_t len = (uint32_t)n, at = (uint32_t)k->heap_len;
+    memcpy(data + i * 16, &len, 4);
+    memcpy(data + i * 16 + 4, s, n > 12 ? 4 : (size_t)n);
+    if (n <= 12) return 0;
+    if (k->heap_len + n > INT32_MAX) return PyErr_SetString(PyExc_MemoryError, "a column can't take more than 2 GiB of text at once"), -1;
+    if ((size_t)(k->heap_len + n) > *room) {
+        size_t more = (size_t)(k->heap_len + n) * 2 + 64;
+        char *bigger = realloc((void *)k->buffers[2], more);
+        if (!bigger) return PyErr_NoMemory(), -1;
+        *room = more, k->buffers[2] = bigger;
+    }
+    memcpy((char *)k->buffers[2] + at, s, (size_t)n);
+    memcpy(data + i * 16 + 12, &at, 4);
+    k->heap_len += n;
+    return 0;
+}
+
+static int put(char *data, Py_ssize_t i, PyObject *v, int type) {
+    if (type == FLOAT64 || type == FLOAT32) {
+        double x = PyFloat_AsDouble(v);
+        if (x == -1 && PyErr_Occurred()) return -1;
+        float y = (float)x;
+        type == FLOAT64 ? memcpy(data + i * 8, &x, 8) : memcpy(data + i * 4, &y, 4);
+        return 0;
+    }
+    if (type == BOOLEAN) {
+        int yes = PyObject_IsTrue(v);
+        if (yes > 0) data[i >> 3] |= (char)(1 << (i & 7));
+        return yes < 0 ? -1 : 0;
+    }
+    if (type == UINT64) {
+        unsigned long long x = PyLong_AsUnsignedLongLong(v);
+        if (x == (unsigned long long)-1 && PyErr_Occurred()) return -1;
+        memcpy(data + i * 8, &x, 8);
+        return 0;
+    }
+    long long x = PyLong_AsLongLong(v);
+    if (x == -1 && PyErr_Occurred()) return -1;
+    if (!fits(x, type)) return PyErr_SetString(PyExc_OverflowError, "out of range"), -1;
+    memcpy(data + i * plc_width(type), &x, (size_t)plc_width(type)); /* little-endian */
+    return 0;
+}
+
+/* One column, from a list, or from bytes that are its values already. */
+static int fill(Kid *k, PyObject *values, int type, Py_ssize_t rows) {
+    size_t width = (size_t)plc_width(type), size = type == BOOLEAN ? (size_t)rows / 8 + 8 : ((size_t)rows + 1) * width;
+    char *data = calloc(1, size);
+    size_t room = 0;
+    k->buffers[1] = data;
+    if (!data) return PyErr_NoMemory(), -1;
+    int64_t nulls = 0;
+    if (PyBytes_Check(values)) {
+        char *from;
+        Py_ssize_t n;
+        if (PyBytes_AsStringAndSize(values, &from, &n) || n != rows * (Py_ssize_t)width) return PyErr_SetString(PyExc_ValueError, "the columns have different lengths"), -1;
+        memcpy(data, from, (size_t)n);
+    } else {
+        uint8_t *valid = NULL;
+        for (Py_ssize_t i = 0; i < rows; i++) {
+            PyObject *v = PyList_GetItem(values, i);
+            if (!v) return -1;
+            if (v == Py_None) {
+                if (!valid) {
+                    k->buffers[0] = valid = malloc((size_t)rows / 8 + 8);
+                    if (!valid) return PyErr_NoMemory(), -1;
+                    memset(valid, 0xff, (size_t)rows / 8 + 8);
+                }
+                valid[i >> 3] &= (uint8_t)~(1 << (i & 7));
+                nulls++;
+            } else if (type == STRING ? put_text(k, data, i, v, &room) : put(data, i, v, type)) return -1;
+        }
+    }
+    k->buffers[3] = &k->heap_len;
+    k->array = (struct ArrowArray){.length = rows, .null_count = nulls, .n_buffers = type == STRING ? 4 : 2, .buffers = k->buffers, .release = keep_quiet};
+    return 0;
+}
+
+/* A stream over copies of `columns`, whose types `schema` gives, as `Schema.encode` in engine/exec/decode.blood. */
+int plc_lists(PyObject *schema, PyObject *columns, Py_ssize_t rows, struct ArrowArrayStream *out) {
+    Py_ssize_t cols = PyList_Size(columns), size;
+    char *bytes;
+    if (cols < 0 || PyBytes_AsStringAndSize(schema, &bytes, &size)) return -1;
+    Lists *l = calloc(1, sizeof *l + (size_t)cols * (sizeof(Kid) + sizeof(void *)));
+    if (l) l->schema = malloc((size_t)size);
+    if (!l || !l->schema) {
+        free(l);
+        PyErr_NoMemory();
+        return -1;
+    }
+    memcpy(l->schema, bytes, (size_t)size);
+    l->rows = (uint64_t)rows, l->cols = (uint64_t)cols;
+    l->ptrs = (struct ArrowArray **)(l->kids + cols);
+    const char *p = bytes + 5;
+    for (Py_ssize_t i = 0; i < cols; i++) {
+        int type = *p++;
+        for (int t = 0; t < 3; t++) {
+            uint32_t n;
+            memcpy(&n, p, 4);
+            p += 4 + n;
+        }
+        l->ptrs[i] = &l->kids[i].array;
+        if (fill(&l->kids[i], PyList_GetItem(columns, i), type, rows)) {
+            free_lists(l);
+            return -1;
+        }
+    }
+    *out = (struct ArrowArrayStream){lists_schema, lists_next, lists_error, lists_release, l};
+    return 0;
+}

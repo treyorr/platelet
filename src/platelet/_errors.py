@@ -6,30 +6,42 @@ import builtins
 class PlateletError(Exception):
     """Base of all errors that are about data or a query."""
 
-
-class ColumnNotFoundError(PlateletError):
-    """A name that isn't among the columns."""
+    __str__ = Exception.__str__  # a KeyError would show its text quoted
 
 
-class DuplicateColumnError(PlateletError):
-    """Two columns with one name."""
+class ColumnNotFoundError(PlateletError, KeyError):
+    """A name that isn't among the columns. Also a `KeyError`."""
 
 
-class TypeMismatchError(PlateletError):
-    """An operation on types that don't go together."""
+class DuplicateColumnError(PlateletError, ValueError):
+    """Two columns with one name. Also a `ValueError`."""
+
+
+class TypeMismatchError(PlateletError, TypeError):
+    """An operation on types that don't go together. Also a `TypeError`."""
 
 
 class OverflowError(PlateletError, builtins.OverflowError):
-    """An integer result that doesn't fit 64 bits."""
+    """An integer result that doesn't fit its type. Also Python's `OverflowError`."""
 
 
-class ParseError(PlateletError):
-    """A file that is damaged or isn't what its name says."""
+class CastError(PlateletError, ValueError):
+    """A value that the type it is converted to can't hold. Also a `ValueError`."""
+
+
+class ParseError(PlateletError, ValueError):
+    """A file that is damaged or isn't what its name says. Also a `ValueError`."""
 
 
 class UnsupportedError(PlateletError, NotImplementedError):
-    """Valid, but beyond what this version of platelet can do."""
+    """Valid, but beyond what this version of platelet can do. Also a `NotImplementedError`."""
 
 
 class EngineError(PlateletError):
     """A bug in platelet."""
+
+
+for _class in list(globals().values()):
+    if isinstance(_class, type):
+        _class.__module__ = "platelet"  # what a traceback calls it
+del _class

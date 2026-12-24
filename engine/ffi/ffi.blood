@@ -55,6 +55,18 @@ pub fn check(schema: [u8], step: [u8], to: u64) -> i32 {
     }
 }
 
+/// How a plan would run, as text.
+@export("pl_explain")
+pub fn explain(plan: [u8], to: u64) -> i32 {
+    provide { C, Calling(0) } {
+        try {
+            let s = exec.explain(plan)?
+            C.reply(to, std.bytes.of_str(s))
+            OK
+        } catch { e => refuse(to, e) }
+    }
+}
+
 /// Runs a plan and answers a frame handle, or zero with the error in `to`. `call` is for `plc_stopped`.
 @export("pl_collect")
 pub fn collect(plan: [u8], call: u64, to: u64) -> u64 {

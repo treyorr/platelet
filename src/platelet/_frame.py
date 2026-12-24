@@ -1,81 +1,254 @@
-"""DataFrame: a plan as bytes, checked by the engine one step at a time, or data the engine holds."""
+"""DataFrame: a plan, checked by the engine one step at a time, or data that the engine holds."""
+
+from __future__ import annotations
 
 import os
 from struct import unpack_from
 
-from . import _engine
+from . import _engine, _plan
+from ._args import a_flag, a_length, a_text, an_int, flat, named, refuse, selected
 from ._errors import UnsupportedError
-from ._expr import DataType, call, named, nodes
+from ._types import NAMES, DataType, Datetime, type_at
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any, Iterable, Mapping
+
+    from ._expr import Expr
 
 
-def _decode(schema):
+def fields_of(schema: bytes) -> dict[str, DataType]:
     """Column names and types from `Schema.encode` in engine/exec/decode.blood."""
     fields, at = {}, 5
     for _ in range(unpack_from("<I", schema, 1)[0]):
+        number, texts = schema[at], []
         at += 1
-        texts = []
         for _ in range(3):
             n = unpack_from("<I", schema, at)[0]
             texts.append(schema[at + 4 : at + 4 + n].decode())
             at += 4 + n
-        fields[texts[0]] = DataType(texts[1])
+        fields[texts[0]] = type_at(number, texts[2])
     return fields
 
 
 class DataFrame:
-    """A table. Methods describe work; `collect()` does it."""
+    """A table. Methods describe work and check it at once; `collect()` does it, and so does taking data out."""
 
-    __slots__ = ("_nodes", "_schema", "_data", "_holds")
+    __slots__ = ("_steps", "_schema", "_data", "_holds")
 
-    def __init__(self, *_, **__):
-        raise UnsupportedError("DataFrame() can't take data yet; use scan_parquet or from_arrow")
+    def __init__(self, data: Mapping[str, Iterable[Any]] | Any = None, schema: Mapping[str, DataType] | None = None) -> None:
+        """A frame of `{"name": values}`, or of anything that speaks Arrow. `schema` gives types that aren't to be inferred."""
+        if data is not None and hasattr(data, "__arrow_c_stream__") and schema is None:
+            made = _engine.from_arrow(data.__arrow_c_stream__())
+        else:
+            if data is not None and not hasattr(data, "items"):
+                raise refuse("DataFrame", 'a dict such as {"name": [1, 2]}', data, polars=hasattr(type(data), "__iter__"))
+            if schema is not None and not hasattr(schema, "items"):
+                raise refuse("schema", 'a dict such as {"name": pl.Int64}', schema, polars=hasattr(type(schema), "__iter__"))
+            from ._values import frame
+
+            made = frame(dict.fromkeys(schema or (), ()) if data is None else dict(data), schema and dict(schema))
+        self._steps, self._schema, self._data, self._holds = (_plan.call("frame", options=[made.handle]),), made.schema(), made, (made,)
 
     @classmethod
-    def _make(cls, nodes, schema, data=None, holds=None):
-        """`nodes` is a source and steps. `holds` keeps the engine's frames alive that they name."""
+    def _make(cls, steps, schema, data=None, holds=()):
+        """`steps` are nodes, the source first. `holds` keeps the engine's frames alive that they name."""
         self = object.__new__(cls)
-        self._nodes, self._schema, self._data, self._holds = nodes, schema, data, holds
+        self._steps, self._schema, self._data, self._holds = steps, schema, data, holds
         return self
 
     @classmethod
     def _of(cls, data):
-        return cls._make((call("frame", options=[data.handle]),), data.schema(), data, data)
+        return cls._make((_plan.call("frame", options=[data.handle]),), data.schema(), data, (data,))
 
-    def _then(self, step):
-        return DataFrame._make((*self._nodes, step), _engine.check(self._schema, step), None, self._holds)
+    def _then(self, name, args=(), options=(), others=()):
+        step = _plan.call(name, args, options)
+        holds = dict.fromkeys((*self._holds, *(h for o in others for h in o._holds))) if others else self._holds
+        return DataFrame._make((*self._steps, step), _engine.check(self._schema, step), None, tuple(holds))
+
+    def _as_node(self):
+        return _plan.plan(self._schema, self._steps)
+
+    # --- What it is
 
     @property
-    def schema(self):
-        return _decode(self._schema)
+    def schema(self) -> dict[str, DataType]:
+        """The name and type of every column. Reads no data."""
+        return fields_of(self._schema)
 
     @property
-    def columns(self):
+    def columns(self) -> list[str]:
+        """The names of the columns. Reads no data."""
         return list(self.schema)
 
-    def lazy(self):
-        return self
+    @property
+    def height(self) -> int:
+        """The number of rows. Runs the query unless the frame is collected."""
+        return len(self)
 
-    def filter(self, *predicates):
-        """Keep the rows where every predicate holds."""
-        return self._then(call("filter", *map(named, _flat(predicates))))
-
-    def group_by(self, *by):
-        """Group by one Int64 or String column. Groups come out in the order they first appear."""
-        return GroupBy(self, _flat(by))
-
-    def collect(self):
-        """Run the query."""
-        return self if self._data is not None else DataFrame._of(_engine.collect(nodes(self._nodes)))
-
-    def __len__(self):
+    def __len__(self) -> int:
         return len(self.collect()._data)
 
-    def __arrow_c_stream__(self, requested_schema=None):
+    def __bool__(self) -> bool:
+        raise TypeError("a frame is neither true nor false; compare len(frame) with 0 to see whether it has rows")
+
+    def explain(self) -> str:
+        """The plan that `collect()` would run, without running it."""
+        return _engine.explain(_plan.many(self._steps))
+
+    # --- Columns
+
+    def select(self, *exprs: str | Expr | Iterable[str | Expr], **named_exprs: str | Expr) -> DataFrame:
+        """Only these columns and expressions. A keyword names its expression."""
+        return self._then("select", [*map(selected, flat(exprs)), *named(named_exprs)])
+
+    def with_columns(self, *exprs: str | Expr | Iterable[str | Expr], **named_exprs: str | Expr) -> DataFrame:
+        """All columns and these expressions, which replace columns of the same name."""
+        return self._then("with_columns", [*map(selected, flat(exprs)), *named(named_exprs)])
+
+    def drop(self, *columns: str | Iterable[str]) -> DataFrame:
+        """Without these columns."""
+        return self._then("drop", _names("drop", columns))
+
+    def rename(self, mapping: Mapping[str, str]) -> DataFrame:
+        """With new names: `{"old": "new"}`."""
+        if not hasattr(mapping, "items"):
+            raise refuse("rename", 'a dict such as {"old": "new"}', mapping, polars=callable(mapping))
+        return self._then("rename", options=[a_text("rename", n, "names") for pair in mapping.items() for n in pair])
+
+    # --- Rows
+
+    def filter(self, *predicates: Expr | Iterable[Expr]) -> DataFrame:
+        """The rows where every predicate is true. Null isn't true."""
+        return self._then("filter", map(_value, flat(predicates)))
+
+    def head(self, n: int = 5) -> DataFrame:
+        """The first `n` rows."""
+        return self._then("slice", options=[0, a_length("head", n)])
+
+    def tail(self, n: int = 5) -> DataFrame:
+        """The last `n` rows."""
+        return self._then("tail", options=[a_length("tail", n)])
+
+    def slice(self, offset: int, length: int | None = None) -> DataFrame:
+        """The rows from `offset` on, counted from the end if negative; at most `length` of them."""
+        return self._then("slice", options=[an_int("slice", offset), None if length is None else a_length("the length of a slice", length)])
+
+    def sort(self, by: str | Expr | Iterable[str | Expr], *more_by: str | Expr, descending: bool | Iterable[bool] = False,
+             nulls_last: bool | Iterable[bool] = False) -> DataFrame:
+        """The rows in the order of these keys. Rows with equal keys keep their order."""
+        keys = [selected(k) for k in flat((by, *more_by))]
+        return self._then("sort", keys, [*_flags("descending", descending, len(keys)), *_flags("nulls_last", nulls_last, len(keys))])
+
+    def unique(self, subset: str | Iterable[str] | None = None, *, keep: str = "first") -> DataFrame:
+        """One row for each different value of these columns, or of all: the "first", the "last", or only rows without a double, "none"."""
+        return self._then("unique", [] if subset is None else _names("unique", [subset]), [a_text("keep", keep)])
+
+    # --- Several rows at once, and several frames
+
+    def group_by(self, *by: str | Expr | Iterable[str | Expr], **named_by: str | Expr) -> GroupBy:
+        """Groups of rows with the same keys, for `agg`. They come out in the order they first appear."""
+        return GroupBy(self, [*map(selected, flat(by)), *named(named_by)])
+
+    def join(self, other: DataFrame, on: str | Expr | Iterable[str | Expr] | None = None, how: str = "inner", *,
+             left_on: str | Expr | Iterable[str | Expr] | None = None, right_on: str | Expr | Iterable[str | Expr] | None = None,
+             suffix: str = "_right", nulls_equal: bool = False, validate: str = "m:m") -> DataFrame:
+        """The rows of both frames whose keys match. `how` is "inner", "left", "full", "semi", "anti" or "cross"."""
+        if not isinstance(other, DataFrame):
+            raise refuse("join", "a DataFrame", other)
+        if on is not None and (left_on is not None or right_on is not None):
+            raise TypeError("join takes either on=, or left_on= and right_on=")
+        left, right = ([] if k is None else [selected(x) for x in flat([k])] for k in ((left_on, right_on) if on is None else (on, on)))
+        if len(left) != len(right):
+            raise ValueError(f"join needs as many keys on the left as on the right, not {len(left)} and {len(right)}")
+        options = [a_text("how", how), a_text("suffix", suffix), a_flag("nulls_equal", nulls_equal), a_text("validate", validate)]
+        return self._then("join", [other._as_node(), *left, *right], options, [other])
+
+    # --- Running it
+
+    def lazy(self) -> DataFrame:
+        """The frame itself, which is lazy already."""
+        return self
+
+    def collect(self) -> DataFrame:
+        """Run the query. The result holds its data, in memory."""
+        return self if self._data is not None else DataFrame._of(_engine.collect(_plan.many(self._steps)))
+
+    def __arrow_c_stream__(self, requested_schema: object = None) -> object:
+        """The data as an Arrow C stream, for `pa.table(frame)`, `polars.from_arrow(frame)` and others."""
         return self.collect()._data.stream()
 
-    def __repr__(self):
-        rows = "not collected" if self._data is None else f"{len(self._data)} rows"
-        return f"<platelet.DataFrame, {rows}: " + ", ".join(f"{n} {t}" for n, t in self.schema.items()) + ">"
+    def _values(self, start: int, count: int, names=None) -> list[list]:
+        """Python values, column by column."""
+        from ._values import out
+
+        data = self.collect()._data
+        schema = fields_of(data.schema())
+        for name, ty in schema.items():
+            if ty.name not in NAMES and (names is None or name in names):
+                raise UnsupportedError(f'column "{name}" has type {ty}, which platelet can\'t hand over yet')
+        return [out(data.values(i, start, count), ty) for i, (name, ty) in enumerate(schema.items()) if names is None or name in names]
+
+    def to_dict(self) -> dict[str, list]:
+        """The data as a list of Python values for each column."""
+        return dict(zip(self.columns, self._values(0, 2**62)))
+
+    def rows(self, *, named: bool = False) -> list:
+        """The data as a tuple for each row, or as a dict if `named`."""
+        f = self.collect()
+        rows = list(zip(*f._values(0, 2**62))) or [()] * len(f)
+        names = f.columns
+        return [dict(zip(names, r)) for r in rows] if named else rows
+
+    def item(self, row: int | None = None, column: int | str | None = None) -> Any:
+        """The only value of a frame with one row and one column, or the value at a place."""
+        if (row is None) != (column is None):
+            raise ValueError("item takes both a row and a column, or neither")
+        f = self.collect()
+        names, height = f.columns, len(f)
+        if row is None:
+            if (height, len(names)) != (1, 1):
+                raise ValueError(f"item() needs a frame with one row and one column, and this one has {height} and {len(names)}")
+            row = column = 0
+        if isinstance(column, str):
+            f._then("select", [_plan.column(column)])  # reports a name that isn't there
+        else:
+            column = names[an_int("item", column)]
+        row = an_int("item", row)
+        if not -height <= row < height:
+            raise IndexError(f"row {row} is out of range: the frame has {height}")
+        return f._values(row % height, 1, [column])[0][0]
+
+    def to_numpy(self) -> Any:
+        """The data as a numpy array with a column for each column. Nulls in numbers become NaN."""
+        import numpy
+
+        f = self.collect()
+        columns = []
+        for ty, values in zip(f.schema.values(), f._values(0, 2**62)):
+            number = ty.name.lower() if ty.name.startswith(("Int", "UInt", "Float")) else None
+            if None not in values:
+                columns.append(numpy.array(values, dtype=number or {"Boolean": "bool", "Date": "M8[D]", "Duration": "m8[us]"}.get(
+                    ty.name, "M8[us]" if ty == Datetime else object)))
+            else:
+                columns.append(numpy.array(values, dtype=(number if number == "float32" else "float64") if number else object))
+        return numpy.stack(columns, axis=1) if columns else numpy.empty((len(f), 0))
+
+    def write_parquet(self, path: str | os.PathLike[str], *, compression: str = "zstd") -> None:
+        """Run the query and write the result to a Parquet file."""
+        self._write("write_parquet", [path_of("write_parquet", path), a_text("compression", compression)])
+
+    def write_csv(self, path: str | os.PathLike[str], *, separator: str = ",", include_header: bool = True) -> None:
+        """Run the query and write the result to a CSV file."""
+        self._write("write_csv", [path_of("write_csv", path), a_text("separator", separator), a_flag("include_header", include_header)])
+
+    def _write(self, name, options):
+        _engine.collect(_plan.many(self._then(name, options=options)._steps))
+
+    def __repr__(self) -> str:
+        from ._show import frame
+
+        return frame(self)
 
 
 class GroupBy:
@@ -83,39 +256,48 @@ class GroupBy:
 
     __slots__ = ("_frame", "_keys")
 
-    def __init__(self, frame, by):
-        self._frame, self._keys = frame, [named(k) for k in by]
+    def __init__(self, frame: DataFrame, keys: list[bytes]) -> None:
+        self._frame, self._keys = frame, keys
         self.agg()  # reports a wrong key here rather than at agg
 
-    def agg(self, *aggs, **more):
-        """One output row per group: the key, then these aggregates."""
-        exprs = [*map(named, _flat(aggs)), *(call("alias", named(e), options=[n]) for n, e in more.items())]
-        return self._frame._then(call("group_by", *self._keys, *exprs, options=[len(self._keys)]))
+    def agg(self, *aggs: Expr | Iterable[Expr], **named_aggs: Expr) -> DataFrame:
+        """One row for each group: the keys, then these aggregates."""
+        return self._frame._then("group_by", [*self._keys, *map(selected, flat(aggs)), *named(named_aggs)], [len(self._keys)])
+
+    def __repr__(self) -> str:
+        return "<platelet.GroupBy: call .agg(...) for one row for each group>"
 
 
-def _flat(items):
-    return [x for i in items for x in (i if isinstance(i, (list, tuple)) else (i,))]
+DataFrame.__module__ = "platelet"
 
 
-def scan_parquet(source):
-    """A DataFrame over a Parquet file. Reads only the footer until `collect()`."""
-    if isinstance(source, (list, tuple)) or hasattr(source, "read"):
-        raise UnsupportedError(f"scan_parquet takes one path for now, not a {type(source).__name__}")
+def _value(v):
+    return getattr(v, "_node", None) or _plan.constant(v)
+
+
+def _names(what, items):
+    """Plain column names. Polars takes expressions here too."""
+    out = []
+    for i in flat(items):
+        if not isinstance(i, str) and (node := getattr(i, "_node", b""))[:1] != b"\x01":
+            raise refuse(what, "column names", i, polars=bool(node))
+        out.append(selected(i))
+    return out
+
+
+def _flags(what, given, n):
+    """One flag for each of `n` keys."""
+    if isinstance(given, (list, tuple)):
+        if len(given) != n:
+            raise ValueError(f"{what} has {len(given)} values for {n} keys")
+        return [a_flag(what, x) for x in given]
+    return [a_flag(what, given)] * n
+
+
+def path_of(what, source) -> bytes:
     if not isinstance(source, (str, bytes, os.PathLike)):
-        raise TypeError(f"scan_parquet takes a path, not {type(source).__name__}")
+        raise refuse(what, "one path", source, polars=isinstance(source, (list, tuple)) or hasattr(source, "read") or hasattr(source, "write"))
     path = os.fsencode(source)
     if b"\0" in path:
         raise ValueError("a path can't hold a null byte")
-    schema = _engine.scan(call("scan_parquet", options=[path]))
-    # The schema goes along, so that `collect` notices when the file isn't the same any more.
-    return DataFrame._make((call("scan_parquet", options=[path, schema]),), schema)
-
-
-read_parquet = scan_parquet
-
-
-def from_arrow(table):
-    """A DataFrame over anything with `__arrow_c_stream__`: a pyarrow, Polars or pandas table. Numbers aren't copied."""
-    if not hasattr(table, "__arrow_c_stream__"):
-        raise TypeError(f"from_arrow takes a table that speaks the Arrow stream protocol, not {type(table).__name__}")
-    return DataFrame._of(_engine.from_arrow(table.__arrow_c_stream__()))
+    return path
