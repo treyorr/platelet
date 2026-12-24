@@ -1,0 +1,95 @@
+/// Which row groups a query can skip, by the statistics in the footer.
+///
+/// A bound that a group can't meet rules it out: null meets none. Writers leave NaN out of the statistics, and here NaN
+/// is the largest float, so the largest value of a float column says nothing about `>`. Text may be cut short, but
+/// still to a lower and an upper bound. Zero equals minus zero in every comparison.
+namespace parquet
+
+/// The least and the largest value as the file has them, both unchecked.
+struct Stats { nulls: Option<u64>, low: Option<Vec<u8>>, high: Option<Vec<u8>> }
+
+/// Parses the statistics at `p`. `ordered` says that the file defines how its values were compared. Without that, only
+/// signed numbers can be trusted, and only they are in the older pair of fields.
+fn read_stats(b: [u8], at: u64, ordered: bool, signed: bool) -> Stats fails { Bad } {
+    let s = Stats { nulls: .None, low: .None, high: .None }
+    let p = at
+    let id: i64 = 0
+    while field(b, mut p, mut id)? is .Some(t) {
+        if id == 3 && t == 6 { s.nulls = .Some(size(b, mut p)?) }
+        else if (id == 5 || id == 1) && t == 8 {
+            let v = binary(b, mut p)?.to_vec()
+            if (id == 5 && ordered) || (id == 1 && signed && s.high is .None) { s.high = .Some(move v) }
+        }
+        else if (id == 6 || id == 2) && t == 8 {
+            let v = binary(b, mut p)?.to_vec()
+            if (id == 6 && ordered) || (id == 2 && signed && s.low is .None) { s.low = .Some(move v) }
+        }
+        else { skip(b, mut p, t, 0)? }
+    }
+    s
+}
+
+/// Whether no row of a chunk can meet the bound.
+fn rules_out(b: [u8], c: Chunk, col: Column, ordered: bool, bound: base.Bound) -> bool {
+    if c.stats == 0 { return false }
+    let kind = col.field.ty.kind()
+    let .Ok(s) = try read_stats(b, c.stats, ordered, kind is .Int) else { return false }
+    if bound.value is .Null { return false }
+    if s.nulls is .Some(n) { if n == c.values { return true } }
+    let below: Option<Ordering> = if s.low is .Some(v) { against(v, col, bound.value, false) } else { .None }
+    let above: Option<Ordering> = if s.high is .Some(v) { against(v, col, bound.value, true) } else { .None }
+    let late = below is .Some(.Greater)
+    let early = above is .Some(.Less) && !(kind is .Float && !(bound.op is .Eq))
+    match bound.op {
+        .Eq => late || early,
+        .Lt => late || below is .Some(.Equal),
+        .Le => late,
+        .Gt => early || (above is .Some(.Equal) && !(kind is .Float)),
+        .Ge => early,
+        .Ne => false,
+    }
+}
+
+/// How the least or, if `up`, the largest value compares with a literal, if that can be told exactly.
+fn against(v: [u8], col: Column, lit: base.Literal, up: bool) -> Option<Ordering> {
+    let ty = col.field.ty
+    let width = phys_width(col.phys)
+    if ty is .String {
+        if lit is .Text(s) { return .Some(std.slice.cmp<u8>(v, std.bytes.of_str(s))) }
+        return .None
+    }
+    if ty is .Boolean || width > 8 || v.len() != width { return .None }
+    if ty.kind() is .Float {
+        let x = if width == 4 { std.f32.from_bits(std.bytes.load_u32_le(v, 0)).to_f64() } else { std.f64.from_bits(std.bytes.load_u64_le(v, 0)) }
+        let y: f64 = match lit {
+            .Float(y) => y,
+            .Int(i) => if i.to_f64().abs() <= 9007199254740992.0 { i.to_f64() } else { return .None },
+            _ => return .None,
+        }
+        // A literal beside a Float32 column may be rounded to that type first.
+        if x.is_nan() || y.is_nan() || (ty is .Float32 && y.to_f32().to_f64() != y) { return .None }
+        return .Some(if x < y { .Less } else if x > y { .Greater } else { .Equal })
+    }
+    let raw = if width == 8 { std.bytes.load_u64_le(v, 0) } else if ty.kind() is .Int { std.bytes.load_i32_le(v, 0).to_i64().to_u64() } else { std.bytes.load_u32_le(v, 0).to_u64() }
+    let same: Option<i64> = match lit {
+        .Int(i) => if ty is .Date || ty is .Datetime || ty is .Duration { .None } else { .Some(i) },
+        .Date(d) => if ty is .Date { .Some(d) } else { .None },
+        .Datetime { us, zone } => if ty is .Datetime && (zone.len() == 0) == (col.field.note.len() == 0) { .Some(us) } else { .None },
+        .Duration(us) => if ty is .Duration { .Some(us) } else { .None },
+        _ => .None,
+    }
+    let .Some(y) = same else { return .None }
+    if ty.kind() is .UInt { return if y < 0 { .None } else { .Some(raw.cmp(y.to_u64())) } }
+    let x = raw.to_i64()
+    match col.form {
+        .Times(k) => if times(x, k) is .Some(us) { .Some(us.cmp(y)) } else { .None },
+        // Rounded away from the values between the two.
+        .Nanos => {
+            let us = x / 1000
+            if x % 1000 < 0 && !up { us -= 1 }
+            if x % 1000 > 0 && up { us += 1 }
+            .Some(us.cmp(y))
+        },
+        _ => .Some(x.cmp(y)),
+    }
+}

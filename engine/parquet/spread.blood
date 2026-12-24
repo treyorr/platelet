@@ -37,6 +37,22 @@ fn spread<T: std.Copy>(src: [T], bits: [u64], mut out: [T]) {
     }
 }
 
+/// The same for bits: the first bits of `src` go to the set bits of `bits`, `n` rows of them, and null slots are zero.
+@overflow(wrap)
+fn spread_bits(src: [u64], bits: [u64], n: u64, mut out: [u64]) {
+    let s: u64 = 0
+    for w in 0..base.words(n) {
+        let x = bits[w]
+        let to: u64 = 0
+        while x != 0 {
+            to |= ((src[s >> 6] >> (s & 63)) & 1) << x.trailing_zeros()
+            s += 1
+            x &= x - 1
+        }
+        out[w] = to
+    }
+}
+
 /// Reads `out.len()` PLAIN byte arrays from `b[p..end]` as views into `b`, and checks their UTF-8.
 @inline(never)
 @overflow(wrap)

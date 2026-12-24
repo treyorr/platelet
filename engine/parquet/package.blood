@@ -1,2 +1,2 @@
-/// Reads Parquet files, as a source of the shape in CONTRACT.md.
-Package { name: "parquet", deps: [Dep { name: "base" }, Dep { name: "snappy", source: .Blood }] }
+/// Reads and writes Parquet files, as a source and a sink of the shapes in CONTRACT.md.
+Package { name: "parquet", deps: [Dep { name: "base" }, Dep { name: "snappy", source: .Blood }, Dep { name: "lz4", source: .Blood }, Dep { name: "brotli", source: .Blood }] }

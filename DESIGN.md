@@ -256,10 +256,19 @@ don't spill to disk yet; Polars does.
 ## 8. Files
 
 **Parquet.** Our own page decoder and footer parser. `pkg/parquet` rejects files with nested columns and drops logical
-types, so we don't use it. Snappy, zstd and gzip come from Blood. Dictionary-encoded columns stay codes: a filter is
+types, so we don't use it. The codecs come from Blood. A page is read in place if its values are PLAIN and lie as they do at
+rest. Any other is turned into that first, whole: the delta encodings, split bytes, small integers (Parquet has none under
+32 bits), and times that don't count microseconds. Durations, which Parquet has no type for, are recognized by the Arrow
+schema that writers leave in the footer, and so are the names of time zones. A type we don't have is `Other`, and its column
+may be there as long as no one touches it. Dictionary-encoded columns stay codes: a filter is
 evaluated once per dictionary entry, and a key is hashed once per entry. The largest code of a batch is checked against
 the dictionary before any lookup, so a corrupt code is an error, not a trap. A dictionary is read only when a page needs it, because
 writers also leave one in front of columns that turned out plain. Page checksums aren't verified.
+
+A row group is skipped if its statistics show that no row can pass the filter. They are trusted only as far as the format
+defines them: not for `>` on floats, since NaN is the largest float and writers leave it out, not where a file doesn't say
+how it compared unsigned numbers or text, and cut-off text counts as the bound it is. What is skipped isn't looked at, so
+damage there, or a time that isn't a whole microsecond, goes unnoticed. The page index isn't used.
 
 **CSV.** `pkg/csv` tokenizes; we own chunking, inference and typed parsing. Values with leading zeros, such as
 `01234`, stay String. Inference samples several places in the file.

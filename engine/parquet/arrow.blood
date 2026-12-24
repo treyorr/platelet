@@ -1,0 +1,77 @@
+/// The Arrow schema that writers leave in the footer. Parquet has no type for durations, and only knows whether a
+/// time is in UTC, so what is missing is looked up here. A schema that can't be read is one that isn't there.
+namespace parquet
+
+/// What Arrow says about a top-level column. `scale` turns a duration into microseconds; zero stands for nanoseconds.
+enum Hint { None, Duration { scale: i64 }, Zone(str) }
+
+/// The value of the key `ARROW:schema`, one hint for each column.
+fn read_hints(text: [u8]) -> Vec<Hint> {
+    let b = std.enc.base64_decode_vec(text, .Standard) catch { std.Malformed { .. } => return [] }
+    hints(b) ?? []
+}
+
+@derive(Copy)
+struct NoHints {}
+
+/// An IPC message: a marker, its length, and a flatbuffer whose header is the schema.
+fn hints(b: [u8]) -> Vec<Hint> fails { NoHints } {
+    let from: u64 = if b.len() >= 4 && std.bytes.load_u32_le(b, 0) == 0xffffffff { 8 } else { 4 }
+    if b.len() < from + 4 { fail NoHints {} }
+    let f = b[from..]
+    let message = follow(f, 0)?
+    let .Some(header) = slot(f, message, 2)? else { fail NoHints {} }
+    let .Some(list) = slot(f, follow(f, header)?, 1)? else { fail NoHints {} }
+    let fields = follow(f, list)?
+    let n = word(f, fields)?
+    if n > f.len() / 4 { fail NoHints {} }
+    let out: Vec<Hint> = []
+    for i in 0..n { out.push(hint(f, follow(f, fields + 4 + i * 4)?)?) }
+    out
+}
+
+fn hint(f: [u8], at: u64) -> Hint fails { NoHints } {
+    let .Some(kind) = slot(f, at, 2)? else { return .None }
+    let .Some(place) = slot(f, at, 3)? else { return .None }
+    let ty = follow(f, place)?
+    match f[kind] {
+        10 => {
+            let .Some(zone) = slot(f, ty, 1)? else { return .None }
+            let text = follow(f, zone)?
+            let n = word(f, text)?
+            if n > f.len() - text - 4 { fail NoHints {} }
+            .Zone(std.text.from_utf8_slice(f[text + 4..text + 4 + n]) catch { std.Malformed { .. } => fail NoHints {} })
+        },
+        18 => {
+            // Milliseconds are the default, which a writer may leave out.
+            let unit: u8 = if slot(f, ty, 0)? is .Some(u) { f[u] } else { 1 }
+            .Duration { scale: match unit { 0 => 1000000, 1 => 1000, 2 => 1, _ => 0 } }
+        },
+        _ => .None,
+    }
+}
+
+fn word(f: [u8], at: u64) -> u64 fails { NoHints } {
+    if at + 4 > f.len() { fail NoHints {} }
+    std.bytes.load_u32_le(f, at).to_u64()
+}
+/// Where the offset at `at` leads: at least four bytes before the end.
+fn follow(f: [u8], at: u64) -> u64 fails { NoHints } {
+    let to = at + word(f, at)?
+    if to + 4 > f.len() { fail NoHints {} }
+    to
+}
+/// Where field number `i` of the table at `at` is, unless it has its default.
+fn slot(f: [u8], at: u64, i: u64) -> Option<u64> fails { NoHints } {
+    let back = word(f, at)?.to_u32().to_i32().to_i64()
+    let table = at.to_i64() - back
+    if table < 0 || table.to_u64() + 4 > f.len() { fail NoHints {} }
+    let t = table.to_u64()
+    let size = std.bytes.load_u16_le(f, t).to_u64()
+    if 4 + i * 2 + 2 > size { return .None }
+    if t + 4 + i * 2 + 2 > f.len() { fail NoHints {} }
+    let off = std.bytes.load_u16_le(f, t + 4 + i * 2).to_u64()
+    if off == 0 { return .None }
+    if at + off >= f.len() { fail NoHints {} }
+    .Some(at + off)
+}

@@ -51,29 +51,28 @@ fn data_head(b: [u8], mut p: u64, v2: bool, mut h: PageHead) fails { Bad } {
 
 struct Inflater { zstd: std.compress.zstd.DecompressScratch }
 
+/// Runs a decompressor that writes to a slice. The declared size, which can't be more than `most` times the data, is
+/// checked before memory is set aside for it.
+fn inflate_slice(src: [u8], raw_len: u64, most: u64, mut out: Vec<u8>, run: ([u8], mut [u8]) -> Option<u64>) fails { Bad } {
+    if raw_len > 4096 && raw_len / most > src.len() { fail .Codec }
+    room(mut out, raw_len)
+    if run(src, mut out.slice_mut(0, raw_len)) != .Some(raw_len) { fail .Codec }
+}
+/// Runs a decompressor that appends to a vector, and adds the slack.
+fn inflate_onto(src: [u8], raw_len: u64, mut out: Vec<u8>, run: ([u8], mut Vec<u8>) -> Option<u64>) fails { Bad } {
+    out.clear()
+    if run(src, mut out) != .Some(raw_len) { fail .Codec }
+    out.resize_u8(raw_len + base.SLACK, 0)
+}
+
 /// Decompresses `src` into `out`, leaving `base.SLACK` readable bytes after `raw_len`.
 fn inflate(mut z: Inflater, codec: i64, src: [u8], raw_len: u64, mut out: Vec<u8>) fails { Bad } {
-    let need = raw_len + base.SLACK
     match codec {
-        1 => {
-            // The declared size is checked against the data before memory is set aside for it.
-            if raw_len > 4096 && raw_len / 64 > src.len() { fail .Codec }
-            if out.len() < need { out = Vec.zeroed_u8(need) }
-            let got = snappy.decompress_slice(src, mut out.slice_mut(0, raw_len)) catch { _ => fail .Codec }
-            if got != raw_len { fail .Codec }
-        },
-        2 => {
-            out.clear()
-            let got = std.compress.gzip.decompress_into(src, raw_len, mut out) catch { _ => fail .Codec }
-            if got != raw_len { fail .Codec }
-            out.resize_u8(need, 0)
-        },
-        6 => {
-            out.clear()
-            let got = std.compress.zstd.decompress_with_scratch_into(src, raw_len, mut z.zstd, mut out) catch { _ => fail .Codec }
-            if got != raw_len { fail .Codec }
-            out.resize_u8(need, 0)
-        },
+        1 => inflate_slice(src, raw_len, 64, mut out) { b, mut to => (try snappy.decompress_slice(b, mut to)).ok() }?,
+        2 => inflate_onto(src, raw_len, mut out) { b, mut to => (try std.compress.gzip.decompress_into(b, raw_len, mut to)).ok() }?,
+        4 => inflate_onto(src, raw_len, mut out) { b, mut to => (try brotli.decompress_into(b, raw_len, mut to)).ok() }?,
+        6 => inflate_onto(src, raw_len, mut out) { b, mut to => (try std.compress.zstd.decompress_with_scratch_into(b, raw_len, mut z.zstd, mut to)).ok() }?,
+        7 => inflate_slice(src, raw_len, 255, mut out) { b, mut to => (try lz4.decompress_block_slice(b, mut to)).ok() }?,
         _ => fail .Compression { id: codec },
     }
 }
