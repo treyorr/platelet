@@ -1,0 +1,99 @@
+"""Inputs large enough to change the algorithm.
+
+platelet cuts a file into units of 262,144 rows, gives up on a unit's hash table when keys are mostly
+distinct, and combines units by partition. The 800,000 rows here make four units, with nulls in the
+filter, key and value columns, keys of every distribution, and row groups that don't line up with units.
+"""
+
+import numpy as np
+import polars
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from files import kept
+from harness import case, retyped
+
+ROWS = 800_000
+KEYS = ("few", "many", "skewed", "sorted", "runs", "text_few", "text_many", "text_skewed")
+LAYOUTS = {
+    "one large page": {"row_group_size": ROWS, "data_page_size": 1 << 30, "use_dictionary": False, "compression": "none"},
+    "small groups and pages": {"row_group_size": 20_000, "data_page_size": 4096, "compression": "snappy"},
+    "dictionary": {"row_group_size": 300_000, "compression": "zstd"},
+    "polars": None,
+}
+
+
+def rows(path, layout):
+    rng = np.random.default_rng(800)
+
+    def nulls(values, share=0.1, type=None):
+        return pa.array(values, type, mask=rng.random(ROWS) < share)
+
+    few, many = rng.integers(0, 50, ROWS), rng.integers(0, 5_000_000, ROWS)
+    skewed = np.where(rng.random(ROWS) < 0.6, 7, many)
+    runs = np.repeat(rng.integers(0, 3000, ROWS), rng.integers(1, 400, ROWS))[:ROWS]
+    table = pa.table({
+        "id": np.arange(ROWS),
+        "few": nulls(few), "many": nulls(many, 0.02), "skewed": nulls(skewed), "sorted": np.arange(ROWS) // 3, "runs": nulls(runs, 0.01),
+        "text_few": nulls([f"k{x}" for x in few]), "text_many": nulls([f"a longer key {x}" for x in many], 0.02),
+        "text_skewed": nulls([f"a longer key {x}" for x in skewed]),
+        "f": nulls(rng.integers(0, 100, ROWS), 0.3), "g": nulls(rng.random(ROWS), 0.3),
+        "v": nulls(rng.integers(-(10**12), 10**12, ROWS)), "x": rng.random(ROWS), "y": nulls(rng.uniform(1, 2, ROWS)),
+    })
+    if LAYOUTS[layout] is None:
+        polars.from_arrow(table).write_parquet(path)
+    else:
+        pq.write_table(table, path, **LAYOUTS[layout])
+
+
+def matches(path):
+    """A table to join: half its keys occur in `many`, some twice, some null."""
+    rng = np.random.default_rng(801)
+    keys = rng.integers(0, 10_000_000, ROWS)
+    pq.write_table(pa.table({"many": pa.array(keys, mask=rng.random(ROWS) < 0.02), "w": np.arange(ROWS)}), path)
+
+
+def large(name, query, layouts=("dictionary",), **options):
+    for layout in layouts:
+        case(f"large/{name}, {layout}", lambda pl, f, at=layout: query(pl, pl.scan_parquet(kept(rows, at))), tables={}, **options)
+
+
+COUNT = {"diverges": "counts-are-int64", "expect": retyped(len=pa.int64(), n=pa.int64())}
+
+
+def summary(pl, frame, key):
+    v, x, y = pl.col("v"), pl.col("x"), pl.col("y")
+    return frame.group_by(key).agg(pl.len(), v.sum(), v.count().alias("n"), v.min().alias("low"), v.max().alias("high"), x.sum(), y.mean())
+
+
+FILTERS = {
+    # A null slot reads as 0 or as its neighbour, so each of these keeps rows that a lost null mask lets through.
+    "a filter with nulls": lambda c: c("f") < 60,
+    "a rare match": lambda c: c("f") == 0,
+    "two filters": lambda c: (c("f") != 3) & (c("g") < 0.7),
+    "either filter": lambda c: (c("f") > 90) | (c("g") <= 0.2),
+    "a filter on text": lambda c: c("text_few") != "k7",
+    "a filter on long text": lambda c: c("text_skewed") >= "a longer key 7",
+}
+for key in KEYS:
+    large(f"group_by {key}", lambda pl, t, k=key: summary(pl, t, k), LAYOUTS, approx={"x": 1e-11, "y": 1e-11}, **COUNT)
+    large(f"group_by {key} after a filter", lambda pl, t, k=key: summary(pl, t.filter(pl.col("f") < 60), k), LAYOUTS,
+          approx={"x": 1e-11, "y": 1e-11}, **COUNT)
+for name, keep in FILTERS.items():
+    for key in ("few", "text_many"):
+        large(f"group_by {key} after {name}", lambda pl, t, k=key, keep=keep: t.filter(keep(pl.col)).group_by(k).agg(pl.col("v").sum(), pl.col("id").min()))
+    large(f"filter/{name}", lambda pl, t, keep=keep: t.filter(keep(pl.col)).select("id", "f", "g", "text_few"), LAYOUTS)
+large("filter/skips by statistics", lambda pl, t: t.filter(pl.col("sorted") == 200_000).group_by("sorted").agg(pl.col("id").min()), LAYOUTS)
+large("group_by two keys", lambda pl, t: t.group_by("few", "text_many").agg(pl.col("v").sum()))
+large("scan/every column", lambda pl, t: t, LAYOUTS)
+large("scan/last rows", lambda pl, t: t.tail(1000), LAYOUTS)
+
+for key in ("few", "many", "skewed", "text_many"):
+    large(f"sort {key}", lambda pl, t, k=key: t.select("id", k).sort(k))
+    large(f"unique {key}", lambda pl, t, k=key: t.select("id", k).unique(k))
+large("sort descending, two keys", lambda pl, t: t.select("id", "few", "g").sort("few", "g", descending=[True, False], nulls_last=True))
+large("sort after a filter", lambda pl, t: t.filter(pl.col("f") < 60).select("id", "y").sort("y"))
+large("unique, two keys", lambda pl, t: t.select("few", "text_skewed").unique())
+for how in ("inner", "left", "full", "semi", "anti"):
+    large(f"join {how}", lambda pl, t, how=how: (
+        t.filter(pl.col("f") < 60).select("id", "many").join(pl.scan_parquet(kept(matches)), on="many", how=how)))

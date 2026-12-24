@@ -1,0 +1,14 @@
+namespace base
+
+/// An error for the user. `class` is the name of the Python class that carries it.
+pub struct Error { pub class: str, pub text: str, pub errno: i32 = 0, pub path: Vec<u8> = [] }
+
+/// Valid, but not something platelet can do yet.
+pub fn unsupported(text: str) -> Error { Error { class: "UnsupportedError", text: text.clone() } }
+pub fn mismatch(text: str) -> Error { Error { class: "TypeMismatchError", text: text.clone() } }
+/// Our own bug, found before it could do harm.
+pub fn broken(text: str) -> Error { Error { class: "EngineError", text: "$text; this is a bug in platelet" } }
+/// The system refused something with a file. Python picks the class and the words by the number.
+pub fn os_error(errno: i32, path: [u8]) -> Error { Error { class: "OSError", text: "", errno, path: path.to_vec() } }
+/// What a query ends with that was told to stop. The caller knows why, so no one reads it.
+pub fn stopped() -> Error { Error { class: "EngineError", text: "the query was stopped" } }

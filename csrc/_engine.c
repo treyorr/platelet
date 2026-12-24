@@ -1,6 +1,13 @@
 /* The CPython side of the engine: bytes in, bytes or a Frame out. Stable ABI, one binary for 3.10 on. */
 #define Py_LIMITED_API 0x030a0000
 #include <Python.h>
+#include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/random.h>
 
 #include "platelet_ffi.h"
 #include "shim.h"
@@ -31,7 +38,18 @@ static void raise(const char *class, PyObject *text) {
     Py_XDECREF(text);
 }
 
-/* Raises what a failed call left behind: `Class\nmessage`, or the trap that stopped it. Call it on the
+/* Raises an OSError for `errno\npath`. Python picks the subclass by the number. */
+static void raise_os(char *what, const char *end) {
+    int code = atoi(what);
+    char *path = strchr(what, '\n') + 1;
+    PyObject *name = PyUnicode_DecodeFSDefaultAndSize(path, end - path);
+    PyObject *e = name ? PyObject_CallFunction(PyExc_OSError, "isO", code, strerror(code), name) : NULL;
+    if (e) PyErr_SetObject((PyObject *)Py_TYPE(e), e);
+    Py_XDECREF(e);
+    Py_XDECREF(name);
+}
+
+/* Raises what a failed call left behind: `Class\nmessage`, `OSError\nerrno\npath`, or the trap that stopped it. Call it on the
  * thread that made the call, before any other call into the engine. */
 static PyObject *fail(Reply *r) {
     int trap = blood_last_trap_code();
@@ -39,7 +57,8 @@ static PyObject *fail(Reply *r) {
         char *text = strchr(r->data, '\n');
         if (text) {
             *text++ = 0;
-            raise(r->data, PyUnicode_DecodeUTF8(text, (Py_ssize_t)(r->data + r->len - text), "replace"));
+            if (!strcmp(r->data, "OSError")) raise_os(text, r->data + r->len);
+            else raise(r->data, PyUnicode_DecodeUTF8(text, (Py_ssize_t)(r->data + r->len - text), "replace"));
         }
     } else if (r->lost) PyErr_NoMemory();
     else raise("EngineError", PyUnicode_FromFormat("the engine stopped (%d: %s); this is a bug in platelet", trap, trap ? blood_last_trap_msg() : "no result"));
@@ -52,6 +71,33 @@ static PyObject *answer(int status, Reply *r) {
     PyObject *out = PyBytes_FromStringAndSize(r->data, (Py_ssize_t)r->len);
     free(r->data);
     return out;
+}
+
+/* --- What a query asks its caller. `base.Caller` in engine/base/caller.blood. --- */
+
+static uint64_t seed;
+uint64_t plc_seed(void) { return seed; }
+
+#define NAP 50000000u /* how long Ctrl-C may go unnoticed, in nanoseconds */
+static uint64_t now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+static uint64_t me(void) { return (uint64_t)(uintptr_t)pthread_self(); }
+
+int plc_listens(uint64_t call) { return ((Call *)(uintptr_t)call)->caller == me(); }
+
+/* Python runs signal handlers on its main thread only, and that is waiting for the query. So it looks after them here,
+ * every now and then. If a handler raises, the exception stays pending and the query stops. */
+int plc_stopped(uint64_t call) {
+    Call *c = (Call *)(uintptr_t)call;
+    if (atomic_load_explicit(&c->stop, memory_order_relaxed)) return 1;
+    if (c->caller != me()) return 0;
+    uint64_t t = now();
+    if (t - c->looked < NAP) return 0;
+    PyEval_RestoreThread(c->thread);
+    int raised = PyErr_CheckSignals();
+    c->thread = PyEval_SaveThread();
+    c->looked = now();
+    if (raised) atomic_store(&c->stop, 1);
+    return raised != 0;
 }
 
 /* --- Frame --- */
@@ -87,9 +133,11 @@ static void end_stream(PyObject *capsule) {
 static PyObject *frame_stream(PyObject *self, PyObject *Py_UNUSED(none)) {
     struct ArrowArrayStream *s = calloc(1, sizeof *s);
     if (!s) return PyErr_NoMemory();
-    if (plc_stream(((Frame *)self)->handle, s)) {
+    int rc = plc_stream(((Frame *)self)->handle, s);
+    if (rc) {
         free(s);
-        raise("EngineError", PyUnicode_FromString("too many frames and exported batches are alive (65,535 at most)"));
+        if (rc == ENOTSUP) raise("UnsupportedError", PyUnicode_FromString("a column has a type that platelet can't hand over yet; look at .schema"));
+        else raise("EngineError", PyUnicode_FromString("too many frames and exported batches are alive (65,535 at most)"));
         return NULL;
     }
     PyObject *capsule = PyCapsule_New(s, "arrow_array_stream", end_stream);
@@ -100,9 +148,22 @@ static PyObject *frame_stream(PyObject *self, PyObject *Py_UNUSED(none)) {
     return capsule;
 }
 
-static PyMethodDef frame_methods[] = {{"stream", frame_stream, METH_NOARGS, "An Arrow C stream capsule over the frame's memory."}, {0}};
+static PyObject *frame_schema(PyObject *self, PyObject *Py_UNUSED(none)) {
+    Reply r = {0};
+    int status = pl_frame_schema(((Frame *)self)->handle, TO(&r));
+    return answer(status, &r);
+}
+
+/* As the signed number that the option of a `frame` node is. */
+static PyObject *frame_handle(PyObject *self, void *Py_UNUSED(closure)) { return PyLong_FromLongLong((long long)((Frame *)self)->handle); }
+
+static PyMethodDef frame_methods[] = {
+    {"stream", frame_stream, METH_NOARGS, "An Arrow C stream capsule over the frame's memory."},
+    {"schema", frame_schema, METH_NOARGS, "The frame's schema."},
+    {0}};
+static PyGetSetDef frame_getset[] = {{"handle", frame_handle, NULL, "Names the frame in a plan while this object is alive.", NULL}, {0}};
 static PyType_Slot frame_slots[] = {
-    {Py_tp_dealloc, frame_dealloc}, {Py_tp_methods, frame_methods}, {Py_sq_length, frame_len}, {0, NULL}};
+    {Py_tp_dealloc, frame_dealloc}, {Py_tp_methods, frame_methods}, {Py_tp_getset, frame_getset}, {Py_sq_length, frame_len}, {0, NULL}};
 static PyType_Spec frame_spec = {
     "platelet._engine.Frame", sizeof(Frame), 0, Py_TPFLAGS_DEFAULT | Py_TPFLAGS_DISALLOW_INSTANTIATION, frame_slots};
 
@@ -111,11 +172,11 @@ static PyType_Spec frame_spec = {
 static PyObject *scan(PyObject *Py_UNUSED(module), PyObject *args) {
     PyObject *arg;
     if (!PyArg_ParseTuple(args, "S", &arg)) return NULL;
-    Bytes path = view(arg);
+    Bytes source = view(arg);
     Reply r = {0};
     int status;
     Py_BEGIN_ALLOW_THREADS
-    status = pl_scan(BYTES(path), TO(&r));
+    status = pl_scan(BYTES(source), TO(&r));
     Py_END_ALLOW_THREADS
     return answer(status, &r);
 }
@@ -128,29 +189,65 @@ static PyObject *check(PyObject *Py_UNUSED(module), PyObject *args) {
     return answer(status, &r);
 }
 
-static PyObject *collect(PyObject *Py_UNUSED(module), PyObject *args) {
-    PyObject *arg;
-    if (!PyArg_ParseTuple(args, "S", &arg)) return NULL;
-    Bytes plan = view(arg);
-    Reply r = {0};
-    uint64_t handle;
-    Py_BEGIN_ALLOW_THREADS
-    handle = pl_collect(BYTES(plan), TO(&r));
-    Py_END_ALLOW_THREADS
-    if (!handle) return fail(&r);
+/* A Frame for a handle, or the error that came instead of one. */
+static PyObject *wrap(uint64_t handle, Reply *r) {
+    if (!handle) return fail(r);
     Frame *f = PyObject_New(Frame, FrameType);
     if (!f) pl_frame_free(handle);
     else f->handle = handle;
     return (PyObject *)f;
 }
 
+static PyObject *collect(PyObject *Py_UNUSED(module), PyObject *args) {
+    PyObject *arg;
+    if (!PyArg_ParseTuple(args, "S", &arg)) return NULL;
+    Bytes plan = view(arg);
+    Reply r = {0};
+    Call call = {.looked = now(), .caller = me()};
+    call.thread = PyEval_SaveThread();
+    uint64_t handle = pl_collect(BYTES(plan), pthread_main_np() ? TO(&call) : 0, TO(&r));
+    PyEval_RestoreThread(call.thread);
+    if (call.stop) { /* the handler's exception is pending */
+        if (handle) pl_frame_free(handle);
+        free(r.data);
+        return NULL;
+    }
+    return wrap(handle, &r);
+}
+
+static PyObject *from_arrow(PyObject *Py_UNUSED(module), PyObject *capsule) {
+    struct ArrowArrayStream *from = PyCapsule_GetPointer(capsule, "arrow_array_stream");
+    if (!from) return NULL;
+    if (!from->release) {
+        PyErr_SetString(PyExc_ValueError, "this Arrow stream was used already");
+        return NULL;
+    }
+    struct ArrowArrayStream stream = *from;
+    from->release = NULL;
+    Reply r = {0};
+    uint64_t handle;
+    Py_BEGIN_ALLOW_THREADS
+    handle = pl_from_arrow(TO(&stream), TO(&r));
+    Py_END_ALLOW_THREADS
+    return wrap(handle, &r);
+}
+
 static PyMethodDef methods[] = {
-    {"scan", scan, METH_VARARGS, "scan(path) -> the schema of a Parquet file"},
+    {"scan", scan, METH_VARARGS, "scan(source) -> the schema of the file that a source node names"},
     {"check", check, METH_VARARGS, "check(schema, step) -> the schema after the step"},
     {"collect", collect, METH_VARARGS, "collect(plan) -> Frame"},
+    {"from_arrow", from_arrow, METH_O, "from_arrow(capsule) -> Frame over the memory of an Arrow C stream"},
     {0}};
 
+/* The seed of all hashes. Results don't depend on it; PLATELET_HASH_SEED fixes it for tests of that. */
+static void draw_seed(void) {
+    const char *fixed = getenv("PLATELET_HASH_SEED");
+    if (fixed && *fixed) seed = strtoull(fixed, NULL, 10);
+    else if (getentropy(&seed, sizeof seed)) seed = now() ^ TO(&seed) ^ ((uint64_t)getpid() << 40);
+}
+
 static int exec_module(PyObject *module) {
+    if (!FrameType) draw_seed();
     if (!FrameType) FrameType = (PyTypeObject *)PyType_FromSpec(&frame_spec);
     if (!FrameType) return -1;
     return PyModule_AddType(module, FrameType);

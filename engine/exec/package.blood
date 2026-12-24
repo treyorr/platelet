@@ -1,0 +1,2 @@
+/// Plans, and what runs them.
+Package { name: "exec", deps: [Dep { name: "base" }, Dep { name: "parquet" }, Dep { name: "rows" }, Dep { name: "scalar" }, Dep { name: "platelet.csv" }] }

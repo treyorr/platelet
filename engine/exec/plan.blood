@@ -1,0 +1,177 @@
+/// Compiles steps into what the executor runs. Checking a step is compiling it alone.
+namespace exec
+
+/// What a scan reads and what happens to it. Without groups the result is every column of the rows that are left.
+struct Query {
+    columns: Vec<u64>          // fields of the source that are read; the scan's lanes
+    filter: Filter
+    lanes: Vec<u64>            // indexes into `columns` that the sink gets
+    types: Vec<base.Type>      // of those, for the sink that keeps rows
+    grouped: bool
+    cells: Vec<rows.Cell>
+    outs: Vec<rows.Out>
+    // what is there already: places plus one, zero for none
+    column_of: Vec<u32>        // by field
+    lane_of: Vec<u32>          // by column
+    cell_of: Vec<u32>          // by lane and fold
+    names: std.SecureMap<str, bool>
+}
+fn Query.new() -> Query needs { base.Caller } { Query { column_of: [], lane_of: [], cell_of: [], names: std.SecureMap.with_key<str, bool>(base.Caller.seed().key()), columns: [], filter: Filter { leaves: [], all: [], bounds: [] }, lanes: [], types: [], grouped: false, cells: [], outs: [] } }
+
+/// Looks `key` up in a list of places, noting `next` there when it has none yet.
+fn seat(mut seats: Vec<u32>, key: u64, next: u64) -> u64 {
+    if seats.len() <= key {
+        seats.reserve(key + 1 - seats.len())
+        while seats.len() <= key { seats.push(0) }
+    }
+    if seats[key] == 0 { seats[key] = next.to_u32() + 1 }
+    seats[key].to_u64() - 1
+}
+/// The scan's lane for a field of the source.
+fn column(mut q: Query, field: u64) -> u64 {
+    let c = seat(mut q.column_of, field, q.columns.len())
+    if c == q.columns.len() { q.columns.push(field) }
+    c
+}
+/// The sink's lane for a field of the source.
+fn lane(mut q: Query, field: u64) -> u64 {
+    let c = column(mut q, field)
+    let l = seat(mut q.lane_of, c, q.lanes.len())
+    if l == q.lanes.len() { q.lanes.push(c) }
+    l
+}
+
+fn cell(mut q: Query, fold: rows.Fold, source: u64) -> u64 {
+    let n: u64 = match fold { .Rows => 0, .Count => 1, .SumI => 2, .SumF => 3, .MinI => 4, .MaxI => 5, .MinF => 6, .MaxF => 7 }
+    let c = seat(mut q.cell_of, source * 8 + n, q.cells.len())
+    if c == q.cells.len() { q.cells.push(rows.Cell { fold, source }) }
+    c
+}
+
+/// The columns between two steps, and whether they are groups already.
+struct State { grouped: bool, cols: Columns }
+
+/// Checks one step against the columns before it. Answers the columns after it.
+pub fn check(schema: [u8], step: [u8]) -> Vec<u8> needs { base.Caller } fails { base.Error } {
+    let Schema { grouped, fields } = Schema.decode(schema)?
+    let s = State { grouped, cols: Columns.of(move fields) }
+    let q = Query.new()
+    apply(mut q, mut s, take_one(step)?)?
+    let State { grouped: after, cols } = move s
+    let Columns { fields: left, .. } = move cols
+    (Schema { grouped: after, fields: move left }).encode()
+}
+
+/// Adds one step to the query and moves the schema past it.
+fn apply(mut q: Query, mut s: State, step: Node) needs { base.Caller } fails { base.Error } {
+    let .Call { name, args, options } = step else { fail garbled() }
+    if s.grouped { fail base.unsupported("a step after group_by().agg() isn't supported yet") }
+    match name {
+        "filter" => for e in args { add_filter(mut q, s.cols, e)? },
+        "group_by" => {
+            if options.len() != 1 { fail garbled() }
+            let .Int(keys) = options[0] else { fail garbled() }
+            group_by(mut q, s.cols, args, keys.to_u64())?
+            s = State { grouped: true, cols: Columns.of([base.Field.of(o.name, o.ty) for o in q.outs]) }
+        },
+        _ => fail base.unsupported("platelet has no step \"$name\" yet"),
+    }
+}
+
+fn group_by(mut q: Query, cols: Columns, args: [Node], keys: u64) fails { base.Error } {
+    if keys > args.len() { fail garbled() }
+    if keys != 1 { fail base.unsupported("group_by takes exactly one key for now, not $keys") }
+    let .Column(name) = args[0] else { fail base.unsupported("group_by takes a column name or pl.col(name) for now") }
+    let at = find_field(cols, name)?
+    if cols.fields[at].ty is .Float64 { fail base.unsupported("column \"$name\" has type Float64, and platelet can only group by Int64 and String columns yet") }
+    let _ = find_readable(cols, name)?
+    q.grouped = true
+    let _ = lane(mut q, at)
+    q.names.insert(name.clone(), true)
+    q.outs.push(rows.Out { name: name.clone(), ty: cols.fields[at].ty, made: .Key })
+    for i in 1..args.len() { aggregate(mut q, cols, args[i])? }
+}
+
+fn aggregate(mut q: Query, cols: Columns, e: Node) fails { base.Error } {
+    let refuse = "agg takes sum, count, mean, min and max of a column, and pl.len()"
+    let out = match strip(e) {
+        .Call { name, args, .. } => {
+            let f = called(name, args)?
+            match f.role {
+                .Rows => rows.Out { name: "len", ty: .Int64, made: .Cell(cell(mut q, .Rows, 0)) },
+                .Reduce(r) => {
+                    let .Column(of) = strip(args[0]) else { fail base.unsupported("${f.shown}() works on a plain column for now, not on an expression") }
+                    reduce(mut q, cols, r, f.shown, of)?
+                },
+                _ => fail base.unsupported(refuse),
+            }
+        },
+        .Column(name) => {
+            let _ = find_field(cols, name)?
+            fail base.unsupported("agg needs an aggregate of column \"$name\", such as pl.col(\"$name\").sum()")
+        },
+        _ => fail base.unsupported(refuse),
+    }
+    if name_of(e)? is .Some(n) { out.name = n }
+    if q.names.contains_str(out.name) { fail base.Error { class: "DuplicateColumnError", text: "the result would have two columns named \"${out.name}\"\n  rename one: .alias(\"other_name\")" } }
+    q.names.insert(out.name.clone(), true)
+    q.outs.push(move out)
+}
+
+/// The outermost alias, or the name of the first column inside.
+fn name_of(e: Node) -> Option<str> fails { base.Error } {
+    match e {
+        .Column(name) => .Some(name.clone()),
+        .Call { name, args, options } => {
+            if name == "alias" {
+                if options.len() != 1 { fail garbled() }
+                let .Text(to) = options[0] else { fail garbled() }
+                return .Some(to.clone())
+            }
+            if args.len() == 0 { .None } else { name_of(args[0])? }
+        },
+        _ => .None,
+    }
+}
+
+fn reduce(mut q: Query, cols: Columns, f: Reduce, shown: str, name: str) -> rows.Out fails { base.Error } {
+    let at = find_readable(cols, name)?
+    let ty = cols.fields[at].ty
+    if ty is .String {
+        if f is .Sum || f is .Mean { fail base.mismatch("cannot take the $shown of String column \"$name\"\n  it needs a number") }
+        if !(f is .Count) { fail base.unsupported("$shown() of a String column isn't supported yet: \"$name\"") }
+    }
+    let float = ty is .Float64
+    let s = lane(mut q, at)
+    let named = name.clone()
+    match f {
+        .Sum => if float { rows.Out { name: named, ty, made: .Cell(cell(mut q, .SumF, s)) } } else { rows.Out { name: named, ty, made: .Sum(cell(mut q, .SumI, s)) } },
+        .Count => rows.Out { name: named, ty: .Int64, made: .Cell(cell(mut q, .Count, s)) },
+        .Mean => {
+            let count = cell(mut q, .Count, s)
+            rows.Out { name: named, ty: .Float64, made: if float { .MeanF { cell: cell(mut q, .SumF, s), count } } else { .MeanI { cell: cell(mut q, .SumI, s), count } } }
+        },
+        .Min | .Max => {
+            let count = cell(mut q, .Count, s)
+            let fold: rows.Fold = if f is .Min { if float { .MinF } else { .MinI } } else if float { .MaxF } else { .MaxI }
+            rows.Out { name: named, ty, made: .Seen { cell: cell(mut q, fold, s), count } }
+        },
+    }
+}
+
+/// Compiles the steps after the source. Answers the result's columns too.
+fn compile(steps: [Node], fields: [base.Field]) -> (Query, Vec<base.Field>) needs { base.Caller } fails { base.Error } {
+    let q = Query.new()
+    let s = State { grouped: false, cols: Columns.of(fields.to_vec()) }
+    for step in steps { apply(mut q, mut s, step)? }
+    if !s.grouped {
+        for i in 0..fields.len() {
+            if fields[i].ty is .Other { fail base.unsupported("column \"${fields[i].name}\" has type ${fields[i].shown()}, which platelet can't read yet") }
+            let _ = lane(mut q, i)
+            q.types.push(fields[i].ty)
+        }
+    }
+    let State { cols, .. } = move s
+    let Columns { fields: after, .. } = move cols
+    (q, after)
+}

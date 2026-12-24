@@ -1,7 +1,7 @@
 """What bench/run.py measures: the input files, and one query per case that both libraries run.
 
 Inputs are written by pyarrow with the settings below and a fixed seed, so that neither library reads a
-layout of its own making. Integers are Int64 throughout, so that no difference in sum types gets measured.
+layout of its own making; only the case that says so reads a file that Polars wrote. Integers are Int64 throughout, so that no difference in sum types gets measured.
 """
 
 import json
@@ -10,7 +10,9 @@ from pathlib import Path
 from typing import Callable
 
 import numpy as np
+import polars
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.csv
 import pyarrow.parquet as pq
 
@@ -38,6 +40,20 @@ def events(rng, n, start):
         "v": rng.random(n),
         "q": pa.array(rng.integers(1, 100, n), mask=rng.random(n) < 0.05),
     })
+
+
+def events_by_time(rng, n, start):
+    """events, with a column that rises through the file, as in a log."""
+    return events(rng, n, start).append_column("at", pa.array(np.arange(start, start + n)))
+
+
+def events_with_nulls(rng, n, start):
+    """events, with 10% nulls in the key, the filter and the aggregated column."""
+    table = events(rng, n, start)
+    for name in ("k", "v", "q"):
+        column = pc.if_else(rng.random(n) < 0.1, None, table[name])
+        table = table.set_column(table.column_names.index(name), name, column)
+    return table
 
 
 def grouping(rng, n, start, total, k=100):
@@ -98,6 +114,12 @@ def write_input(name, rows, folder):
         write_chunks(path, rows, events)
     elif name == "events_x5":
         write_chunks(path, rows * 5, events)
+    elif name == "events_by_time":
+        write_chunks(path, rows, events_by_time)
+    elif name == "events_with_nulls":
+        write_chunks(path, rows, events_with_nulls)
+    elif name == "events_polars":
+        polars.read_parquet(ensure("events", rows)).write_parquet(path)
     elif name == "grouping":
         write_chunks(path, rows, lambda rng, n, start: grouping(rng, n, start, rows))
     elif name == "events_csv":
@@ -115,7 +137,7 @@ def ensure(name, rows) -> str:
     folder = DATA / str(rows)
     folder.mkdir(parents=True, exist_ok=True)
     stamp = folder / "written.json"
-    settings = json.dumps([SEED, ROW_GROUP, PARQUET, pa.__version__])
+    settings = json.dumps([SEED, ROW_GROUP, PARQUET, pa.__version__] + [polars.__version__] * (name == "events_polars"))
     written = json.loads(stamp.read_text()) if stamp.exists() else {}
     path = folder / (f"{name}.csv" if name == "events_csv" else f"{name}.parquet")
     if written.get(name) != settings or not path.exists():
@@ -142,9 +164,17 @@ class Case:
     polars: Callable | None = None  # Polars' own spelling, where that is faster than the shared one
 
 
-def spike(key):
+def spike(key, table="events"):
     return lambda pl, f: (
-        pl.scan_parquet(f["events"]).filter(pl.col("v") > 0.5).group_by(key)
+        pl.scan_parquet(f[table]).filter(pl.col("v") > 0.5).group_by(key)
+        .agg(pl.col("v").sum().alias("v_sum"), pl.len()))
+
+
+def slice_of_time(pl, f):
+    """2% of the rows, all in one of ten row groups. Statistics let a reader skip the other nine."""
+    at, rows = pl.col("at"), int(Path(f["events_by_time"]).parent.name)  # inputs are filed by row count
+    return (
+        pl.scan_parquet(f["events_by_time"]).filter((at >= rows * 45 // 100) & (at < rows * 47 // 100)).group_by("k")
         .agg(pl.col("v").sum().alias("v_sum"), pl.len()))
 
 
@@ -184,6 +214,12 @@ CASES = {
     "spike": Case("Parquet scan, filter, group by 1,000 integers", ("events",), spike("k"), ("k",), ("v_sum",), counts=("len",), files=True),
     "spike_str": Case("the same by 100 strings", ("events",), spike("cat"), ("cat",), ("v_sum",), counts=("len",), files=True),
     "spike_hc": Case("the same by a nearly unique integer", ("events",), spike("id"), ("id",), ("v_sum",), counts=("len",), files=True),
+    "spike_polars": Case("spike on a file that Polars wrote with its defaults", ("events_polars",), spike("k", "events_polars"),
+                         ("k",), ("v_sum",), counts=("len",), files=True),
+    "spike_nulls": Case("spike with 10% nulls in the key, filter and value columns", ("events_with_nulls",), spike("k", "events_with_nulls"),
+                        ("k",), ("v_sum",), counts=("len",), files=True),
+    "skip": Case("filter on a sorted column: statistics rule out 9 of 10 row groups", ("events_by_time",), slice_of_time,
+                 ("k",), ("v_sum",), counts=("len",), files=True),
     "q1": group("sum by id1", ("id1",), lambda pl: pl.col("v1").sum()),
     "q2": group("sum by id1, id2", ("id1", "id2"), lambda pl: pl.col("v1").sum()),
     "q3": group("sum, mean by id3", ("id3",), lambda pl: pl.col("v1").sum(), lambda pl: pl.col("v3").mean(), approx=("v3",)),

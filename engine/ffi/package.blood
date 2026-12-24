@@ -1,6 +1,6 @@
-/// The C ABI over `platelet.core`: calls, handles and the addresses of result buffers.
+/// The C ABI over `exec`: calls, handles, the places of a frame's buffers, and Arrow memory that isn't ours.
 Package {
     name: "platelet.ffi"
-    deps: [Dep { name: "platelet.core" }]
+    deps: [Dep { name: "base" }, Dep { name: "exec" }]
     ffi: Ffi { symbols: ["pl_*", "plc_*"] }
 }

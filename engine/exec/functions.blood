@@ -1,0 +1,48 @@
+/// The one table of functions that a plan can name.
+namespace exec
+
+/// What a function is, which decides its type rule and its kernel: `leaf_of` for `Compare`, `postfix` for `Both` and
+/// `Either`, `reduce` for `Reduce`.
+@derive(Copy, Eq)
+enum Role {
+    Alias
+    Compare(base.Compare)
+    Both
+    Either
+    Rows
+    Reduce(Reduce)
+}
+@derive(Copy, Eq)
+enum Reduce { Sum, Count, Mean, Min, Max }
+
+/// `shown` is how errors write it.
+struct Function { role: Role, args: u64, shown: str }
+
+fn function(name: str) -> Function fails { base.Error } {
+    let (role, args, shown): (Role, u64, str) = match name {
+        "alias" => (.Alias, 1, "alias"),
+        "eq" => (.Compare(.Eq), 2, "=="),
+        "ne" => (.Compare(.Ne), 2, "!="),
+        "lt" => (.Compare(.Lt), 2, "<"),
+        "le" => (.Compare(.Le), 2, "<="),
+        "gt" => (.Compare(.Gt), 2, ">"),
+        "ge" => (.Compare(.Ge), 2, ">="),
+        "and" => (.Both, 2, "&"),
+        "or" => (.Either, 2, "|"),
+        "len" => (.Rows, 0, "len"),
+        "sum" => (.Reduce(.Sum), 1, "sum"),
+        "count" => (.Reduce(.Count), 1, "count"),
+        "mean" => (.Reduce(.Mean), 1, "mean"),
+        "min" => (.Reduce(.Min), 1, "min"),
+        "max" => (.Reduce(.Max), 1, "max"),
+        _ => fail base.unsupported("platelet can't compute \"$name\" yet"),
+    }
+    Function { role, args, shown }
+}
+
+/// Looks up a call and checks how many arguments it has.
+fn called(name: str, args: [Node]) -> Function fails { base.Error } {
+    let f = function(name)?
+    if args.len() != f.args { fail garbled() }
+    f
+}

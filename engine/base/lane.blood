@@ -1,0 +1,149 @@
+/// A batch in flight: lanes, which say where the values of a column lie, and registers, which hold values.
+namespace base
+
+/// The most rows in a batch.
+pub const BATCH: u64 = 16384
+/// Elements a buffer needs to take a batch from `compact`.
+pub const ROOM: u64 = BATCH + 64
+
+/// How a lane holds its values.
+///
+/// - `Plain`: at rest, `width` bytes each, in `bytes`. 16 bytes are a view into `heap`.
+/// - `Words`, `Views`: in flight, in `words` or `views`. Views point into `heap`.
+/// - `Bits`: Booleans, as a bitmap in `words`.
+/// - `Codes`: `codes` are indexes into the dictionary, which is `words` or `views` in flight. `dict` numbers the
+///   dictionary: whoever derives something from its entries, once each, keeps it for as long as the number stays.
+@derive(Copy, Eq)
+pub enum Held { Plain, Words, Views, Bits, Codes }
+
+/// One column of a batch, not decoded yet and not compacted. `rows` rows lie there, of which `kept` count: those
+/// set in `sel`, or all when `sel` is empty. `valid` has a bit for every row that isn't null, and is empty when
+/// none is. Bits past the last row are zero. The slot of a null row holds any value; a view there may point
+/// nowhere if the lane is `Plain`, so look at `valid` first.
+@derive(Copy)
+pub struct Lane {
+    pub ty: Type
+    pub rows: u64
+    pub kept: u64
+    pub held: Held
+    pub sel: [u64]
+    pub valid: [u64]
+    pub width: u64
+    pub bytes: [u8]
+    pub words: [u64]
+    pub views: [View]
+    pub heap: [u8]
+    pub codes: [u32]
+    pub dict: u64
+}
+
+/// Buffers for one column of a batch in flight, reused from batch to batch. The first `rows` elements of `words` or
+/// `views` are the values. `valid` counts only if `nulls` is set. `heap` is for text that a kernel makes.
+pub struct Register {
+    pub rows: u64
+    pub words: Vec<u64>
+    pub views: Vec<View>
+    pub codes: Vec<u32>
+    pub heap: Vec<u8>
+    pub valid: Vec<u64>
+    pub nulls: bool
+}
+pub fn Register.new() -> Register { Register { rows: 0, words: [], views: [], codes: [], heap: [], valid: [], nulls: false } }
+
+/// Null flags as kernels take them: empty when nothing is null.
+@inline
+pub fn Register.flags(r: Register) -> [u64] from { r } { if r.nulls { r.valid.view_of()[0..words(r.rows)] } else { r.valid.view_of()[0..0] } }
+
+/// The values in flight that a kernel left here.
+pub fn Register.lane(r: Register, ty: Type) -> Lane from { r } {
+    let text = ty.kind() is .Text
+    let n = if text { 0 } else { r.rows }
+    Lane {
+        ty, rows: r.rows, kept: r.rows, sel: r.valid.view_of()[0..0], valid: r.flags(), held: if text { .Views } else { .Words }, width: 0
+        bytes: [], words: r.words.view_of()[0..n], views: r.views.view_of()[0..r.rows - n], heap: r.heap, codes: r.codes.view_of()[0..0], dict: 0
+    }
+}
+/// The bitmap in `words`, as Booleans.
+pub fn Register.bits(r: Register) -> Lane from { r } { Lane { held: .Bits, words: r.words.view_of()[0..words(r.rows)], ..r.plain(.Boolean, 0, [], []) } }
+/// Values at rest, `width` bytes each, with the null flags of `r`.
+pub fn Register.plain(r: Register, ty: Type, width: u64, bytes: [u8], heap: [u8]) -> Lane from { r, bytes, heap } {
+    let none = r.words.view_of()[0..0]
+    Lane { ty, rows: r.rows, kept: r.rows, sel: none, valid: r.flags(), held: .Plain, width, bytes, words: none, views: r.views.view_of()[0..0], heap, codes: r.codes.view_of()[0..0], dict: 0 }
+}
+/// The indexes in `codes`, into a dictionary of `words`, or for text of `views`, with the null flags of `r`.
+pub fn Register.coded(r: Register, ty: Type, words: [u64], views: [View], heap: [u8], dict: u64) -> Lane from { r, words, views, heap } {
+    Lane { ty, rows: r.rows, kept: r.rows, sel: r.valid.view_of()[0..0], valid: r.flags(), held: .Codes, width: 0, bytes: [], words, views, heap, codes: r.codes.view_of()[0..r.rows], dict }
+}
+
+/// Decodes the rows that count into `r`, in flight. Views keep pointing into the lane's heap.
+pub fn Lane.load(l: Lane, mut r: Register) {
+    l.load_nulls(mut r)
+    if l.ty.kind() is .Text {
+        grow(mut r.views, l.kept + 64, NO_VIEW)
+        match l.held {
+            .Codes => {
+                l.load_codes(mut r)
+                gather<View>(l.views, r.codes.view_of()[0..l.kept], mut r.views.slice_mut(0, l.kept))
+            },
+            .Plain => {
+                let _ = compact<View, Bytes16>(Bytes16 { b: l.bytes }, l.rows, l.sel, mut r.views.view_of_mut())
+                // Null slots of memory that isn't ours may hold anything.
+                if r.nulls { for i in 0..l.kept { if !has(r.valid, i) { r.views[i] = NO_VIEW } } }
+            },
+            _ => {
+                let _ = compact<View, Views>(Views { xs: l.views }, l.rows, l.sel, mut r.views.view_of_mut())
+            },
+        }
+        return
+    }
+    grow(mut r.words, l.kept + 64, 0)
+    match l.held {
+        .Codes => {
+            l.load_codes(mut r)
+            gather<u64>(l.words, r.codes.view_of()[0..l.kept], mut r.words.slice_mut(0, l.kept))
+        },
+        .Bits => {
+            let j: u64 = 0
+            for w in 0..words(l.rows) {
+                let x = if l.sel.len() == 0 { low_bits(l.rows - w * 64) } else { l.sel[w] }
+                while x != 0 {
+                    r.words[j] = (l.words[w] >> x.trailing_zeros()) & 1
+                    j += 1
+                    x &= x.wrapping_sub(1)
+                }
+            }
+        },
+        .Plain => widen(l, mut r.words.view_of_mut()),
+        _ => {
+            let _ = compact<u64, Words>(Words { xs: l.words }, l.rows, l.sel, mut r.words.view_of_mut())
+        },
+    }
+}
+
+priv fn widen(l: Lane, mut out: [u64]) {
+    let _ = match l.width {
+        8 => compact<u64, Bytes8>(Bytes8 { b: l.bytes }, l.rows, l.sel, mut out),
+        4 => match l.ty.kind() {
+            .Int => compact<u64, Signed4>(Signed4 { b: l.bytes }, l.rows, l.sel, mut out),
+            .Float => compact<u64, Float4>(Float4 { b: l.bytes }, l.rows, l.sel, mut out),
+            _ => compact<u64, Plain4>(Plain4 { b: l.bytes }, l.rows, l.sel, mut out),
+        },
+        2 => if l.ty.kind() is .Int { compact<u64, Signed2>(Signed2 { b: l.bytes }, l.rows, l.sel, mut out) } else { compact<u64, Plain2>(Plain2 { b: l.bytes }, l.rows, l.sel, mut out) },
+        _ => if l.ty.kind() is .Int { compact<u64, Signed1>(Signed1 { b: l.bytes }, l.rows, l.sel, mut out) } else { compact<u64, Plain1>(Plain1 { b: l.bytes }, l.rows, l.sel, mut out) },
+    }
+}
+
+/// Only the null flags of the rows that count, and their number.
+pub fn Lane.load_nulls(l: Lane, mut r: Register) {
+    r.rows = l.kept
+    r.nulls = false
+    if l.valid.len() == 0 { return }
+    grow(mut r.valid, words(l.kept) + 1, 0)
+    r.nulls = compact_bits(l.valid, l.rows, l.sel, mut r.valid.view_of_mut()) < l.kept
+}
+
+/// Only the codes of the rows that count, from a lane that holds codes. A null row has any code that exists.
+pub fn Lane.load_codes(l: Lane, mut r: Register) {
+    grow(mut r.codes, l.kept + 64, 0)
+    let _ = compact<u32, Codes>(Codes { xs: l.codes }, l.rows, l.sel, mut r.codes.view_of_mut())
+}

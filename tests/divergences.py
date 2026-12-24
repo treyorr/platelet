@@ -40,6 +40,21 @@ DIVERGENCES = {
         "they raise OverflowError at collect",
         "no silent wrong numbers",
     ),
+    "comparing-with-None-raises": Divergence(
+        "a comparison with None is null, so a filter silently drops every row",
+        "TypeMismatchError, with a hint to use is_null()",
+        "whoever writes == None means is_null()",
+    ),
+    "integer-means-are-exact": Divergence(
+        "the mean of integers adds them up as Float64, so [2**62, 1, -2**62] has mean 0.0",
+        "it divides the exact total, which gives 0.333...",
+        "no silent wrong numbers",
+    ),
+    "temporal-averages-are-exact": Divergence(
+        "mean and median of Date, Datetime and Duration go through Float64 and are truncated towards 1970",
+        "they are exact, and rounded down to a microsecond",
+        "these are integers, and rounding shouldn't change direction in 1970",
+    ),
     "nan-is-largest": Divergence(
         "max skips NaN, although NaN sorts and compares above infinity",
         "max returns NaN when there is one",
@@ -56,7 +71,7 @@ DIVERGENCES = {
         "the most common Polars question on Stack Overflow",
     ),
     "missing-column-suggests-lit": Divergence(
-        'with_columns(x="big") and select(x="big") say that there is no column called big',
+        'with_columns(x="big") and select("big") say that there is no column called big',
         'the message also suggests pl.lit("big")',
         "a bare string there is a column, as in Polars, but often meant as a value",
     ),
@@ -67,7 +82,7 @@ DIVERGENCES = {
     ),
     "times-are-microseconds": Divergence(
         "timestamps in milliseconds or nanoseconds keep their unit",
-        "they become microseconds, and raise if that would lose something",
+        "they become microseconds, and raise CastError if that would lose something",
         "there is one Datetime type",
     ),
     "csv-big-integers": Divergence(
@@ -129,11 +144,23 @@ class Ambiguity(NamedTuple):
 # Where Polars' two engines disagree. A case that names an entry
 # states platelet's answer itself. Any other disagreement fails as an ambiguous reference.
 AMBIGUITIES = {
-    "mean-of-datetimes": Ambiguity(
-        "off by a microsecond once the sum passes 2**53, and not the same in every run",
+    "large-temporal-averages": Ambiguity(
+        "a mean is off by a microsecond once the sum passes 2**53, and not the same in every run",
         "sums as Float64, so off by a microsecond too, but not always the same way",
-        "the exact mean, rounded down to a microsecond",
-        "a datetime is an integer, and its mean has one right answer",
+        "the exact average, rounded down to a microsecond",
+        "it has one right answer",
+    ),
+    "mean-of-three-integers": Ambiguity(
+        "the mean of [2**62, 1, -2**62] is 0.0 in most runs and 0.333... in a few, depending on how the rows are split",
+        "0.0",
+        "0.333...",
+        "see integer-means-are-exact",
+    ),
+    "sign-of-a-zero-minimum": Ambiguity(
+        "min and max of zeros of both signs are -0.0 and 0.0",
+        "the same in most runs, but on long columns the minimum is sometimes 0.0",
+        "-0.0 and 0.0, whatever the row order",
+        "-0.0 sorts first",
     ),
     "negative-zero-among-keys": Ambiguity(
         "group_by on several keys shows a -0.0 key as 0.0",

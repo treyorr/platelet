@@ -1,0 +1,104 @@
+/// Units, and the source that scans tables in memory. Every source has the functions of this one; see CONTRACT.md.
+namespace base
+
+/// The most rows in a unit, whose edges depend only on the input.
+pub const UNIT: u64 = 262144
+
+/// `rows` consecutive rows from row `from` of row group or block `group` on. They may run into the groups after it.
+@derive(Copy, Eq)
+pub struct Unit { pub group: u64, pub from: u64, pub rows: u64 }
+
+/// Cuts groups of these many rows into units: small ones share a unit, and ones above `UNIT` rows are cut at the rows
+/// `edges` gives for each, which ascend. The rest behind the last edge may share a unit too.
+pub fn cut(groups: [u64], edges: [Vec<u64>]) -> Vec<Unit> {
+    let out: Vec<Unit> = []
+    let u = Unit { group: 0, from: 0, rows: 0 }
+    for g in 0..groups.len() {
+        if u.rows > 0 && u.rows + groups[g] > UNIT {
+            out.push(u)
+            u.rows = 0
+        }
+        if u.rows == 0 { u = Unit { group: g, from: 0, rows: 0 } }
+        u.rows += groups[g]
+        for e in edges[g] {
+            out.push(Unit { group: g, from: u.from, rows: e - u.from })
+            u = Unit { group: g, from: e, rows: groups[g] - e }
+        }
+    }
+    if u.rows > 0 { out.push(u) }
+    out
+}
+
+/// The edges of a group that can be cut anywhere.
+pub fn even_edges(rows: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = UNIT
+    while at < rows {
+        out.push(at)
+        at += UNIT
+    }
+    out
+}
+
+fn even_units(rows: [u64]) -> Vec<Unit> {
+    let edges: Vec<Vec<u64>> = [even_edges(n) for n in rows]
+    cut(rows, edges)
+}
+
+pub struct TableScan { width: u64, rows: [u64], cols: [ColumnView], columns: Vec<u64>, units: Vec<Unit> }
+/// Where one worker is in the scan.
+pub struct TableCursor {
+    block: u64
+    at: u64               // the batch's first row in the block
+    rows: u64             // rows of the batch
+    left: u64             // rows of the unit after the batch
+    parts: Vec<Register>   // null flags and Booleans of the columns loaded
+}
+
+/// Scans `columns` of a table, which lanes are then numbered by.
+pub fn TableScan.new(t: TableView, columns: [u64]) -> TableScan from { t } { TableScan { units: even_units(t.rows), columns: columns.to_vec(), width: t.width, rows: t.rows, cols: t.cols } }
+pub fn TableScan.units(s: TableScan) -> u64 { s.units.len() }
+pub fn TableScan.rows(s: TableScan, unit: u64) -> u64 { s.units[unit].rows }
+pub fn TableScan.cursor(s: TableScan) -> TableCursor { TableCursor { block: 0, at: 0, rows: 0, left: 0, parts: [Register.new() for _ in s.columns] } }
+
+pub fn TableCursor.open(mut c: TableCursor, s: TableScan, unit: u64) {
+    let u = s.units[unit]
+    c.block = u.group
+    c.at = u.from
+    c.rows = 0
+    c.left = u.rows
+}
+
+pub fn TableCursor.next(mut c: TableCursor, s: TableScan) -> u64 {
+    c.at += c.rows
+    c.rows = 0
+    if c.left == 0 { return 0 }
+    while c.at == s.rows[c.block] {
+        c.block += 1
+        c.at = 0
+    }
+    c.rows = std.num.min(std.num.min(BATCH, c.left), s.rows[c.block] - c.at)
+    c.left -= c.rows
+    c.rows
+}
+
+pub fn TableCursor.load(mut c: TableCursor, s: TableScan, i: u64) {
+    let v = s.cols[c.block * s.width + s.columns[i]]
+    c.parts[i].rows = c.rows
+    c.parts[i].nulls = false
+    if v.valid.len() > 0 {
+        grow(mut c.parts[i].valid, words(BATCH), 0)
+        c.parts[i].nulls = read_bits(v.valid, v.shift + c.at, c.rows, mut c.parts[i].valid.view_of_mut()) < c.rows
+    }
+    if v.ty is .Boolean {
+        grow(mut c.parts[i].words, words(BATCH), 0)
+        let _ = read_bits(v.data, v.shift + c.at, c.rows, mut c.parts[i].words.view_of_mut())
+    }
+}
+
+pub fn TableCursor.lane(c: TableCursor, s: TableScan, i: u64) -> Lane from { c, s } {
+    let v = s.cols[c.block * s.width + s.columns[i]]
+    if v.ty is .Boolean { return c.parts[i].bits() }
+    let width = v.ty.width()
+    c.parts[i].plain(v.ty, width, v.data[c.at * width..(c.at + c.rows) * width], v.heap)
+}

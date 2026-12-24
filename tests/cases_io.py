@@ -1,6 +1,7 @@
 """Parquet and CSV, in and out. Files are written by pyarrow, by Polars, or as literal text."""
 
 import functools
+import operator
 from pathlib import Path
 
 import polars
@@ -30,7 +31,7 @@ def parquet(shape, writer, compression, **options) -> str:
 def scan(name, query=lambda pl, t: t, shape="1025", writer="pyarrow", compression="snappy", options=None, **case_options):
     """`query(pl, t)` on a frame scanned from a file."""
     case(f"parquet/{name}", lambda pl, f: query(pl, pl.scan_parquet(parquet(shape, writer, compression, **(options or {})))),
-         **case_options)
+         tables={}, **case_options)
 
 
 for writer in ("pyarrow", "polars"):
@@ -57,6 +58,21 @@ scan("filter on NaN", lambda pl, t: t.filter(pl.col("f") > 1.0), options=SMALL_G
 scan("head", lambda pl, t: t.head(150), options=SMALL_GROUPS)
 scan("tail", lambda pl, t: t.tail(150), options=SMALL_GROUPS)
 scan("no columns, only a count", lambda pl, t: t.select(pl.len().cast(pl.Int64)), options=SMALL_GROUPS)
+# Texts of one length that differ in one byte, before, at and after each edge where a comparison changes
+# method: 4 bytes sit in an Arrow view, 12 fit in it, and longer ones are compared 8 bytes at a time.
+ALIKE = ["".join("#" if i == at else "=" for i in range(size)) for size in (3, 4, 5, 12, 13, 16, 17, 40) for at in range(-1, size)]
+for layout, options in {"plain": {"use_dictionary": False}, "dictionary": {}}.items():
+    def alike(options=options, layout=layout):
+        path = ROOT / f"alike {layout}.parquet"
+        if not path.exists():
+            pq.write_table(pa.table({"s": ALIKE * 3, "n": range(3 * len(ALIKE))}), path, **options)
+        return str(path)
+
+    case(f"parquet/alike texts as keys, {layout}", lambda pl, f, p=alike: pl.scan_parquet(p()).group_by("s").agg(pl.col("n").sum()), tables={})
+    for text_ in ("=" * 13, "=" * 16 + "#", "=" * 20 + "#" + "=" * 19, "=" * 39 + "#"):
+        for op, apply in {"==": operator.eq, "!=": operator.ne, "<": operator.lt}.items():
+            case(f"parquet/alike texts {op} {text_}, {layout}", lambda pl, f, p=alike, t=text_, apply=apply: (
+                pl.scan_parquet(p()).filter(apply(pl.col("s"), t)).group_by("s").agg(pl.col("n").sum())), tables={})
 for key in ("k", "s"):
     for shape in SHAPES:
         scan(f"spike by {key} {shape}", lambda pl, t, k=key: (
@@ -102,7 +118,7 @@ case("parquet/write", write_and_read_back, shapes=FEW_SHAPES)
 
 
 def csv(name, content, query=lambda pl, t: t, **options):
-    case(f"csv/{name}", lambda pl, f: query(pl, pl.scan_csv(text(content), **options)))
+    case(f"csv/{name}", lambda pl, f: query(pl, pl.scan_csv(text(content), **options)), tables={})
 
 
 csv("infers types", "i,f,b,s\n1,1.5,true,x\n-2,2,false,y\n")

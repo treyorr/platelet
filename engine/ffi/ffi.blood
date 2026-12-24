@@ -3,27 +3,41 @@
 namespace platelet.ffi
 
 /// What Blood can't express itself. See `csrc/shim.c`.
-priv extern service C {
+priv shareable extern service C {
     fn reply(to: u64, bytes: [u8]) = "plc_reply"
-    fn addr_words(xs: [u64]) -> u64 = "plc_addr"
-    fn addr_views(xs: [platelet.core.View]) -> u64 = "plc_addr"
-    fn addr_bytes(xs: [u8]) -> u64 = "plc_addr"
+    fn addr(xs: [u8]) -> u64 = "plc_addr"
+    fn slice(addr: u64, n: u64) -> u64 = "plc_slice"
+    fn import(stream: u64, to: u64) -> u64 = "plc_import"
+    fn drop_import(import: u64) = "plc_drop_import"
+    fn seed() -> u64 = "plc_seed"
+    fn stopped(call: u64) -> i32 = "plc_stopped"
+    fn listens(call: u64) -> i32 = "plc_listens"
+}
+
+/// Whoever made a call. `call` is zero for one that is too short to be stopped.
+layer Calling(call: u64): base.Caller needs { C } {
+    fn seed() -> base.Seed { base.Seed.of(C.seed()) }
+    fn stopped() -> bool { call != 0 && C.stopped(call) != 0 }
+    fn listens() -> bool { call != 0 && C.listens(call) != 0 }
 }
 
 const OK: i32 = 1
 const FAILED: i32 = 2
 
-/// `Class\nmessage`.
-fn refuse(to: u64, e: platelet.core.Error) -> i32 needs { C } {
-    C.reply(to, "${e.class}\n${e.text}")
+/// `Class\nmessage`, or `OSError\nerrno\npath`.
+fn refuse(to: u64, e: base.Error) -> i32 needs { C } {
+    let b: Vec<u8> = std.bytes.of_str(if e.errno != 0 { "${e.class}\n${e.errno}\n" } else { "${e.class}\n${e.text}" })
+    b.push_bytes(e.path)
+    C.reply(to, b)
     FAILED
 }
 
+/// The schema of the file that a source node names.
 @export("pl_scan")
-pub fn scan(path: [u8], to: u64) -> i32 {
-    provide { C, std.sys.SystemFs } {
+pub fn scan(source: [u8], to: u64) -> i32 {
+    provide { C, Calling(0), std.sys.SystemFs } {
         try {
-            let s = platelet.core.scan(path)?
+            let s = exec.scan(source)?
             C.reply(to, s.encode())
             OK
         } catch { e => refuse(to, e) }
@@ -32,54 +46,97 @@ pub fn scan(path: [u8], to: u64) -> i32 {
 
 @export("pl_check")
 pub fn check(schema: [u8], step: [u8], to: u64) -> i32 {
-    provide { C } {
+    provide { C, Calling(0) } {
         try {
-            let s = platelet.core.check(schema, step)?
+            let s = exec.check(schema, step)?
             C.reply(to, s)
             OK
         } catch { e => refuse(to, e) }
     }
 }
 
-/// Runs a plan and answers a frame handle, or zero with the error in `to`.
+/// Runs a plan and answers a frame handle, or zero with the error in `to`. `call` is for `plc_stopped`.
 @export("pl_collect")
-pub fn collect(plan: [u8], to: u64) -> u64 {
-    provide { C, std.sys.SystemFs, std.tasks.PoolTasks } {
-        try {
-            let f = platelet.core.collect(plan)?
-            let h = keep(move Shared.new<platelet.core.Frame>(move f))
-            if h == 0 { let _ = refuse(to, full()) }
-            h
-        } catch { e => {
-            let _ = refuse(to, e)
-            0
-        } }
+pub fn collect(plan: [u8], call: u64, to: u64) -> u64 {
+    provide { C, Calling(call), std.Unsafe, std.sys.SystemFs, std.tasks.PoolTasks } { park(try run(plan), to) }
+}
+
+/// Copies nothing but text that Arrow doesn't keep in one buffer. `stream` is a C stream, which is used up.
+@export("pl_from_arrow")
+pub fn from_arrow(stream: u64, to: u64) -> u64 {
+    provide { C, Calling(0), std.Unsafe } {
+        let at = C.import(stream, to)
+        if at == 0 { return 0 }
+        match move try import_frame(at) {
+            .Ok(f) => park(.Ok(move f), to),
+            .Err(e) => {
+                C.drop_import(at)
+                park(.Err(move e), to)
+            },
+        }
     }
 }
 
-fn full() -> platelet.core.Error { platelet.core.Error { class: "EngineError", text: "too many frames and exported batches are alive (65,535 at most)" } }
+/// Puts a new frame behind a handle, or answers zero and the error.
+fn park(move made: Result<Frame, base.Error>, to: u64) -> u64 needs { C } {
+    match move made {
+        .Ok(f) => {
+            let h = keep(move Shared.new<Frame>(move f))
+            if h == 0 { let _ = refuse(to, full()) }
+            h
+        },
+        .Err(e) => {
+            let _ = refuse(to, e)
+            0
+        },
+    }
+}
 
-priv const FRAME: std.hot.BoxKey<Shared<platelet.core.Frame>> = std.hot.box_key<Shared<platelet.core.Frame>>()
+fn run(plan: [u8]) -> Frame needs { C, base.Caller, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { base.Error } {
+    let handles = exec.frames(plan)?
+    let held = Vec.new_linear<Shared<Frame>>()
+    let given: Vec<exec.Given> = []
+    let places: Vec<Place> = []
+    for h in handles {
+        // One that is gone isn't given, which `exec` reports.
+        if move share(h) is .Some(f) {
+            let at = places.len()
+            given.push(f.with { x => exec.Given { handle: h, fields: x.schema.fields.clone(), rows: x.rows.clone(), at } })
+            let its: Vec<Place> = f.with { x => x.places.clone() }
+            base.append<Place>(mut places, its)
+            held.push_linear(move f)
+        }
+    }
+    let cols: Vec<base.ColumnView> = [column_at(p) for p in places]
+    let made = try exec.collect(plan, given, cols)
+    // The views are only good for as long as someone holds the frames.
+    Vec.drain_with(move held) { move f => drop_frame(move f) }
+    Frame.of((move made)?)
+}
+
+fn full() -> base.Error { base.Error { class: "EngineError", text: "too many frames and exported batches are alive (65,535 at most)" } }
+
+priv const FRAME: std.hot.BoxKey<Shared<Frame>> = std.hot.box_key<Shared<Frame>>()
 
 /// Parks a reference behind a handle. Zero when the table is full.
-fn keep(move f: Shared<platelet.core.Frame>) -> u64 {
-    match move std.hot.try_box_new_shared_with_key<Shared<platelet.core.Frame>>(move f, FRAME) {
+fn keep(move f: Shared<Frame>) -> u64 needs { C } {
+    match move std.hot.try_box_new_shared_with_key<Shared<Frame>>(move f, FRAME) {
         .Ok(h) => h,
         .Err(back) => {
-            Shared.release(move back)
+            drop_frame(move back)
             0
         },
     }
 }
 
 /// Another reference to the frame behind `h`. The slot is held only while the count goes up.
-fn share(h: u64) -> Option<Shared<platelet.core.Frame>> {
+fn share(h: u64) -> Option<Shared<Frame>> {
     while true {
-        match move std.hot.try_box_lease<Shared<platelet.core.Frame>>(h, FRAME) {
+        match move std.hot.try_box_lease<Shared<Frame>>(h, FRAME) {
             .Claimed(pair) => {
                 let (lease, f) = move pair
                 let mine = f.share()
-                std.hot.box_restore<Shared<platelet.core.Frame>>(move lease, move f)
+                std.hot.box_restore<Shared<Frame>>(move lease, move f)
                 return .Some(move mine)
             },
             .Invalid => return .None,
@@ -92,15 +149,19 @@ fn share(h: u64) -> Option<Shared<platelet.core.Frame>> {
 /// A second handle to the same frame; zero when the table is full.
 @export("pl_frame_share")
 pub fn frame_share(h: u64) -> u64 {
-    let .Some(f) = share(h) else { return 0 }
-    keep(move f)
+    provide { C } {
+        let .Some(f) = share(h) else { return 0 }
+        keep(move f)
+    }
 }
 
 @export("pl_frame_free")
 pub fn frame_free(h: u64) {
-    match move std.hot.try_box_into_inner<Shared<platelet.core.Frame>>(h) {
-        .Some(f) => Shared.release(move f),
-        .None => (),
+    provide { C } {
+        match move std.hot.try_box_into_inner<Shared<Frame>>(h) {
+            .Some(f) => drop_frame(move f),
+            .None => (),
+        }
     }
 }
 
@@ -109,7 +170,7 @@ pub fn frame_schema(h: u64, to: u64) -> i32 {
     provide { C } {
         let .Some(f) = share(h) else { return FAILED }
         let bytes: Vec<u8> = f.with { x => x.schema.encode() }
-        Shared.release(move f)
+        drop_frame(move f)
         C.reply(to, bytes)
         OK
     }
@@ -120,36 +181,22 @@ pub struct Shape { rows: u64, blocks: u64, cols: u64 }
 
 @export("pl_frame_shape")
 pub fn frame_shape(h: u64, mut out: Shape) -> i32 {
-    let .Some(f) = share(h) else { return FAILED }
-    out = f.with { x => Shape { rows: x.rows, blocks: x.blocks.len(), cols: x.schema.fields.len() } }
-    Shared.release(move f)
-    OK
+    provide { C } {
+        let .Some(f) = share(h) else { return FAILED }
+        out = f.with { x => Shape { rows: x.total(), blocks: x.rows.len(), cols: x.schema.fields.len() } }
+        drop_frame(move f)
+        OK
+    }
 }
-
-/// Where one column of one block lies. The addresses hold for as long as any handle to the frame.
-@repr(C) @derive(Copy)
-pub struct Place { rows: u64, nulls: u64, valid: u64, values: u64, heap: u64, heap_len: u64, text: u64 }
 
 @export("pl_frame_place")
 pub fn frame_place(h: u64, block: u64, col: u64, mut out: Place) -> i32 {
     provide { C } {
         let .Some(f) = share(h) else { return FAILED }
-        let found: Option<Place> = f.with { x => place(x, block, col) }
-        Shared.release(move f)
+        let found: Option<Place> = f.with { x => if block < x.rows.len() && col < x.schema.fields.len() { .Some(x.places[block * x.schema.fields.len() + col]) } else { .None } }
+        drop_frame(move f)
         let .Some(p) = found else { return FAILED }
         out = p
         OK
     }
-}
-
-fn place(f: platelet.core.Frame, block: u64, col: u64) -> Option<Place> needs { C } {
-    if block >= f.blocks.len() || col >= f.blocks[block].cols.len() { return .None }
-    let c = f.blocks[block].cols[col]
-    let text = c.ty is .Str
-    .Some(Place {
-        rows: f.blocks[block].rows, nulls: c.nulls
-        valid: if c.valid.len() == 0 { 0 } else { C.addr_words(c.valid) }
-        values: if text { C.addr_views(c.views) } else { C.addr_words(c.words) }
-        heap: C.addr_bytes(c.heap), heap_len: c.heap.len(), text: if text { 1 } else { 0 }
-    })
 }

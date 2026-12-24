@@ -1,0 +1,2 @@
+/// Functions from values to values.
+Package { name: "scalar", deps: [Dep { name: "base" }] }

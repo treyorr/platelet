@@ -1,0 +1,61 @@
+/// Finding columns by name.
+namespace exec
+
+/// Columns, and where each name is. The names are different.
+struct Columns { fields: Vec<base.Field>, at: std.SecureMap<str, u64> }
+fn Columns.of(move fields: Vec<base.Field>) -> Columns needs { base.Caller } {
+    let at = std.SecureMap.with_key<str, u64>(base.Caller.seed().key())
+    for i in 0..fields.len() { at.insert(fields[i].name.clone(), i) }
+    Columns { fields: move fields, at: move at }
+}
+
+fn find_field(cols: Columns, name: str) -> u64 fails { base.Error } {
+    if cols.at.get_cloned_str(name) is .Some(i) { return i }
+    let fields = cols.fields.view_of()
+    let text = "no column \"$name\""
+    let best: u64 = name.len() / 3 + 2
+    let near: str = ""
+    for f in fields {
+        let d = distance(name, f.name)
+        if d < best {
+            best = d
+            near = f.name.clone()
+        }
+    }
+    if near.len() > 0 { text.push("\n  did you mean \"$near\"?") }
+    if fields.len() > 0 {
+        let shown: Vec<str> = [fields[i].name.clone() for i in 0..std.num.min(fields.len(), 20u64)]
+        text.push("\n  columns: ${std.text.join(shown, ", ")}")
+        if fields.len() > 20 { text.push(", and ${fields.len() - 20} more") }
+    }
+    fail base.Error { class: "ColumnNotFoundError", text }
+}
+
+/// Finds a column that is about to be read.
+fn find_readable(cols: Columns, name: str) -> u64 fails { base.Error } {
+    let i = find_field(cols, name)?
+    let fields = cols.fields.view_of()
+    if !(fields[i].ty is .Int64 || fields[i].ty is .Float64 || fields[i].ty is .String) { fail base.unsupported("column \"$name\" has type ${fields[i].shown()}, which platelet can't read yet") }
+    i
+}
+
+fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// Edit distance in bytes, for suggestions. Long names aren't compared.
+fn distance(a: str, b: str) -> u64 {
+    let x: [u8] = a
+    let y: [u8] = b
+    if x.len() > 64 || y.len() > 64 { return 1000 }
+    let row: Vec<u64> = [j for j in 0..y.len() + 1]
+    for i in 0..x.len() {
+        let diagonal = row[0]
+        row[0] = i + 1
+        for j in 0..y.len() {
+            let same = lower(x[i]) == lower(y[j])
+            let best = std.num.min(diagonal + (if same { 0 } else { 1 }), std.num.min(row[j], row[j + 1]) + 1)
+            diagonal = row[j + 1]
+            row[j + 1] = best
+        }
+    }
+    row[y.len()]
+}

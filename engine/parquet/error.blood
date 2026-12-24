@@ -1,0 +1,45 @@
+namespace parquet
+
+/// Why bytes could not be decoded. The caller that knows the file and column turns it into an error.
+@derive(Copy, Eq)
+enum Bad {
+    Truncated
+    Thrift
+    Page
+    Codec
+    Dict
+    Runs
+    Levels
+    Utf8
+    Rows
+    Encoding { id: i64 }
+    Compression { id: i64 }
+    Io { errno: i32 }
+}
+
+fn Bad.error(b: Bad, place: str, path: [u8]) -> base.Error {
+    let parse = "ParseError"
+    match b {
+        .Encoding { id } => base.unsupported("$place uses Parquet encoding ${encoding_name(id)}, which platelet can't read yet"),
+        .Compression { id } => base.unsupported("$place uses ${codec_name(id)} compression, which platelet can't read yet"),
+        .Truncated => base.Error { class: parse, text: "$place ends too early; the file is damaged" },
+        .Thrift => base.Error { class: parse, text: "$place has a malformed Thrift header; the file is damaged" },
+        .Page => base.Error { class: parse, text: "$place has an inconsistent page header; the file is damaged" },
+        .Codec => base.Error { class: parse, text: "$place doesn't decompress; the file is damaged" },
+        .Dict => base.Error { class: parse, text: "$place refers to a missing dictionary entry; the file is damaged" },
+        .Runs => base.Error { class: parse, text: "$place has malformed run lengths; the file is damaged" },
+        .Levels => base.Error { class: parse, text: "$place has malformed null markers; the file is damaged" },
+        .Utf8 => base.Error { class: parse, text: "$place holds text that is not UTF-8" },
+        .Rows => base.Error { class: parse, text: "$place holds a different number of rows than its row group; the file is damaged" },
+        .Io { errno } => base.os_error(errno, path),
+    }
+}
+
+fn encoding_name(id: i64) -> str {
+    match id {
+        3 => "RLE", 4 => "BIT_PACKED", 5 => "DELTA_BINARY_PACKED", 6 => "DELTA_LENGTH_BYTE_ARRAY", 7 => "DELTA_BYTE_ARRAY", 9 => "BYTE_STREAM_SPLIT", _ => "number $id"
+    }
+}
+fn codec_name(id: i64) -> str {
+    match id { 3 => "LZO", 4 => "Brotli", 5 => "LZ4", 7 => "LZ4_RAW", _ => "unknown (number $id)" }
+}

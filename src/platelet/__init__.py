@@ -10,18 +10,17 @@ from ._errors import (
     TypeMismatchError,
     UnsupportedError,
 )
-from ._expr import Expr, col, lit
+from ._expr import DataType, Expr, col, lit
 from ._expr import rows as len
-from ._frame import DataFrame, DataType, read_parquet, scan_parquet
+from ._frame import DataFrame, from_arrow, read_parquet, scan_parquet
 
 __version__ = "0.0.1a0"
 
-Int64 = DataType("Int64")
-Float64 = DataType("Float64")
-String = DataType("String")
+Boolean, Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float32, Float64, String, Date, Datetime, Duration = map(
+    DataType, "Boolean Int8 Int16 Int32 Int64 UInt8 UInt16 UInt32 UInt64 Float32 Float64 String Date Datetime Duration".split())
 
 __all__ = [
-    "ColumnNotFoundError", "DataFrame", "DataType", "DuplicateColumnError", "EngineError", "Expr", "Float64", "Int64",
-    "OverflowError", "ParseError", "PlateletError", "String", "TypeMismatchError", "UnsupportedError", "col", "len", "lit",
-    "read_parquet", "scan_parquet",
+    "Boolean", "ColumnNotFoundError", "DataFrame", "DataType", "Date", "Datetime", "DuplicateColumnError", "Duration", "EngineError", "Expr",
+    "Float32", "Float64", "Int16", "Int32", "Int64", "Int8", "OverflowError", "ParseError", "PlateletError", "String", "TypeMismatchError",
+    "UInt16", "UInt32", "UInt64", "UInt8", "UnsupportedError", "col", "from_arrow", "len", "lit", "read_parquet", "scan_parquet",
 ]

@@ -11,8 +11,8 @@ import pyarrow as pa
 import pytest
 
 from compare import to_table
-from frames import shaped
-from files import from_parquet
+from cases_large import matches, rows
+from files import kept
 from harness import CASES, Library, import_platelet, judge, reference
 
 SURFACE = {
@@ -99,23 +99,25 @@ def test_from_arrow_takes_any_capsule(pl, source):
 
 # --- Independence of the thread count --------------------------------------------------------------
 
+# On 800,000 rows, which make several units of work.
 ORDER_SENSITIVE = {
-    "group_by with float sums": lambda pl, t, big: t.group_by("s").agg(pl.col("x").sum(), pl.col("y").mean()),
-    "group_by, many groups": lambda pl, t, big: t.group_by("i").agg(pl.col("x").sum()),
-    "group_by with std": lambda pl, t, big: t.group_by("k").agg(pl.col("x").std()),
+    "group_by with float sums": lambda pl, t, big: t.group_by("few").agg(pl.col("x").sum(), pl.col("y").mean()),
+    "group_by, many groups": lambda pl, t, big: t.filter(pl.col("f") < 60).group_by("many").agg(pl.col("x").sum()),
+    "group_by, skewed text": lambda pl, t, big: t.group_by("text_skewed").agg(pl.col("x").sum(), pl.len()),
+    "group_by with std": lambda pl, t, big: t.group_by("few").agg(pl.col("x").std()),
     "float sum": lambda pl, t, big: t.select(pl.col("x").sum()),
-    "join": lambda pl, t, big: t.select("id", "x").join(big, on="id"),
-    "join with duplicates": lambda pl, t, big: big.join(t.select("k", "x").head(1000), left_on="id", right_on="k"),
-    "sort with ties": lambda pl, t, big: t.select("id", "k", "f").sort("k", "f"),
-    "unique": lambda pl, t, big: t.select("k", "s").unique(),
-    "unique, first row kept": lambda pl, t, big: t.select("id", "i").unique("i"),
+    "join": lambda pl, t, big: t.select("many", "x").join(big, on="many"),
+    "join with many duplicates": lambda pl, t, big: t.select("id", "few").join(t.select("few", "x").head(1000), on="few"),
+    "sort with ties": lambda pl, t, big: t.select("id", "few", "f").sort("few", "f"),
+    "unique": lambda pl, t, big: t.select("text_few", "f").unique(),
+    "unique, first row kept": lambda pl, t, big: t.select("id", "many").unique("many"),
 }
 
 
 def arrow_bytes(name) -> str:
     """A hash of the stream as delivered: values, null slots and batch boundaries."""
     pl = import_platelet()
-    t, big = (pl.scan_parquet(from_parquet(n, shaped("200000")[n])) for n in ("t", "big"))
+    t, big = pl.scan_parquet(kept(rows, "dictionary")), pl.scan_parquet(kept(matches))
     out = ORDER_SENSITIVE[name](pl, t, big).collect()
     sink = pa.BufferOutputStream()
     reader = pa.RecordBatchReader.from_stream(out)

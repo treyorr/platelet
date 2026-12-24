@@ -1,0 +1,377 @@
+/// Reads one column chunk a batch at a time. A batch never crosses a page, so it is either all codes
+/// or all plain values, and views may point into the page. Pages that a query skips whole are neither
+/// read nor decompressed.
+namespace parquet
+
+/// Read ahead for a page header. A longer header is read again with a larger window.
+const HEAD: u64 = 16384
+
+/// How the rows of the loaded batch are held.
+@derive(Copy, Eq)
+enum Shape { Codes, Bytes, Words, Views }
+
+struct Reader {
+    phys: i64         // the Parquet type the query expects: 2 INT64, 5 DOUBLE, 6 BYTE_ARRAY
+    text: bool
+    optional: bool
+    codec: i64
+    at: u64           // file offset of the next page header
+    end: u64
+    rows: u64         // rows of the chunk after the current page
+    win: Window
+    inflater: Inflater
+    // the current page
+    head: PageHead
+    body: u64         // file offset
+    left: u64         // rows not handed out yet
+    lag: u64          // rows skipped but not passed over yet
+    open: bool
+    page: Vec<u8>
+    in_page: bool     // values are in `page`, otherwise in the window
+    levels: Vec<u64>
+    nulls: bool
+    row: u64
+    coded: bool
+    runs: Runs
+    pos: u64
+    stop: u64
+    // the dictionary, never empty once loaded
+    dict: Vec<u64>
+    dict_views: Vec<base.View>
+    dict_heap: Vec<u8>
+    dict_len: u64
+    dict_seen: bool   // the chunk has a dictionary page
+    dict_due: bool    // that no one needed yet
+    dict_head: PageHead
+    dict_at: u64
+    dicts: u64        // counts dictionaries, so that others know when what they derived is stale
+    // the batch
+    n: u64            // zero when nothing is loaded
+    held: Shape
+    from: u64         // where `Shape.Bytes` start
+    batch: base.Register
+    dense: Dense
+}
+/// Non-null values before they are spread over their rows.
+struct Dense { codes: Vec<u32>, words: Vec<u64>, views: Vec<base.View> }
+
+fn Reader.new(ty: base.Type) -> Reader {
+    let phys: i64 = match ty { .Float64 => 5, .String => 6, _ => 2 }
+    Reader {
+        phys, text: phys == 6, optional: true, codec: 0, at: 0, end: 0, rows: 0, win: Window.new()
+        inflater: Inflater { zstd: std.compress.zstd.DecompressScratch.new() }
+        head: NO_HEAD
+        body: 0, left: 0, lag: 0, open: false, page: [], in_page: false, levels: [], nulls: false, row: 0, coded: false
+        runs: Runs { width: 0, pos: 0, end: 0, left: 0, packed: false, code: 0, bit: 0 }
+        pos: 0, stop: 0, dict: [0], dict_views: [base.NO_VIEW], dict_heap: [], dict_len: 0, dicts: 0
+        dict_seen: false, dict_due: false, dict_head: NO_HEAD, dict_at: 0
+        n: 0, held: .Words, from: 0, batch: base.Register.new()
+        dense: Dense { codes: [], words: [], views: [] }
+    }
+}
+
+/// Points the reader at row `from` of a chunk of `rows` rows. It starts at the page that has the row if `pages` were
+/// listed, and at the first one otherwise.
+fn start_chunk(mut r: Reader, fd: i32, c: Chunk, pages: Pages, optional: bool, rows: u64, from: u64) needs { std.sys.Fs } fails { Bad } {
+    if c.ty != r.phys || c.values != rows { fail .Rows }
+    r.optional = optional
+    r.codec = c.codec
+    r.at = c.start
+    r.end = c.end
+    r.rows = rows
+    r.left = 0
+    r.lag = 0
+    r.n = 0
+    r.dict_len = 0
+    r.dict_seen = false
+    r.dict_due = false
+    r.dicts += 1
+    let to_skip = from
+    if pages.data.len() > 0 {
+        let lo: u64 = 0
+        let hi = pages.data.len()
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2
+            if pages.data[mid].row <= from { lo = mid } else { hi = mid }
+        }
+        r.at = pages.data[lo].at
+        r.rows = rows - pages.data[lo].row
+        to_skip = from - pages.data[lo].row
+        if pages.dict is .Some(d) {
+            r.dict_seen = true
+            r.dict_due = true
+            r.dict_head = d.0
+            r.dict_at = d.1
+        }
+    }
+    while to_skip > 0 {
+        let k = std.num.min(ready(mut r, fd)?, to_skip)
+        pass(mut r, k)
+        to_skip -= k
+    }
+}
+
+/// Rows left in the current page, moving on to the next page with rows when there are none. The
+/// caller asks only while the chunk has rows left.
+fn ready(mut r: Reader, fd: i32) -> u64 needs { std.sys.Fs } fails { Bad } {
+    while r.left == 0 {
+        if r.rows == 0 { fail .Rows }
+        r.body = head_at(mut r.win, fd, r.at, r.end, HEAD, mut r.head)?
+        r.at = r.body + r.head.len
+        let h = r.head
+        if h.kind == PAGE_DICT {
+            // Writers put one in front of columns that turn out plain, so it is read on first use.
+            if r.dict_seen { fail .Page }
+            r.dict_seen = true
+            r.dict_due = true
+            r.dict_head = h
+            r.dict_at = r.body
+            continue
+        }
+        if h.kind != PAGE_V1 && h.kind != PAGE_V2 { continue }
+        if h.values > r.rows { fail .Rows }
+        r.rows -= h.values
+        r.left = h.values
+        r.lag = 0
+        r.open = false
+    }
+    r.left
+}
+
+/// Passes over `n` rows of the current page, `n <= left`.
+fn pass(mut r: Reader, n: u64) {
+    r.left -= n
+    r.lag += n
+}
+
+/// Reads the page header at `at` of a chunk that ends at `end`, with `ahead` bytes at first. Answers where the body
+/// starts, all of which lies in the chunk.
+fn head_at(mut w: Window, fd: i32, at: u64, end: u64, ahead: u64, mut h: PageHead) -> u64 needs { std.sys.Fs } fails { Bad } {
+    let want = ahead
+    // Small pages come many to a window.
+    let need: u64 = if at >= w.at && at < w.at + w.len { std.num.min(w.at + w.len, end) - std.num.min(at, end) } else { 0 }
+    loop {
+        if at >= end { fail .Rows }
+        if need == 0 {
+            need = std.num.min(want, end - at)
+            load_window(mut w, fd, at, need)?
+        }
+        let from = at - w.at
+        let got = try page_head(w.bytes.view_of()[from..from + need], mut h)
+        match got {
+            .Ok(len) => {
+                if h.len > end - at - len { fail .Truncated }
+                return at + len
+            },
+            .Err(e) => {
+                if e != Bad.Truncated || need == end - at { fail e }
+                if need >= want { want *= 8 }
+                need = 0
+            },
+        }
+    }
+}
+
+/// The buffer that holds the current page's values.
+@inline
+fn Reader.bytes(r: Reader) -> [u8] from { r } { if r.in_page { r.page.view_of() } else { r.win.bytes.view_of() } }
+
+/// Brings `skip` bytes past the start of the page body on into memory, decompressed: `pos..stop`.
+fn load_body(mut r: Reader, skip: u64, compressed: bool) fails { Bad } {
+    let from = r.body - r.win.at
+    let to = from + r.head.len
+    if skip > r.head.len || skip > r.head.raw_len { fail .Page }
+    r.in_page = compressed && r.codec != 0 && r.head.len > skip
+    if r.in_page {
+        inflate(mut r.inflater, r.codec, r.win.bytes.view_of()[from + skip..to], r.head.raw_len - skip, mut r.page)?
+        r.pos = 0
+        r.stop = r.head.raw_len - skip
+    } else {
+        r.pos = from + skip
+        r.stop = to
+    }
+}
+
+/// Loads the dictionary, before anything of the current page is.
+fn load_dict(mut r: Reader, fd: i32) needs { std.sys.Fs } fails { Bad } {
+    let page = r.head
+    let body = r.body
+    r.head = r.dict_head
+    r.body = r.dict_at
+    read_dict(mut r, fd)?
+    r.dict_due = false
+    r.head = page
+    r.body = body
+}
+
+fn read_dict(mut r: Reader, fd: i32) needs { std.sys.Fs } fails { Bad } {
+    let h = r.head
+    if h.encoding != 0 && h.encoding != 2 { fail .Encoding { id: h.encoding } }
+    load_window(mut r.win, fd, r.body, h.len)?
+    load_body(mut r, 0, true)?
+    r.dicts += 1
+    r.dict_len = h.values
+    if r.text {
+        if h.values > (r.stop - r.pos) / 4 { fail .Dict }
+        // Later pages reuse the buffer the dictionary was read into, so its text moves out.
+        let b = if r.in_page { r.page.view_of() } else { r.win.bytes.view_of() }
+        r.dict_heap.clear()
+        r.dict_heap.push_bytes(b[r.pos..r.stop + base.SLACK])
+        r.dict_views = Vec.filled(h.values + 1, base.NO_VIEW)
+        let p: u64 = 0
+        plain_views(r.dict_heap, mut p, r.stop - r.pos, mut r.dict_views.slice_mut(0, h.values))?
+    } else {
+        if h.values > (r.stop - r.pos) / 8 { fail .Dict }
+        let b = if r.in_page { r.page.view_of() } else { r.win.bytes.view_of() }
+        r.dict = Vec.filled(h.values + 1, 0)
+        copy_plain(b[r.pos..r.stop], mut r.dict.slice_mut(0, h.values))
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+fn copy_plain(b: [u8], mut out: [u64]) {
+    let s = b[0..out.len() * 8]
+    for i in 0..out.len() { out[i] = std.bytes.load_u64_le(s, i * 8) }
+}
+
+/// Decompresses the current page and decodes its null markers.
+fn open_page(mut r: Reader, fd: i32) needs { std.sys.Fs } fails { Bad } {
+    let h = r.head
+    r.coded = h.encoding == 8 || h.encoding == 2
+    if !r.coded && h.encoding != 0 { fail .Encoding { id: h.encoding } }
+    if r.coded && r.dict_due { load_dict(mut r, fd)? }
+    load_window(mut r.win, fd, r.body, h.len)?
+    r.row = 0
+    r.nulls = false
+    let v2 = h.kind == PAGE_V2
+    if r.optional {
+        r.levels.clear()
+        r.levels.items.reserve(base.words(h.values) + 1)
+        for _ in 0..base.words(h.values) + 1 { r.levels.push(0) }
+    }
+    let present = h.values
+    if v2 {
+        load_body(mut r, h.levels, h.compressed)?
+        if r.optional {
+            let from = r.body - r.win.at
+            present = read_levels(r.win.bytes.view_of(), from, from + h.levels, h.values, mut r.levels.view_of_mut())?
+        }
+    } else {
+        load_body(mut r, 0, true)?
+        if r.optional {
+            if h.level_encoding != 3 { fail .Encoding { id: h.level_encoding } }
+            let b = if r.in_page { r.page.view_of() } else { r.win.bytes.view_of() }
+            if r.stop - r.pos < 4 { fail .Truncated }
+            let len = std.bytes.load_u32_le(b, r.pos).to_u64()
+            let from = r.pos + 4
+            if len > r.stop - from { fail .Truncated }
+            present = read_levels(b, from, from + len, h.values, mut r.levels.view_of_mut())?
+            r.pos = from + len
+        }
+    }
+    r.nulls = present < h.values
+    if r.coded {
+        if r.dict_len == 0 && present > 0 { fail .Dict }
+        if present > 0 { r.runs = Runs.at(r.bytes(), r.pos, r.stop)? }
+    }
+    r.open = true
+}
+
+/// Passes over rows of the open page that no one asked for.
+fn catch_up(mut r: Reader) fails { Bad } {
+    let n = r.lag
+    if n == 0 { return }
+    r.lag = 0
+    let present = if r.nulls { count_range(r.levels, r.row, n) } else { n }
+    r.row += n
+    if r.coded {
+        if present > 0 {
+            let b = if r.in_page { r.page.view_of() } else { r.win.bytes.view_of() }
+            skip_codes(mut r.runs, b, present)?
+        }
+    } else if !r.text {
+        if present > (r.stop - r.pos) / 8 { fail .Truncated }
+        r.pos += present * 8
+    } else {
+        let b = r.bytes()
+        let p = r.pos
+        let end = r.stop
+        for _ in 0..present {
+            if end - p < 4 { fail .Truncated }
+            let len = std.bytes.load_u32_le(b, p).to_u64()
+            if len > end - p - 4 { fail .Truncated }
+            p += 4 + len
+        }
+        r.pos = p
+    }
+}
+
+fn count_range(bits: [u64], from: u64, n: u64) -> u64 {
+    let end = from + n
+    let set: u64 = 0
+    let i = from
+    while i < end {
+        let k = std.num.min(end - i, 64 - i % 64)
+        set += ((bits[i / 64] >> (i % 64)) & base.low_bits(k)).popcount()
+        i += k
+    }
+    set
+}
+
+/// Loads the next `n` rows of the current page, `n <= min(left, base.BATCH)`.
+fn load(mut r: Reader, fd: i32, n: u64) needs { std.sys.Fs } fails { Bad } {
+    if !r.open { open_page(mut r, fd)? }
+    catch_up(mut r)?
+    let present = n
+    if r.nulls {
+        base.grow(mut r.batch.valid, base.words(base.BATCH) + 1, 0)
+        present = shift_bits(r.levels, r.row, n, mut r.batch.valid.view_of_mut())
+    }
+    r.batch.nulls = present < n
+    r.row += n
+    r.left -= n
+    r.n = n
+    r.batch.rows = n
+    let b = if r.in_page { r.page.view_of() } else { r.win.bytes.view_of() }
+    if r.coded {
+        r.held = .Codes
+        base.grow(mut r.batch.codes, base.BATCH + 1, 0)
+        if r.batch.nulls {
+            base.grow(mut r.dense.codes, base.BATCH + 1, 0)
+            if present > 0 && read_codes(mut r.runs, b, mut r.dense.codes.slice_mut(0, present))? >= r.dict_len { fail .Dict }
+            r.dense.codes[present] = 0
+            spread(r.dense.codes, r.batch.valid, mut r.batch.codes.slice_mut(0, n))
+        } else if read_codes(mut r.runs, b, mut r.batch.codes.slice_mut(0, n))? >= r.dict_len { fail .Dict }
+    } else if r.text {
+        r.held = .Views
+        base.grow(mut r.batch.views, base.BATCH + 1, base.NO_VIEW)
+        if r.batch.nulls {
+            base.grow(mut r.dense.views, base.BATCH + 1, base.NO_VIEW)
+            plain_views(b, mut r.pos, r.stop, mut r.dense.views.slice_mut(0, present))?
+            r.dense.views[present] = base.NO_VIEW   // null rows after the last value take this one
+            spread(r.dense.views, r.batch.valid, mut r.batch.views.slice_mut(0, n))
+        } else { plain_views(b, mut r.pos, r.stop, mut r.batch.views.slice_mut(0, n))? }
+    } else {
+        if present > (r.stop - r.pos) / 8 { fail .Truncated }
+        r.from = r.pos
+        r.held = .Bytes
+        if r.batch.nulls {
+            r.held = .Words
+            base.grow(mut r.batch.words, base.BATCH + 1, 0)
+            base.grow(mut r.dense.words, base.BATCH + 1, 0)
+            copy_plain(b[r.pos..r.stop], mut r.dense.words.slice_mut(0, present))
+            spread(r.dense.words, r.batch.valid, mut r.batch.words.slice_mut(0, n))
+        }
+        r.pos += present * 8
+    }
+}
+
+/// The loaded batch.
+fn Reader.lane(r: Reader, ty: base.Type) -> base.Lane from { r } {
+    match r.held {
+        .Codes => r.batch.coded(ty, r.dict, r.dict_views, r.dict_heap, r.dicts),
+        .Bytes => r.batch.plain(ty, 8, r.bytes()[r.from..r.from + r.n * 8], []),
+        _ => base.Lane { heap: r.bytes(), ..r.batch.lane(ty) },
+    }
+}

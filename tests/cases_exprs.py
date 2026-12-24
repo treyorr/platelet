@@ -2,6 +2,7 @@
 
 import datetime as dt
 import functools
+import itertools
 
 import pyarrow as pa
 
@@ -314,36 +315,80 @@ for name, allowed in ALLOWED.items():
         if agg in ("mean", "std", "var") and name not in ("d", "ts", "dur") or agg == "sum" and name in ("f32", "y"):
             options["approx"] = F32 if name == "f32" else F64
         apply = AGGREGATES[agg]
-        # Polars' mean of datetimes is only right for groups of one row. The others follow below.
-        shapes = ("0", "1", "all_null", "all_distinct") if (agg, name) == ("mean", "ts") else FEW_SHAPES
+        temporal_average = name in ("d", "ts", "dur") and agg in ("mean", "median")
+        if temporal_average:
+            continue  # below, against exact results
         case(f"agg/{agg} of {name}", lambda pl, f, a=apply, n=name: f.t.select(a(pl.col(n)).alias("z")),
-             shapes=shapes, **options)
+             shapes=FEW_SHAPES, **options)
         case(f"group agg/{agg} of {name}", lambda pl, f, a=apply, n=name: f.t.group_by("k").agg(a(pl.col(n)).alias("z")),
-             shapes=shapes, **options)
+             shapes=FEW_SHAPES, **options)
 
-LATE = pa.array([2**53 + 1] * 3, pa.int64()).cast(pa.timestamp("us"))
-case("agg/mean of late datetimes", lambda pl, f: f.t.select(pl.col("ts").mean()), tables={"t": {"ts": LATE}},
-     ambiguous="mean-of-datetimes", expect=exactly(ts=LATE[:1]))
-BEFORE_1970 = pa.array([-1, 0], pa.int64()).cast(pa.timestamp("us"))
-case("agg/mean of datetimes rounds down", lambda pl, f: f.t.select(pl.col("ts").mean()), tables={"t": {"ts": BEFORE_1970}},
-     ambiguous="mean-of-datetimes", expect=exactly(ts=BEFORE_1970[:1]))
+MICROSECONDS = {"d": 86_400_000_000, "ts": 1, "dur": 1}  # in one unit of the column
 
 
-def mean_by_group(shape):
-    """The exact means of ts by k, computed with Python integers."""
-    groups = {}
+def exact_average(agg, name, shape, by_k):
+    """The averages of a temporal column, computed with Python integers and rounded down."""
     t = shaped(shape)["t"]
-    for key, value in zip(t["k"].to_pylist(), t["ts"].cast(pa.int64()).to_pylist()):
-        groups.setdefault(key, []).extend([] if value is None else [value])
-    means = [sum(v) // len(v) if v else None for v in groups.values()]
-    return pa.table({"k": pa.array(groups, pa.int64()), "ts": pa.array(means, pa.int64()).cast(pa.timestamp("us"))})
+    numbers = t[name].cast(pa.int32() if name == "d" else pa.int64()).to_pylist()
+    groups = {} if by_k else {None: []}
+    for key, value in zip(t["k"].to_pylist() if by_k else [None] * len(numbers), numbers):
+        groups.setdefault(key, []).extend([] if value is None else [value * MICROSECONDS[name]])
+
+    def average(values):
+        if agg == "median":
+            values = sorted(values)[(len(values) - 1) // 2 : len(values) // 2 + 1]
+        return sum(values) // len(values) if values else None
+
+    type = pa.duration("us") if name == "dur" else pa.timestamp("us")
+    z = pa.array([average(v) for v in groups.values()], pa.int64()).cast(type)
+    return pa.table({"k": pa.array(groups, pa.int64()), "z": z} if by_k else {"z": z})
 
 
-for shape in ("65", "1025", "200000"):
-    case(f"group agg/exact mean of ts[{shape}]", lambda pl, f: f.t.group_by("k").agg(pl.col("ts").mean()),
-         tables=shaped(shape), ambiguous="mean-of-datetimes", expect=lambda _, s=shape: mean_by_group(s))
-case("group agg/mean of ts", lambda pl, f: f.t.group_by("g").agg(pl.col("ts").mean()),
-     tables={"t": {"g": [1, 1, 2], "ts": [dt.datetime(2024, 1, 1), dt.datetime(2024, 1, 2), None]}})
+for name in MICROSECONDS:
+    for agg in ("mean", "median"):
+        for shape in FEW_SHAPES:
+            options = {"tables": shaped(shape), "ambiguous": "large-temporal-averages"}
+            case(f"agg/{agg} of {name}[{shape}]", lambda pl, f, a=AGGREGATES[agg], n=name: f.t.select(a(pl.col(n)).alias("z")),
+                 expect=lambda _, args=(agg, name, shape, False): exact_average(*args), **options)
+            case(f"group agg/{agg} of {name}[{shape}]", lambda pl, f, a=AGGREGATES[agg], n=name: f.t.group_by("k").agg(a(pl.col(n)).alias("z")),
+                 expect=lambda _, args=(agg, name, shape, True): exact_average(*args), **options)
+TIMES = {"Datetime": pa.timestamp("us"), "Duration": pa.duration("us")}
+for (kind, type), agg in itertools.product(TIMES.items(), ("mean", "median")):
+    for name, values, expected in [("rounds down", [-1, 0], -1), ("beyond 2**53", [2**53 + 1] * 3, 2**53 + 1)]:
+        values, expected = (pa.array(v, pa.int64()).cast(type) for v in (values, [expected]))
+        case(f"{agg} of {kind}/{name}", lambda pl, f, a=agg: f.t.select(getattr(pl.col("a"), a)()), tables={"t": {"a": values}},
+             diverges="temporal-averages-are-exact", expect=exactly(a=expected))
+        case(f"{agg} of {kind}/{name}, by group", lambda pl, f, a=agg: f.t.group_by("g").agg(getattr(pl.col("a"), a)()),
+             tables={"t": {"g": [7] * len(values), "a": values}},
+             diverges="temporal-averages-are-exact", expect=exactly(g=[7], a=expected))
+case("mean of Date/rounds down", lambda pl, f: f.t.select(pl.col("a").mean()),
+     tables={"t": {"a": pa.array([-1] + [0] * 6, pa.int32()).cast(pa.date32())}}, diverges="temporal-averages-are-exact",
+     expect=exactly(a=pa.array([-86_400_000_000 // 7], pa.int64()).cast(pa.timestamp("us"))))
+
+CANCEL = [2**62, 1, -(2**62)]
+# Here every split of the rows leaves each 1 beside a 2**62, where Float64 loses it.
+CANCEL_LONG = [2**62, 1] * 1000 + [-(2**62)] * 1000
+for name, values, why in [("three", CANCEL, {"ambiguous": "mean-of-three-integers"}), ("many", CANCEL_LONG, {"diverges": "integer-means-are-exact"})]:
+    data = {"g": [1] * len(values), "a": values}
+    write = functools.partial(from_parquet, f"cancel {name}", data)
+    case(f"mean of integers/select, {name}", lambda pl, f: f.t.select(pl.col("a").mean()), tables={"t": data}, expect=exactly(a=[1 / 3]), **why)
+    case(f"mean of integers/group_by, {name}", lambda pl, f, w=write: pl.scan_parquet(w()).group_by("g").agg(pl.col("a").mean()),
+         tables={}, expect=exactly(g=[1], a=[1 / 3]), **why)
+
+ZEROS = {"up": [-0.0, 0.0], "down": [0.0, -0.0], "mixed": [0.0, None, -0.0, 0.0], "long": [0.0] * 70_000 + [-0.0] + [0.0] * 200_000}
+for name, zeros in ZEROS.items():
+    both = {"g": [i % 2 for i in range(2 * len(zeros))], "a": [z for z in zeros for _ in range(2)]}
+    both["a"][1::2] = zeros[::-1]
+    write = functools.partial(from_parquet, f"zeros {name}", both)
+    zero = {"ambiguous": "sign-of-a-zero-minimum"}
+    case(f"min and max of zeros/select, {name}", lambda pl, f: f.t.select(pl.col("a").min(), pl.col("a").max().alias("b")), tables={"t": {"a": zeros}},
+         expect=exactly(a=[-0.0], b=[0.0]), **zero)
+    case(f"min and max of zeros/group_by, {name}",
+         lambda pl, f, w=write: pl.scan_parquet(w()).group_by("g").agg(pl.col("a").min(), pl.col("a").max().alias("b")),
+         tables={}, expect=exactly(g=[0, 1], a=[-0.0] * 2, b=[0.0] * 2), **zero)
+    case(f"min and max of zeros/over, {name}",
+         lambda pl, f: f.t.select(pl.col("a").min().over("g"), pl.col("a").max().over("g").alias("b")), tables={"t": both},
+         expect=exactly(a=[-0.0] * len(both["g"]), b=[0.0] * len(both["g"])), **zero)
 case("agg/ddof", lambda pl, f: f.t.select(pl.col("i").std(ddof=0).alias("z")), shapes=("1", "65"), approx=F64)
 case("agg/len of the frame", lambda pl, f: f.t.select(pl.len()), shapes=SHAPES,
      diverges="counts-are-int64", expect=retyped(len=pa.int64()))
@@ -402,5 +447,5 @@ for name, values in PARTIAL.items():
     write = functools.partial(from_parquet, name, both)
     case(f"partial overflow/select, {name}", lambda pl, f: f.t.select(pl.col("a").sum()), tables={"t": {"a": values}})
     case(f"partial overflow/group_by, {name}", lambda pl, f: f.t.group_by("g").agg(pl.col("a").sum()), tables={"t": both})
-    case(f"partial overflow/from Parquet, {name}", lambda pl, f, w=write: pl.scan_parquet(w()).group_by("g").agg(pl.col("a").sum()))
+    case(f"partial overflow/from Parquet, {name}", lambda pl, f, w=write: pl.scan_parquet(w()).group_by("g").agg(pl.col("a").sum()), tables={})
 case("literal/broadcasts", lambda pl, f: f.t.select("id", pl.lit("x").alias("b"), pl.lit(dt.date(2024, 1, 1)).alias("c")), shapes=FEW_SHAPES)

@@ -1,0 +1,75 @@
+/// Column types, fields and literals.
+namespace base
+
+/// `Other` is a column we can name but not read. Its field says what it is.
+@derive(Copy, Eq)
+pub enum Type { Boolean, Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float32, Float64, String, Date, Datetime, Duration, Other }
+
+/// How values look in flight: `Int` as `i64`, `UInt` as `u64`, `Float` as `f64`, all three in 64-bit words, and
+/// `Text` as views. Booleans are the integers 0 and 1, dates count days, times count microseconds.
+@derive(Copy, Eq)
+pub enum Kind { Int, UInt, Float, Text }
+
+/// In the order of the enum, which is also the number of a type outside the engine.
+pub const TYPES: [Type; 16] = [.Boolean, .Int8, .Int16, .Int32, .Int64, .UInt8, .UInt16, .UInt32, .UInt64, .Float32, .Float64, .String, .Date, .Datetime, .Duration, .Other]
+const NAMES: [str; 16] = ["Boolean", "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Float32", "Float64", "String", "Date", "Datetime", "Duration", "Other"]
+const WIDTHS: [u64; 16] = [0, 1, 2, 4, 8, 1, 2, 4, 8, 4, 8, 16, 4, 8, 8, 0]
+
+pub fn Type.number(t: Type) -> u64 {
+    for i in 0..15u64 { if TYPES[i] == t { return i } }
+    15
+}
+/// The name in Python.
+pub fn Type.name(t: Type) -> str { NAMES[t.number()].clone() }
+/// Bytes per value at rest. Zero for Boolean, which takes a bit.
+pub fn Type.width(t: Type) -> u64 { WIDTHS[t.number()] }
+pub fn Type.kind(t: Type) -> Kind {
+    match t {
+        .UInt8 | .UInt16 | .UInt32 | .UInt64 => .UInt,
+        .Float32 | .Float64 => .Float,
+        .String | .Other => .Text,
+        _ => .Int,
+    }
+}
+
+/// A column's name and type. `note` is the time zone of a `Datetime`, empty when it has none, and what an
+/// `Other` column really is.
+pub struct Field { pub name: str, pub ty: Type, pub note: str }
+
+pub fn Field.of(name: str, ty: Type) -> Field { Field { name: name.clone(), ty, note: "" } }
+/// The type as an error message shows it.
+pub fn Field.shown(f: Field) -> str {
+    if f.ty is .Other { return f.note.clone() }
+    if f.note.len() > 0 { "${f.ty.name()}(${f.note})" } else { f.ty.name() }
+}
+
+/// Refuses two columns of one name. `place` says where they are.
+pub fn check_names(fields: [Field], place: str) needs { Caller } fails { Error } {
+    let seen = std.SecureMap.with_key<str, bool>(Caller.seed().key())
+    for f in fields {
+        if seen.contains_str(f.name) { fail Error { class: "DuplicateColumnError", text: "$place has two columns named \"${f.name}\"" } }
+        seen.insert(f.name.clone(), true)
+    }
+}
+
+/// A value written in a query.
+pub enum Literal {
+    Null
+    Bool(bool)
+    Int(i64)
+    Huge(str)                             // an integer beyond 64 bits, in decimal
+    Float(f64)
+    Text(str)
+    Bytes(Vec<u8>)
+    Date(i64)                             // days since 1970
+    Datetime { us: i64, zone: str }
+    Duration(i64)                         // microseconds
+    Other(str)                            // a Python value we have no use for, by the name of its type
+}
+
+@derive(Copy, Eq)
+pub enum Compare { Eq, Ne, Lt, Le, Gt, Ge }
+
+/// Something every row of the result satisfies: `column` of a scan compared with a value. A source may skip
+/// rows that can't satisfy all bounds. The filter still runs.
+pub struct Bound { pub column: u64, pub op: Compare, pub value: Literal }

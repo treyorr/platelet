@@ -1,1 +1,1 @@
-{"allow": ["eager_front_compact"]}
+{"allow": ["eager_front_compact", "large_copy_struct"]}

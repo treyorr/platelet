@@ -1,0 +1,44 @@
+/// What a query gets from outside besides its data.
+namespace base
+
+/// Mixed into every hash of user data, so that no one can prepare keys that collide. Results don't depend on it.
+@derive(Copy, Eq)
+pub struct Seed { pub a: u64, pub b: u64 }
+
+/// Spreads any number, zero included, to a seed.
+@overflow(wrap)
+pub fn Seed.of(raw: u64) -> Seed {
+    let a = std.hash.wymix(raw ^ 0xA0761D6478BD642F, 0xE7037ED1A0B428DB)
+    // Hashes multiply by `b`, which needs about as many ones as zeros, and must be odd.
+    let b = a
+    loop {
+        b = std.hash.wymix(b + 0x9E3779B97F4A7C15, 0x8EBC6AF09C88C6E3)
+        let ones = (b | 1).popcount()
+        if ones >= 28 && ones <= 36 { return Seed { a, b: b | 1 } }
+    }
+}
+/// For maps by name.
+pub fn Seed.key(s: Seed) -> std.crypto.SipKey {
+    let k: [u8; 16] = [0; 16]
+    for i in 0..8u64 {
+        k[i] = (s.a >> (i * 8)).to_u8()
+        k[i + 8] = (s.b >> (i * 8)).to_u8()
+    }
+    std.crypto.SipKey.from_bytes(k)
+}
+
+pub shareable service Caller {
+    fn seed() -> Seed
+    /// Whether the query should give up. Workers ask before every batch, and what they give up with doesn't matter.
+    /// On the caller's thread, asking is also what notices Ctrl-C.
+    fn stopped() -> bool
+    /// Whether this is the caller's thread and has to keep asking while others work.
+    fn listens() -> bool
+}
+
+/// A caller that never stops anything, for tests and for calls that are short.
+pub layer Alone(raw: u64): Caller {
+    fn seed() -> Seed { Seed.of(raw) }
+    fn stopped() -> bool { false }
+    fn listens() -> bool { false }
+}

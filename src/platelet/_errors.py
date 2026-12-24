@@ -2,10 +2,6 @@
 
 import builtins
 
-FileNotFoundError = builtins.FileNotFoundError
-PermissionError = builtins.PermissionError
-OSError = builtins.OSError
-
 
 class PlateletError(Exception):
     """Base of all errors that are about data or a query."""

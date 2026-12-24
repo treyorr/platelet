@@ -312,6 +312,12 @@ def machine():
 # --- Output ----------------------------------------------------------------------------------------
 
 
+def ratio(out):
+    """Of the two warm medians, the larger to the smaller, and which way it goes."""
+    polars, platelet = out["polars"]["median"], out["platelet"]["median"]
+    return f"{polars / platelet:.2f}x faster" if platelet <= polars else f"{platelet / polars:.2f}x SLOWER"
+
+
 def print_case(name, out):
     from cases import CASES
 
@@ -324,11 +330,12 @@ def print_case(name, out):
             cells.append(f"{library:9} FAIL")
         else:
             ms = {k: v * 1000 for k, v in r.items() if k in ("first", "median", "min", "max", "to_arrow_median")}
+            versus = f" {ratio(out):>13}" if library == "platelet" else ""
             grew = "" if r["peak_rss"] > r["loaded_rss"] else " (reached while loading)"
             cells.append(f"{library:9} {ms['first']:8.1f} {ms['median']:8.1f} {ms['min']:8.1f} {ms['max']:8.1f} "
-                         f"{ms['to_arrow_median']:8.1f} {r['peak_rss'] / 2**20:8.0f} {r['loaded_rss'] / 2**20:8.0f}{grew}")
+                         f"{ms['to_arrow_median']:8.1f} {r['peak_rss'] / 2**20:8.0f} {r['loaded_rss'] / 2**20:8.0f}{versus}{grew}")
     for i, cell in enumerate(cells):
-        print(f"{name if i == 0 else '':10} {cell}")
+        print(f"{name if i == 0 else '':12} {cell}")
     notes = [CASES[name].about]
     if out["polars"].get("fallback"):
         notes.append(f"Polars leaves its streaming engine here ({', '.join(out['polars']['fallback'])})")
@@ -336,7 +343,7 @@ def print_case(name, out):
         notes.append(f"FAIL: {out['parity']}")
     elif "missing" in out["platelet"]:
         notes.append("checked against Polars' in-memory engine")
-    print(f"{'':10} {'; '.join(notes)}", flush=True)
+    print(f"{'':12} {'; '.join(notes)}", flush=True)
 
 
 def main():
@@ -370,8 +377,9 @@ def main():
         if not set(names) & set(CASES):
             continue
         print(f"\n{args.rows:,} rows, {threads} thread{'s' * (threads != 1)}. Milliseconds: first run, then median, min and max of the "
-              f"{args.runs - 1} warm runs,\nand the warm median including export to pyarrow. Peak RSS in MiB, and its value before the first run.\n")
-        print(f"{'case':10} {'library':9} {'first':>8} {'median':>8} {'min':>8} {'max':>8} {'to arrow':>8} {'peak':>8} {'before':>8}")
+              f"{args.runs - 1} warm runs,\nand the warm median including export to pyarrow. Peak RSS in MiB, and its value before the first run.\n"
+              "The last column compares platelet's warm median with Polars'.\n")
+        print(f"{'case':12} {'library':9} {'first':>8} {'median':>8} {'min':>8} {'max':>8} {'to arrow':>8} {'peak':>8} {'before':>8} {'platelet is':>13}")
         for name in names:
             if name in CASES:
                 table[name] = measure(name, args.rows, threads, args.runs)

@@ -1,0 +1,2 @@
+/// Nothing here yet. Kernels take slices or lanes in flight and leave their result in a `base.Register`.
+namespace scalar

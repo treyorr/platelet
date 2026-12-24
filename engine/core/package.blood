@@ -1,5 +1,0 @@
-/// The engine: Parquet, kernels, group-by, plans. No FFI, so the compiler refuses unsafe code here.
-Package {
-    name: "platelet.core"
-    deps: [Dep { name: "snappy", source: .Blood }]
-}

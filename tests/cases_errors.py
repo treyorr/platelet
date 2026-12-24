@@ -1,6 +1,7 @@
 """Errors: the class, the names in the message, and that they surface at the call that was wrong."""
 
 import datetime as dt
+import operator
 
 import pyarrow as pa
 
@@ -41,7 +42,8 @@ error("no such column/message", lambda pl, f: f.t.select("revenu"), "ColumnNotFo
 
 on_sales("no such column, a value was meant", "ColumnNotFoundError", {
     "with_columns": (lambda pl, f: f.t.with_columns(x="big"),),
-    "select": (lambda pl, f: f.t.select(x="big"),),
+    "select": (lambda pl, f: f.t.select("big"),),
+    "select by keyword": (lambda pl, f: f.t.select(x="big"),),
 }, says=('"big"', 'pl.lit("big")'), polars="ColumnNotFoundError", diverges="missing-column-suggests-lit")
 
 for name, query in {
@@ -115,6 +117,14 @@ on_sales("strict", "TypeMismatchError", {
     "date compared with datetime": (lambda pl, f: f.t.select(pl.col("day") < pl.col("at")), '"day"', "Date", "Datetime"),
 }, diverges="strict-types")
 
+COMPARISONS = {"==": operator.eq, "!=": operator.ne, "<": operator.lt, ">=": operator.ge}
+for column in ("units", "revenue", "store", "open", "day"):
+    for op in COMPARISONS if column == "units" else ("==", "!="):
+        # From a Parquet file, so that it needs only a scan and a filter.
+        error(f"comparing with None/{column} {op}", lambda pl, f, c=column, op=op: (
+            pl.scan_parquet(from_parquet("sales", SALES["t"])).filter(COMPARISONS[op](pl.col(c), None))),
+            "TypeMismatchError", f'"{column}"', "is_null()", tables={}, diverges="comparing-with-None-raises")
+
 WIDTHS = {"t": {"i": pa.array([1], pa.int64()), "i8": pa.array([1], pa.int8()), "u8": pa.array([1], pa.uint8()), "u64": pa.array([1], pa.uint64())}}
 for name, query in {
     "add": lambda pl, f: f.t.select(pl.col("u64") + pl.col("i")),
@@ -159,7 +169,7 @@ overflow("sum by a total one too large, in 200000 rows", lambda pl, f: f.t.selec
 overflow("a selected value", lambda pl, f: f.t.select(pl.when(pl.col("a") > 1).then(pl.col("a") + 1).otherwise(0)), [1, MAX])
 error("nanoseconds that don't fit microseconds",
       lambda pl, f: pl.scan_parquet(from_parquet("inexact", {"a": pa.array([1000, 1001], pa.int64()).cast(pa.timestamp("ns"))})),
-      "PlateletError", '"a"', at="collect", diverges="times-are-microseconds")
+      "CastError", '"a"', at="collect", tables={}, diverges="times-are-microseconds")
 case("overflow/filtered out first", lambda pl, f: f.t.filter(pl.col("a") < 10).select(pl.col("a") + 1), tables={"t": {"a": [1, MAX]}})
 
 for name, target, values, says in [

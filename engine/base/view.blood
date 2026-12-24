@@ -1,0 +1,105 @@
+/// Text values as Arrow's 16-byte Utf8View: length and four bytes, then eight more bytes or a place
+/// in a heap.
+namespace base
+
+/// `a` is the length and the first four bytes. `b` is the next eight bytes when the length is at most
+/// 12, and otherwise the offset in the heap in its high half, over buffer number zero.
+@repr(C) @derive(Copy, Eq)
+pub struct View { pub a: u64, pub b: u64 }
+
+pub const NO_VIEW: View = View { a: 0, b: 0 }
+/// Text of up to this many bytes needs no heap.
+pub const INLINE: u64 = 12
+/// Arrow's offsets are signed 32-bit.
+pub const MAX_HEAP: u64 = 2147483647
+/// Bytes that must be readable after text that `view_at` looks at, and that decoders keep after every buffer.
+pub const SLACK: u64 = 32
+
+@inline(always)
+pub fn View.len(v: View) -> u64 { v.a & 0xffffffff }
+@inline(always)
+pub fn View.at(v: View) -> u64 { v.b >> 32 }
+
+/// The view of `len` bytes at `b[off..]`, which 12 readable bytes follow.
+@inline(always)
+@overflow(wrap)
+pub fn view_at(b: [u8], off: u64, len: u64) -> View {
+    let lo = std.bytes.load_u64_le(b, off)
+    if len > INLINE { return View { a: len | (lo << 32), b: off << 32 } }
+    let hi = std.bytes.load_u32_le(b, off + 8).to_u64()
+    let ma: u64 = if len >= 4 { std.u64.MAX } else { (1u64 << (32 + len * 8)) - 1 }
+    let mb: u64 = if len <= 4 { 0 } else { std.u64.MAX >> (96 - len * 8) }
+    View { a: (len | (lo << 32)) & ma, b: ((lo >> 32) | (hi << 32)) & mb }
+}
+
+/// The view and heap of one string.
+pub fn view_of_text(s: str) -> (View, Vec<u8>) {
+    let heap: Vec<u8> = std.bytes.of_str(s)
+    let len = heap.len()
+    heap.resize_u8(len + SLACK, 0)
+    (view_at(heap, 0, len), heap)
+}
+
+/// The bytes of a view as text, for messages and tests.
+pub fn View.text(v: View, heap: [u8]) -> str {
+    let out: Vec<u8> = []
+    for i in 0..v.len() {
+        out.push(if v.len() > INLINE { heap[v.at() + i] } else if i < 4 { (v.a >> (32 + i * 8)).to_u8() } else { (v.b >> ((i - 4) * 8)).to_u8() })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn View.hash(v: View, heap: [u8], seed: Seed) -> u64 {
+    let n = v.len()
+    if n <= INLINE { return std.hash.wymix(v.a ^ seed.a, v.b ^ seed.b) }
+    let lo = v.at()
+    let h: u64 = n ^ seed.b
+    let i: u64 = 0
+    while i + 8 < n {
+        h = std.hash.wymix(std.bytes.load_u64_le(heap, lo + i) ^ seed.a, h)
+        i += 8
+    }
+    std.hash.wymix(std.bytes.load_u64_le(heap, lo + n - 8) ^ seed.a ^ 0x8EBC6AF09C88C6E3, h)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn View.same(x: View, xh: [u8], y: View, yh: [u8]) -> bool {
+    if x.a != y.a { return false }
+    let n = x.len()
+    if n <= INLINE { return x.b == y.b }
+    let i: u64 = 0
+    while i + 8 < n {
+        if std.bytes.load_u64_le(xh, x.at() + i) != std.bytes.load_u64_le(yh, y.at() + i) { return false }
+        i += 8
+    }
+    std.bytes.load_u64_le(xh, x.at() + n - 8) == std.bytes.load_u64_le(yh, y.at() + n - 8)
+}
+
+/// Byte order, which for UTF-8 is code point order.
+@overflow(wrap)
+pub fn View.less(x: View, xh: [u8], y: View, yh: [u8]) -> bool {
+    let px = (x.a >> 32).to_u32().swap_bytes()
+    let py = (y.a >> 32).to_u32().swap_bytes()
+    if px != py { return px < py }
+    let n = std.num.min(x.len(), y.len())
+    if n > 4 {
+        for i in 4..n {
+            let cx = if x.len() > INLINE { xh[x.at() + i] } else { (x.b >> ((i - 4) * 8)).to_u8() }
+            let cy = if y.len() > INLINE { yh[y.at() + i] } else { (y.b >> ((i - 4) * 8)).to_u8() }
+            if cx != cy { return cx < cy }
+        }
+    }
+    x.len() < y.len()
+}
+
+/// Moves a view's bytes to another heap.
+@inline(always)
+pub fn View.keep(v: View, from: [u8], mut to: Vec<u8>) -> View {
+    if v.len() <= INLINE { return v }
+    let at = to.len()
+    to.push_bytes(from[v.at()..v.at() + v.len()])
+    View { a: v.a, b: at << 32 }
+}

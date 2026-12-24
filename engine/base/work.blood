@@ -1,0 +1,110 @@
+/// Running units over workers, and what a pipeline ends in.
+namespace base
+
+/// The numbers `0..n`, handed out to workers one at a time until one fails or the caller wants to stop.
+pub struct Queue {
+    next: std.sync.CachePadded<Atomic<u64>>
+    done: std.sync.CachePadded<Atomic<u64>>
+    failed: Atomic<bool>
+    idle: std.sync.WaitFlag     // everything handed out is done
+    n: u64
+}
+pub fn Queue.of(n: u64) -> Queue {
+    Queue { next: std.sync.CachePadded { value: Atomic.new(0u64) }, done: std.sync.CachePadded { value: Atomic.new(0u64) }, failed: Atomic.new(false), idle: std.sync.WaitFlag.new(), n }
+}
+/// How long the caller's thread sleeps between two looks at whether to stop.
+const NAP: u64 = 30000000
+pub fn Queue.take(q: Queue) -> Option<u64> needs { Caller } {
+    if !Caller.stopped() && !q.failed.load(.Relaxed) {
+        let i = q.next.value.fetch_add(1, .Relaxed)
+        if i < q.n { return .Some(i) }
+    }
+    // The last worker to get here finds nothing under way.
+    if q.done.value.load(.SeqCst) >= std.num.min(q.next.value.load(.SeqCst), q.n) { q.idle.notify_all() }
+    while Caller.listens() && !q.idle.wait_timeout(NAP) { if Caller.stopped() { break } }
+    .None
+}
+/// How many workers to start.
+pub fn Queue.width(q: Queue) -> u64 needs { std.tasks.Tasks } { std.num.max(std.num.min(std.tasks.Tasks.width(), q.n), 1) }
+
+/// What one worker made, by number:
+/// `while q.take() is .Some(i) { lot.put(q, i, try work(i)) }`
+pub struct Lot<T> { done: Vec<(u64, T)>, bad: Option<(u64, Error)> }
+pub fn Lot.new<T>() -> Lot<T> { Lot<T> { done: [], bad: .None } }
+/// Keeps a result. A failure stops the queue.
+pub fn Lot.put<T>(mut l: Lot<T>, q: Queue, i: u64, move r: Result<T, Error>) {
+    match move r {
+        .Ok(x) => l.done.push((i, move x)),
+        .Err(e) => {
+            q.failed.store(true, .Relaxed)
+            l.bad = .Some((i, move e))
+        },
+    }
+    let _ = q.done.value.fetch_add(1, .SeqCst)
+}
+
+/// Everything the workers made, in the order of the numbers, or the failure with the lowest number, which is the
+/// same one whatever the timing: numbers are handed out in order, and one that was taken is finished.
+pub fn in_order<T>(move lots: Vec<Lot<T>>) -> Vec<T> needs { Caller } fails { Error } {
+    if Caller.stopped() { fail stopped() }
+    let all: Vec<(u64, T)> = []
+    let bad: Option<(u64, Error)> = .None
+    for lot in move lots {
+        let Lot { done, bad: b } = move lot
+        Vec.append_move(mut all, move done)
+        if move b is .Some(x) {
+            let sooner = if bad is .Some(y) { x.0 < y.0 } else { true }
+            if sooner { bad = .Some(move x) }
+        }
+    }
+    if move bad is .Some(x) {
+        let (_, e) = move x
+        fail move e
+    }
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<T> = Vec.with_capacity(all.len())
+    for d in move all {
+        let (_, x) = move d
+        out.push(move x)
+    }
+    out
+}
+
+/// Where a pipeline ends. `W` is what a worker reuses from unit to unit, `P` what one unit leaves. The parts of all
+/// units, in order, then go to a function of the sink's own, which may fail, read, write or start workers.
+pub trait Sink<W, P> {
+    fn start(s: Self) -> W;
+    /// Begins a unit.
+    fn open(s: Self, mut w: W);
+    /// Takes the rows of one batch that count, `n > 0` of them in every lane, following those of the batch before.
+    /// `expected` guesses from the input alone how many rows the whole unit will bring.
+    fn take(s: Self, mut w: W, lanes: [Lane], n: u64, expected: u64) fails { Error };
+    fn close(s: Self, mut w: W) -> P from {} fails { Error };
+}
+
+/// The sink that keeps what it gets, as blocks of about `UNIT` rows at most.
+pub struct Keep { pub types: Vec<Type> }
+pub struct KeepWorker { full: Vec<Block>, cols: Vec<Column>, rows: u64, scratch: Register }
+fn KeepWorker.finish(mut w: KeepWorker) { w.full.push(Block { rows: w.rows, cols: std.mem.take(mut w.cols) }) }
+impl Sink<KeepWorker, Vec<Block>> for Keep {
+    fn start(s: Keep) -> KeepWorker { KeepWorker { full: [], cols: [], rows: 0, scratch: Register.new() } }
+    fn open(s: Keep, mut w: KeepWorker) {
+        w.cols = [Column.new(t) for t in s.types]
+        w.rows = 0
+    }
+    fn take(s: Keep, mut w: KeepWorker, lanes: [Lane], n: u64, expected: u64) fails { Error } {
+        let much = w.rows >= UNIT
+        for c in w.cols { much = much || c.heap.len() > MAX_HEAP / 2 }
+        if much {
+            w.finish()
+            Sink.open<Keep>(s, mut w)
+        }
+        for i in 0..lanes.len() { w.cols[i].append(lanes[i], mut w.scratch) }
+        w.rows += n
+        for c in w.cols { if c.heap.len() > MAX_HEAP { fail unsupported("more than 2 GiB of text in one part of a column isn't supported yet") } }
+    }
+    fn close(s: Keep, mut w: KeepWorker) -> Vec<Block> fails { Error } {
+        w.finish()
+        std.mem.take(mut w.full)
+    }
+}

@@ -1,95 +1,117 @@
-"""Expressions, encoded as bytes. The engine gives them meaning (engine/core/expr.blood)."""
+"""Expressions, as nodes of a plan. engine/exec/decode.blood specifies the bytes; the engine gives them meaning."""
 
+from datetime import date, datetime, timedelta
 from struct import pack
 
 from ._errors import TypeMismatchError, UnsupportedError
 
+_EPOCH = date(1970, 1, 1).toordinal()
+_US = timedelta(microseconds=1)
 
-def text(s):
-    b = s.encode()
+
+class DataType:
+    """A column type, such as `platelet.Int64`."""
+
+    __slots__ = ("name",)
+
+    def __init__(self, name):
+        self.name = name
+
+    def __eq__(self, other):
+        return self.name == other.name if isinstance(other, DataType) else NotImplemented
+
+    def __hash__(self):
+        return hash(self.name)
+
+    def __repr__(self):
+        return self.name
+
+
+def _text(s):
+    try:
+        b = s.encode() if isinstance(s, str) else s
+    except UnicodeEncodeError:
+        raise ValueError(f"{s!a} is not valid text: it holds half of a surrogate pair") from None
     return pack("<I", len(b)) + b
 
 
 def literal(value):
-    """Encode a plain value, or an Expr as itself."""
-    if isinstance(value, Expr):
-        return value._code
+    """The bytes of a plain value."""
     if value is None:
-        return b"\x06"
+        return b"\x00"
     if isinstance(value, bool):
-        return b"\x05" + bytes([value])
+        return b"\x01" + bytes([value])
     if isinstance(value, int):
-        return b"\x02" + pack("<q", value) if -(2**63) <= value < 2**63 else b"\x07" + text(str(value) if value.bit_length() < 4096 else hex(value))
+        return b"\x02" + pack("<q", value) if -(2**63) <= value < 2**63 else b"\x05" + _text(str(value) if value.bit_length() < 4096 else hex(value))
     if isinstance(value, float):
         return b"\x03" + pack("<d", value)
     if isinstance(value, str):
-        return b"\x04" + text(value)
-    return b"\x08" + text(type(value).__name__)
+        return b"\x04" + _text(value)
+    if isinstance(value, bytes):
+        return b"\x09" + _text(value)
+    if isinstance(value, datetime) and not value.tzinfo:
+        return b"\x07" + pack("<q", (value - datetime(1970, 1, 1)) // _US) + _text("")
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return b"\x06" + pack("<q", value.toordinal() - _EPOCH)
+    if isinstance(value, timedelta):
+        return b"\x08" + pack("<q", value // _US)
+    return b"\x0a" + _text(type(value).__name__)
+
+
+def nodes(items):
+    return pack("<I", len(items)) + b"".join(items)
+
+
+def call(name, *args, options=()):
+    """The bytes of a call. Arguments are nodes or plain values, options plain values."""
+    return b"\x03" + _text(name) + nodes([node(a) for a in args]) + nodes([literal(o) for o in options])
+
+
+def node(value):
+    if isinstance(value, bytes):
+        return value
+    return value._node if isinstance(value, Expr) else b"\x02" + literal(value)
+
+
+def named(value):
+    """The node of an argument where a plain string means a column."""
+    return node(col(value) if isinstance(value, str) else value)
+
+
+def _method(name):
+    return lambda self, *args: Expr(call(name, self, *(_plain(a) for a in args)))
+
+
+def _swapped(name):
+    return lambda self, other: Expr(call(name, _plain(other), self))
+
+
+def _plain(value):
+    # `call` takes bytes for a finished node, so a bytes value is wrapped here.
+    return b"\x02" + literal(value) if isinstance(value, bytes) else value
 
 
 class Expr:
-    __slots__ = ("_code",)
+    __slots__ = ("_node",)
     __hash__ = None
 
-    def __init__(self, code):
-        self._code = code
+    def __init__(self, node):
+        self._node = node
 
     def alias(self, name):
-        return Expr(b"\x30" + text(name) + self._code)
+        if not isinstance(name, str):
+            raise TypeError(f"alias takes a name, not {type(name).__name__}")
+        return Expr(call("alias", self, options=[name]))
 
-    def sum(self):
-        return Expr(b"\x20\x00" + self._code)
-
-    def count(self):
-        return Expr(b"\x20\x01" + self._code)
-
-    def mean(self):
-        return Expr(b"\x20\x02" + self._code)
-
-    def min(self):
-        return Expr(b"\x20\x03" + self._code)
-
-    def max(self):
-        return Expr(b"\x20\x04" + self._code)
-
-    def __eq__(self, other):
-        return Expr(b"\x10\x00" + self._code + literal(other))
-
-    def __ne__(self, other):
-        return Expr(b"\x10\x01" + self._code + literal(other))
-
-    def __lt__(self, other):
-        return Expr(b"\x10\x02" + self._code + literal(other))
-
-    def __le__(self, other):
-        return Expr(b"\x10\x03" + self._code + literal(other))
-
-    def __gt__(self, other):
-        return Expr(b"\x10\x04" + self._code + literal(other))
-
-    def __ge__(self, other):
-        return Expr(b"\x10\x05" + self._code + literal(other))
-
-    def __and__(self, other):
-        return Expr(b"\x11" + self._code + literal(other))
-
-    def __rand__(self, other):
-        return Expr(b"\x11" + literal(other) + self._code)
-
-    def __or__(self, other):
-        return Expr(b"\x12" + self._code + literal(other))
-
-    def __ror__(self, other):
-        return Expr(b"\x12" + literal(other) + self._code)
+    sum, count, mean, min, max = map(_method, ("sum", "count", "mean", "min", "max"))
+    __eq__, __ne__, __lt__, __le__, __gt__, __ge__ = map(_method, ("eq", "ne", "lt", "le", "gt", "ge"))
+    __and__, __or__, __invert__, __neg__ = map(_method, ("and", "or", "not", "neg"))
+    __rand__, __ror__ = map(_swapped, ("and", "or"))
+    __add__, __sub__, __mul__, __truediv__, __floordiv__, __mod__ = map(_method, ("add", "sub", "mul", "truediv", "floordiv", "mod"))
+    __radd__, __rsub__, __rmul__, __rtruediv__, __rfloordiv__, __rmod__ = map(_swapped, ("add", "sub", "mul", "truediv", "floordiv", "mod"))
 
     def __bool__(self):
         raise TypeMismatchError("an expression has no truth value; combine conditions with & and |, not with and, or, not")
-
-    def _unsupported(self, *_):
-        raise UnsupportedError("arithmetic on expressions, and ~, aren't supported yet")
-
-    __add__ = __radd__ = __sub__ = __rsub__ = __mul__ = __rmul__ = __truediv__ = __rtruediv__ = _unsupported
-    __floordiv__ = __rfloordiv__ = __mod__ = __rmod__ = __neg__ = __invert__ = _unsupported
 
     def __repr__(self):
         return "<platelet.Expr>"
@@ -97,16 +119,18 @@ class Expr:
 
 def col(name):
     """The column called `name`."""
+    if isinstance(name, (list, tuple, DataType)):
+        raise UnsupportedError(f"col takes one column name for now, not a {type(name).__name__}")
     if not isinstance(name, str):
-        raise UnsupportedError(f"col takes one column name, not {type(name).__name__}")
-    return Expr(b"\x01" + text(name))
+        raise TypeError(f"col takes a column name, not {type(name).__name__}")
+    return Expr(b"\x01" + _text(name))
 
 
 def lit(value):
     """A value rather than a column."""
-    return Expr(literal(value))
+    return value if isinstance(value, Expr) else Expr(b"\x02" + literal(value))
 
 
 def rows():
     """The number of rows."""
-    return Expr(b"\x21")
+    return Expr(call("len"))

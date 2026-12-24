@@ -7,7 +7,7 @@ import polars
 import pyarrow as pa
 import pytest
 
-import cases_errors, cases_exprs, cases_frames, cases_io  # noqa: E401, F401 (they fill CASES)
+import cases_errors, cases_exprs, cases_frames, cases_io, cases_large  # noqa: E401, F401 (they fill CASES)
 import fuzz
 from compare import Mismatch, compare, compare_values, to_table
 from harness import CASES, Case, Library, Outcome, Polars, judge, missing_feature, reference
@@ -113,7 +113,7 @@ def verdict(case, library):
     judge(case, reference(case), library.run(case), error_class=lambda name: type(name, (Exception,), {}))
 
 
-SMALL = [c for c in CASES if "200000" not in c.name]
+SMALL = [c for c in CASES if "200000" not in c.name and not c.name.startswith("large/")]
 
 
 @pytest.mark.parametrize("case", [c for c in SMALL if c.diverges], ids=lambda c: c.name)
@@ -135,7 +135,7 @@ def test_polars_passes_the_other_cases_unless_it_loses_a_row():
 
 def test_fuzz_failure_prints_a_minimal_program():
     lose_a_row = Impostor(lambda table: table.slice(0, 3))
-    seed = next(s for s in range(100) if reference(fuzz.generate(s).case()).result.num_rows > 10)
+    seed = next(s for s in range(100) if reference(fuzz.generate(s).case).result.num_rows > 10)
     with pytest.raises(AssertionError) as caught:
         fuzz.explain_failure(fuzz.generate(seed), lambda case: verdict(case, lose_a_row))
     message = str(caught.value)
@@ -143,6 +143,15 @@ def test_fuzz_failure_prints_a_minimal_program():
     script = message.split("shrunk to:\n\n")[1]
     assert script.count("f = f.") <= 1  # losing rows needs no particular step
     exec(script, {})
+
+
+def test_a_failing_scan_prints_a_minimal_program():
+    lose_a_row = Impostor(lambda table: table.slice(0, 3))
+    seed = next(s for s in range(100) if reference(fuzz.generate_scan(s).case).result.num_rows > 10)
+    with pytest.raises(AssertionError) as caught:
+        fuzz.explain_failure(fuzz.generate_scan(seed), lambda case: verdict(case, lose_a_row))
+    script = str(caught.value).split("shrunk to:\n\n")[1]
+    assert "pq.write_table" in script and len(script) < 3000
 
 
 def test_an_ambiguous_reference_fails():

@@ -1,0 +1,142 @@
+/// Frames that Python holds, and the only slices that are made from addresses.
+namespace platelet.ffi
+
+/// Where one column of one block lies: our own memory or foreign, all the same to scans and to export. `values` is where
+/// the first row's value lies, except for Booleans, whose first bit is bit `shift`, as in `valid`. The addresses hold for
+/// as long as any reference to the frame.
+@repr(C) @derive(Copy)
+pub struct Place { ty: u64, rows: u64, nulls: u64, shift: u64, valid: u64, values: u64, heap: u64, heap_len: u64 }
+
+pub struct Frame {
+    schema: exec.Schema
+    rows: Vec<u64>           // of each block
+    places: Vec<Place>       // block by block
+    own: Vec<base.Block>     // keeps our own memory alive
+    import: u64              // and this the foreign memory, if it isn't zero
+}
+
+fn Frame.total(f: Frame) -> u64 {
+    let n: u64 = 0
+    for r in f.rows { n += r }
+    n
+}
+
+fn place_of(c: base.Column) -> Place needs { C } {
+    Place {
+        ty: c.ty.number(), rows: c.rows, nulls: c.nulls, shift: 0, valid: if c.nulls == 0 { 0 } else { C.addr(c.valid) }
+        values: C.addr(c.data), heap: C.addr(c.heap), heap_len: c.heap.len()
+    }
+}
+
+fn Frame.of(move t: base.Table) -> Frame needs { C } {
+    let places: Vec<Place> = []
+    for b in t.blocks { for c in b.cols { places.push(place_of(c)) } }
+    let rows: Vec<u64> = [b.rows for b in t.blocks]
+    let base.Table { fields, blocks } = move t
+    Frame { schema: exec.Schema { grouped: false, fields: move fields }, rows: move rows, places: move places, own: move blocks, import: 0 }
+}
+
+fn drop_frame(move s: Shared<Frame>) needs { C } { Shared.release_with<Frame>(move s) { move f => if f.import != 0 { C.drop_import(f.import) } } }
+
+/// `n` elements at an address. Whoever calls keeps the memory alive.
+fn slice_at<T: std.Copy>(addr: u64, n: u64) -> [T] from {} needs { std.Unsafe, C } { std.ffi.Ptr<[T]>.from_raw(C.slice(addr, n)).read() }
+
+fn bits_at(addr: u64, shift: u64, rows: u64) -> [u8] from {} needs { std.Unsafe, C } { slice_at<u8>(addr, if addr == 0 { 0 } else { (shift + rows + 7) / 8 }) }
+
+/// A column as scans take it. Whoever calls keeps the frame alive.
+fn column_at(p: Place) -> base.ColumnView from {} needs { std.Unsafe, C } {
+    let ty = base.TYPES[p.ty]
+    let data = if ty is .Boolean { bits_at(p.values, p.shift, p.rows) } else { slice_at<u8>(p.values, p.rows * ty.width()) }
+    base.ColumnView { ty, rows: p.rows, data, heap: slice_at<u8>(p.heap, p.heap_len), valid: bits_at(p.valid, p.shift, p.rows), shift: p.shift }
+}
+
+/// What `plc_import` made of a stream. `Import` and `Piece` in csrc/shim.h.
+@repr(C) @derive(Copy)
+struct Import { schema: u64, schema_len: u64, blocks: u64, rows: u64, pieces: u64 }
+/// `kind` is 0 for values that can stay where they are, 1 and 2 for text behind 32-bit and 64-bit offsets, and 3 for
+/// views into `heap_len` buffers, whose addresses and then lengths lie at `heap`. `nulls` is -1 when no one counted.
+@repr(C) @derive(Copy)
+struct Piece { at: Place, kind: u64 }
+
+fn import_frame(at: u64) -> Frame needs { std.Unsafe, C, base.Caller } fails { base.Error } {
+    let i = slice_at<Import>(at, 1)[0]
+    let schema = exec.Schema.decode(slice_at<u8>(i.schema, i.schema_len))?
+    base.check_names(schema.fields, "the table")?
+    let places: Vec<Place> = []
+    let own: Vec<base.Block> = []
+    for x in slice_at<Piece>(i.pieces, i.blocks * schema.fields.len()) {
+        let p = x.at
+        if p.valid != 0 && p.nulls.to_i64() < 0 {
+            let bits: Vec<u64> = Vec.filled(base.words(p.rows), 0)
+            p.nulls = p.rows - base.read_bits(bits_at(p.valid, p.shift, p.rows), p.shift, p.rows, mut bits.view_of_mut())
+        }
+        if p.nulls == 0 { p.valid = 0 }
+        if x.kind != 0 {
+            let c = if x.kind == 3 { gather_views(p)? } else { gather_text(p, x.kind == 2)? }
+            p = place_of(c)
+            own.push(base.Block { rows: c.rows, cols: [move c] })
+        }
+        places.push(p)
+    }
+    Frame { schema: move schema, rows: slice_at<u64>(i.rows, i.blocks).to_vec(), places: move places, own: move own, import: at }
+}
+
+/// A text column of ours with the nulls of a foreign one.
+fn text_column(p: Place) -> (base.Column, Vec<u64>) needs { std.Unsafe, C } {
+    let c = base.Column.sized(.String, p.rows)
+    let bits: Vec<u64> = []
+    if p.valid != 0 {
+        bits = Vec.filled(base.words(p.rows), 0)
+        let _ = base.read_bits(bits_at(p.valid, p.shift, p.rows), p.shift, p.rows, mut bits.view_of_mut())
+        base.append_bits(mut c.valid, 0, bits, p.rows)
+        c.nulls = p.nulls
+    }
+    (c, bits)
+}
+
+fn too_long() -> base.Error { base.unsupported("more than 2 GiB of text in one chunk of a column isn't supported yet") }
+fn bad_text() -> base.Error { base.Error { class: "ParseError", text: "a text column from Arrow points outside its buffers" } }
+
+/// Text behind offsets: the bytes are copied in one go, and each value gets its view.
+fn gather_text(p: Place, wide: bool) -> base.Column needs { std.Unsafe, C } fails { base.Error } {
+    let (c, bits) = text_column(p)
+    if p.rows == 0 { return c }
+    let size: u64 = if wide { 8 } else { 4 }
+    let offsets = slice_at<u8>(p.values, (p.rows + 1) * size)
+    let first = offset(offsets, 0, wide)
+    let last = offset(offsets, p.rows, wide)
+    if last < first { fail bad_text() }
+    if last - first > base.MAX_HEAP - base.SLACK { fail too_long() }
+    c.heap.push_bytes(slice_at<u8>(p.heap, last)[first..last])
+    c.heap.resize_u8(last - first + base.SLACK, 0)
+    let from = first
+    for i in 0..p.rows {
+        let to = offset(offsets, i + 1, wide)
+        if to < from || to > last { fail bad_text() }
+        if base.has(bits, i) { c.put_view(i, base.view_at(c.heap, from - first, to - from)) }
+        from = to
+    }
+    c
+}
+@inline(always)
+fn offset(b: [u8], i: u64, wide: bool) -> u64 { if wide { std.bytes.load_u64_le(b, i * 8) } else { std.bytes.load_u32_le(b, i * 4).to_u64() } }
+
+/// Views into several buffers, whose text moves into one.
+fn gather_views(p: Place) -> base.Column needs { std.Unsafe, C } fails { base.Error } {
+    let (c, bits) = text_column(p)
+    let addrs = slice_at<u64>(p.heap, p.heap_len * 2)
+    let heaps: Vec<[u8]> = [slice_at<u8>(addrs[i], addrs[p.heap_len + i]) for i in 0..p.heap_len]
+    let views = base.Bytes16 { b: slice_at<u8>(p.values, p.rows * 16) }
+    for i in 0..p.rows {
+        if !base.has(bits, i) { continue }
+        let v = base.Rows.at<base.Bytes16>(views, i)
+        if v.len() <= base.INLINE { c.put_view(i, v) }
+        else {
+            let k = v.b & 0xffffffff
+            if k >= heaps.len() || v.at() + v.len() > heaps[k].len() { fail bad_text() }
+            c.put_text(i, v, heaps[k])
+            if c.heap.len() > base.MAX_HEAP { fail too_long() }
+        }
+    }
+    c
+}

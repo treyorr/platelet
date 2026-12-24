@@ -1,0 +1,2 @@
+/// Operators that need many rows at once.
+Package { name: "rows", deps: [Dep { name: "base" }] }

@@ -2,6 +2,7 @@
 #include "shim.h"
 
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -13,6 +14,18 @@ typedef platelet_ffi_Shape Shape;
 uint64_t plc_addr(const void *p, size_t n) {
     (void)n;
     return (uint64_t)(uintptr_t)p;
+}
+
+/* What a Blood slice looks like in memory. It is copied before the next call on this thread. */
+uint64_t plc_slice(uint64_t addr, uint64_t n) {
+    static _Thread_local struct {
+        const void *data;
+        uint64_t len;
+    } slice;
+    static const uint64_t empty[2];
+    slice.data = n ? (const void *)(uintptr_t)addr : (const void *)empty;
+    slice.len = n;
+    return (uint64_t)(uintptr_t)&slice;
 }
 
 void plc_reply(uint64_t to, const uint8_t *bytes, size_t n) {
@@ -27,7 +40,16 @@ void plc_reply(uint64_t to, const uint8_t *bytes, size_t n) {
     r->len = n;
 }
 
-/* --- Schema: every node owns its name, the root owns its children. --- */
+/* --- Types: by number, as in engine/base/type.blood. --- */
+
+static const struct {
+    const char *format;
+    int width;
+} types[] = {{"b", 0},  {"c", 1}, {"s", 2}, {"i", 4}, {"l", 8},  {"C", 1},   {"S", 2},    {"I", 4},
+             {"L", 8},  {"f", 4}, {"g", 8}, {"vu", 16}, {"tdD", 4}, {"tsu:", 8}, {"tDu", 8}};
+enum { BOOLEAN = 0, STRING = 11, DATETIME = 13, OTHER = 15 };
+
+/* --- Schema: every node owns its name and format, the root owns its children. --- */
 
 static void release_field(struct ArrowSchema *s) {
     free((void *)s->name);
@@ -48,9 +70,8 @@ static uint32_t read_u32(const char **p) {
     return n;
 }
 
-/* `bytes` is `Schema.encode` from engine/core/expr.blood. */
+/* `bytes` is `Schema.encode` from engine/exec/decode.blood. */
 static int build_schema(const char *bytes, struct ArrowSchema *out) {
-    static const char *const formats[] = {"l", "g", "vu"};
     const char *p = bytes + 1;
     uint32_t n = read_u32(&p);
     struct ArrowSchema **ptrs = calloc(n + 1, sizeof(*ptrs) + sizeof(**ptrs));
@@ -59,18 +80,30 @@ static int build_schema(const char *bytes, struct ArrowSchema *out) {
     *out = (struct ArrowSchema){.format = "+s", .name = "", .children = ptrs, .release = release_schema, .private_data = ptrs};
     for (uint32_t i = 0; i < n; i++) {
         int type = *p++;
+        if (type == OTHER) {
+            release_schema(out);
+            return ENOTSUP;
+        }
         uint32_t len = read_u32(&p);
-        char *name = malloc(len + 1);
+        const char *from = p;
+        p += len;
+        uint32_t shown = read_u32(&p);
+        p += shown;
+        uint32_t zone = read_u32(&p);
+        size_t format = strlen(types[type].format);
+        /* The name, and after it the format with the time zone. */
+        char *name = malloc(len + 1 + format + zone + 1);
         if (!name) {
             release_schema(out);
             return ENOMEM;
         }
-        memcpy(name, p, len);
+        memcpy(name, from, len);
         name[len] = 0;
-        p += len;
-        uint32_t shown = read_u32(&p);
-        p += shown;
-        kids[i] = (struct ArrowSchema){.format = formats[type], .name = name, .flags = 2, .release = release_field};
+        memcpy(name + len + 1, types[type].format, format);
+        memcpy(name + len + 1 + format, p, zone);
+        name[len + 1 + format + zone] = 0;
+        p += zone;
+        kids[i] = (struct ArrowSchema){.format = name + len + 1, .name = name, .flags = 2, .release = release_field};
         ptrs[i] = &kids[i];
         out->n_children = i + 1;
     }
@@ -136,11 +169,12 @@ static int build_batch(uint64_t frame, uint64_t block, uint64_t cols, struct Arr
         Kid *k = &b->kids[i];
         k->heap_len = (int64_t)at.heap_len;
         k->buffers[0] = (const void *)(uintptr_t)at.valid;
-        k->buffers[1] = (const void *)(uintptr_t)at.values;
+        /* Arrow counts `offset` for every buffer, and `values` is past it already. */
+        k->buffers[1] = (const void *)(uintptr_t)(at.values - at.shift * (uint64_t)types[at.ty].width);
         k->buffers[2] = at.heap_len ? (const void *)(uintptr_t)at.heap : (const void *)empty;
         k->buffers[3] = &k->heap_len;
         k->array = (struct ArrowArray){
-            .length = (int64_t)at.rows, .null_count = (int64_t)at.nulls, .n_buffers = at.text ? 4 : 2,
+            .length = (int64_t)at.rows, .null_count = (int64_t)at.nulls, .offset = (int64_t)at.shift, .n_buffers = at.ty == STRING ? 4 : 2,
             .buffers = k->buffers, .release = release_kid, .private_data = b};
         b->alive++;
         b->ptrs[i] = &k->array;
@@ -198,5 +232,189 @@ int plc_stream(uint64_t frame, struct ArrowArrayStream *out) {
         return EMFILE;
     }
     *out = (struct ArrowArrayStream){get_schema, get_next, get_last_error, release_stream, s};
+    struct ArrowSchema schema;
+    int rc = get_schema(out, &schema); /* so that a type we can't express fails here */
+    if (rc) release_stream(out);
+    else schema.release(&schema);
+    return rc;
+}
+
+/* --- Import: the whole stream, flattened into pieces of one column each. --- */
+
+typedef struct {
+    Import head;
+    struct ArrowSchema schema;
+    struct ArrowArray *arrays;
+    uint64_t n;
+    char *text;
+    uint64_t *rows, **tables;
+    Piece *pieces;
+} Held;
+
+void plc_drop_import(uint64_t import) {
+    Held *h = (Held *)(uintptr_t)import;
+    for (uint64_t i = 0; i < h->n; i++)
+        if (h->arrays[i].release) h->arrays[i].release(&h->arrays[i]);
+    if (h->schema.release) h->schema.release(&h->schema);
+    for (uint64_t i = 0; h->tables && i < h->n * (uint64_t)h->schema.n_children; i++) free(h->tables[i]);
+    free(h->tables);
+    free(h->arrays);
+    free(h->text);
+    free(h->rows);
+    free(h->pieces);
+    free(h);
+}
+
+/* The number of a type, and what to call one that we have no number for. */
+static int type_of(const struct ArrowSchema *s, const char **note) {
+    const char *f = s->format;
+    *note = "";
+    if (s->dictionary) {
+        *note = "Categorical";
+        return OTHER;
+    }
+    if (!strncmp(f, "tsu:", 4)) {
+        *note = f + 4;
+        return DATETIME;
+    }
+    if (!strcmp(f, "u") || !strcmp(f, "U")) return STRING;
+    for (int i = 0; i < OTHER; i++)
+        if (!strcmp(f, types[i].format)) return i;
+    static const struct {
+        const char *start, *name;
+    } others[] = {{"n", "Null"}, {"e", "Float16"}, {"d:", "Decimal"}, {"td", "Date64"}, {"tt", "Time"}, {"ts", "Datetime in another unit"}, {"tD", "Duration in another unit"},
+                  {"ti", "Interval"}, {"+l", "List"}, {"+L", "List"}, {"+w", "List"}, {"+v", "List"}, {"+s", "Struct"}, {"+m", "Map"}};
+    *note = "Binary";
+    for (size_t i = 0; i < sizeof others / sizeof *others; i++)
+        if (!strncmp(f, others[i].start, strlen(others[i].start))) {
+            *note = others[i].name;
+            break;
+        }
+    return OTHER;
+}
+
+static void put_text(char **p, const char *s) {
+    uint32_t n = (uint32_t)strlen(s);
+    memcpy(*p, &n, 4);
+    memcpy(*p + 4, s, n);
+    *p += 4 + n;
+}
+
+/* The schema as `Schema.decode` reads it. */
+static int describe(Held *h) {
+    size_t size = 5;
+    const char *note;
+    for (int64_t i = 0; i < h->schema.n_children; i++) {
+        const struct ArrowSchema *c = h->schema.children[i];
+        type_of(c, &note);
+        size += 13 + (c->name ? strlen(c->name) : 0) + strlen(note);
+    }
+    h->text = malloc(size);
+    if (!h->text) return ENOMEM;
+    char *p = h->text;
+    uint32_t n = (uint32_t)h->schema.n_children;
+    *p++ = 0;
+    memcpy(p, &n, 4);
+    p += 4;
+    for (int64_t i = 0; i < h->schema.n_children; i++) {
+        const struct ArrowSchema *c = h->schema.children[i];
+        *p++ = (char)type_of(c, &note);
+        put_text(&p, c->name ? c->name : "");
+        put_text(&p, "");
+        put_text(&p, note);
+    }
+    h->head.schema = (uint64_t)(uintptr_t)h->text;
+    h->head.schema_len = size;
+    return 0;
+}
+
+static int flatten(Held *h) {
+    uint64_t cols = (uint64_t)h->schema.n_children;
+    h->rows = calloc(h->n + 1, sizeof *h->rows);
+    h->pieces = calloc(h->n * cols + 1, sizeof *h->pieces);
+    h->tables = calloc(h->n * cols + 1, sizeof *h->tables);
+    if (!h->rows || !h->pieces || !h->tables) return ENOMEM;
+    for (uint64_t b = 0; b < h->n; b++) {
+        const struct ArrowArray *a = &h->arrays[b];
+        h->rows[b] = (uint64_t)a->length;
+        for (uint64_t i = 0; i < cols; i++) {
+            const struct ArrowArray *c = a->children[i];
+            const char *f = h->schema.children[i]->format, *note;
+            Piece *p = &h->pieces[b * cols + i];
+            p->type = (uint64_t)type_of(h->schema.children[i], &note);
+            p->rows = h->rows[b];
+            if (p->type == OTHER) continue;
+            p->shift = (uint64_t)(a->offset + c->offset);
+            /* A count is about the whole child, of which the parent may show a part. */
+            p->nulls = c->null_count == 0 ? 0 : (uint64_t)-1;
+            p->valid = p->nulls ? (uint64_t)(uintptr_t)c->buffers[0] : 0;
+            if (!p->valid) p->nulls = 0;
+            p->kind = f[0] == 'u' ? 1 : f[0] == 'U' ? 2 : 0;
+            uint64_t width = p->kind ? p->kind * 4 : (uint64_t)types[p->type].width;
+            p->values = (uint64_t)(uintptr_t)c->buffers[1] + p->shift * width;
+            if (p->kind) p->heap = (uint64_t)(uintptr_t)c->buffers[2];
+            else if (p->type == STRING) {
+                uint64_t n = (uint64_t)c->n_buffers - 3;
+                const int64_t *lens = c->buffers[c->n_buffers - 1];
+                if (n == 1) {
+                    p->heap = (uint64_t)(uintptr_t)c->buffers[2];
+                    p->heap_len = (uint64_t)lens[0];
+                } else if (n > 1) {
+                    uint64_t *t = h->tables[b * cols + i] = malloc(n * 16);
+                    if (!t) return ENOMEM;
+                    for (uint64_t k = 0; k < n; k++) {
+                        t[k] = (uint64_t)(uintptr_t)c->buffers[2 + k];
+                        t[n + k] = (uint64_t)lens[k];
+                    }
+                    p->kind = 3;
+                    p->heap = (uint64_t)(uintptr_t)t;
+                    p->heap_len = n;
+                }
+            }
+        }
+    }
+    h->head.blocks = h->n;
+    h->head.rows = (uint64_t)(uintptr_t)h->rows;
+    h->head.pieces = (uint64_t)(uintptr_t)h->pieces;
+    return 0;
+}
+
+static void refuse(uint64_t to, const char *class, const char *text) {
+    char line[512];
+    int n = snprintf(line, sizeof line, "%s\n%s", class, text);
+    plc_reply(to, (const uint8_t *)line, n < (int)sizeof line ? (size_t)n : sizeof line - 1);
+}
+
+/* Reads the stream to its end and releases it. Answers an Import, or zero with the error in `to`. */
+uint64_t plc_import(uint64_t stream, uint64_t to) {
+    struct ArrowArrayStream *s = (struct ArrowArrayStream *)(uintptr_t)stream;
+    Held *h = calloc(1, sizeof *h);
+    const char *text = NULL;
+    int rc = h ? s->get_schema(s, &h->schema) : ENOMEM;
+    if (!rc && strcmp(h->schema.format, "+s")) text = "from_arrow takes a table, and this is a single column";
+    for (uint64_t room = 0; !rc && !text;) {
+        if (h->n == room) {
+            room = room ? room * 2 : 8;
+            struct ArrowArray *more = realloc(h->arrays, room * sizeof *more);
+            if (!more) {
+                rc = ENOMEM;
+                break;
+            }
+            h->arrays = more;
+        }
+        struct ArrowArray *a = &h->arrays[h->n];
+        memset(a, 0, sizeof *a);
+        rc = s->get_next(s, a);
+        if (rc || !a->release) break;
+        h->n++;
+        if (a->null_count > 0) text = "a table from Arrow has rows that are null as a whole";
+    }
+    if (rc && h && rc != ENOMEM) text = s->get_last_error(s);
+    if (!rc && !text) rc = describe(h);
+    if (!rc && !text) rc = flatten(h);
+    if (rc || text) refuse(to, text && !rc ? "UnsupportedError" : "ParseError", text ? text : rc == ENOMEM ? "out of memory" : "the Arrow stream failed");
+    s->release(s);
+    if (!rc && !text) return (uint64_t)(uintptr_t)h;
+    if (h) plc_drop_import((uint64_t)(uintptr_t)h);
     return 0;
 }

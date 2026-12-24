@@ -1,0 +1,162 @@
+"""Plant known bugs in copies of the engine, one at a time, and see whether the suite notices.
+
+    python tests/mutate.py [--only NAME,...] [-j N] [--tree DIR] [--check]
+
+Run it by hand before a milestone. It exits with 1 if a bug survives, or if a bug can't be planted: the
+code moved on, so its entry below must too. --check only looks whether every bug can still be planted.
+"""
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import NamedTuple
+
+TESTS = Path(__file__).parent
+ROOT = TESTS.parent
+WORK = ROOT / ".cache" / "mutants"
+ENOUGH = 10  # failures, after which a run stops
+
+
+class Mutation(NamedTuple):
+    name: str
+    bug: str
+    old: str  # must occur exactly once in the engine; any run of whitespace matches any other
+    new: str
+
+
+MUTATIONS = [
+    Mutation("null_mask", "filters keep rows whose value is null",
+             "if x.valid.len() != 0 { bits &= x.valid[w] }", ""),
+    Mutation("unit_order", "units are merged in reverse",
+             "all.sort_by { a, b => a.0.cmp(b.0) }", "all.reverse()"),
+    Mutation("spill_first", "groups of a spilled unit get the wrong first row",
+             "for i in old..g.keys.len() { g.first[i] = r.rows[a + g.first[i].to_u64()] }", ""),
+    Mutation("unit_from", "every unit of a large row group starts at the same row",
+             "u = Unit { group: g, from: e, rows: groups[g] - e }", "u = Unit { group: g, from: u.from, rows: groups[g] - e }"),
+    Mutation("known_stale", "groups found through one dictionary are reused for the next",
+             "if w.known_dict != key.dict || w.known.len() < dict.len() {", "if w.known.len() < dict.len() {"),
+    Mutation("no_carry", "128-bit sums lose the carry",
+             "acc[g * 2 + 1] += hi + carry", "acc[g * 2 + 1] += hi"),
+    Mutation("heap_place", "a long string's view forgets where its bytes are",
+             "View { a: v.a, b: at << 32 }", "View { a: v.a, b: 0 }"),
+    Mutation("long_same", "long strings are equal if their lengths and first bytes are",
+             """let i: u64 = 0
+             while i + 8 < n {
+                 if std.bytes.load_u64_le(xh, x.at() + i) != std.bytes.load_u64_le(yh, y.at() + i) { return false }
+                 i += 8
+             }
+             std.bytes.load_u64_le(xh, x.at() + n - 8) == std.bytes.load_u64_le(yh, y.at() + n - 8)""", "true"),
+]
+
+
+class Unplantable(Exception):
+    pass
+
+
+def locate(engine: Path, mutation: Mutation) -> tuple[Path, re.Match]:
+    pattern = re.compile(r"\s+".join(map(re.escape, mutation.old.split())))
+    sources = [p for p in sorted(engine.rglob("*.blood")) if p.is_file() and not p.name.endswith("_tests.blood")]
+    found = [(path, match) for path in sources for match in pattern.finditer(path.read_text())]
+    if len(found) != 1:
+        raise Unplantable(f"its code occurs {len(found)} times in the engine, not once: {' '.join(mutation.old.split())[:90]}")
+    return found[0]
+
+
+def build(tree: Path, name: str, mutation: Mutation | None) -> Path:
+    """Copy the engine's sources to a folder of their own, plant the bug and build."""
+    copy = WORK / name
+    shutil.rmtree(copy, ignore_errors=True)
+    for part in ("engine", "csrc", "src", "build_engine.py"):
+        source = tree / part
+        copy.mkdir(parents=True, exist_ok=True)
+        if source.is_dir():
+            shutil.copytree(source, copy / part, ignore=shutil.ignore_patterns("__pycache__", "*.so"))
+        else:
+            shutil.copy(source, copy / part)
+    if mutation:
+        path, match = locate(copy / "engine", mutation)
+        text = path.read_text()
+        path.write_text(text[:match.start()] + mutation.new + text[match.end():])
+    done = subprocess.run([sys.executable, "build_engine.py"], cwd=copy, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    if done.returncode:
+        raise Unplantable(f"the engine doesn't build with it:\n{done.stdout[-1500:]}")
+    return copy
+
+
+def suite(copy: Path, *options) -> tuple[list[str], str]:
+    """The tests that fail with the engine in `copy`, and how the run ended if it didn't end well."""
+    env = {**os.environ, "PYTHONPATH": str(copy / "src")}
+    used = subprocess.run([sys.executable, "-c", "import platelet; print(platelet.__file__)"], env=env, text=True, capture_output=True)
+    if not used.stdout.startswith(str(copy)):
+        raise Unplantable(f"the suite would not test this copy but {used.stdout or used.stderr}")
+    command = [sys.executable, "-m", "pytest", str(TESTS / "test_parity.py"), str(TESTS / "test_design.py"),
+               "-q", "--tb=no", "-rfE", "-p", "no:cacheprovider", "-k", "platelet or design", *options]
+    try:
+        run = subprocess.run(command, cwd=ROOT, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
+    except subprocess.TimeoutExpired:
+        return [], "hangs"
+    (copy / "suite.log").write_text(run.stdout)
+    failed = [line.split(" ", 1)[1].split("] - ")[0].strip() for line in run.stdout.splitlines() if line.startswith(("FAILED ", "ERROR "))]
+    failed = [f + "]" if "[" in f and not f.endswith("]") else f.split(" - ")[0] for f in failed]
+    if run.returncode in (0, 1):
+        return failed, ""
+    return failed, f"crashes (exit {run.returncode})" if run.returncode < 0 else f"pytest exit {run.returncode}"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--only", metavar="NAME,...")
+    parser.add_argument("-j", type=int, default=3, metavar="N", help="bugs to try side by side (default 3)")
+    parser.add_argument("--tree", type=Path, default=ROOT, metavar="DIR", help="the engine to plant them in (default: this repository)")
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    wanted = set(args.only.split(",")) if args.only else {m.name for m in MUTATIONS}
+    if unknown := wanted - {m.name for m in MUTATIONS}:
+        parser.error(f"no such mutation: {', '.join(sorted(unknown))}")
+    mutations = [m for m in MUTATIONS if m.name in wanted]
+
+    unplantable = {}
+    for m in mutations:
+        try:
+            locate(args.tree / "engine", m)
+        except Unplantable as e:
+            unplantable[m.name] = str(e)
+            print(f"{m.name:12} CAN'T BE PLANTED: {e}")
+    if args.check or len(unplantable) == len(mutations):
+        sys.exit(bool(unplantable))
+
+    baseline, trouble = suite(build(args.tree.resolve(), "unchanged", None))
+    if trouble:
+        sys.exit(f"without any mutation, the suite {trouble}: see {WORK / 'unchanged' / 'suite.log'}")
+    print(f"{'unchanged':12} fails {len(baseline)} tests, which are left out below", flush=True)
+    leave_out = [f"--deselect={test}" for test in baseline]
+
+    def attempt(m):
+        start = time.monotonic()
+        try:
+            failed, trouble = suite(build(args.tree.resolve(), m.name, m), f"--maxfail={ENOUGH}", *leave_out)
+        except Unplantable as e:
+            return m, "CAN'T BE PLANTED", str(e)
+        if trouble.startswith("pytest"):
+            return m, "CAN'T BE JUDGED", f"{trouble}: see {WORK / m.name / 'suite.log'}"
+        if not failed and not trouble:
+            return m, "SURVIVED", m.bug
+        count = f"{len(failed)}{'+' * (len(failed) >= ENOUGH)} tests"
+        return m, "caught", f"{trouble or count} in {time.monotonic() - start:.0f} s; {failed[0].split('::')[-1] if failed else ''}"
+
+    bad = bool(unplantable)
+    with ThreadPoolExecutor(args.j) as pool:
+        for m, verdict, detail in pool.map(attempt, [m for m in mutations if m.name not in unplantable]):
+            print(f"{m.name:12} {verdict}: {detail}", flush=True)
+            bad |= verdict != "caught"
+    sys.exit(bad)
+
+
+if __name__ == "__main__":
+    main()

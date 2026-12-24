@@ -1,0 +1,103 @@
+/// The entry points besides `check`: a source's schema, and a plan's result.
+namespace exec
+
+/// A frame that a plan refers to by its handle: the rows of each block, and where its columns begin in the list that
+/// comes along, block by block.
+pub struct Given { pub handle: u64, pub fields: Vec<base.Field>, pub rows: Vec<u64>, pub at: u64 }
+
+/// The handles of the frames in a plan, for whoever has to find them.
+pub fn frames(plan: [u8]) -> Vec<u64> fails { base.Error } {
+    let out: Vec<u64> = []
+    list_frames(take_plan(plan)?, mut out)
+    out
+}
+fn list_frames(nodes: [Node], mut out: Vec<u64>) {
+    for n in nodes {
+        if n is .Plan { nodes: inner, .. } { list_frames(inner, mut out) }
+        if n is .Call { name, args, options } {
+            if name == "frame" && options.len() == 1 { if options[0] is .Int(h) { out.push(h.to_u64()) } }
+            list_frames(args, mut out)
+        }
+    }
+}
+
+/// What a source node names.
+enum Source { Parquet { path: Vec<u8>, schema: Vec<u8> }, Frame(u64) }
+fn source_of(n: Node) -> Source fails { base.Error } {
+    let .Call { name, options, .. } = n else { fail garbled() }
+    if options.len() == 0 { fail garbled() }
+    match name {
+        "scan_parquet" => {
+            let .Bytes(path) = options[0] else { fail garbled() }
+            let schema: Vec<u8> = []
+            if options.len() > 1 { if options[1] is .Bytes(s) { schema = s.clone() } }
+            .Parquet { path: path.clone(), schema }
+        },
+        "frame" => if options[0] is .Int(h) { .Frame(h.to_u64()) } else { fail garbled() },
+        _ => fail base.unsupported("platelet has no source \"$name\" yet"),
+    }
+}
+
+/// The schema of a file. `source` is one node.
+pub fn scan(source: [u8]) -> Schema needs { std.sys.Fs, base.Caller } fails { base.Error } {
+    let .Parquet { path, .. } = source_of(take_one(source)?)? else { fail garbled() }
+    let file = parquet.Scan.open(path)?
+    let fields = file.fields()
+    file.close()
+    base.check_names(fields, parquet.show_path(path))?
+    Schema { grouped: false, fields }
+}
+
+/// Runs a plan. `given` are the frames it refers to, and `cols` the columns of all of them.
+pub fn collect(plan: [u8], given: [Given], cols: [base.ColumnView]) -> base.Table needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let nodes = take_plan(plan)?
+    let steps = nodes.view_of()[1..]
+    match source_of(nodes[0])? {
+        .Parquet { path, schema } => {
+            let file = parquet.Scan.open(path)?
+            let done = try {
+                let found = Schema { grouped: false, fields: file.fields() }
+                if found.encode() != schema {
+                    fail base.Error { class: "ParseError", text: "${parquet.show_path(path)} changed after it was scanned: its columns are different now\n  scan it again" }
+                }
+                let (q, fields) = compile(steps, found.fields)?
+                file.project(q.columns, q.filter.bounds)?
+                let none = base.TableView { width: 0, rows: [], cols: [] }
+                let s = Input { kind: .Parquet, parquet: move file, table: base.TableScan.new(none, []) }
+                let blocks = try execute(q, s)
+                let Input { parquet: back, .. } = move s
+                file = move back
+                base.Table { fields: move fields, blocks: (move blocks)? }
+            }
+            file.close()
+            (move done)?
+        },
+        .Frame(h) => {
+            for g in given {
+                if g.handle != h { continue }
+                let (q, fields) = compile(steps, g.fields)?
+                let width = g.fields.len()
+                let table = base.TableView { width, rows: g.rows.clone(), cols: cols[g.at..g.at + width * g.rows.len()].to_vec() }
+                let s = Input { kind: .Table, parquet: parquet.Scan.none(), table: base.TableScan.new(table, q.columns) }
+                return base.Table { fields: move fields, blocks: execute(q, s)? }
+            }
+            fail base.broken("a plan refers to a frame that is gone")
+        },
+    }
+}
+
+fn execute(q: Query, s: Input) -> Vec<base.Block> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if !q.grouped { 
+        let out: Vec<base.Block> = []
+        for blocks in move run<base.KeepWorker, Vec<base.Block>, base.Keep>(q, s, base.Keep { types: q.types.clone() })? { Vec.append_move(mut out, move blocks) }
+        return out
+    }
+    let n: u64 = 0
+    for u in 0..s.units() { n += s.rows(u) }
+    if q.outs[0].ty is .String { grouped<base.View>(q, s, n)? } else { grouped<u64>(q, s, n)? }
+}
+fn grouped<K: rows.Key + std.Copy + std.Storable>(q: Query, s: Input, n: u64) -> Vec<base.Block> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let g = rows.Group.new<K>(q.outs[0].name, q.lanes.len(), q.cells, q.outs.clone(), n)
+    let parts = run<rows.GroupWorker<K>, rows.Part<K>, rows.Group<K>>(q, s, g)?
+    rows.finish<K>(g, move parts)?
+}

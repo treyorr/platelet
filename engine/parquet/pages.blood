@@ -1,0 +1,124 @@
+/// Where the pages of a chunk begin, and where that lets a row group be cut.
+namespace parquet
+
+/// Read ahead when only the headers matter.
+const PEEK: u64 = 4096
+/// Decoding this many bytes twice is no loss.
+const FREE: u64 = 65536
+/// Rows are numbered with 32 bits within a unit.
+const MOST: u64 = 1073741824
+
+/// A data page: its first row, the place of its header in the file, and its size once decompressed.
+@derive(Copy, Eq)
+struct Page { row: u64, at: u64, raw: u64 }
+
+/// The data pages of a chunk that have rows, and its dictionary page. Empty for a chunk that no one had to look into.
+struct Pages { data: Vec<Page>, dict: Option<(PageHead, u64)> }
+
+/// Reads all page headers of a chunk of `rows` rows.
+fn list_pages(mut w: Window, fd: i32, c: Chunk, rows: u64) -> Pages needs { std.sys.Fs } fails { Bad } {
+    if c.values != rows { fail .Rows }
+    let out = Pages { data: [], dict: .None }
+    let head = NO_HEAD
+    let at = c.start
+    let row: u64 = 0
+    while row < rows {
+        let body = head_at(mut w, fd, at, c.end, PEEK, mut head)?
+        if head.kind == PAGE_DICT {
+            if out.dict is .Some(_) { fail .Page }
+            out.dict = .Some((head, body))
+        } else if (head.kind == PAGE_V1 || head.kind == PAGE_V2) && head.values > 0 {
+            if head.values > rows - row { fail .Rows }
+            out.data.push(Page { row, at, raw: head.raw_len })
+            row += head.values
+        }
+        at = body + head.len
+    }
+    out
+}
+
+/// A row where a group may be cut: `twice` is the size of the pages that both sides would have to decode, and
+/// `before` that of all pages that begin before it. The other two are the same just after that row.
+@derive(Copy)
+struct Spot { row: u64, twice: u64, before: u64, twice_after: u64, before_after: u64 }
+
+fn spots(chunks: [Pages]) -> Vec<Spot> {
+    let pages: Vec<(u64, u64, u64)> = []      // first row, chunk, size
+    for c in 0..chunks.len() { for p in chunks[c].data { pages.push((p.row, c, p.raw)) } }
+    pages.sort_by { a, b => a.0.cmp(b.0) }
+    let current: Vec<u64> = Vec.filled(chunks.len(), 0)
+    let twice: u64 = 0
+    let before: u64 = 0
+    let out: Vec<Spot> = []
+    let i: u64 = 0
+    while i < pages.len() {
+        let row = pages[i].0
+        let from = i
+        while i < pages.len() && pages[i].0 == row {
+            twice -= current[pages[i].1]
+            i += 1
+        }
+        let s = Spot { row, twice, before, twice_after: 0, before_after: 0 }
+        for k in from..i {
+            let (_, c, raw) = pages[k]
+            current[c] = raw
+            twice += raw
+            before += raw
+        }
+        s.twice_after = twice
+        s.before_after = before
+        out.push(s)
+    }
+    out
+}
+
+/// Where to cut a group of `rows` rows into units. A cut inside a page makes two units decompress it, so cuts go where
+/// pages end. Pages of different columns need not end together, and some writers never let them. Then a cut may split
+/// pages that are small beside what the unit reads anyway; where there is no such place, the unit grows.
+fn page_edges(chunks: [Pages], rows: u64) -> Vec<u64> {
+    let all = spots(chunks)
+    let out: Vec<u64> = []
+    if all.len() == 0 { return base.even_edges(rows) }
+    let from: u64 = 0       // where the unit starts
+    let read: u64 = 0       // `before` there
+    let i: u64 = 0          // the first spot after it
+    while rows - from > base.UNIT {
+        let end = from + base.UNIT
+        let best: Option<Spot> = .None
+        while i < all.len() && all[i].row <= from + base.UNIT / 2 { i += 1 }
+        let k = i
+        while k < all.len() && all[k].row <= end {
+            let s = all[k]
+            if fair(s, read) {
+                let better = if best is .Some(b) { s.twice <= b.twice } else { true }
+                if better { best = .Some(s) }
+            }
+            k += 1
+        }
+        if best is .None {
+            // Inside the pages that lie at `end`, if they are small, or else at the next spot that will do.
+            let here = inside(all, k, end)
+            if fair(here, read) { best = .Some(here) }
+            while best is .None && k < all.len() && all[k].row <= from + MOST {
+                if fair(all[k], read) { best = .Some(all[k]) }
+                k += 1
+            }
+            if best is .None {
+                if rows - from <= MOST { return out }
+                best = .Some(inside(all, k, from + MOST))
+            }
+        }
+        let .Some(cut) = best else { return out }
+        out.push(cut.row)
+        from = cut.row
+        read = cut.before
+    }
+    out
+}
+/// A cut at `row`, between the spots `k - 1` and `k`.
+fn inside(all: [Spot], k: u64, row: u64) -> Spot {
+    let s = all[k - 1]
+    if s.row == row { return s }
+    Spot { row, twice: s.twice_after, before: s.before_after, ..s }
+}
+fn fair(s: Spot, read: u64) -> bool { s.twice <= FREE + (s.before - read) / 4 }

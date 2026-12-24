@@ -127,7 +127,11 @@ platelet.TypeMismatchError: cannot compare Int64 column "units" with String "7"
 Classes: `PlateletError`, with `ColumnNotFoundError`, `TypeMismatchError`, `DuplicateColumnError`,
 `OverflowError`, `CastError`, `ParseError` (file, row and column for CSV; file and column chunk for
 Parquet), `UnsupportedError` (something platelet can't do yet, also a `NotImplementedError`) and `EngineError`. The
-last one means a bug in platelet and says so. A file that can't be opened raises Python's own `OSError`.
+last one means a bug in platelet and says so. A file that can't be opened or read raises Python's own `OSError`, with its
+number and file name. An argument of a wrong Python type is a `TypeError`, unless Polars takes it, and then an
+`UnsupportedError`. Text with half a surrogate pair is a `ValueError`.
+
+`collect()` compares the file's columns with those `scan_parquet` saw, and raises `ParseError` if they changed.
 
 ## 5. Layers
 
@@ -135,25 +139,53 @@ last one means a bug in platelet and says so. A file that can't be opened raises
 src/platelet/     Python: DataFrame, Expr, errors. Builds plans as bytes; holds no query logic
 csrc/_engine.c    CPython stable ABI: capsules, exceptions, GIL release
 csrc/shim.c       the few things Blood can't express: slice addresses, the Arrow structs and their release calls
-engine/ffi        Blood package: exports, handles, the places of a frame's buffers. The only code that may use std.Unsafe
-engine/core       Blood package: columns, kernels, Parquet, CSV, planner, executor. No FFI, no unsafe
+engine/ffi        exports, handles, the places of a frame's buffers. The only package that may use std.Unsafe
+engine/exec       plans, type rules, optimizer, expression programs, pipelines, explain
+engine/rows       operators that need many rows at once: group tables, join, sort, unique, windows
+engine/scalar     functions from values to values: arithmetic, comparison, logic, cast, text, time
+engine/parquet    Parquet reader and writer
+engine/csv        CSV reader and writer
+engine/base       types, columns, batches, bitmaps, text views, errors, workers, the scan of tables in memory
 ```
+
+`base` depends on nothing, `ffi` on `exec`, `exec` on the rest; the four in the middle know only `base`. Each is a
+Blood package, so a type error in one doesn't stop work on another, and none but `ffi` declares foreign functions,
+so the compiler refuses unsafe code everywhere else. `engine/CONTRACT.md` lists what a package may use of another. The CSV
+package is called `platelet.csv`, because `csv` is Blood's own.
 
 Blood builds to a static library, and clang links it with the two C files into one
 `_engine.abi3.so`. There is one wheel per platform (`cp310-abi3`) and it links nothing but libc. We don't
 use ctypes, because it is about seven times slower per call and has to import a module to start.
 
-`engine/core` declares no `ffi`, so the compiler refuses unsafe code there. Foreign memory becomes
-an ordinary slice in `engine/ffi` before core sees it.
+**Plans travel as calls.** A plan is a list of nodes: a source, then steps. A node is a column, a literal, or a call: a
+name, a list of argument nodes and a list of literal options. Functions, aggregates and steps all look like this
+(`add`, `str.contains`, `sum`, `filter`, `join`), so a new function is one row in the table of names, types and
+kernels in `exec`, and one Python method. Python never decides whether a call is valid. The bytes are specified in
+`engine/exec/decode.blood`.
 
 ## 6. Memory and ownership
 
-**Layout is Arrow's**, so export hands over pointers: fixed-width values in typed vectors, validity as
+**At rest, the layout is Arrow's**, so export hands over pointers: each type at its own width, validity as
 least-significant-bit-first `u64` words (absent when there are no nulls), Boolean as bits, strings as 16-byte
-Utf8View structs over data buffers. `pkg/arrow` isn't used: it has no C Data Interface and its slices copy.
+Utf8View structs over one data buffer. `pkg/arrow` isn't used: it has no C Data Interface and its slices copy.
+All of it is held as bytes, so a scan can't tell our memory from anyone else's: it takes a `ColumnView`, which is byte
+slices and the bit where the first row is. `ffi` makes those slices from addresses, and holds the owner until the query is
+done. Numbers from Arrow are scanned where they lie. Text is too when it comes as views over one data buffer; text behind
+offsets or in many buffers is gathered into one on the way in.
 
-**Shared at rest, slices in flight.** A frame that Python can see is `Shared<Frame>` over chunks of
-`Shared<Column>`, so select, rename and slice of a collected frame copy nothing. Operators never touch
+**In flight, there are only four kinds of values.** A batch holds signed integers, dates, times and Booleans as `i64`, unsigned
+integers as `u64`, floats as `f64`, and text as views. Loading widens and storing narrows. So a kernel is written for
+three number kinds instead of ten types, and an integer overflow is a range check on the exact 64-bit result. `Float32`
+arithmetic rounds after every operation, which gives the same result as computing in `Float32`. A column that is only
+passed along is moved at its own width. Null flags are bitmaps in flight as well.
+
+**A lane is a column of a batch that isn't decoded yet:** bytes at rest, dictionary codes, or values in flight, with
+bitmaps of the nulls and of the rows that count. Whoever takes it decides how much to decode. A filter looks at the
+dictionary, a group key stays a code, a sum widens, a frame moves the bytes.
+
+**Shared at rest, slices in flight.** A frame that Python can see is a `Shared<Frame>` in `ffi`: a list of places, and the
+owner of the memory they point to. Select, rename and slice of a collected frame are to copy nothing but places, which
+isn't built yet. Operators never touch
 `Shared`: a query borrows its sources as slices for as long as it runs, and works in buffers owned by its
 workers.
 
@@ -170,19 +202,44 @@ The answer is the new schema or an error, so checking keeps no state and leaks n
 sends the whole plan. The optimizer pushes down projections, filters and limits, folds constants, shares
 repeated expressions, and drops order that nothing observes.
 
-**Two sizes.** Work is handed out in *morsels* of 65,536 rows from an atomic cursor, which keeps the slower
-efficiency cores busy without making the fast ones wait. Inside a morsel, expressions run on *batches* of
-4,096 rows into buffers each worker reuses. A Parquet group-by hands out units (below) instead, in batches of up to
-16,384 rows that never cross a page, so a batch is either all dictionary codes or all plain values. Reuse matters:
-writing 10M fresh rows costs two to three times as much as writing the same rows through a reused buffer.
+**Stages.** A plan is cut where an operator needs all its rows: group-by, join build, sort, unique, windows. Each piece is a
+pipeline of a source (Parquet, CSV or a frame), steps that work batch by batch (filter, project, probe), and a sink
+(a frame, a group table, sort runs, a file).
+
+A sink is a trait. A source can't be one, because Blood's traits are pure and a source reads files. So every source has
+the same few functions, and `exec` holds a tag and picks the source once per batch and column, which costs nothing
+measurable. If units fail, the error of the first one in input order is raised, whatever the timing.
+
+**Units and batches.** The input is cut into fixed *units* of 262,144 rows or fewer: large row groups are cut and small
+ones joined. Workers take units from an atomic cursor, which keeps the slower efficiency cores busy without making the
+fast ones wait. Inside a unit, work runs on *batches* of up to 16,384 rows in buffers each worker reuses, because writing
+10M fresh rows costs two to three times as much as writing the same rows through a reused buffer. A Parquet batch never
+crosses a page, so it is either all dictionary codes or all plain values. What a unit produces is combined in input
+order, so results, float sums included, don't depend on threads.
+
+**Cuts follow pages.** A unit that starts inside a page decompresses the page again, which once cost a file with one large
+page six times what Polars took. So the page headers of a row group that will be cut are read once, in parallel, and cuts go
+where pages end. The pages of different columns need not end together, and in files that Polars writes they never do. A
+strict rule would make such a row group one unit. So a cut may split pages that hold at most 64 KiB more than a quarter of
+what the unit reads. Where there is no such place, the unit grows, up to 2^30 rows.
+
+**Hashes are seeded.** Every hash of user data mixes in a random number drawn once per process, and maps by name use
+SipHash with the same seed. Otherwise a file could be made whose keys all collide: 200,000 of them took 10 seconds. Results,
+down to the bytes, don't depend on the seed. `PLATELET_HASH_SEED` fixes it, so that tests can show that.
+
+**Ctrl-C stops a query.** Workers ask between batches whether to go on. On Python's main thread, asking also takes the GIL
+every 50 ms and lets Python run its signal handlers; when a worker there runs out of units it keeps asking until the
+others are done. If a handler raises, the query unwinds like any failure, so nothing leaks. A single page is
+decompressed without asking. Queries on other threads can't be interrupted, as Python runs no handlers there.
 
 **Filters** produce bitmaps that combine with `&`. Columns are compacted once, after the last predicate.
 
-**Group-by.** The input is cut into fixed *units* of at most 262,144 rows: large row groups are cut and small ones
-joined, so that ten workers finish close together. A unit aggregates into its own small table. If its keys turn out
-mostly distinct, judged by how often the first rows repeat a key, the table is given up and the unit's remaining rows
-are partitioned by hash. Each partition is then merged into a table sized from its row count. Units are combined in
-input order. The choice depends only on the data, so results, float sums included, don't depend on threads.
+**Expressions** compile to a short program over batch registers. Repeated parts run once. An operation that can fail
+reports the rows where it did, and they count only if the row is still selected and `when/then` chose that branch.
+
+**Group-by.** A unit aggregates into its own small table. If its keys turn out mostly distinct, judged by how often the
+first rows repeat a key, the table is given up and the unit's remaining rows are partitioned by hash. Each partition is
+then merged into a table sized from its row count. The choice depends only on the data.
 
 **First-seen order** needs no sort. Every group remembers its first row. Marking those rows in a bitmap makes
 the output position of a group the number of marks before it, and groups inside a partition are already in
@@ -214,4 +271,4 @@ Python process.
 
 A trap in Blood skips cleanup and leaks whatever is live, and a stack overflow ends the process. So anything a user or
 a file can cause is a typed failure (`fails`), never a trap: indexes, types and lengths are checked at the boundary,
-and expression depth is limited. A trap that does happen reaches Python as `EngineError`, and is our bug.
+and expressions nest at most 200 deep, which takes half of the 512 KiB stack of a macOS thread. A trap that does happen reaches Python as `EngineError`, and is our bug.

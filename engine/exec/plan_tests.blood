@@ -1,0 +1,85 @@
+namespace exec
+
+fn keeps(how: Test, flip: bool, word: u64, xs: [u64]) -> u64 {
+    let r = base.Register.new()
+    r.rows = xs.len()
+    r.words = xs.to_vec()
+    let out: Vec<u64> = [0]
+    let v = Verdicts { dict: 0, table: [] }
+    test_leaf(r.lane(.Int64), Leaf { column: 0, how, flip, word, view: base.NO_VIEW, heap: [] }, mut v, mut out.view_of_mut())
+    out[0]
+}
+
+fn int_filter(op: base.Compare, x: f64, xs: [i64]) -> u64 fails { base.Error } {
+    let l = provide { base.Alone(1) } {
+        let q = Query.new()
+        leaf_of(mut q, Columns.of([base.Field.of("a", .Int64)]), "a", op, .Float(x), true)?
+    }
+    let ws: Vec<u64> = [v.to_u64() for v in xs]
+    keeps(l.how, l.flip, l.word, ws)
+}
+
+test "integers compare with floats exactly" {
+    let xs = [-3i64, 2, 3, std.i64.MAX]
+    assert int_filter(.Gt, 2.5, xs)? == 0b1100    // >
+    assert int_filter(.Ge, 3.0, xs)? == 0b1100    // >=
+    assert int_filter(.Lt, -2.5, xs)? == 0b0001   // <
+    assert int_filter(.Le, 1e300, xs)? == 0b1111  // <=
+    assert int_filter(.Gt, 1e300, xs)? == 0
+    assert int_filter(.Eq, 2.5, xs)? == 0         // ==
+    assert int_filter(.Ne, 2.5, xs)? == 0b1111    // !=
+    assert int_filter(.Eq, 3.0, xs)? == 0b0100
+    assert int_filter(.Gt, 9223372036854775807.0, xs)? == 0   // 2**63 as a float
+    assert int_filter(.Lt, std.f64.NAN, xs)? == 0b1111        // NaN is above everything
+}
+
+test "float comparisons treat NaN as the largest value" {
+    let xs: Vec<u64> = [x.to_bits() for x in [1.0f64, std.f64.NAN, 3.0]]
+    let two = (2.0f64).to_bits()
+    assert keeps(.LeF, true, two, xs) == 0b110    // > 2
+    assert keeps(.LtF, false, two, xs) == 0b001   // < 2
+    assert keeps(.NumF, true, 0, xs) == 0b010     // == NaN
+}
+
+/// A node as Python writes it.
+fn put_text(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+}
+fn group_step(key: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(3)
+    put_text(mut b, "group_by")
+    b.push_u32_le(1)
+    b.push_byte(1)
+    put_text(mut b, key)
+    b.push_u32_le(1)
+    b.push_byte(2)
+    b.push_u64_le(1)
+    b
+}
+fn check_failure(schema: Schema, step: [u8]) -> str { try { let _ = provide { base.Alone(1) } { check(schema.encode(), step)? }; "" } catch { e => "${e.class}: ${e.text}" } }
+
+test "a plan step reports its mistakes" {
+    let schema = Schema { grouped: false, fields: [base.Field.of("price", .Int64)] }
+    let step = group_step("prcie")
+    assert check_failure(schema, step) == "ColumnNotFoundError: no column \"prcie\"\n  did you mean \"price\"?\n  columns: price"
+    assert check_failure(schema, group_step("price")) == ""
+    for n in 0..step.len() { assert check_failure(schema, step.view_of()[0..n]).starts_with("EngineError") }
+}
+
+test "nesting has a limit" {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..100000 {
+        b.push_byte(3)
+        put_text(mut b, "or")
+        b.push_u32_le(2)
+    }
+    assert check_failure(Schema { grouped: false, fields: [] }, b).starts_with("UnsupportedError")
+}
+
+test "a schema survives the trip" {
+    let s = Schema { grouped: true, fields: [base.Field { name: "t", ty: .Datetime, note: "Europe/Oslo" }, base.Field { name: "l", ty: .Other, note: "List" }] }
+    let back = Schema.decode(s.encode())?
+    assert back.grouped && back.fields[0].shown() == "Datetime(Europe/Oslo)" && back.fields[1].shown() == "List" && back.fields[1].ty is .Other
+}

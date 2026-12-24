@@ -1,4 +1,4 @@
 Workspace {
-    members: ["core", "ffi"]
+    members: ["base", "parquet", "rows", "scalar", "csv", "exec", "ffi"]
     toolchain: "0.0.21"
 }

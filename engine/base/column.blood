@@ -1,0 +1,214 @@
+/// Columns at rest, in Arrow's layout, and borrowed views of them.
+namespace base
+
+/// Values lie at the type's own width in `data`: Booleans as bits, text as views over `heap`. `valid` is a bitmap
+/// in whole 64-bit words, empty when nothing is null.
+pub struct Column {
+    pub ty: Type
+    pub rows: u64
+    pub nulls: u64
+    pub data: Vec<u8>
+    pub heap: Vec<u8>
+    pub valid: Vec<u8>
+}
+pub struct Block { pub rows: u64, pub cols: Vec<Column> }
+pub struct Table { pub fields: Vec<Field>, pub blocks: Vec<Block> }
+
+/// A borrowed column, of ours or of anyone who has it in Arrow's layout. `shift` is the place of the first row's bit
+/// in `valid`, and in `data` for Booleans. Nothing past the last row is read.
+@derive(Copy)
+pub struct ColumnView {
+    pub ty: Type
+    pub rows: u64
+    pub data: [u8]
+    pub heap: [u8]
+    pub valid: [u8]
+    pub shift: u64
+}
+/// A borrowed table: the rows of each block, and the columns block by block, `width` of them each.
+pub struct TableView { pub width: u64, pub rows: Vec<u64>, pub cols: Vec<ColumnView> }
+
+/// A column to append to.
+pub fn Column.new(ty: Type) -> Column { Column { ty, rows: 0, nulls: 0, data: [], heap: [], valid: [] } }
+/// A column of `rows` zeros, or empty strings, to `put` values in.
+pub fn Column.sized(ty: Type, rows: u64) -> Column {
+    let bytes = if ty is .Boolean { words(rows) * 8 } else { rows * ty.width() }
+    Column { ty, rows, nulls: 0, data: Vec.zeroed_u8(bytes), heap: [], valid: [] }
+}
+
+pub fn Column.view(c: Column) -> ColumnView from { c } { ColumnView { ty: c.ty, rows: c.rows, data: c.data, heap: c.heap, valid: c.valid, shift: 0 } }
+pub fn Table.view(t: Table) -> TableView from { t } {
+    TableView { width: t.fields.len(), rows: [b.rows for b in t.blocks], cols: [col_at(t, i) for i in 0..t.blocks.len() * t.fields.len()] }
+}
+priv fn col_at(t: Table, i: u64) -> ColumnView from { t } { block_view(t.blocks[i / t.fields.len()], i % t.fields.len()) }
+priv fn block_view(b: Block, i: u64) -> ColumnView from { b } { b.cols[i].view() }
+
+/// Makes the null flags explicit.
+priv fn flag_all(mut c: Column, rows: u64) {
+    c.valid = Vec.zeroed_u8(words(rows) * 8)
+    for i in 0..words(rows) { std.bytes.store_u64_le(mut c.valid.items, i * 8, low_bits(rows - i * 64)) }
+}
+
+/// Makes row `at` null, once. Its value becomes zero.
+pub fn Column.set_null(mut c: Column, at: u64) {
+    if c.valid.len() == 0 { flag_all(mut c, c.rows) }
+    c.valid[at / 8] &= ~(1u8 << (at % 8).to_u8())
+    c.nulls += 1
+    if c.ty is .Boolean { c.data[at / 8] &= ~(1u8 << (at % 8).to_u8()) }
+    else { for i in at * c.ty.width()..(at + 1) * c.ty.width() { c.data[i] = 0 } }
+}
+
+/// Stores values in flight at rows `at`, narrowed to the column's width, which they fit. Not for text.
+pub fn Column.put(mut c: Column, xs: [u64], at: [u32]) {
+    match c.ty {
+        .Boolean => for i in 0..xs.len() { if xs[i] != 0 { c.data[(at[i] >> 3).to_u64()] |= 1u8 << (at[i] & 7).to_u8() } },
+        .Float32 => for i in 0..xs.len() { std.bytes.store_u32_le(mut c.data.items, at[i].to_u64() * 4, narrow_float(xs[i])) },
+        _ => match c.ty.width() {
+            8 => put_cells<u64>(xs, at, mut c.data.view_of_mut()),
+            4 => put_cells<u32>(xs, at, mut c.data.view_of_mut()),
+            2 => put_cells<u16>(xs, at, mut c.data.view_of_mut()),
+            _ => put_cells<u8>(xs, at, mut c.data.view_of_mut()),
+        },
+    }
+}
+/// Stores one value in a column whose type takes 8 bytes.
+@inline(always)
+pub fn Column.put_word(mut c: Column, at: u64, x: u64) { std.bytes.store_u64_le(mut c.data.items, at.wrapping_mul(8), x) }
+/// Stores a view at row `at` whose text is in the column's heap already.
+@inline
+pub fn Column.put_view(mut c: Column, at: u64, v: View) { Cell.set<View>(mut c.data.view_of_mut(), at, v) }
+/// Stores text at row `at`, copying what doesn't fit the view.
+@inline
+pub fn Column.put_text(mut c: Column, at: u64, v: View, from: [u8]) { Cell.set<View>(mut c.data.view_of_mut(), at, View.keep(v, from, mut c.heap)) }
+
+@inline(always)
+priv fn narrow_float(x: u64) -> u32 { std.f64.from_bits(x).to_f32().to_bits() }
+
+/// A value at rest of one width.
+priv trait Cell {
+    fn of(x: u64) -> Self from {};
+    fn get(b: [u8], i: u64) -> Self from {};
+    fn set(mut b: [u8], i: u64, x: Self);
+}
+impl Cell for u8 {
+    @inline(always) fn of(x: u64) -> u8 { x.to_u8() }
+    @inline(always) fn get(b: [u8], i: u64) -> u8 { b[i] }
+    @inline(always) fn set(mut b: [u8], i: u64, x: u8) { b[i] = x }
+}
+impl Cell for u16 {
+    @inline(always) fn of(x: u64) -> u16 { x.to_u16() }
+    @inline(always) fn get(b: [u8], i: u64) -> u16 { std.bytes.load_u16_le(b, i.wrapping_mul(2)) }
+    @inline(always) fn set(mut b: [u8], i: u64, x: u16) { std.bytes.store_u16_le_slice(mut b, i.wrapping_mul(2), x) }
+}
+impl Cell for u32 {
+    @inline(always) fn of(x: u64) -> u32 { x.to_u32() }
+    @inline(always) fn get(b: [u8], i: u64) -> u32 { std.bytes.load_u32_le(b, i.wrapping_mul(4)) }
+    @inline(always) fn set(mut b: [u8], i: u64, x: u32) { std.bytes.store_u32_le_slice(mut b, i.wrapping_mul(4), x) }
+}
+impl Cell for u64 {
+    @inline(always) fn of(x: u64) -> u64 { x }
+    @inline(always) fn get(b: [u8], i: u64) -> u64 { std.bytes.load_u64_le(b, i.wrapping_mul(8)) }
+    @inline(always) fn set(mut b: [u8], i: u64, x: u64) { std.bytes.store_u64_le_slice(mut b, i.wrapping_mul(8), x) }
+}
+impl Cell for View {
+    @inline(always) fn of(x: u64) -> View { NO_VIEW }
+    @inline(always) fn get(b: [u8], i: u64) -> View { Rows.at<Bytes16>(Bytes16 { b }, i) }
+    @inline(always)
+    fn set(mut b: [u8], i: u64, x: View) {
+        std.bytes.store_u64_le_slice(mut b, i.wrapping_mul(16), x.a)
+        std.bytes.store_u64_le_slice(mut b, i.wrapping_mul(16).wrapping_add(8), x.b)
+    }
+}
+
+@inline(never)
+priv fn put_cells<T: Cell + std.Copy>(xs: [u64], at: [u32], mut out: [u8]) requires xs.len == at.len { for i in 0..xs.len() { Cell.set<T>(mut out, at[i].to_u64(), Cell.of<T>(xs[i])) } }
+@inline(never)
+priv fn store_cells<T: Cell + std.Copy>(xs: [u64], mut out: [u8]) { for i in 0..xs.len() { Cell.set<T>(mut out, i, Cell.of<T>(xs[i])) } }
+
+/// Moves the selected cells together without looking at them.
+@inline(never)
+@overflow(wrap)
+priv fn pack<T: Cell + std.Copy>(src: [u8], n: u64, sel: [u64], mut out: [u8]) {
+    if sel.len() == 0 {
+        for i in 0..n { Cell.set<T>(mut out, i, Cell.get<T>(src, i)) }
+        return
+    }
+    let j: u64 = 0
+    for w in 0..words(n) {
+        let x = sel[w]
+        let at = w * 64
+        if x == std.u64.MAX {
+            for k in 0..64 { Cell.set<T>(mut out, j + k, Cell.get<T>(src, at + k)) }
+            j += 64
+            continue
+        }
+        while x != 0 {
+            Cell.set<T>(mut out, j, Cell.get<T>(src, at + x.trailing_zeros()))
+            j += 1
+            x &= x - 1
+        }
+    }
+}
+
+/// Appends the rows of a lane that count. A lane at rest in the column's own width is only moved. Everything else
+/// passes through `r`, whose contents are lost.
+pub fn Column.append(mut c: Column, l: Lane, mut r: Register) {
+    let n = l.kept
+    let at = c.rows
+    c.rows += n
+    l.load_nulls(mut r)
+    if r.nulls || c.valid.len() > 0 {
+        if c.valid.len() == 0 { flag_all(mut c, at) }
+        if !r.nulls {
+            grow(mut r.valid, words(n), 0)
+            for w in 0..words(n) { r.valid[w] = std.u64.MAX }
+        } else { c.nulls += n - count_bits(r.valid.view_of()[0..words(n)]) }
+        append_bits(mut c.valid, at, r.valid, n)
+    }
+    let width = c.ty.width()
+    if c.ty is .Boolean {
+        if l.held is .Bits {
+            grow(mut r.words, words(n) + 1, 0)
+            let _ = compact_bits(l.words, l.rows, l.sel, mut r.words.view_of_mut())
+        } else {
+            l.load(mut r)
+            for w in 0..words(n) {
+                let bits: u64 = 0
+                for k in 0..std.num.min(n - w * 64, 64u64) { bits |= (r.words[w * 64 + k] & 1) << k }
+                r.words[w] = bits
+            }
+        }
+        append_bits(mut c.data, at, r.words, n)
+        return
+    }
+    if c.ty is .String {
+        l.load(mut r)
+        c.data.resize_u8((at + n) * 16, 0)
+        for i in 0..n { if !r.nulls || has(r.valid, i) { c.put_text(at + i, r.views[i], l.heap) } }
+        return
+    }
+    let raw = l.held is .Plain && l.width == width
+    if !raw { l.load(mut r) }
+    c.data.reserve_u8(n * width)
+    c.data.resize_u8((at + n) * width, 0)
+    let to = at * width
+    if raw {
+        match width {
+            8 => pack<u64>(l.bytes, l.rows, l.sel, mut c.data.slice_mut(to, to + n * 8)),
+            4 => pack<u32>(l.bytes, l.rows, l.sel, mut c.data.slice_mut(to, to + n * 4)),
+            2 => pack<u16>(l.bytes, l.rows, l.sel, mut c.data.slice_mut(to, to + n * 2)),
+            _ => pack<u8>(l.bytes, l.rows, l.sel, mut c.data.slice_mut(to, to + n)),
+        }
+        return
+    }
+    let xs = r.words.view_of()[0..n]
+    if c.ty is .Float32 { for i in 0..n { std.bytes.store_u32_le(mut c.data.items, to + i * 4, narrow_float(xs[i])) } }
+    else {
+        match width {
+            8 => store_cells<u64>(xs, mut c.data.slice_mut(to, to + n * 8)),
+            4 => store_cells<u32>(xs, mut c.data.slice_mut(to, to + n * 4)),
+            2 => store_cells<u16>(xs, mut c.data.slice_mut(to, to + n * 2)),
+            _ => store_cells<u8>(xs, mut c.data.slice_mut(to, to + n)),
+        }
+    }
+}

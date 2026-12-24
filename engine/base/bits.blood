@@ -1,0 +1,194 @@
+/// Bitmaps (least significant bit first, 64 rows a word) and the kernels that select rows by them.
+namespace base
+
+/// The lowest `n` bits set; all of them from 64 on.
+@inline(always)
+@overflow(wrap)
+pub fn low_bits(n: u64) -> u64 { if n >= 64 { std.u64.MAX } else { (1u64 << n) - 1 } }
+
+pub fn words(n: u64) -> u64 { (n + 63) / 64 }
+
+@overflow(wrap)
+pub fn set_bits(mut bits: [u64], from: u64, n: u64) {
+    let i = from
+    let end = from + n
+    while i < end {
+        let sh = i & 63
+        let k = std.num.min(end - i, 64 - sh)
+        bits[i >> 6] |= low_bits(k) << sh
+        i += k
+    }
+}
+
+pub fn count_bits(bits: [u64]) -> u64 {
+    let n: u64 = 0
+    for w in bits { n = n.wrapping_add(w.popcount()) }
+    n
+}
+
+/// Whether bit `i` is set. An empty bitmap has every bit set, as the null flags of a column without nulls.
+@inline(always)
+@overflow(wrap)
+pub fn has(bits: [u64], i: u64) -> bool { bits.len() == 0 || ((bits[i >> 6] >> (i & 63)) & 1) == 1 }
+
+/// Copies bits `from..from + n` of a bitmap at rest to the start of `out`, zeroing the rest of the last word. Reads
+/// no byte that holds none of them. Answers how many are set.
+@overflow(wrap)
+pub fn read_bits(src: [u8], from: u64, n: u64, mut out: [u64]) -> u64 {
+    let sh = from & 7
+    let set: u64 = 0
+    for i in 0..words(n) {
+        let p = (from >> 3) + i * 8
+        let w: u64 = 0
+        if p + 9 <= src.len() {
+            w = std.bytes.load_u64_le(src, p) >> sh
+            if sh != 0 { w |= src[p + 8].to_u64() << (64 - sh) }
+        } else {
+            for k in 0..std.num.min(src.len() - p, 9u64) {
+                let b = src[p + k].to_u64()
+                w |= if k == 0 { b >> sh } else if k * 8 - sh < 64 { b << (k * 8 - sh) } else { 0 }
+            }
+        }
+        w &= low_bits(n - i * 64)
+        out[i] = w
+        set += w.popcount()
+    }
+    set
+}
+
+/// Writes the first `n` bits of `bits` to a bitmap at rest from bit `at` on, which is its end.
+@overflow(wrap)
+pub fn append_bits(mut to: Vec<u8>, at: u64, bits: [u64], n: u64) {
+    if to.len() < words(at + n) * 8 { to.resize_u8(words(at + n) * 8, 0) }
+    let sh = at & 63
+    for i in 0..words(n) {
+        let w = bits[i] & low_bits(n - i * 64)
+        or_word(mut to, (at >> 6) + i, w << sh)
+        if sh != 0 && (w >> (64 - sh)) != 0 { or_word(mut to, (at >> 6) + i + 1, w >> (64 - sh)) }
+    }
+}
+@inline(always)
+@overflow(wrap)
+priv fn or_word(mut to: Vec<u8>, i: u64, w: u64) {
+    let old = std.bytes.load_u64_le(to, i * 8)
+    std.bytes.store_u64_le(mut to.items, i * 8, old | w)
+}
+
+/// Where a kernel reads its rows. Values at rest are read at their own width and widened.
+pub trait Rows<T> { fn at(r: Self, i: u64) -> T from {}; }
+
+@derive(Copy) pub struct Words { pub xs: [u64] }
+@derive(Copy) pub struct Codes { pub xs: [u32] }
+@derive(Copy) pub struct Views { pub xs: [View] }
+/// Eight bytes a value, whatever they mean, and the narrower ones by how they widen.
+@derive(Copy) pub struct Bytes8 { pub b: [u8] }
+@derive(Copy) pub struct Signed4 { pub b: [u8] }
+@derive(Copy) pub struct Signed2 { pub b: [u8] }
+@derive(Copy) pub struct Signed1 { pub b: [u8] }
+@derive(Copy) pub struct Plain4 { pub b: [u8] }
+@derive(Copy) pub struct Plain2 { pub b: [u8] }
+@derive(Copy) pub struct Plain1 { pub b: [u8] }
+@derive(Copy) pub struct Float4 { pub b: [u8] }
+@derive(Copy) pub struct Bytes16 { pub b: [u8] }
+impl Rows<u64> for Words { @inline(always) fn at(r: Words, i: u64) -> u64 { r.xs[i] } }
+impl Rows<u32> for Codes { @inline(always) fn at(r: Codes, i: u64) -> u32 { r.xs[i] } }
+impl Rows<View> for Views { @inline(always) fn at(r: Views, i: u64) -> View { r.xs[i] } }
+impl Rows<u64> for Bytes8 { @inline(always) fn at(r: Bytes8, i: u64) -> u64 { std.bytes.load_u64_le(r.b, i.wrapping_mul(8)) } }
+impl Rows<u64> for Signed4 { @inline(always) fn at(r: Signed4, i: u64) -> u64 { std.bytes.load_u32_le(r.b, i.wrapping_mul(4)).to_i32().to_i64().to_u64() } }
+impl Rows<u64> for Signed2 { @inline(always) fn at(r: Signed2, i: u64) -> u64 { std.bytes.load_u16_le(r.b, i.wrapping_mul(2)).to_i16().to_i64().to_u64() } }
+impl Rows<u64> for Signed1 { @inline(always) fn at(r: Signed1, i: u64) -> u64 { r.b[i].to_i8().to_i64().to_u64() } }
+impl Rows<u64> for Plain4 { @inline(always) fn at(r: Plain4, i: u64) -> u64 { std.bytes.load_u32_le(r.b, i.wrapping_mul(4)).to_u64() } }
+impl Rows<u64> for Plain2 { @inline(always) fn at(r: Plain2, i: u64) -> u64 { std.bytes.load_u16_le(r.b, i.wrapping_mul(2)).to_u64() } }
+impl Rows<u64> for Plain1 { @inline(always) fn at(r: Plain1, i: u64) -> u64 { r.b[i].to_u64() } }
+impl Rows<u64> for Float4 { @inline(always) fn at(r: Float4, i: u64) -> u64 { std.f32.from_bits(std.bytes.load_u32_le(r.b, i.wrapping_mul(4))).to_f64().to_bits() } }
+impl Rows<View> for Bytes16 {
+    @inline(always)
+    fn at(r: Bytes16, i: u64) -> View { View { a: std.bytes.load_u64_le(r.b, i.wrapping_mul(16)), b: std.bytes.load_u64_le(r.b, i.wrapping_mul(16).wrapping_add(8)) } }
+}
+
+/// Writes the rows of `src` whose bit is set to `out`, which has 64 elements to spare. Bits from `n`
+/// on are zero, and an empty `sel` takes every row. Answers how many rows it wrote.
+@inline(never)
+@overflow(wrap)
+pub fn compact<T: std.Copy, R: Rows<T> + std.Copy>(src: R, n: u64, sel: [u64], mut out: [T]) -> u64 {
+    let j: u64 = 0
+    for w in 0..words(n) {
+        let x = if sel.len() == 0 { low_bits(n - w * 64) } else { sel[w] }
+        if x == 0 { continue }
+        let hits = x.popcount()
+        let base = w * 64
+        if hits == 64 { copy_word<T, R>(src, base, mut out[j..j + 64]) }
+        else if hits <= 12 || base + 64 > n { pick_word<T, R>(src, base, x, mut out[j..j + 64]) }
+        else { squeeze_word<T, R>(src, base, x, mut out[j..j + 64]) }
+        j += hits
+    }
+    j
+}
+@inline(always)
+@overflow(wrap)
+priv fn copy_word<T: std.Copy, R: Rows<T> + std.Copy>(src: R, base: u64, mut out: [T]) requires out.len == 64 {
+    for k in 0..64 { out[k] = Rows.at<R>(src, base + k) }
+}
+@inline(always)
+@overflow(wrap)
+priv fn pick_word<T: std.Copy, R: Rows<T> + std.Copy>(src: R, base: u64, bits: u64, mut out: [T]) requires out.len == 64 {
+    let x = bits
+    let p: u64 = 0
+    while x != 0 {
+        out[p & 63] = Rows.at<R>(src, base + x.trailing_zeros())
+        p += 1
+        x &= x - 1
+    }
+}
+@inline(always)
+@overflow(wrap)
+priv fn squeeze_word<T: std.Copy, R: Rows<T> + std.Copy>(src: R, base: u64, x: u64, mut out: [T]) requires out.len == 64 {
+    let p: u64 = 0
+    for k in 0..64 {
+        out[p & 63] = Rows.at<R>(src, base + k)
+        p += (x >> k) & 1
+    }
+}
+
+/// The selected bits of `bits`, moved together. An empty `sel` takes all `n`. Answers how many of them are set.
+@inline(never)
+@overflow(wrap)
+pub fn compact_bits(bits: [u64], n: u64, sel: [u64], mut out: [u64]) -> u64 {
+    let j: u64 = 0
+    let set: u64 = 0
+    let word: u64 = 0
+    for w in 0..words(n) {
+        let x = if sel.len() == 0 { low_bits(n - w * 64) } else { sel[w] }
+        let v = bits[w]
+        while x != 0 {
+            let bit = (v >> x.trailing_zeros()) & 1
+            word |= bit << (j & 63)
+            set += bit
+            j += 1
+            if (j & 63) == 0 {
+                out[(j >> 6) - 1] = word
+                word = 0
+            }
+            x &= x - 1
+        }
+    }
+    if (j & 63) != 0 { out[j >> 6] = word }
+    set
+}
+
+/// Replaces each code by its dictionary entry. Codes were checked against the dictionary before.
+@inline(never)
+pub fn gather<T: std.Copy>(dict: [T], codes: [u32], mut out: [T]) requires codes.len == out.len {
+    for i in 0..codes.len() { out[i] = dict[codes[i].to_u64()] }
+}
+
+/// Appends without a capacity check per element.
+pub fn append<T: std.Copy>(mut v: Vec<T>, xs: [T]) {
+    let at = v.len()
+    v.items.reserve(xs.len())
+    v.items.copy_from_slice(at, xs, 0, xs.len())
+}
+
+
+/// Makes sure that a buffer that is reused has room for `n` values. What it held is lost if it grows.
+pub fn grow<T: std.Copy>(mut v: Vec<T>, n: u64, zero: T) { if v.len() < n { v = Vec.filled(n, zero.clone()) } }

@@ -48,7 +48,7 @@ def missing_feature(exc: BaseException) -> str | None:
     tb = exc.__traceback__
     while tb.tb_next:
         tb = tb.tb_next
-    if not _in_platelet(getattr(owner, "__module__", owner.__name__)) or _in_platelet(tb.tb_frame.f_globals["__name__"]):
+    if not _in_platelet(getattr(owner, "__module__", owner.__name__)) or _in_platelet(tb.tb_frame.f_globals.get("__name__", "")):
         return None
     return f"{owner.__name__}.{exc.name}"
 

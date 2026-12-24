@@ -32,5 +32,22 @@ struct ArrowArrayStream {
     void *private_data;
 };
 
+/* A stream of ours, whose memory plc_drop_import frees. `Import` and `Piece` in engine/ffi/frame.blood. */
+typedef struct {
+    uint64_t type, rows, nulls, shift, valid, values, heap, heap_len;
+    uint64_t kind;
+} Piece;
+typedef struct {
+    uint64_t schema, schema_len, blocks, rows, pieces;
+} Import;
+
+/* A query that can be stopped, on the stack of whoever waits for it. */
+typedef struct {
+    void *thread;  /* the PyThreadState that let go of the GIL */
+    uint64_t looked; /* when signals were looked after last, in nanoseconds */
+    uint64_t caller; /* the thread */
+    _Atomic int stop;
+} Call;
+
 /* Streams a frame, one batch per block, without copying. Answers 0, or an errno code. */
 int plc_stream(uint64_t frame, struct ArrowArrayStream *out);

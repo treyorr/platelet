@@ -150,6 +150,6 @@ for unit, factor in (("ms", 1), ("ns", 1000)):
     values = pa.array([v and v * factor for v in MOMENTS], pa.int64()).cast(pa.timestamp(unit))
     options = {"diverges": "times-are-microseconds", "expect": retyped(a=pa.timestamp("us"))}
     case(f"in/from_arrow {unit}", lambda pl, f: f.t, tables={"t": {"a": values}}, **options)
-    case(f"in/parquet {unit}", lambda pl, f, u=unit, v=values: pl.scan_parquet(from_parquet(u, {"a": v})), **options)
+    case(f"in/parquet {unit}", lambda pl, f, u=unit, v=values: pl.scan_parquet(from_parquet(u, {"a": v})), tables={}, **options)
 case("in/DataFrame of a dict", lambda pl, f: pl.DataFrame({"a": [1, None], "b": [1.5, 2.0], "s": ["x", None], "t": [True, None],
                                                          "d": [dt.date(2024, 1, 1), None], "u": [dt.datetime(2024, 1, 1, 2), None]}))

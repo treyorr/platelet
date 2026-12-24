@@ -1,7 +1,10 @@
 """Every case runs on Polars first, to prove the reference sound, and then on platelet.
 
+    python tests/run.py               all of it, in four processes; takes pytest's options
+    pytest tests --add-must-pass      add what platelet passes now to must_pass.txt, where a skip is a failure
     pytest tests                      a feature platelet lacks is skipped, and listed at the end
     pytest tests --strict-platelet    ... or fails
+    python tests/mutate.py            does the suite notice bugs planted in the engine?
     pytest tests -k fuzz --fuzz 5000 --fuzz-seed 1000
 """
 
@@ -9,7 +12,7 @@ import functools
 
 import pytest
 
-import cases_errors, cases_exprs, cases_frames, cases_io  # noqa: E401, F401 (they fill CASES)
+import cases_errors, cases_exprs, cases_frames, cases_io, cases_large  # noqa: E401, F401 (they fill CASES)
 import fuzz
 from divergences import AMBIGUITIES, DIVERGENCES
 from harness import CASES, Library, check_divergence_is_real, import_platelet, judge, reference
@@ -43,6 +46,11 @@ def test_parity(case, side):
 
 def test_fuzz(seed, side):
     program = fuzz.generate(seed)
+    fuzz.explain_failure(program, lambda case: check(case, side))
+
+
+def test_fuzz_scan(seed, side):
+    program = fuzz.generate_scan(seed)
     fuzz.explain_failure(program, lambda case: check(case, side))
 
 
