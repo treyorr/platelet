@@ -156,6 +156,10 @@ fn settle(mut f: Flow, mut st: Store, limit: u64) needs { std.sys.Fs, std.tasks.
         if f.rel.rows >= base.NOWHERE.to_u64() { fail base.unsupported("platelet can't hold more than 4,294,967,294 rows in memory at once") }
         f.kind = .Table
     }
+    f.restart()
+}
+/// Starts over from the rows in memory, whose columns are those that aren't dead.
+fn Flow.restart(mut f: Flow) needs { base.Caller } {
     f.prog = Program.new()
     f.tests = []
     f.done = std.SecureMap.with_key<str, u64>(base.Caller.seed().key())

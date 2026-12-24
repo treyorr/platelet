@@ -39,6 +39,7 @@ fn apply(mut f: Flow, mut st: Store, step: Node, want: Wanted, found: Found) -> 
             if keys < 0 || keys.to_u64() > args.len() { fail garbled() }
             group_by(mut f, mut st, args, keys.to_u64(), want, found)?
         },
+        "concat" => concat(mut f, mut st, args, want)?,
         "write_parquet" | "write_csv" => write(mut f, mut st, step)?,
         _ => fail base.unsupported("platelet has no step \"$name\" yet"),
     }

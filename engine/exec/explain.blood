@@ -22,7 +22,8 @@ fn write_plan(nodes: [Node], given: [Given], indent: str, mut out: Vec<str>) nee
             if args[i] is .Plan { .. } { continue }
             list.push(if name == "group_by" && i == keys { "-> ${show_node(args[i])}" } else { show_node(args[i]) })
         }
-        let holds = if name == "sort" || name == "join" || name == "unique" { "  [holds all rows]" } else if name == "group_by" { "  [holds one row per group]" } else { "" }
+        if name == "slice" || name == "tail" || name == "rename" { for o in options { list.push(shown_literal(o)) } }
+        let holds = if name == "sort" || name == "join" || name == "unique" || name == "concat" { "  [holds all rows]" } else if name == "group_by" { "  [holds one row per group]" } else { "" }
         out.push("$indent$name ${std.text.join(list, ", ")}$holds")
         for a in args { if a is .Plan { nodes: inner, .. } { write_plan(inner, given, "$indent    ", mut out)? } }
     }

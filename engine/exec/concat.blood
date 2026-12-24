@@ -1,0 +1,66 @@
+/// Rows of several frames, one frame after the other.
+namespace exec
+
+/// All frames have the same names in the same order. Types widen to one that holds both.
+fn concat(mut f: Flow, mut st: Store, args: [Node], want: Wanted) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let fields = f.cols.fields.clone()
+    let more = Vec.with_capacity<Flow>(args.len())
+    for k in 0..args.len() {
+        let g = other(args[k], mut st, want)?
+        for i in 0..std.num.max(fields.len(), g.cols.fields.len()) { fields[i] = joint(fields, g.cols.fields, i)? }
+        more.push(move g)
+    }
+    f.align(fields)
+    for k in 0..more.len() { more[k].align(fields) }
+    if st.dry {
+        f.cols = Columns.of(move fields)
+        return f.restart()
+    }
+
+    let live = f.live()
+    let whole = Part { width: live.len(), rows: [], pieces: [], picked: .None }
+    let rows: u64 = 0
+    for i in 0..more.len() + 1 {
+        if i > 0 { std.mem.swap(mut f, mut more[i - 1]) }
+        settle(mut f, mut st, ALL)?
+        rows += f.rel.rows
+        if f.rel.rows == 0 && !(rows == 0 && i == more.len()) { continue }
+        if f.rel.parts.len() > 1 || (f.rel.parts.len() == 1 && f.rel.parts[0].picked is .Some(_)) {
+            let t = keep(f, st, f.emits(live), f.fields(live), ALL)?
+            f.rel = Rel.of(st.add(move t))
+        }
+        if live.len() == 0 { continue }
+        let p = f.rel.parts[0]
+        for b in 0..p.rows.len() {
+            whole.rows.push(p.rows[b])
+            for c in f.rel.cols { whole.pieces.push(p.pieces[b * p.width + c.column]) }
+        }
+    }
+    if rows >= base.NOWHERE.to_u64() { fail base.unsupported("platelet can't hold more than 4,294,967,294 rows in memory at once") }
+    f.rel = if live.len() == 0 { Rel { rows, parts: [], cols: [] } } else { Rel.of(move whole) }
+    f.cols = Columns.of(move fields)
+    f.restart()
+}
+
+/// Column `i` of the result, given those of two frames.
+fn joint(a: [base.Field], b: [base.Field], i: u64) -> base.Field fails { base.Error } {
+    if i >= a.len() || i >= b.len() || a[i].name != b[i].name {
+        let one = if i < a.len() { "\"${a[i].name}\"" } else { "nothing" }
+        let two = if i < b.len() { "\"${b[i].name}\"" } else { "nothing" }
+        fail base.mismatch("concat needs frames with the same columns in the same order: column ${i + 1} is $one in one and $two in another\n  put them in order with .select(...)")
+    }
+    if a[i].ty == b[i].ty && a[i].note == b[i].note { return a[i].clone() }
+    if wider(a[i].ty, b[i].ty) is .Some(ty) { return base.Field.of(a[i].name, ty) }
+    fail base.mismatch("concat cannot mix ${a[i].shown()} with ${b[i].shown()} in column \"${a[i].name}\"\n  cast one of them first")
+}
+
+/// Gives the columns that aren't dead these types.
+fn Flow.align(mut f: Flow, fields: [base.Field]) {
+    for i in 0..f.ops.len() {
+        if f.ops[i] == DEAD { continue }
+        let x = f.cols.fields[i].clone()
+        let v = widen(mut f.prog, Val { op: f.ops[i], ty: x.ty, note: x.note.clone(), lit: .None, about: x.name.clone(), plain: false }, fields[i].ty)
+        f.ops[i] = v.op
+        f.cols.fields[i].ty = v.ty
+    }
+}

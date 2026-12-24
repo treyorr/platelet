@@ -35,26 +35,26 @@ pub fn scan(source: [u8]) -> Schema needs { std.sys.Fs, base.Caller } fails { ba
 pub fn check(schema: [u8], step: [u8]) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let Schema { fields, .. } = Schema.decode(schema)?
     let f = Flow.new(.Nothing, Columns.of(move fields), Rel.none())
-    let st = Store.new(true, [])
+    let st = Store.new(true, [], [])
     let _ = apply(mut f, mut st, take_one(step)?, Wanted.new(true), Found { fields: [], single: false })?
     (Schema { grouped: false, fields: f.cols.fields.clone() }).encode()
 }
 
 /// Runs a plan. `given` are the frames it refers to, and `cols` the columns of all of them.
 pub fn collect(plan: [u8], given: [Given], cols: [base.ColumnView]) -> base.Table needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    let st = Store.new(false, cols)
+    let st = Store.new(false, given, cols)
     let nodes = take_plan(plan)?
-    let f = evaluate(nodes, given, mut st, Wanted.new(true))?
+    let f = evaluate(nodes, mut st, Wanted.new(true))?
     finish(f, mut st)?
 }
 
 /// The rows of a source, before any step.
-fn start(n: Node, given: [Given], mut st: Store) -> Flow needs { base.Caller } fails { base.Error } {
+fn start(n: Node, mut st: Store) -> Flow needs { base.Caller } fails { base.Error } {
     if n is .Call { name, options, .. } {
         if name == "frame" {
             if options.len() != 1 { fail garbled() }
             let .Int(h) = options[0] else { fail garbled() }
-            for g in given { if g.handle == h.to_u64() { return from_given(g, mut st) } }
+            for g in st.frames { if g.handle == h.to_u64() { return from_given(g.clone(), mut st) } }
             fail base.broken("a plan refers to a frame that is gone")
         }
     }
@@ -64,7 +64,7 @@ fn start(n: Node, given: [Given], mut st: Store) -> Flow needs { base.Caller } f
     f.file = move file
     f
 }
-fn from_given(g: Given, mut st: Store) -> Flow needs { base.Caller } {
+fn from_given(move g: Given, mut st: Store) -> Flow needs { base.Caller } {
     let width = g.fields.len()
     let p = if g.rows.len() == 0 && !st.dry { st.add(base.Table { fields: g.fields.clone(), blocks: [] }) }
         else { Part { width, rows: g.rows.clone(), pieces: [Piece { owner: GIVEN, at: g.at + i, from: 0 } for i in 0..width * g.rows.len()], picked: .None } }
@@ -73,10 +73,10 @@ fn from_given(g: Given, mut st: Store) -> Flow needs { base.Caller } {
 
 /// Takes a plan to its last step. It is checked first, then the columns that each step needs are found from the end, and
 /// only then does it run.
-fn evaluate(nodes: [Node], given: [Given], mut st: Store, want: Wanted) -> Flow needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    let found = dry_run(nodes, given)?
+fn evaluate(nodes: [Node], mut st: Store, want: Wanted) -> Flow needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let found = dry_run(nodes, st.frames)?
     let wants = needs_of(nodes[1..], found, want)?
-    let f = start(nodes[0], given, mut st)?
+    let f = start(nodes[0], mut st)?
     for i in 1..nodes.len() {
         prune(mut f, wants[i - 1])
         let _ = apply(mut f, mut st, nodes[i], wants[i], found[i])?
@@ -87,14 +87,22 @@ fn evaluate(nodes: [Node], given: [Given], mut st: Store, want: Wanted) -> Flow 
 
 /// The columns of the source and after each step.
 fn dry_run(nodes: [Node], given: [Given]) -> Vec<Found> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    let none = Store.new(true, [])
-    let f = start(nodes[0], given, mut none)?
+    let none = Store.new(true, given, [])
+    let f = start(nodes[0], mut none)?
     let out: Vec<Found> = [Found { fields: f.cols.fields.clone(), single: false }]
     for i in 1..nodes.len() {
         let single = apply(mut f, mut none, nodes[i], Wanted.new(true), Found { fields: [], single: false })?
         out.push(Found { fields: f.cols.fields.clone(), single })
     }
     out
+}
+
+/// Another frame that a step refers to, with the columns of it that are wanted.
+fn other(n: Node, mut st: Store, want: Wanted) -> Flow needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let .Plan { schema, nodes } = n else { fail garbled() }
+    if !st.dry { return evaluate(nodes, mut st, want)? }
+    let Schema { fields, .. } = Schema.decode(schema)?
+    Flow.new(.Nothing, Columns.of(move fields), Rel.none())
 }
 
 fn prune(mut f: Flow, want: Wanted) { for i in 0..f.ops.len() { if !want.has(f.cols.fields[i].name) { f.ops[i] = DEAD } } }

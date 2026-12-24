@@ -1,11 +1,11 @@
 /// Rows in memory: the tables that a query is given and makes on its way, and views of them that move no values.
 namespace exec
 
-/// `given` are the columns of all frames from outside. `picks` are lists of rows, as `base.Shelf` takes them. A store for plans that are only
+/// `frames` come from outside, and `given` are the columns of all of them. `picks` are lists of rows, as `base.Shelf` takes them. A store for plans that are only
 /// checked stays empty.
-struct Store { dry: bool, given: [base.ColumnView], tables: Vec<base.Table>, picks: Vec<Vec<u32>> }
+struct Store { dry: bool, frames: [Given], given: [base.ColumnView], tables: Vec<base.Table>, picks: Vec<Vec<u32>> }
 
-fn Store.new(dry: bool, given: [base.ColumnView]) -> Store from { given } { Store { dry, given, tables: [], picks: [[]] } }
+fn Store.new(dry: bool, frames: [Given], given: [base.ColumnView]) -> Store from { frames, given } { Store { dry, frames, given, tables: [], picks: [[]] } }
 
 const GIVEN: u64 = 18446744073709551615
 
