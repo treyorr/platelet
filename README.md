@@ -36,15 +36,12 @@ Oslo        2     11.6
 
 ## How fast
 
-| | pandas | Polars | platelet |
-|---|--:|--:|--:|
-| Parquet, 10M rows: filter, group by | 48.2 ms | 13.7 ms | **6.7 ms** |
-| Parquet, 50M rows: group by | 526.6 ms | 156.7 ms | **96.8 ms** |
-| … its peak memory | 3,132 MiB | 1,670 MiB | **197 MiB** |
-| CSV, 10M rows: group by | 166.2 ms | 95.6 ms | **59.4 ms** |
-| Join, 10M x 10M rows | 1,375.0 ms | 311.3 ms | **144.8 ms** |
-| Sort 10M rows | 1,067.5 ms | 52.7 ms | **41.9 ms** |
-| Download | 17.1 MB | 46.6 MB | **2.0 MB** |
+| | | | |
+|---|---|--:|--:|
+| **15x less memory** | group a 50M-row Parquet file | pandas 3,132 MiB | **platelet 197 MiB** |
+| **25x faster** | sort 10M rows | pandas 1,067.5 ms | **platelet 41.9 ms** |
+| **4x faster** | filter a sorted column in a 10M-row Parquet file | Polars 6.4 ms | **platelet 1.5 ms** |
+| **23x smaller** | download | Polars 46.6 MB | **platelet 2.0 MB** |
 
 It beats Polars' streaming engine in 23 of 25 queries, and pandas in all 18 that have a pandas version. The memory savings are for queries on files: on data
 that is in memory already, platelet often takes more than the others. Measured on an Apple M4. [All results, the method and the caveats](https://github.com/treyorr/platelet/blob/main/docs/benchmarks.md)
