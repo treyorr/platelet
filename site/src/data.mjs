@@ -8,65 +8,48 @@ const published = read("../../docs/benchmarks.md");
 export const LIBRARIES = ["pandas", "polars", "platelet"];
 export const NAMES = { pandas: "pandas", polars: "Polars", platelet: "platelet" };
 
-// halfEven, as in Python: CSV in pandas peaks at exactly 1,910.5 MiB.
+// halfEven, as in Python.
 const number = (value, digits) =>
   value.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits, roundingMode: "halfEven" });
-export const ms = (seconds) => `${number(seconds * 1000, 1)} ms`;
-export const mib = (bytes) => `${number(bytes / 2 ** 20, 0)} MiB`;
+const ms = (seconds) => `${number(seconds * 1000, 1)} ms`;
+const mib = (bytes) => `${number(bytes / 2 ** 20, 0)} MiB`;
 export const mb = (bytes) => `${number(bytes / 1e6, 1)} MB`;
 
-// The order of the published table.
-const ORDER = [
-  "spike", "spike_str", "spike_hc", "spike_polars", "spike_nulls", "skip", "scan_mem", "csv",
-  "q1", "q2", "q3", "q4", "q5", "q6", "q7", "q8", "q9", "q10", "j1", "j2", "j3", "j4", "j5", "sort", "filter",
+// The build stops if a number on the page differs from the one in docs/benchmarks.md.
+const lines = published.split("\n");
+const cells = (line) => line.split("|").slice(1, -1).map((cell) => cell.replaceAll("**", "").trim());
+const columns = cells(lines.find((line) => line.startsWith("| 10 million rows |")));
+const check = (row, column, text) => {
+  const line = lines.find((other) => other.startsWith(`| ${row} |`));
+  const expected = line && cells(line)[columns.indexOf(column)];
+  if (text !== expected) throw new Error(`${row}, ${column}: results.json gives "${text}", docs/benchmarks.md says "${expected}"`);
+};
+
+const FIELDS = {
+  median: { unit: "ms", format: ms, raw: (x) => x * 1000, column: "" },
+  peak_rss: { unit: "MiB", format: mib, raw: (x) => x / 2 ** 20, column: ", peak" },
+};
+/** One result against one other library. Multiples are rounded down. `share` is platelet's part of the other's bar. */
+const claim = (query, row, field, other, title, task, words) => {
+  const { unit, format, raw, column } = FIELDS[field];
+  const bars = [other, "platelet"].map((library) => {
+    const x = results.tables["10"][query][library][field], text = format(x);
+    check(row, `${NAMES[library]}${column}`, text);
+    return { library, text, x: raw(x) };
+  });
+  const [theirs, ours] = bars.map(({ x }) => x);
+  if (field === "median") check(row, `vs. ${NAMES[other]}`, `${number(theirs / ours, other === "pandas" ? 1 : 2)}x`);
+  return { id: query, title, task, words, unit, times: Math.floor(theirs / ours), share: ours / theirs, bars };
+};
+export const claims = [
+  claim("scan_mem", "Parquet: 50M rows, all columns, group by", "peak_rss", "pandas", "Memory", "to group a 50M-row Parquet file", "less memory"),
+  claim("sort", "Sort by a float", "median", "pandas", "Sorting", "10M rows by a float", "faster"),
+  claim("skip", "Parquet: filter on a sorted column", "median", "polars", "Filtering", "a sorted 10M-row Parquet file", "faster"),
 ];
-const IN_MEMORY = ORDER.slice(8);
-
-export const cases = results.tables["10"];
-const unlisted = Object.keys(cases).filter((name) => !ORDER.includes(name));
-if (unlisted.length) throw new Error(`results.json has cases that the site doesn't know: ${unlisted}`);
-
-const ratio = (name, other) => cases[name][other].median / cases[name].platelet.median;
-const has = (name, library) => cases[name][library]?.median != null;
-
-export const total = ORDER.length;
-export const losses = ORDER.filter((name) => ratio(name, "polars") < 1);
-export const wins = total - losses.length;
-export const withPandas = ORDER.filter((name) => has(name, "pandas"));
-if (withPandas.some((name) => ratio(name, "pandas") <= 1)) throw new Error("platelet no longer beats pandas everywhere");
-const vsPolars = (name) => `${number(ratio(name, "polars"), 2)}x`;
-const vsPandas = (name) => `${number(ratio(name, "pandas"), 1)}x`;
-
-// The page says that platelet saves memory on files, and often takes more than the others on data in memory.
-const peak = (name, library) => cases[name][library].peak_rss;
-if (!ORDER.slice(0, 8).every((name) => LIBRARIES.every((other) => !has(name, other) || peak(name, "platelet") <= peak(name, other)))
-  || IN_MEMORY.filter((name) => peak(name, "platelet") > peak(name, "polars")).length <= IN_MEMORY.length / 2) {
-  throw new Error("the line about memory is no longer true");
-}
 
 export const download = Object.fromEntries(LIBRARIES.map((library) => [library, results.bytes[library].wheel]));
-export const pyarrow = results.bytes.pyarrow.wheel;
-export const importMs = (library) =>
-  `${number(results.import_ms[library].median - results.import_ms.python.median, 0)} ms`;
-export const environment = results.environment;
-
-// All 25 queries, with their published names. The build stops if a single cell differs from docs/benchmarks.md.
-const lines = published.split("\n");
-const start = lines.findIndex((line) => line.startsWith("| 10 million rows |"));
-const cells = (line) => line.split("|").slice(1, -1).map((cell) => cell.replaceAll("**", "").trim());
-const columns = cells(lines[start]);
-export const table = ORDER.map((name, i) => {
-  const expected = cells(lines[start + 2 + i]);
-  const each = (format, field) => LIBRARIES.map((library) => (has(name, library) ? format(cases[name][library][field]) : ""));
-  const row = [expected[0], ...each(ms, "median"), has(name, "pandas") ? vsPandas(name) : "", vsPolars(name), ...each(mib, "peak_rss")];
-  row.forEach((cell, j) => {
-    if (cell !== expected[j]) throw new Error(`${name}, ${columns[j]}: results.json gives "${cell}", docs/benchmarks.md says "${expected[j]}"`);
-  });
-  return { name, title: expected[0] };
-});
-for (const text of [
-  `faster than Polars in ${wins} of ${total} queries, and faster than pandas in all ${withPandas.length} that have a pandas version`,
-  LIBRARIES.map((library) => mb(download[library])).join(" | "),
-  LIBRARIES.map(importMs).join(" | "),
-  mb(pyarrow),
-]) if (!published.includes(text)) throw new Error(`docs/benchmarks.md doesn't say "${text}"`);
+export const importMs = `${number(results.import_ms.platelet.median - results.import_ms.python.median, 0)} ms`;
+for (const [name, texts] of [["Download", LIBRARIES.map((library) => mb(download[library]))], ["`import`, on top of starting Python", [, , importMs]]]) {
+  const expected = cells(lines.find((line) => line.startsWith(`| ${name} |`))).slice(1);
+  texts.forEach((text, i) => { if (text !== expected[i]) throw new Error(`${name}: results.json gives "${text}", docs/benchmarks.md says "${expected[i]}"`); });
+}

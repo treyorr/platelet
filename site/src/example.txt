@@ -1,6 +1,7 @@
-platelet.DataFrame: 2 rows x 3 columns
-city    trips       km
-String  Int64  Float64
-------  -----  -------
-Lima        1     12.0
-Oslo        2     11.6
+platelet.DataFrame: 3 rows x 2 columns
+city         km
+String  Float64
+------  -------
+Oslo       11.6
+Lima       16.4
+Rome        6.2

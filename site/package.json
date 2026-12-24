@@ -6,7 +6,7 @@
   "scripts": {
     "build": "node build.mjs",
     "images": "node build.mjs --images",
-    "example": "PYTHONPATH=../src ../.venv/bin/python src/example.py > src/example.txt",
+    "example": "cd src && PYTHONPATH=../../src ../../.venv/bin/python prompt.py example.py > example.txt",
     "preview": "python3 -m http.server 4173 --bind 127.0.0.1 --directory dist"
   },
   "devDependencies": {
