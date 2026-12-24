@@ -47,6 +47,11 @@ Register.bits() -> Lane                                 the bitmap in words, as 
 Register.plain(ty, width, bytes, heap) -> Lane          values at rest elsewhere, with r's rows and null flags
 Register.coded(ty, words, views, heap, dict) -> Lane    r's codes into a dictionary; a new dictionary, a new dict > 0
 
+open_file(path: [u8]) -> i32 needs F !                  a number that is valid until close_file(fd)
+file_size(fd) -> u64 needs F fails { Refused }
+read_file(fd, at, n, mut to: Bytes) -> u64 needs F fails { Refused }             appends; fewer than n only at the end
+struct Refused { errno: i32 }   show_path(path: [u8]) -> str                     for os_error; for messages
+
 words(n) -> u64   low_bits(n) -> u64   count_bits(bits) -> u64   set_bits(mut bits, from, n)
 has(bits: [u64], i) -> bool                             true for an empty bitmap
 read_bits(src: [u8], from, n, mut out: [u64]) -> u64    bitmap at rest to one that starts at bit 0; answers how many are set
@@ -110,13 +115,15 @@ What becomes of the parts, in unit order, is a function of the sink's own: `rows
 
 ```
 Scan   Cursor                                           the source
-show_path(path: [u8]) -> str
 ```
 
 ## platelet.csv
 
 ```
-Scan   Cursor                                           the source; not there yet
+Scan   Cursor                                           the source, but for two functions:
+Scan.open(path: [u8], o: Options) -> Scan needs F, C !  infers the types from samples
+Scan.project(mut s, columns: [u64])                     nothing to skip rows by
+struct Options { separator: str, has_header: bool, nulls: Vec<str> }             separator: one byte, no quote or newline
 ```
 
 ## rows

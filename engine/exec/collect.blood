@@ -22,7 +22,7 @@ fn list_frames(nodes: [Node], mut out: Vec<u64>) {
 }
 
 /// What a source node names.
-enum Source { Parquet { path: Vec<u8>, schema: Vec<u8> }, Frame(u64) }
+enum Source { Parquet { path: Vec<u8>, schema: Vec<u8> }, Csv { path: Vec<u8>, options: platelet.csv.Options, schema: Vec<u8> }, Frame(u64) }
 fn source_of(n: Node) -> Source fails { base.Error } {
     let .Call { name, options, .. } = n else { fail garbled() }
     if options.len() == 0 { fail garbled() }
@@ -33,6 +33,19 @@ fn source_of(n: Node) -> Source fails { base.Error } {
             if options.len() > 1 { if options[1] is .Bytes(s) { schema = s.clone() } }
             .Parquet { path: path.clone(), schema }
         },
+        "scan_csv" => {
+            if options.len() < 3 { fail garbled() }
+            let .Bytes(path) = options[0] else { fail garbled() }
+            let .Text(separator) = options[1] else { fail garbled() }
+            let .Bool(has_header) = options[2] else { fail garbled() }
+            let nulls: Vec<str> = []
+            let schema: Vec<u8> = []
+            for o in options.view_of()[3..] {
+                if o is .Text(t) { nulls.push(t.clone()) }
+                if o is .Bytes(s) { schema = s.clone() }
+            }
+            .Csv { path: path.clone(), options: platelet.csv.Options { separator: separator.clone(), has_header, nulls }, schema }
+        },
         "frame" => if options[0] is .Int(h) { .Frame(h.to_u64()) } else { fail garbled() },
         _ => fail base.unsupported("platelet has no source \"$name\" yet"),
     }
@@ -40,11 +53,22 @@ fn source_of(n: Node) -> Source fails { base.Error } {
 
 /// The schema of a file. `source` is one node.
 pub fn scan(source: [u8]) -> Schema needs { std.sys.Fs, base.Caller } fails { base.Error } {
-    let .Parquet { path, .. } = source_of(take_one(source)?)? else { fail garbled() }
-    let file = parquet.Scan.open(path)?
-    let fields = file.fields()
-    file.close()
-    base.check_names(fields, parquet.show_path(path))?
+    let (fields, path) = match source_of(take_one(source)?)? {
+        .Parquet { path, .. } => {
+            let file = parquet.Scan.open(path)?
+            let fields = file.fields()
+            file.close()
+            (move fields, move path)
+        },
+        .Csv { path, options, .. } => {
+            let file = platelet.csv.Scan.open(path, options)?
+            let fields = file.fields()
+            file.close()
+            (move fields, move path)
+        },
+        .Frame(_) => fail garbled(),
+    }
+    base.check_names(fields, base.show_path(path))?
     Schema { grouped: false, fields }
 }
 
@@ -56,16 +80,27 @@ pub fn collect(plan: [u8], given: [Given], cols: [base.ColumnView]) -> base.Tabl
         .Parquet { path, schema } => {
             let file = parquet.Scan.open(path)?
             let done = try {
-                let found = Schema { grouped: false, fields: file.fields() }
-                if found.encode() != schema {
-                    fail base.Error { class: "ParseError", text: "${parquet.show_path(path)} changed after it was scanned: its columns are different now\n  scan it again" }
-                }
-                let (q, fields) = compile(steps, found.fields)?
+                let found = same_schema(file.fields(), schema, path)?
+                let (q, fields) = compile(steps, found)?
                 file.project(q.columns, q.filter.bounds)?
-                let none = base.TableView { width: 0, rows: [], cols: [] }
-                let s = Input { kind: .Parquet, parquet: move file, table: base.TableScan.new(none, []) }
+                let s = Input { kind: .Parquet, parquet: move file, csv: platelet.csv.Scan.none(), table: base.TableScan.new(NO_TABLE, []) }
                 let blocks = try execute(q, s)
                 let Input { parquet: back, .. } = move s
+                file = move back
+                base.Table { fields: move fields, blocks: (move blocks)? }
+            }
+            file.close()
+            (move done)?
+        },
+        .Csv { path, options, schema } => {
+            let file = platelet.csv.Scan.open(path, options)?
+            let done = try {
+                let found = same_schema(file.fields(), schema, path)?
+                let (q, fields) = compile(steps, found)?
+                file.project(q.columns)
+                let s = Input { kind: .Csv, parquet: parquet.Scan.none(), csv: move file, table: base.TableScan.new(NO_TABLE, []) }
+                let blocks = try execute(q, s)
+                let Input { csv: back, .. } = move s
                 file = move back
                 base.Table { fields: move fields, blocks: (move blocks)? }
             }
@@ -78,12 +113,23 @@ pub fn collect(plan: [u8], given: [Given], cols: [base.ColumnView]) -> base.Tabl
                 let (q, fields) = compile(steps, g.fields)?
                 let width = g.fields.len()
                 let table = base.TableView { width, rows: g.rows.clone(), cols: cols[g.at..g.at + width * g.rows.len()].to_vec() }
-                let s = Input { kind: .Table, parquet: parquet.Scan.none(), table: base.TableScan.new(table, q.columns) }
+                let s = Input { kind: .Table, parquet: parquet.Scan.none(), csv: platelet.csv.Scan.none(), table: base.TableScan.new(table, q.columns) }
                 return base.Table { fields: move fields, blocks: execute(q, s)? }
             }
             fail base.broken("a plan refers to a frame that is gone")
         },
     }
+}
+
+const NO_TABLE: base.TableView = base.TableView { width: 0, rows: [], cols: [] }
+
+/// The fields of a file that was opened again, if they are what they were when it was scanned.
+fn same_schema(move fields: Vec<base.Field>, schema: [u8], path: [u8]) -> Vec<base.Field> fails { base.Error } {
+    let found = Schema { grouped: false, fields: move fields }
+    if found.encode() != schema {
+        fail base.Error { class: "ParseError", text: "${base.show_path(path)} changed after it was scanned: its columns are different now\n  scan it again" }
+    }
+    found.fields
 }
 
 fn execute(q: Query, s: Input) -> Vec<base.Block> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {

@@ -26,8 +26,10 @@ def scan_parquet(source: str | os.PathLike[str]) -> DataFrame:
 def scan_csv(source: str | os.PathLike[str], *, separator: str = ",", has_header: bool = True,
              null_values: str | Iterable[str] | None = None) -> DataFrame:
     """A frame over a CSV file. Only samples are read, to infer the types, until the query runs."""
+    if len(a_text("separator", separator).encode()) != 1 or separator in '"\r\n':
+        raise ValueError(f"separator must be one ASCII character other than a quote or a line end, not {separator!r}")
     nulls = [] if null_values is None else [a_text("null_values", v) for v in flat([null_values])]
-    return _scan("scan_csv", [path_of("scan_csv", source), a_text("separator", separator), a_flag("has_header", has_header), *nulls])
+    return _scan("scan_csv", [path_of("scan_csv", source), separator, a_flag("has_header", has_header), *nulls])
 
 
 read_parquet, read_csv = scan_parquet, scan_csv

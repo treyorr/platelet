@@ -1,0 +1,90 @@
+/// The types of columns, from what samples of them look like.
+namespace platelet.csv
+
+/// What values of a column looked like, as bits.
+const TEXT: u64 = 1
+const BOOL: u64 = 2
+const INT: u64 = 4      // fits Int64
+const NEG: u64 = 8      // and is negative
+const BIG: u64 = 16     // fits only UInt64
+const HUGE: u64 = 32
+const FLOAT: u64 = 64
+
+/// What a value looks like, which isn't null and has no quotes around it.
+fn looks(b: [u8]) -> u64 {
+    if (try Reads.read<Bools>(Bools {}, b, 0, b.len())).is_ok() { return BOOL }
+    match std.text.from_utf8_lossy(b[0..std.num.min(b.len(), 6)]) {
+        "inf" | "+inf" | "-inf" | "NaN" | "+NaN" | "-NaN" => return FLOAT,
+        _ => {},
+    }
+    let signed = b.len() > 0 && (b[0] == '-' || b[0] == '+')
+    let from: u64 = if signed { 1 } else { 0 }
+    let whole = digits_from(b, from)
+    let p = whole
+    let n = whole - from
+    if p == b.len() {
+        if n == 0 || b[0] == '+' || padded(b, from) { return TEXT }
+        return size_of(b)
+    }
+    let point = b[p] == '.'
+    if point {
+        p = digits_from(b, p + 1)
+        n = p - whole - 1
+        // `1.` is a number, but `1.e5` isn't.
+        if p == b.len() { return if n > 0 || whole > from { FLOAT } else { TEXT } }
+    }
+    if n == 0 || (b[p] != 'e' && b[p] != 'E') { return TEXT }
+    p += 1
+    if p < b.len() && (b[p] == '-' || b[p] == '+') { p += 1 }
+    if p < b.len() && digits_from(b, p) == b.len() { FLOAT } else { TEXT }
+}
+/// Where the digits from `from` on end.
+fn digits_from(b: [u8], from: u64) -> u64 {
+    let p = from
+    while p < b.len() && b[p] >= '0' && b[p] <= '9' { p += 1 }
+    p
+}
+/// Which of the integer types a whole number needs.
+fn size_of(b: [u8]) -> u64 {
+    if b[0] == '-' { return try { let _ = std.num.parse_i64_bytes(b)?; INT | NEG } catch { std.Malformed { .. } => HUGE, std.Overflow {} => HUGE } }
+    let .Ok(x) = try natural(b, 0, b.len()) else { return HUGE }
+    if x > std.i64.MAX.to_u64() { BIG } else { INT }
+}
+
+/// The narrowest type that holds all values seen. Polars has Int128 for the numbers beyond 64 bits; we keep their text.
+fn type_for(seen: u64) -> base.Type {
+    let whole = INT | NEG | BIG | HUGE
+    if seen == 0 || (seen & TEXT) != 0 { return .String }
+    if (seen & BOOL) != 0 { return if seen == BOOL { .Boolean } else { .String } }
+    if (seen & FLOAT) != 0 { return .Float64 }
+    if (seen & whole & ~(INT | NEG)) == 0 { return .Int64 }
+    if (seen & (HUGE | NEG)) == 0 { .UInt64 } else { .String }
+}
+
+/// What the rows of a sample have shown.
+struct Seen { kinds: Vec<u64>, rows: u64, next: u64, lines: bool }     // lines: a value has several
+
+/// Looks at up to `ROWS` rows from `from` on that end before `to`. Without a `width` the longest row sets it. Answers
+/// nothing if they can't be rows of this file, which happens where the sample doesn't start where it was thought to.
+fn look(d: [u8], from: u64, to: u64, how: Format, width: Option<u64>) -> Option<Seen> {
+    let s = Seen { kinds: Vec.filled(width ?? 0, 0), rows: 0, next: from, lines: false }
+    let at: Vec<u64> = []
+    while s.rows < ROWS && s.next < to {
+        let .Some(next) = row_at(d, s.next, to, how.sep, mut at) else { break }
+        let n = at.len() - 1
+        if width.is_none() && n > s.kinds.len() { Vec.append_move(mut s.kinds, Vec.filled(n - s.kinds.len(), 0u64)) }
+        if n > s.kinds.len() { return .None }
+        for k in 0..n {
+            if !sound(d, at[k], at[k + 1] - 1, how.sep) { return .None }
+            let v = value(d, at[k], at[k + 1], how, true)
+            if v.null { continue }
+            if v.quoted { for p in v.from..v.to { s.lines = s.lines || d[p] == '\n' } }
+            s.kinds[k] |= if v.from == v.to { TEXT } else { looks(d[v.from..v.to]) }
+        }
+        s.next = next
+        s.rows += 1
+    }
+    .Some(s)
+}
+/// As many as Polars looks at, but we do so at several places.
+const ROWS: u64 = 100

@@ -2,16 +2,16 @@
 namespace exec
 
 @derive(Copy, Eq)
-enum Kind { Parquet, Table }
+enum Kind { Parquet, Csv, Table }
 
-/// Only the half that `kind` names is in use; the other is empty and costs nothing.
-struct Input { kind: Kind, parquet: parquet.Scan, table: base.TableScan }
-struct Cursor { parquet: parquet.Cursor, table: base.TableCursor }
+/// Only the one that `kind` names is in use; the others are empty and cost nothing.
+struct Input { kind: Kind, parquet: parquet.Scan, csv: platelet.csv.Scan, table: base.TableScan }
+struct Cursor { parquet: parquet.Cursor, csv: platelet.csv.Cursor, table: base.TableCursor }
 
-fn Input.units(s: Input) -> u64 { match s.kind { .Parquet => s.parquet.units(), .Table => s.table.units() } }
-fn Input.rows(s: Input, unit: u64) -> u64 { match s.kind { .Parquet => s.parquet.rows(unit), .Table => s.table.rows(unit) } }
-fn Input.cursor(s: Input) -> Cursor { Cursor { parquet: s.parquet.cursor(), table: s.table.cursor() } }
-fn Cursor.open(mut c: Cursor, s: Input, unit: u64) { match s.kind { .Parquet => c.parquet.open(s.parquet, unit), .Table => c.table.open(s.table, unit) } }
-fn Cursor.next(mut c: Cursor, s: Input) -> u64 needs { std.sys.Fs } fails { base.Error } { match s.kind { .Parquet => c.parquet.next(s.parquet)?, .Table => c.table.next(s.table) } }
-fn Cursor.load(mut c: Cursor, s: Input, i: u64) needs { std.sys.Fs } fails { base.Error } { match s.kind { .Parquet => c.parquet.load(s.parquet, i)?, .Table => c.table.load(s.table, i) } }
-fn Cursor.lane(c: Cursor, s: Input, i: u64) -> base.Lane from { c, s } { match s.kind { .Parquet => c.parquet.lane(s.parquet, i), .Table => c.table.lane(s.table, i) } }
+fn Input.units(s: Input) -> u64 { match s.kind { .Parquet => s.parquet.units(), .Csv => s.csv.units(), .Table => s.table.units() } }
+fn Input.rows(s: Input, unit: u64) -> u64 { match s.kind { .Parquet => s.parquet.rows(unit), .Csv => s.csv.rows(unit), .Table => s.table.rows(unit) } }
+fn Input.cursor(s: Input) -> Cursor { Cursor { parquet: s.parquet.cursor(), csv: s.csv.cursor(), table: s.table.cursor() } }
+fn Cursor.open(mut c: Cursor, s: Input, unit: u64) { match s.kind { .Parquet => c.parquet.open(s.parquet, unit), .Csv => c.csv.open(s.csv, unit), .Table => c.table.open(s.table, unit) } }
+fn Cursor.next(mut c: Cursor, s: Input) -> u64 needs { std.sys.Fs } fails { base.Error } { match s.kind { .Parquet => c.parquet.next(s.parquet)?, .Csv => c.csv.next(s.csv)?, .Table => c.table.next(s.table) } }
+fn Cursor.load(mut c: Cursor, s: Input, i: u64) needs { std.sys.Fs } fails { base.Error } { match s.kind { .Parquet => c.parquet.load(s.parquet, i)?, .Csv => c.csv.load(s.csv, i)?, .Table => c.table.load(s.table, i) } }
+fn Cursor.lane(c: Cursor, s: Input, i: u64) -> base.Lane from { c, s } { match s.kind { .Parquet => c.parquet.lane(s.parquet, i), .Csv => c.csv.lane(s.csv, i), .Table => c.table.lane(s.table, i) } }

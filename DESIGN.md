@@ -99,6 +99,7 @@ is a column name, keyword arguments included: `select(total="revenue")` renames.
 - `head`, `tail` and `slice` lengths can't be negative.
 - A bare column in `agg` raises: there is no list type to return.
 - Timestamps in milliseconds are read as microseconds. Nanoseconds are too if nothing is lost, and raise `CastError` otherwise.
+- CSV values with leading zeros are text.
 - CSV integers beyond `Int64` are inferred as `UInt64` if they fit, else String.
 - `str.contains` and `str.replace` take a regular expression, or plain text with `literal=True`.
 - The mean and median of a Date, Datetime or Duration are exact, rounded down to a microsecond.
@@ -146,7 +147,7 @@ engine/rows       operators that need many rows at once: group tables, join, sor
 engine/scalar     functions from values to values: arithmetic, comparison, logic, cast, text, time
 engine/parquet    Parquet reader and writer
 engine/csv        CSV reader and writer
-engine/base       types, columns, batches, bitmaps, text views, errors, workers, the scan of tables in memory
+engine/base       types, columns, batches, bitmaps, text views, errors, files, workers, the scan of tables in memory
 ```
 
 `base` depends on nothing, `ffi` on `exec`, `exec` on the rest; the four in the middle know only `base`. Each is a
@@ -270,8 +271,20 @@ defines them: not for `>` on floats, since NaN is the largest float and writers 
 how it compared unsigned numbers or text, and cut-off text counts as the bound it is. What is skipped isn't looked at, so
 damage there, or a time that isn't a whole microsecond, goes unnoticed. The page index isn't used.
 
-**CSV.** `pkg/csv` tokenizes; we own chunking, inference and typed parsing. Values with leading zeros, such as
-`01234`, stay String. Inference samples several places in the file.
+**CSV.** Types are inferred from 100 rows at the beginning and at eight more places. Values with leading zeros, such as
+`01234`, stay String, and one that turns up in a column of numbers after all is an error, as is any other value that isn't of
+the column's type. If the first rows hold text of several lines, only they are looked at, since a sample from within such a
+text could pass for rows.
+
+A separator or a newline counts unless an odd number of quotes comes before it. `pkg/csv` has another rule, which can only
+be followed from the start of the file, so we split rows ourselves. A unit is 2 MiB of the file and the rows that begin in it.
+The worker that reads it counts its quotes and tells the others, so each knows whether its unit begins within a quoted text
+without anyone reading the file twice, or to its end for the first few rows. By that rule a stray quote turns text
+into data and data into text. So wherever a quote opens or closes in the middle of something, the fields of the batch are
+checked, and a value whose quotes hide a separator or a newline is an error.
+
+First a batch's fields are found, then the columns that the query needs are parsed, one after the other. Text isn't copied
+but points into the bytes read.
 
 **Reading.** Files are read into worker buffers rather than mapped. Mapping saved less than 10% of the time in the group-by
 benchmarks and added 100 to 190 MiB of peak memory. A mapped file that another process truncates also kills the

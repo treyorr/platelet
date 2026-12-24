@@ -14,14 +14,14 @@ pub struct Scan {
 }
 
 pub fn Scan.open(path: [u8]) -> Scan needs { std.sys.Fs } fails { base.Error } {
-    let fd = open_file(path)?
-    errdefer close_file(fd)
+    let fd = base.open_file(path)?
+    errdefer base.close_file(fd)
     let footer = read_footer(fd, path)?
     Scan { path: path.to_vec(), fd, footer: move footer, ..Scan.none() }
 }
 /// A scan of nothing.
 pub fn Scan.none() -> Scan { Scan { path: [], fd: -1, footer: Footer { columns: [], groups: [], ordered: [], bytes: [] }, columns: [], rows: [], units: [], pages: [], pages_at: [] } }
-pub fn Scan.close(move s: Scan) needs { std.sys.Fs } { if s.fd >= 0 { close_file(s.fd) } }
+pub fn Scan.close(move s: Scan) needs { std.sys.Fs } { if s.fd >= 0 { base.close_file(s.fd) } }
 pub fn Scan.fields(s: Scan) -> Vec<base.Field> { [c.field.clone() for c in s.footer.columns] }
 
 /// Chooses the columns to read, which lanes are then numbered by, and cuts units. None of the columns is `Other`.
@@ -76,7 +76,7 @@ pub struct Cursor {
 }
 pub fn Scan.cursor(s: Scan) -> Cursor { Cursor { readers: [Reader.new(s.footer.columns[c]) for c in s.columns], group: 0, at: 0, n: 0, left: 0, fresh: true } }
 
-fn Scan.fault(s: Scan, b: Bad, i: u64, group: u64) -> base.Error { b.error("column \"${s.footer.columns[s.columns[i]].field.name}\" in row group $group of ${show_path(s.path)}", s.path) }
+fn Scan.fault(s: Scan, b: Bad, i: u64, group: u64) -> base.Error { b.error("column \"${s.footer.columns[s.columns[i]].field.name}\" in row group $group of ${base.show_path(s.path)}", s.path) }
 
 pub fn Cursor.open(mut c: Cursor, s: Scan, unit: u64) {
     let u = s.units[unit]
