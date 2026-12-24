@@ -1,0 +1,74 @@
+# API
+
+It is the parts of the Polars API that analytical queries are made of, under the same names. `help(pl.scan_parquet)` and the like describe each function.
+
+**Frames** `select` `with_columns` `filter` `group_by().agg` `join` `sort` `unique` `head` `tail` `slice` `drop` `rename` `collect` `explain` `schema` `columns` `height`
+`to_dict` `rows` `item` `to_numpy` `write_parquet` `write_csv`
+
+**Input** `DataFrame(dict)` `scan_parquet` `scan_csv` `read_parquet` `read_csv` `from_arrow` (a table of any library that hands out Arrow streams, such as
+pyarrow and Polars)
+
+**Expressions** `col` `lit` `when` `len` `concat` `coalesce`, operators, and `alias` `cast` `sum` `mean` `min` `max` `count` `n_unique` `std` `var` `median` `quantile` `first`
+`last` `is_null` `is_not_null` `is_nan` `is_in` `is_between` `fill_null` `fill_nan` `abs` `round` `clip` `over` `shift` `cum_sum` `rank`
+
+**Text** `str.` `contains` `starts_with` `ends_with` `replace` `replace_all` `slice` `to_lowercase` `to_uppercase` `strip_chars` `len_chars` `to_date`
+
+**Time** `dt.` `year` `month` `day` `hour` `weekday` `truncate`
+
+## Frames are plans
+
+There is one kind of frame. It is a plan until its data is needed: by `collect()`, by `rows()` or `to_dict()`, by writing a file, or by any library that
+reads Arrow streams, such as `pyarrow.table(frame)`. Files are read in pieces, and only the columns and row groups that a query needs.
+
+```python
+import platelet as pl
+
+trips = pl.DataFrame({"city": ["Oslo", "Lima"], "km": [3.5, 12.0], "riders": [1, 2]})
+trips.write_parquet("trips.parquet")
+
+far = pl.scan_parquet("trips.parquet").filter(pl.col("km") > 4).select("city", "km")
+far.write_csv("far.csv")
+print(far.explain())
+```
+
+```
+scan_parquet trips.parquet: 2 of 3 columns (city, km)
+filter ("km" > 4)
+select "city", "km"
+```
+
+## Errors
+
+Mistakes show up at the line that makes them, not when the query runs:
+
+```python
+trips.filter(pl.col("riders") > "2")
+```
+
+```
+platelet.TypeMismatchError: cannot compare Int64 column "riders" with String "2"
+  cast one side: pl.col("riders").cast(pl.String)
+```
+
+## Differences from Polars
+
+Where platelet gives another answer than Polars 2.2.0, it is on purpose:
+
+- Integer overflow raises an error, in sums too. Counts are `Int64`.
+- Rows come out in the same order whatever the number of threads. Groups are in the order in which they first appear.
+- NaN is the largest float everywhere. In Polars `max` skips it.
+- Nothing converts to or from text, Booleans or dates without `cast()`.
+- A plain string is a column only where columns are selected. In `then("big")` it is text.
+- CSV values with leading zeros, such as postcodes, stay text.
+
+[tests/divergences.py](../tests/divergences.py) has the whole list with the reasons.
+
+## Not there yet
+
+- Linux and Windows.
+- Spilling to disk. Joins, sorts, `unique`, windows, medians and group-bys with very many groups hold their rows in memory. `explain()` says which steps do. Polars
+  spills, so use it for those when the data is larger than memory.
+- Lists, structs, `Decimal` and `Categorical`. A Parquet file may have such columns as long as the query doesn't touch them.
+- Right joins (swap the frames), `over()` inside `over()`, and joins on conditions other than equality.
+- Files in cloud storage, several files at once, JSON, and Parquet files with brotli compression (reading works, writing doesn't).
+- `Series`, SQL and Python functions on rows aren't planned.
