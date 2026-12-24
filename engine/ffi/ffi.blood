@@ -9,6 +9,7 @@ priv shareable extern service C {
     fn slice(addr: u64, n: u64) -> u64 = "plc_slice"
     fn import(stream: u64, to: u64) -> u64 = "plc_import"
     fn drop_import(import: u64) = "plc_drop_import"
+    fn trim(import: u64) = "plc_trim"
     fn seed() -> u64 = "plc_seed"
     fn stopped(call: u64) -> i32 = "plc_stopped"
     fn listens(call: u64) -> i32 = "plc_listens"
@@ -62,7 +63,7 @@ pub fn explain(plan: [u8], to: u64) -> i32 {
     provide { C, Calling(0), std.sys.SystemFs, std.tasks.PoolTasks } {
         try {
             let handles = exec.frames(plan)?
-            let held = Vec.new_linear<Shared<Frame>>()
+            let held = Vec.new_linear<Shared<Mutex<Frame>>>()
             let (given, _) = hold(handles, mut held)
             Vec.drain_with(move held) { move f => drop_frame(move f) }
             let s = exec.explain(plan, given)?
@@ -81,7 +82,7 @@ pub fn collect(plan: [u8], call: u64, to: u64) -> u64 {
 /// Copies nothing but text that Arrow doesn't keep in one buffer. `stream` is a C stream, which is used up.
 @export("pl_from_arrow")
 pub fn from_arrow(stream: u64, to: u64) -> u64 {
-    provide { C, Calling(0), std.Unsafe } {
+    provide { C, Calling(0), std.Unsafe, std.tasks.PoolTasks } {
         let at = C.import(stream, to)
         if at == 0 { return 0 }
         match move try import_frame(at) {
@@ -98,7 +99,7 @@ pub fn from_arrow(stream: u64, to: u64) -> u64 {
 fn park(move made: Result<Frame, base.Error>, to: u64) -> u64 needs { C } {
     match move made {
         .Ok(f) => {
-            let h = keep(move Shared.new<Frame>(move f))
+            let h = keep(move Shared.new_mutex<Frame>(move f))
             if h == 0 { let _ = refuse(to, full()) }
             h
         },
@@ -111,25 +112,28 @@ fn park(move made: Result<Frame, base.Error>, to: u64) -> u64 needs { C } {
 
 fn run(plan: [u8]) -> Frame needs { C, base.Caller, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { base.Error } {
     let handles = exec.frames(plan)?
-    let held = Vec.new_linear<Shared<Frame>>()
+    let held = Vec.new_linear<Shared<Mutex<Frame>>>()
     let (given, places) = hold(handles, mut held)
     let cols: Vec<base.ColumnView> = [column_at(p) for p in places]
-    let made = try exec.collect(plan, given, cols)
+    let made = try {
+        let m = exec.collect(plan, given, cols)?
+        Frame.of(move m, held, given, places)
+    }
     // The views are only good for as long as someone holds the frames.
     Vec.drain_with(move held) { move f => drop_frame(move f) }
-    Frame.of((move made)?)
+    (move made)?
 }
 
 /// The frames behind these handles, and the places of all their columns.
-fn hold(handles: [u64], mut held: Vec<Shared<Frame>>) -> (Vec<exec.Given>, Vec<Place>) needs { C } {
+fn hold(handles: [u64], mut held: Vec<Shared<Mutex<Frame>>>) -> (Vec<exec.Given>, Vec<Place>) needs { C } {
     let given: Vec<exec.Given> = []
     let places: Vec<Place> = []
     for h in handles {
         // One that is gone isn't given, which `exec` reports.
         if move share(h) is .Some(f) {
             let at = places.len()
-            given.push(f.with { x => exec.Given { handle: h, fields: x.schema.fields.clone(), rows: x.rows.clone(), at } })
-            let its: Vec<Place> = f.with { x => x.places.clone() }
+            given.push(f.with_mutex { mut x => exec.Given { handle: h, fields: x.schema.fields.clone(), rows: x.rows.clone(), at, full: x.full } })
+            let its: Vec<Place> = f.with_mutex { mut x => x.places.clone() }
             base.append<Place>(mut places, its)
             held.push_linear(move f)
         }
@@ -139,11 +143,11 @@ fn hold(handles: [u64], mut held: Vec<Shared<Frame>>) -> (Vec<exec.Given>, Vec<P
 
 fn full() -> base.Error { base.Error { class: "EngineError", text: "too many frames and exported batches are alive (65,535 at most)" } }
 
-priv const FRAME: std.hot.BoxKey<Shared<Frame>> = std.hot.box_key<Shared<Frame>>()
+priv const FRAME: std.hot.BoxKey<Shared<Mutex<Frame>>> = std.hot.box_key<Shared<Mutex<Frame>>>()
 
 /// Parks a reference behind a handle. Zero when the table is full.
-fn keep(move f: Shared<Frame>) -> u64 needs { C } {
-    match move std.hot.try_box_new_shared_with_key<Shared<Frame>>(move f, FRAME) {
+fn keep(move f: Shared<Mutex<Frame>>) -> u64 needs { C } {
+    match move std.hot.try_box_new_shared_with_key<Shared<Mutex<Frame>>>(move f, FRAME) {
         .Ok(h) => h,
         .Err(back) => {
             drop_frame(move back)
@@ -153,13 +157,13 @@ fn keep(move f: Shared<Frame>) -> u64 needs { C } {
 }
 
 /// Another reference to the frame behind `h`. The slot is held only while the count goes up.
-fn share(h: u64) -> Option<Shared<Frame>> {
+fn share(h: u64) -> Option<Shared<Mutex<Frame>>> {
     while true {
-        match move std.hot.try_box_lease<Shared<Frame>>(h, FRAME) {
+        match move std.hot.try_box_lease<Shared<Mutex<Frame>>>(h, FRAME) {
             .Claimed(pair) => {
                 let (lease, f) = move pair
                 let mine = f.share()
-                std.hot.box_restore<Shared<Frame>>(move lease, move f)
+                std.hot.box_restore<Shared<Mutex<Frame>>>(move lease, move f)
                 return .Some(move mine)
             },
             .Invalid => return .None,
@@ -181,7 +185,7 @@ pub fn frame_share(h: u64) -> u64 {
 @export("pl_frame_free")
 pub fn frame_free(h: u64) {
     provide { C } {
-        match move std.hot.try_box_into_inner<Shared<Frame>>(h) {
+        match move std.hot.try_box_into_inner<Shared<Mutex<Frame>>>(h) {
             .Some(f) => drop_frame(move f),
             .None => (),
         }
@@ -192,7 +196,7 @@ pub fn frame_free(h: u64) {
 pub fn frame_schema(h: u64, to: u64) -> i32 {
     provide { C } {
         let .Some(f) = share(h) else { return FAILED }
-        let bytes: Vec<u8> = f.with { x => x.schema.encode() }
+        let bytes: Vec<u8> = f.with_mutex { mut x => x.schema.encode() }
         drop_frame(move f)
         C.reply(to, bytes)
         OK
@@ -206,7 +210,7 @@ pub struct Shape { rows: u64, blocks: u64, cols: u64 }
 pub fn frame_shape(h: u64, mut out: Shape) -> i32 {
     provide { C } {
         let .Some(f) = share(h) else { return FAILED }
-        out = f.with { x => Shape { rows: x.total(), blocks: x.rows.len(), cols: x.schema.fields.len() } }
+        out = f.with_mutex { mut x => Shape { rows: x.total(), blocks: x.rows.len(), cols: x.schema.fields.len() } }
         drop_frame(move f)
         OK
     }
@@ -216,7 +220,7 @@ pub fn frame_shape(h: u64, mut out: Shape) -> i32 {
 pub fn frame_place(h: u64, block: u64, col: u64, mut out: Place) -> i32 {
     provide { C } {
         let .Some(f) = share(h) else { return FAILED }
-        let found: Option<Place> = f.with { x => if block < x.rows.len() && col < x.schema.fields.len() { .Some(x.places[block * x.schema.fields.len() + col]) } else { .None } }
+        let found: Option<Place> = f.with_mutex { mut x => if block < x.rows.len() && col < x.schema.fields.len() { .Some(x.places[block * x.schema.fields.len() + col]) } else { .None } }
         drop_frame(move f)
         let .Some(p) = found else { return FAILED }
         out = p

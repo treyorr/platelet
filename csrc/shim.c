@@ -250,12 +250,16 @@ typedef struct {
     char *text;
     uint64_t *rows, **tables;
     Piece *pieces;
+    struct ArrowArray *kept; /* children that were moved out of `arrays` */
+    uint64_t n_kept;
 } Held;
 
 void plc_drop_import(uint64_t import) {
     Held *h = (Held *)(uintptr_t)import;
     for (uint64_t i = 0; i < h->n; i++)
         if (h->arrays[i].release) h->arrays[i].release(&h->arrays[i]);
+    for (uint64_t i = 0; i < h->n_kept; i++) h->kept[i].release(&h->kept[i]);
+    free(h->kept);
     if (h->schema.release) h->schema.release(&h->schema);
     for (uint64_t i = 0; h->tables && i < h->n * (uint64_t)h->schema.n_children; i++) free(h->tables[i]);
     free(h->tables);
@@ -264,6 +268,24 @@ void plc_drop_import(uint64_t import) {
     free(h->rows);
     free(h->pieces);
     free(h);
+}
+
+/* Lets go of the text that was copied, which are the pieces that can't stay where they are. A parent can only be released as a whole, so
+ * the other children are moved out of it first. */
+void plc_trim(uint64_t import) {
+    Held *h = (Held *)(uintptr_t)import;
+    uint64_t cols = (uint64_t)h->schema.n_children, all = h->n * cols, copied = 0;
+    for (uint64_t i = 0; i < all; i++) copied += h->pieces[i].kind != 0;
+    if (!copied || !(h->kept = malloc((all - copied + 1) * sizeof *h->kept))) return;
+    for (uint64_t b = 0; b < h->n; b++) {
+        for (uint64_t i = 0; i < cols; i++) {
+            struct ArrowArray *c = h->arrays[b].children[i];
+            if (h->pieces[b * cols + i].kind || !c->release) continue;
+            h->kept[h->n_kept++] = *c;
+            c->release = NULL;
+        }
+        h->arrays[b].release(&h->arrays[b]);
+    }
 }
 
 /* The number of a type, and what to call one that we have no number for. */

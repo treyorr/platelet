@@ -1,11 +1,13 @@
 """Compare platelet with Polars: time, memory, import time and size.
 
-    python bench/run.py [--cases spike,q1,...] [--rows N] [--threads N[,N]] [--runs N] [--json OUT]
+    python bench/run.py [--cases spike,q1,...] [--rows N] [--threads N[,N]] [--rounds N] [--runs N] [--json OUT]
 
 Polars gets its strongest setting: lazy queries, collect(engine="streaming"), default optimizations,
-scan_* for files and one chunk per column for data in memory. For each case every library gets a fresh
-process with the same thread count, and the two take turns, so that a slow minute on the machine hits both.
-Input files are read once beforehand: the first run is that of a new process, not of a cold disk.
+scan_* for files and one chunk per column for data in memory. In each round every library gets a fresh
+process with the same thread count, one after the other and in turns, so that a slow minute on the machine hits
+both. Only one process is alive at a time: two that hold gigabytes push each other's memory out, and then
+each time says something about the other library. Input files are read once beforehand: the first run is that
+of a new process, not of a cold disk.
 
 The timed region is building the query and collecting it into the library's own memory. No time is printed
 until the results have been compared with the comparator of the test suite. If platelet can't run a case,
@@ -79,7 +81,7 @@ def serve(library, case_name, rows):
 
     result = None
     for line in sys.stdin:
-        if line.strip() == "stop":
+        if line.strip() != "run":
             break
         result = None  # free the last result outside the timed region
         start = time.perf_counter()
@@ -89,10 +91,11 @@ def serve(library, case_name, rows):
         reply(seconds=collected - start, to_arrow=time.perf_counter() - start)
         del exported
     rss = peak_rss()
-    table = to_table(result)
-    with pa.OSFile(str(result_path(library, os.getppid())), "wb") as f:
-        with pa.ipc.new_file(f, table.schema, options=pa.ipc.IpcWriteOptions(compression="lz4")) as out:
-            out.write_table(table, max_chunksize=1_000_000)
+    if line.strip() == "save":
+        table = to_table(result)
+        with pa.OSFile(str(result_path(library, os.getppid())), "wb") as f:
+            with pa.ipc.new_file(f, table.schema, options=pa.ipc.IpcWriteOptions(compression="lz4")) as out:
+                out.write_table(table, max_chunksize=1_000_000)
     reply(peak_rss=rss, fallback=polars_fallback(query(pl, inputs)) if library == "polars" else [])
 
 
@@ -150,46 +153,55 @@ class Worker:
             self.runs.append(run)
         return "missing" not in self.loaded
 
-    def stop(self):
-        self.finished = self.ask("stop")
+    def stop(self, save):
+        self.finished = self.ask("save" if save else "stop")
         self.process.wait()
 
-    def summary(self):
-        first, *warm = [run["seconds"] for run in self.runs]
-        warm = warm or [first]
-        return {
-            "first": first, "median": statistics.median(warm), "min": min(warm), "max": max(warm),
-            "to_arrow_median": statistics.median([r["to_arrow"] for r in self.runs[1:] or self.runs]),
-            "peak_rss": self.finished["peak_rss"], "loaded_rss": self.loaded["loaded_rss"], "fallback": self.finished["fallback"],
-        }
 
-
-def measure(name, rows, threads, runs):
+def measure(name, rows, threads, rounds, runs):
     from cases import CASES, ensure
 
     for table in CASES[name].inputs:
         with open(ensure(table, rows), "rb") as f:  # so that whoever runs first doesn't pay for a cold file cache
             while f.read(1 << 24):
                 pass
-    workers = {library: Worker(library, name, rows, threads) for library in LIBRARIES}
-    out = {"platelet": {}}
+    out, done = {}, {library: [] for library in LIBRARIES}
+    w = None
     try:
-        for i in range(runs):
-            for library, w in list(workers.items())[:: -1 if i % 2 else 1]:
-                if not w.run():
+        for i in range(rounds):
+            for library in list(done)[:: -1 if i % 2 else 1]:
+                w = Worker(library, name, rows, threads)
+                if all(w.run() for _ in range(runs)):
+                    done[library].append(w)
+                else:
                     out[library] = {"missing": w.loaded["missing"]}
-                    del workers[library]
-        if "platelet" not in workers:
-            workers["reference"] = Worker("polars-in-memory", name, rows, threads)
-            workers["reference"].run()
-        for w in workers.values():
-            w.stop()
-        out["parity"] = parity(name, "platelet" if "platelet" in workers else "polars-in-memory")
+                    del done[library]
+                w.stop(save=i == 0)
+            if i == 0:  # nothing is worth timing before the results agree
+                if "platelet" not in done:
+                    w = Worker("polars-in-memory", name, rows, threads)
+                    w.run()
+                    w.stop(save=True)
+                out["parity"] = parity(name, "platelet" if "platelet" in done else "polars-in-memory")
+                if out["parity"]:
+                    break
     except Crash as e:
-        for w in workers.values():
-            w.process.kill()
-        return out | {"polars": {}, "parity": str(e)}
-    return out | {library: w.summary() for library, w in workers.items() if library in LIBRARIES}
+        w.process.kill()
+        return {"platelet": {}, "polars": {}, "parity": str(e)}
+    return out | {library: summary(workers) for library, workers in done.items()}
+
+
+def summary(workers):
+    """Of all rounds: a first run counts as one, all others as warm."""
+    first = [w.runs[0]["seconds"] for w in workers]
+    warm = [run for w in workers for run in w.runs[1:] or w.runs]
+    seconds = [run["seconds"] for run in warm]
+    return {
+        "first": statistics.median(first), "median": statistics.median(seconds), "min": min(seconds), "max": max(seconds),
+        "to_arrow_median": statistics.median([run["to_arrow"] for run in warm]),
+        "peak_rss": statistics.median([w.finished["peak_rss"] for w in workers]), "loaded_rss": statistics.median([w.loaded["loaded_rss"] for w in workers]),
+        "fallback": workers[0].finished["fallback"],
+    }
 
 
 def parity(name, other):
@@ -353,7 +365,8 @@ def main():
     parser.add_argument("--cases", default=",".join(CASES), help="comma-separated; also: import, size (default: all)")
     parser.add_argument("--rows", type=int, default=10_000_000)
     parser.add_argument("--threads", default=str(os.cpu_count()), help="one table per count, as in 10,1 (default: all cores)")
-    parser.add_argument("--runs", type=int, default=8, help="runs per case; the first is reported apart (default 8)")
+    parser.add_argument("--rounds", type=int, default=3, help="fresh processes per library and case (default 3)")
+    parser.add_argument("--runs", type=int, default=6, help="runs per process; the first is reported apart (default 6)")
     parser.add_argument("--json", type=Path, metavar="OUT")
     parser.add_argument("--prepare", action="store_true", help="only write the input files")
     args = parser.parse_args()
@@ -376,13 +389,13 @@ def main():
         table = report["tables"][threads] = {}
         if not set(names) & set(CASES):
             continue
-        print(f"\n{args.rows:,} rows, {threads} thread{'s' * (threads != 1)}. Milliseconds: first run, then median, min and max of the "
-              f"{args.runs - 1} warm runs,\nand the warm median including export to pyarrow. Peak RSS in MiB, and its value before the first run.\n"
+        print(f"\n{args.rows:,} rows, {threads} thread{'s' * (threads != 1)}. Milliseconds: the first run in each of {args.rounds} processes, then "
+              f"median, min and max of the {(args.runs - 1) * args.rounds} warm runs,\nand the warm median including export to pyarrow. Peak RSS in MiB, and its value before the first run.\n"
               "The last column compares platelet's warm median with Polars'.\n")
         print(f"{'case':12} {'library':9} {'first':>8} {'median':>8} {'min':>8} {'max':>8} {'to arrow':>8} {'peak':>8} {'before':>8} {'platelet is':>13}")
         for name in names:
             if name in CASES:
-                table[name] = measure(name, args.rows, threads, args.runs)
+                table[name] = measure(name, args.rows, threads, args.rounds, args.runs)
                 print_case(name, table[name])
                 failed |= bool(table[name]["parity"])
     if "import" in names:

@@ -2,8 +2,8 @@
 namespace exec
 
 /// A frame that a plan refers to by its handle: the rows of each block, and where its columns begin in the list that
-/// comes along, block by block.
-pub struct Given { pub handle: u64, pub fields: Vec<base.Field>, pub rows: Vec<u64>, pub at: u64 }
+/// comes along, block by block. It keeps `full` rows in memory, which are more than it has if it is a slice.
+pub struct Given { pub handle: u64, pub fields: Vec<base.Field>, pub rows: Vec<u64>, pub at: u64, pub full: u64 }
 
 /// The handles of the frames in a plan, for whoever has to find them.
 pub fn frames(plan: [u8]) -> Vec<u64> fails { base.Error } {
@@ -41,12 +41,12 @@ pub fn check(schema: [u8], step: [u8]) -> Vec<u8> needs { std.sys.Fs, std.tasks.
 }
 
 /// Runs a plan. `given` are the frames it refers to, and `cols` the columns of all of them.
-pub fn collect(plan: [u8], given: [Given], cols: [base.ColumnView]) -> base.Table needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+pub fn collect(plan: [u8], given: [Given], cols: [base.ColumnView]) -> Made needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let st = Store.new(false, given, cols)
     let nodes = take_plan(plan)?
     let out: Vec<Flow> = []
     evaluate(nodes, mut st, Wanted.new(true), mut out)?
-    finish(out[0], mut st)?
+    finish(mut out[0], mut st)?
 }
 
 /// The rows of a source, before any step.

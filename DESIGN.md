@@ -25,7 +25,7 @@ What is still open in Polars 2.2.0, and what we do instead:
 | `max` skips NaN although NaN compares greater than infinity | NaN is the largest float, everywhere |
 | `median()` and `quantile(0.5)` disagree | Both interpolate linearly |
 | Some aggregations silently leave the streaming engine | `explain()` prints the plan that runs, and marks steps that hold all rows |
-| 46.6 MB download, 163 MB installed, about 81 ms to import | Targets: under 5 MB, under 15 ms |
+| 46.6 MB download, 155 MB installed, about 80 ms to import | 0.5 MB, 1 MB, about 3 ms |
 
 ## 2. The Python surface
 
@@ -145,6 +145,7 @@ src/platelet/     Python: DataFrame, Expr, errors. Builds plans as bytes; holds 
 csrc/_engine.c    CPython stable ABI: capsules, exceptions, GIL release
 csrc/values.c     Python values in and out of frames
 csrc/shim.c       the few things Blood can't express: slice addresses, the Arrow structs and their release calls
+csrc/memory.c     malloc for large buffers on macOS
 engine/ffi        exports, handles, the places of a frame's buffers. The only package that may use std.Unsafe
 engine/exec       plans, type rules, optimizer, expression programs, pipelines, explain
 engine/rows       operators that need many rows at once: group tables, join, sort, unique, windows
@@ -159,7 +160,7 @@ Blood package, so a type error in one doesn't stop work on another, and none but
 so the compiler refuses unsafe code everywhere else. `engine/CONTRACT.md` lists what a package may use of another. The CSV
 package is called `platelet.csv`, because `csv` is Blood's own.
 
-Blood builds to a static library, and clang links it with the two C files into one
+Blood builds to a static library, and clang links it with the C files into one
 `_engine.abi3.so`. There is one wheel per platform (`cp310-abi3`) and it links nothing but libc. We don't
 use ctypes, because it is about seven times slower per call and has to import a module to start.
 
@@ -189,9 +190,18 @@ passed along is moved at its own width. Null flags are bitmaps in flight as well
 bitmaps of the nulls and of the rows that count. Whoever takes it decides how much to decode. A filter looks at the
 dictionary, a group key stays a code, a sum widens, a frame moves the bytes.
 
-**Shared at rest, slices in flight.** A frame that Python can see is a `Shared<Frame>` in `ffi`: a list of places, and the
-owner of the memory they point to. Operators never touch `Shared`: a query borrows its sources as slices for as long as it runs,
-and works in buffers owned by its workers. The result owns its memory, so collecting a selection of a collected frame copies it.
+**Shared at rest, slices in flight.** What Python can see is a frame in `ffi`: a list of places, and `Shared` owners of the memory
+that they point to. Each column of a table that we made is an owner, and so is what an Arrow stream brought. Operators never touch
+`Shared`: a query borrows its sources as slices for as long as it runs, and works in buffers owned by its workers.
+
+A column that a query only passes along isn't copied. The result names the pieces of its sources that it is made of, and holds their
+owners. So adding a column to a collected frame writes that column, and a left join writes the right side. Another frame's rows may
+end elsewhere, so a result has a block wherever one of its columns has an edge. There are three cases in which a copy is better: the result has less
+than half of the rows that the owner keeps in memory, its blocks would be small, or a block of text would be cut so often that
+whoever writes the blocks out gets the text behind them more than twice.
+
+Text from Arrow is copied unless it lies as ours does, and then Arrow gets its own back at once. For that, the columns that stay are
+moved out of their parents, as the C data interface allows, since a parent can only be released as a whole.
 
 **Handles.** Python holds `u64` handles with a generation number, so a stale handle is refused rather than
 followed. The table has 65,535 slots, so we use one per frame and one per exported batch, never one per column.
@@ -241,11 +251,14 @@ fast ones wait. Inside a unit, work runs on *batches* of up to 16,384 rows in bu
 crosses a page, so it is either all dictionary codes or all plain values. What a unit produces is combined in input
 order, so results, float sums included, don't depend on threads.
 
-**Results come in blocks of 114,688 rows.** That is seven batches, and it keeps the largest buffer of a column, 16 bytes per text, below
-2 MiB. macOS holds on to any number of freed buffers up to that size, but only to 64 larger ones; the rest goes back to the system,
-which hands out zeroed pages the next time. A join of 10M rows spent a quarter of its time on those page faults when blocks were as
-large as units, and the largest join of the benchmark more than half. The buffers of a sort follow the same limit. Parquet files
-still get row groups of a whole unit.
+**Results come in blocks of 131,072 rows**, half a unit, at the same rows in every column that is computed from the same table. Parquet
+files get row groups of a whole unit.
+
+**Freed memory stays for the next query.** The result of a join of 10M rows with ten columns is a gigabyte, and writing to that much new memory takes
+57,000 page faults, which is as much time as the join. macOS keeps what a process has freed, but as memory in use: it stayed at 3.2 GB after the join's result
+was gone, and when memory gets short the kernel compresses that garbage and unpacks it again. So `csrc/memory.c` keeps freed buffers of 128 KiB and more
+itself, up to an eighth of the machine's memory. After a second without a query it tells the kernel that their content is garbage. They no longer count
+as ours then, and the kernel may take them for nothing.
 
 **Cuts follow pages.** A unit that starts inside a page decompresses the page again, which once cost a file with one large
 page six times what Polars took. So the page headers of a row group that will be cut are read once, in parallel, and cuts go
@@ -308,9 +321,6 @@ cut. If a key has several rows, their numbers lie next to each other in ascendin
 What comes out is a list of row numbers for each side, and no column is touched until a step reads it. A left join in which every row finds
 at most one has no list for the left. The lists' length is counted before they are allocated, so a join with more rows
 than a `u32` can number fails with `UnsupportedError` at once.
-
-What a join costs beyond that is mostly fresh memory for its result: a join of 10M rows with ten columns takes 50,000 page
-faults, a third of its CPU time. Polars keeps what it frees and takes hardly any. We give it back.
 
 **Out of core.** Scans, filters, projections and low-cardinality aggregates run in memory that doesn't grow with
 the input. High-cardinality group-by, join builds and sort hold their data, and `explain()` says so. We

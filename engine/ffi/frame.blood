@@ -7,12 +7,17 @@ namespace platelet.ffi
 @repr(C) @derive(Copy)
 pub struct Place { ty: u64, rows: u64, nulls: u64, shift: u64, valid: u64, values: u64, heap: u64, heap_len: u64 }
 
-pub struct Frame {
+/// Memory that lives as long as any frame with a column in it: the blocks of one column of ours, or what an Arrow stream brought.
+pub struct Owner { own: Vec<base.Column>, import: u64, rows: u64 }
+
+/// What Python has a handle of. Nobody changes a frame, but Blood lets something shared hold other shared things only behind a `Mutex`.
+pub linear struct Frame {
     schema: exec.Schema
-    rows: Vec<u64>           // of each block
-    places: Vec<Place>       // block by block
-    own: Vec<base.Block>     // keeps our own memory alive
-    import: u64              // and this the foreign memory, if it isn't zero
+    rows: Vec<u64>                   // of each block
+    places: Vec<Place>               // block by block
+    by: Vec<u32>                     // which owner each place is in
+    owners: Vec<Shared<Owner>>
+    full: u64                        // the most rows that any of them has
 }
 
 fn Frame.total(f: Frame) -> u64 {
@@ -28,15 +33,133 @@ fn place_of(c: base.Column) -> Place needs { C } {
     }
 }
 
-fn Frame.of(move t: base.Table) -> Frame needs { C } {
-    let places: Vec<Place> = []
-    for b in t.blocks { for c in b.cols { places.push(place_of(c)) } }
-    let rows: Vec<u64> = [b.rows for b in t.blocks]
-    let base.Table { fields, blocks } = move t
-    Frame { schema: exec.Schema { grouped: false, fields: move fields }, rows: move rows, places: move places, own: move blocks, import: 0 }
+/// `n` rows of a place, from one of its rows on.
+fn Place.cut(p: Place, from: u64, n: u64, width: u64) -> Place needs { std.Unsafe, C } {
+    if from == 0 && n == p.rows { return p }
+    let bits = base.TYPES[p.ty] is .Boolean
+    let at = p.shift + from
+    let q = Place { rows: n, shift: if bits || p.valid != 0 { at & 7 } else { 0 }, valid: if p.valid == 0 { 0 } else { p.valid + (at >> 3) }, values: p.values + (if bits { at >> 3 } else { from * width }), ..p }
+    if p.nulls > 0 { q.count_nulls() }
+    q
+}
+fn Place.count_nulls(mut p: Place) needs { std.Unsafe, C } {
+    let bits: Vec<u64> = Vec.filled(base.words(p.rows), 0)
+    p.nulls = p.rows - base.read_bits(bits_at(p.valid, p.shift, p.rows), p.shift, p.rows, mut bits.view_of_mut())
+    if p.nulls == 0 { p.valid = 0 }
 }
 
-fn drop_frame(move s: Shared<Frame>) needs { C } { Shared.release_with<Frame>(move s) { move f => if f.import != 0 { C.drop_import(f.import) } } }
+fn places_of(t: base.Table) -> Vec<Place> needs { C } {
+    let out: Vec<Place> = []
+    for b in t.blocks { for c in b.cols { out.push(place_of(c)) } }
+    out
+}
+
+/// The result of a query. `held` are the frames that it was given, and `places` the columns of all of them.
+fn Frame.of(move m: exec.Made, held: Vec<Shared<Mutex<Frame>>>, given: [exec.Given], places: [Place]) -> Frame needs { std.Unsafe, C } {
+    let exec.Made { fields, rel, tables } = move m
+    let width = rel.cols.len()
+    let rows = blocks_of(rel)
+    let owners = Vec.new_linear<Shared<Owner>>()
+    let full: u64 = 0
+    // The tables of the query come apart into columns, and each one that the result has gets an owner.
+    let mine: Vec<Vec<Place>> = [places_of(t) for t in tables]
+    let used: Vec<Vec<u32>> = [Vec.filled(t.fields.len(), NONE) for t in tables]
+    for c in rel.cols {
+        let p = rel.parts[c.shelf]
+        for b in 0..p.rows.len() {
+            let x = p.pieces[b * p.width + c.column]
+            if x.owner != exec.GIVEN { used[x.owner][x.at % used[x.owner].len()] = 0 }
+        }
+    }
+    let k: u64 = 0
+    for t in move tables {
+        let n: u64 = 0
+        for b in t.blocks { n += b.rows }
+        let apart: Vec<Vec<base.Column>> = [[] for _ in t.fields]
+        for b in move t.blocks {
+            let i: u64 = 0
+            for c in move b.cols {
+                if used[k][i] != NONE { apart[i].push(move c) }
+                i += 1
+            }
+        }
+        let i: u64 = 0
+        for own in move apart {
+            if used[k][i] != NONE {
+                used[k][i] = owners.len().to_u32()
+                owners.push_linear(Shared.new<Owner>(Owner { own: move own, import: 0, rows: n }))
+                full = std.num.max(full, n)
+            }
+            i += 1
+        }
+        k += 1
+    }
+    // The same for the owners in the frames that the query was given, which are shared from now on.
+    let theirs: Vec<Vec<u32>> = [[] for _ in given]
+    let out: Vec<Place> = Vec.filled(rows.len() * width, Place { ty: 0, rows: 0, nulls: 0, shift: 0, valid: 0, values: 0, heap: 0, heap_len: 0 })
+    let by: Vec<u32> = Vec.filled(rows.len() * width, 0)
+    for i in 0..width {
+        let p = rel.parts[rel.cols[i].shelf]
+        let (b, start, at) = (0u64, 0u64, 0u64)      // the block of the part that has row `at`, and its first row
+        for r in 0..rows.len() {
+            while start + p.rows[b] <= at {
+                start += p.rows[b]
+                b += 1
+            }
+            let x = p.pieces[b * p.width + rel.cols[i].column]
+            let place = if x.owner == exec.GIVEN { places[x.at] } else { mine[x.owner][x.at] }
+            out[r * width + i] = place.cut(x.from + at - start, rows[r], base.TYPES[place.ty].width())
+            by[r * width + i] = if x.owner == exec.GIVEN {
+                let f = exec.frame_of(given, x.at)
+                let o = held[f].with_mutex { mut h => h.by[x.at - given[f].at] }
+                while theirs[f].len() <= o.to_u64() { theirs[f].push(NONE) }
+                if theirs[f][o.to_u64()] == NONE {
+                    theirs[f][o.to_u64()] = owners.len().to_u32()
+                    let s = held[f].with_mutex { mut h => h.owners[o.to_u64()].share() }
+                    full = std.num.max(full, s.with { y => y.rows })
+                    owners.push_linear(move s)
+                }
+                theirs[f][o.to_u64()]
+            } else { used[x.owner][x.at % used[x.owner].len()] }
+            at += rows[r]
+        }
+    }
+    Frame { schema: exec.Schema { grouped: false, fields: move fields }, rows: move rows, places: move out, by: move by, owners: move owners, full }
+}
+const NONE: u32 = 4294967295
+
+/// The blocks of a result: where any of its columns has an edge, it has one.
+fn blocks_of(r: exec.Rel) -> Vec<u64> {
+    if r.rows == 0 { return [] }
+    if r.cols.len() == 0 { return [r.rows] }
+    let used: Vec<bool> = [false for _ in r.parts]
+    for c in r.cols { used[c.shelf] = true }
+    let edges: Vec<u64> = []
+    for i in 0..used.len() {
+        if !used[i] { continue }
+        let at: u64 = 0
+        for n in r.parts[i].rows {
+            at += n
+            edges.push(at)
+        }
+    }
+    edges.sort()
+    let out: Vec<u64> = []
+    let last: u64 = 0
+    for e in edges {
+        if e > last { out.push(e - last) }
+        last = e
+    }
+    out
+}
+
+fn drop_frame(move s: Shared<Mutex<Frame>>) needs { C } {
+    Shared.release_mutex_with<Frame>(move s) { move f =>
+        let Frame { owners, .. } = move f
+        Vec.drain_with(move owners) { move o => drop_owner(move o) }
+    }
+}
+fn drop_owner(move s: Shared<Owner>) needs { C } { Shared.release_with<Owner>(move s) { move o => if o.import != 0 { C.drop_import(o.import) } } }
 
 /// `n` elements at an address. Whoever calls keeps the memory alive.
 fn slice_at<T: std.Copy>(addr: u64, n: u64) -> [T] from {} needs { std.Unsafe, C } { std.ffi.Ptr<[T]>.from_raw(C.slice(addr, n)).read() }
@@ -58,38 +181,100 @@ struct Import { schema: u64, schema_len: u64, blocks: u64, rows: u64, pieces: u6
 @repr(C) @derive(Copy)
 struct Piece { at: Place, kind: u64 }
 
-fn import_frame(at: u64) -> Frame needs { std.Unsafe, C, base.Caller } fails { base.Error } {
+fn import_frame(at: u64) -> Frame needs { std.Unsafe, C, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let i = slice_at<Import>(at, 1)[0]
     let schema = exec.Schema.decode(slice_at<u8>(i.schema, i.schema_len))?
     base.check_names(schema.fields, "the table")?
-    let places: Vec<Place> = []
-    let own: Vec<base.Block> = []
-    for x in slice_at<Piece>(i.pieces, i.blocks * schema.fields.len()) {
-        let p = x.at
-        if p.valid != 0 && p.nulls.to_i64() < 0 {
-            let bits: Vec<u64> = Vec.filled(base.words(p.rows), 0)
-            p.nulls = p.rows - base.read_bits(bits_at(p.valid, p.shift, p.rows), p.shift, p.rows, mut bits.view_of_mut())
+    let width = schema.fields.len()
+    let pieces = slice_at<Piece>(i.pieces, i.blocks * width)
+    let groups = slice_at<u64>(i.rows, i.blocks)
+    // Text is copied, in blocks with the edges that all of ours have. The other columns stay, and get those edges too.
+    let copies = false
+    for x in pieces { copies = copies || x.kind != 0 }
+    let cuts: Vec<Cut> = []
+    let start: u64 = 0
+    for b in 0..i.blocks {
+        let from: u64 = 0
+        while from < groups[b] {
+            let n = if copies { std.num.min(groups[b] - from, base.BLOCK - (start + from) % base.BLOCK) } else { groups[b] }
+            cuts.push(Cut { block: b, from, rows: n })
+            from += n
         }
-        if p.nulls == 0 { p.valid = 0 }
-        if x.kind != 0 {
-            let c = if x.kind == 3 { gather_views(p)? } else { gather_text(p, x.kind == 2)? }
-            p = place_of(c)
-            own.push(base.Block { rows: c.rows, cols: [move c] })
-        }
-        places.push(p)
+        start += groups[b]
     }
-    Frame { schema: move schema, rows: slice_at<u64>(i.rows, i.blocks).to_vec(), places: move places, own: move own, import: at }
+    let whole: Vec<Place> = []
+    for x in pieces {
+        let p = x.at
+        if p.valid != 0 && p.nulls.to_i64() < 0 { p.count_nulls() }
+        if p.nulls == 0 { p.valid = 0 }
+        whole.push(p)
+    }
+    // What there is to copy. A piece of kind 3 has several buffers, any other text has one.
+    let from: Vec<Piece> = []
+    let heaps: Vec<(u64, u64)> = []
+    for c in cuts { for i in 0..width {
+        let k = pieces[c.block * width + i].kind
+        if k != 0 { from.push(Piece { at: whole[c.block * width + i].cut(c.from, c.rows, if k == 3 { 16 } else { k * 4 }), kind: k }) }
+    } }
+    let texts: Vec<Text> = [text_at(p, mut heaps) for p in from]
+    let bytes: Vec<[u8]> = [slice_at<u8>(h.0, h.1) for h in heaps]
+    let all = base.Queue.of(texts.len())
+    let made = base.in_order(std.tasks.run_workers(all.width()) { _ => gather_worker(texts, bytes, all) })?
+    let places: Vec<Place> = []
+    let by: Vec<u32> = []
+    let own: Vec<Vec<base.Column>> = [[] for _ in 0..width]
+    made.reverse()
+    for c in cuts { for i in 0..width {
+        let x = whole[c.block * width + i]
+        if pieces[c.block * width + i].kind == 0 {
+            places.push(x.cut(c.from, c.rows, base.TYPES[x.ty].width()))
+            by.push(0)
+        } else if move (try made.pop()).ok() is .Some(t) {
+            places.push(place_of(t))
+            by.push((1 + i).to_u32())
+            own[i].push(move t)
+        }
+    } }
+    C.trim(at)
+    let owners = Vec.new_linear<Shared<Owner>>()
+    owners.push_linear(Shared.new<Owner>(Owner { own: [], import: at, rows: start }))
+    for t in move own { owners.push_linear(Shared.new<Owner>(Owner { own: move t, import: 0, rows: start })) }
+    Frame { schema: move schema, rows: [c.rows for c in cuts], places: move places, by: move by, owners: move owners, full: start }
 }
+/// Rows of a block from Arrow.
+@derive(Copy) struct Cut { block: u64, from: u64, rows: u64 }
 
+/// Text that can't stay where it is: behind offsets of `size` bytes, or if that is 16, views into several buffers.
+/// Its bytes are in the slices `heaps` of a list, which has those of all texts.
+@derive(Copy) struct Text { rows: u64, nulls: u64, shift: u64, valid: [u8], values: [u8], size: u64, heap: u64, heaps: u64 }
+fn text_at(p: Piece, mut heaps: Vec<(u64, u64)>) -> Text from {} needs { std.Unsafe, C } {
+    let (at, wide, heap) = (p.at, p.kind == 2, heaps.len())
+    let size: u64 = if p.kind == 3 { 16 } else { p.kind * 4 }
+    let values = slice_at<u8>(at.values, (if p.kind == 3 { at.rows } else { at.rows + 1 }) * size)
+    if p.kind == 3 {
+        let addrs = slice_at<u64>(at.heap, at.heap_len * 2)
+        for i in 0..at.heap_len { heaps.push((addrs[i], addrs[at.heap_len + i])) }
+    } else { heaps.push((at.heap, offset(values, at.rows, wide))) }
+    Text { rows: at.rows, nulls: at.nulls, shift: at.shift, valid: bits_at(at.valid, at.shift, at.rows), values, size, heap, heaps: heaps.len() - heap }
+}
+fn gather_worker(texts: [Text], heaps: [[u8]], q: base.Queue) -> base.Lot<base.Column> needs { base.Caller } {
+    let out = base.Lot.new<base.Column>()
+    while q.take() is .Some(i) {
+        let t = texts[i]
+        let mine = heaps[t.heap..t.heap + t.heaps]
+        out.put(q, i, try { if t.size == 16 { gather_views(t, mine)? } else { gather_text(t, mine[0])? } })
+    }
+    out
+}
 /// A text column of ours with the nulls of a foreign one.
-fn text_column(p: Place) -> (base.Column, Vec<u64>) needs { std.Unsafe, C } {
-    let c = base.Column.sized(.String, p.rows)
+fn text_column(t: Text) -> (base.Column, Vec<u64>) {
+    let c = base.Column.sized(.String, t.rows)
     let bits: Vec<u64> = []
-    if p.valid != 0 {
-        bits = Vec.filled(base.words(p.rows), 0)
-        let _ = base.read_bits(bits_at(p.valid, p.shift, p.rows), p.shift, p.rows, mut bits.view_of_mut())
-        base.append_bits(mut c.valid, 0, bits, p.rows)
-        c.nulls = p.nulls
+    if t.valid.len() != 0 {
+        bits = Vec.filled(base.words(t.rows), 0)
+        let _ = base.read_bits(t.valid, t.shift, t.rows, mut bits.view_of_mut())
+        base.append_bits(mut c.valid, 0, bits, t.rows)
+        c.nulls = t.nulls
     }
     (c, bits)
 }
@@ -98,20 +283,18 @@ fn too_long() -> base.Error { base.unsupported("more than 2 GiB of text in one c
 fn bad_text() -> base.Error { base.Error { class: "ParseError", text: "a text column from Arrow points outside its buffers" } }
 
 /// Text behind offsets: the bytes are copied in one go, and each value gets its view.
-fn gather_text(p: Place, wide: bool) -> base.Column needs { std.Unsafe, C } fails { base.Error } {
-    let (c, bits) = text_column(p)
-    if p.rows == 0 { return c }
-    let size: u64 = if wide { 8 } else { 4 }
-    let offsets = slice_at<u8>(p.values, (p.rows + 1) * size)
-    let first = offset(offsets, 0, wide)
-    let last = offset(offsets, p.rows, wide)
+fn gather_text(t: Text, heap: [u8]) -> base.Column fails { base.Error } {
+    let (c, bits) = text_column(t)
+    let wide = t.size == 8
+    let first = offset(t.values, 0, wide)
+    let last = offset(t.values, t.rows, wide)
     if last < first { fail bad_text() }
     if last - first > base.MAX_HEAP - base.SLACK { fail too_long() }
-    c.heap.push_bytes(slice_at<u8>(p.heap, last)[first..last])
+    c.heap.push_bytes(heap[first..last])
     c.heap.resize_u8(last - first + base.SLACK, 0)
     let from = first
-    for i in 0..p.rows {
-        let to = offset(offsets, i + 1, wide)
+    for i in 0..t.rows {
+        let to = offset(t.values, i + 1, wide)
         if to < from || to > last { fail bad_text() }
         if base.has(bits, i) { c.put_view(i, base.view_at(c.heap, from - first, to - from)) }
         from = to
@@ -122,12 +305,10 @@ fn gather_text(p: Place, wide: bool) -> base.Column needs { std.Unsafe, C } fail
 fn offset(b: [u8], i: u64, wide: bool) -> u64 { if wide { std.bytes.load_u64_le(b, i * 8) } else { std.bytes.load_u32_le(b, i * 4).to_u64() } }
 
 /// Views into several buffers, whose text moves into one.
-fn gather_views(p: Place) -> base.Column needs { std.Unsafe, C } fails { base.Error } {
-    let (c, bits) = text_column(p)
-    let addrs = slice_at<u64>(p.heap, p.heap_len * 2)
-    let heaps: Vec<[u8]> = [slice_at<u8>(addrs[i], addrs[p.heap_len + i]) for i in 0..p.heap_len]
-    let views = base.Bytes16 { b: slice_at<u8>(p.values, p.rows * 16) }
-    for i in 0..p.rows {
+fn gather_views(t: Text, heaps: [[u8]]) -> base.Column fails { base.Error } {
+    let (c, bits) = text_column(t)
+    let views = base.Bytes16 { b: t.values }
+    for i in 0..t.rows {
         if !base.has(bits, i) { continue }
         let v = base.Rows.at<base.Bytes16>(views, i)
         if v.len() <= base.INLINE { c.put_view(i, v) }

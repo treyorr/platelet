@@ -1,0 +1,242 @@
+/* Memory for large buffers on macOS. A result of 10M rows is a gigabyte, and what the C library does with one that was freed is slow either
+ * way: it unmaps the block, and new pages cost more than the writing, or it keeps the block as if it were in use, and then the kernel
+ * compresses garbage when memory gets short. Here a freed block stays mapped for the next query. After a second without one the kernel is
+ * told that nobody needs what is in it. Then it isn't counted as memory of this process, and the kernel can have it for nothing.
+ *
+ * The engine and the glue are linked with these functions in place of the C library's. Python and everything else keep theirs. */
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#include <errno.h>
+#include <malloc/malloc.h>
+#include <os/lock.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/sysctl.h>
+#include <time.h>
+
+enum {
+    LARGE = 1 << 17,   /* bytes; the C library has the rest */
+    PAGE = 1 << 14,
+    CLASSES = 80,      /* four sizes for every power of two, up to 128 GiB */
+    SLOTS = 1 << 16
+};
+static const size_t MOST = (size_t)1 << 36;
+static const uint64_t IDLE = NSEC_PER_SEC;
+
+/* Every block that we got from the system, by address, in a table with open addressing. */
+typedef struct {
+    uintptr_t at;      /* 0: free, GONE: was used */
+    size_t used;       /* bytes that were asked for */
+    int32_t class;
+    int32_t next;      /* 1 + the slot of the next one in the list, if the block was freed */
+} Slot;
+enum { GONE = 1 };
+
+static Slot slots[SLOTS];
+static size_t filled;                 /* slots that aren't free */
+static int32_t hot[CLASSES];          /* 1 + the slot of the block that was freed last */
+static int32_t cold[CLASSES];         /* the same for blocks whose pages the kernel may take */
+static size_t hot_bytes, most_hot;
+static uint64_t last;                 /* when a large block was last taken or freed */
+static int waiting, forked;           /* whether `cool` is going to run, and whether it never can */
+static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+
+static size_t bytes_of(int class) { return (size_t)(4 + class % 4) << (15 + class / 4); }
+static int class_of(size_t n) {
+    int bits = 63 - __builtin_clzll(n - 1);                   /* 2^bits < n <= 2^(bits + 1) */
+    return n == LARGE ? 0 : (bits - 17) * 4 + (int)((n - 1) >> (bits - 2)) - 3;
+}
+static size_t hash(uintptr_t at) { return (at >> 14) * 0x9E3779B97F4A7C15u >> 48; }
+
+static Slot *find(uintptr_t at) {
+    for (size_t i = hash(at);; i = (i + 1) % SLOTS) {
+        if (slots[i].at == at) return &slots[i];
+        if (!slots[i].at) return NULL;
+    }
+}
+
+static Slot *pop(int32_t *list) {
+    if (!*list) return NULL;
+    Slot *s = &slots[*list - 1];
+    *list = s->next;
+    return s;
+}
+static void push(int32_t *list, Slot *s) {
+    s->next = *list;
+    *list = (int32_t)(s - slots) + 1;
+}
+
+/* Makes room in the table: unmaps what was freed, and frees slots that no search has to walk over any more. */
+static void sweep(void) {
+    for (int c = 0; c < CLASSES; c++) {
+        for (Slot *s; (s = pop(&hot[c])) || (s = pop(&cold[c]));) {
+            munmap((void *)s->at, bytes_of(c));
+            s->at = GONE;
+        }
+    }
+    hot_bytes = 0;
+    for (size_t i = SLOTS * 2; i-- > 0;) {
+        if (slots[i % SLOTS].at == GONE && !slots[(i + 1) % SLOTS].at) {
+            slots[i % SLOTS].at = 0;
+            filled--;
+        }
+    }
+}
+
+static uint64_t now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+static void tell(void *p, size_t n, int advice) { while (madvise(p, n, advice) && errno == EAGAIN) {} }
+
+/* Tells the kernel of all hot blocks, unless a query wants them meanwhile. */
+static void cool(void *unused) {
+    (void)unused;
+    os_unfair_lock_lock(&lock);
+    for (int c = 0; c < CLASSES && now() - last >= IDLE;) {
+        Slot *s = pop(&hot[c]);
+        if (!s) {
+            c++;
+            continue;
+        }
+        hot_bytes -= bytes_of(c);
+        os_unfair_lock_unlock(&lock);
+        tell((void *)s->at, bytes_of(c), MADV_FREE_REUSABLE);
+        os_unfair_lock_lock(&lock);
+        push(&cold[c], s);
+    }
+    waiting = hot_bytes > 0;
+    if (waiting) dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)IDLE), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), NULL, cool);
+    os_unfair_lock_unlock(&lock);
+}
+
+/* In a child of fork the lock has to be free, and nothing can run later. */
+static void before_fork(void) { os_unfair_lock_lock(&lock); }
+static void after_fork(void) { os_unfair_lock_unlock(&lock); }
+static void in_child(void) {
+    lock = OS_UNFAIR_LOCK_INIT;
+    forked = 1;
+}
+__attribute__((constructor)) static void on_fork(void) { pthread_atfork(before_fork, after_fork, in_child); }
+
+/* A new block, or nothing if the C library has to do it. */
+static void *map(size_t n, int c) {
+    void *p = mmap(NULL, bytes_of(c), PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (p == MAP_FAILED) return NULL;
+    os_unfair_lock_lock(&lock);
+    if (filled >= SLOTS / 4 * 3) sweep();
+    int room = filled < SLOTS / 4 * 3;
+    if (room) {
+        size_t i = hash((uintptr_t)p);
+        while (slots[i].at > GONE) i = (i + 1) % SLOTS;
+        filled += !slots[i].at;
+        slots[i] = (Slot){(uintptr_t)p, n, c, 0};
+    }
+    os_unfair_lock_unlock(&lock);
+    if (room) return p;
+    munmap(p, bytes_of(c));
+    return NULL;
+}
+
+static void *take(size_t n, int zeroed) {
+    if (n < LARGE || n > MOST) return NULL;
+    int c = class_of(n);
+    os_unfair_lock_lock(&lock);
+    last = now();
+    Slot *s = pop(&hot[c]);
+    int was_hot = s != NULL;
+    if (was_hot) hot_bytes -= bytes_of(c);
+    else s = pop(&cold[c]);
+    if (s) s->used = n;
+    void *p = s ? (void *)s->at : NULL;
+    os_unfair_lock_unlock(&lock);
+    if (!p) return map(n, c);
+    if (!was_hot) tell(p, bytes_of(c), MADV_FREE_REUSE);
+    if (zeroed) memset(p, 0, n);
+    return p;
+}
+
+/* Whether the block was one of ours. */
+static int give(void *p) {
+    if ((uintptr_t)p % PAGE) return 0;
+    os_unfair_lock_lock(&lock);
+    Slot *s = find((uintptr_t)p);
+    if (!s) {
+        os_unfair_lock_unlock(&lock);
+        return 0;
+    }
+    size_t n = bytes_of(s->class);
+    if (!most_hot) {
+        size_t size = sizeof most_hot;
+        sysctlbyname("hw.memsize", &most_hot, &size, NULL, 0);
+        most_hot /= 8;
+    }
+    if (!forked && hot_bytes + n <= most_hot) {
+        push(&hot[s->class], s);
+        hot_bytes += n;
+        last = now();
+        if (!waiting) {
+            waiting = 1;
+            dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)IDLE), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), NULL, cool);
+        }
+    } else {
+        /* Nobody else knows the block now, so the kernel can be told without the lock. */
+        os_unfair_lock_unlock(&lock);
+        tell(p, n, MADV_FREE_REUSABLE);
+        os_unfair_lock_lock(&lock);
+        push(&cold[s->class], s);
+    }
+    os_unfair_lock_unlock(&lock);
+    return 1;
+}
+
+void *malloc(size_t n) {
+    void *p = take(n, 0);
+    return p ? p : malloc_zone_malloc(malloc_default_zone(), n);
+}
+void *calloc(size_t count, size_t size) {
+    size_t n;
+    if (__builtin_mul_overflow(count, size, &n)) return NULL;
+    void *p = take(n, 1);
+    return p ? p : malloc_zone_calloc(malloc_default_zone(), count, size);
+}
+int posix_memalign(void **out, size_t align, size_t n) {
+    *out = align <= PAGE ? take(n, 0) : NULL;
+    if (!*out) *out = malloc_zone_memalign(malloc_default_zone(), align, n);
+    return *out ? 0 : ENOMEM;
+}
+void free(void *p) {
+    if (!p || give(p)) return;
+    malloc_zone_t *zone = malloc_zone_from_ptr(p);
+    malloc_zone_free(zone ? zone : malloc_default_zone(), p);
+}
+void *realloc(void *p, size_t n) {
+    if (!p) return malloc(n);
+    size_t used = 0;
+    if ((uintptr_t)p % PAGE == 0) {
+        os_unfair_lock_lock(&lock);
+        Slot *s = find((uintptr_t)p);
+        if (s) {
+            used = s->used;
+            if (n >= LARGE && n <= MOST && class_of(n) == s->class) {
+                s->used = n;
+                os_unfair_lock_unlock(&lock);
+                return p;
+            }
+        }
+        os_unfair_lock_unlock(&lock);
+    }
+    if (!used) {
+        if (n < LARGE) {
+            malloc_zone_t *zone = malloc_zone_from_ptr(p);
+            return malloc_zone_realloc(zone ? zone : malloc_default_zone(), p, n);
+        }
+        used = malloc_size(p);
+    }
+    void *q = malloc(n);
+    if (!q) return NULL;
+    memcpy(q, p, used < n ? used : n);
+    free(p);
+    return q;
+}
+#endif

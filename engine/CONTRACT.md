@@ -76,7 +76,7 @@ View.len() .at() .hash(heap, seed: Seed) .same(xh, y, yh) .less(xh, y, yh) .keep
 canonical(x: u64) -> u64                                the bits of a float, the same for all floats that are equal
 
 const UNIT = 262144   struct Unit { group, from, rows }
-const BLOCK = 114688                                    the most rows in a block of a result
+const BLOCK = 131072                                    the most rows in a block that we make: half a unit
 cut(groups: [u64], edges: [Vec<u64>]) -> Vec<Unit>      rows of each group, and where to cut those above UNIT
 even_edges(rows) -> Vec<u64>                            every UNIT rows
 struct Seed { a, b }   Seed.of(raw: u64) -> Seed        for hashes of user data; .key() -> std.crypto.SipKey for std.SecureMap
@@ -213,8 +213,12 @@ scan(source: [u8]) -> Schema needs F, C !                  the schema of a file;
 check(schema: [u8], step: [u8]) -> Vec<u8> needs F, T, C !      the schema after a step; reads no file and starts no worker
 frames(plan: [u8]) -> Vec<u64> !                        the handles in a plan
 explain(plan: [u8], given: [Given]) -> str needs F, T, C !      how it would run; reads nothing either
-collect(plan: [u8], given: [Given], cols: [ColumnView]) -> Table needs F, T, C !
-struct Given { handle, fields: Vec<Field>, rows: Vec<u64>, at }                  a frame; its columns are cols[at..]
+collect(plan: [u8], given: [Given], cols: [ColumnView]) -> Made needs F, T, C !
+struct Given { handle, fields: Vec<Field>, rows: Vec<u64>, at, full }            a frame; its columns are cols[at..], and it keeps `full` rows alive
+struct Made { fields: Vec<Field>, rel: Rel, tables: Vec<Table> }                 a result, whose columns lie in `tables` or are still those of a frame
+struct Rel { rows, parts: Vec<Part>, cols: Vec<Spot> }   struct Part { width, rows: Vec<u64>, pieces: Vec<Piece> }
+struct Piece { owner, at, from }                        owner GIVEN: cols[at], else column at % width of block at / width of tables[owner]
+frame_of(given: [Given], at) -> u64                     which frame cols[at] is from
 struct Schema { grouped: bool, fields: Vec<Field> }     .encode() -> Vec<u8>   Schema.decode(b: [u8]) -> Schema !
 ```
 

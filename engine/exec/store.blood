@@ -7,16 +7,16 @@ struct Store { dry: bool, held: bool, frames: [Given], given: [base.ColumnView],
 
 fn Store.new(dry: bool, frames: [Given], given: [base.ColumnView]) -> Store from { frames, given } { Store { dry, held: false, frames, given, tables: [], picks: [[]] } }
 
-const GIVEN: u64 = 18446744073709551615
+pub const GIVEN: u64 = 18446744073709551615
 
 /// A column of a block, from one of its rows on: column `at % width` of block `at / width` of a table, or number `at` of `given`.
 @derive(Copy, Eq)
-struct Piece { owner: u64, at: u64, from: u64 }
+pub struct Piece { pub owner: u64, pub at: u64, pub from: u64 }
 /// Columns that lie beside each other: `width` pieces for each block, one block after another. If there is a list of picks, the
 /// part has the rows that it names.
-struct Part { width: u64, rows: Vec<u64>, pieces: Vec<Piece>, picked: Option<u64> }
+pub struct Part { pub width: u64, pub rows: Vec<u64>, pub pieces: Vec<Piece>, picked: Option<u64> }
 /// Rows whose columns come from several parts, which are all as long.
-struct Rel { rows: u64, parts: Vec<Part>, cols: Vec<base.Spot> }
+pub struct Rel { pub rows: u64, pub parts: Vec<Part>, pub cols: Vec<base.Spot> }
 
 fn Rel.none() -> Rel { Rel { rows: 0, parts: [], cols: [] } }
 
@@ -27,6 +27,25 @@ fn piece_view(st: Store, p: Piece, rows: u64) -> base.ColumnView from { st } {
 }
 fn column_view(t: base.Table, at: u64) -> base.ColumnView from { t } { block_column(t.blocks[at / t.fields.len()], at % t.fields.len()) }
 fn block_column(b: base.Block, i: u64) -> base.ColumnView from { b } { b.cols[i].view() }
+
+/// Which frame number `at` of the given columns is from.
+pub fn frame_of(frames: [Given], at: u64) -> u64 {
+    let (low, high) = (0u64, frames.len())
+    while high - low > 1 {
+        let mid = (low + high) / 2
+        if frames[mid].at <= at { low = mid } else { high = mid }
+    }
+    low
+}
+/// The table that a piece is from: first come the frames, then the tables of the query.
+fn Store.source(st: Store, p: Piece) -> u64 { if p.owner == GIVEN { frame_of(st.frames, p.at) } else { st.frames.len() + p.owner } }
+/// How many rows that one has in memory.
+fn Store.size(st: Store, i: u64) -> u64 {
+    if i < st.frames.len() { return st.frames[i].full }
+    let n: u64 = 0
+    for b in st.tables[i - st.frames.len()].blocks { n += b.rows }
+    n
+}
 
 /// The rows that a part picks. The first list of a store is empty, for parts that don't.
 fn picks_of(st: Store, p: Part) -> [u32] from { st } { st.picks[if p.picked is .Some(i) { i } else { 0 }].view_of() }
