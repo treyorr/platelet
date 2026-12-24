@@ -62,6 +62,29 @@ MUTATIONS = [
                  i += 8
              }
              std.bytes.load_u64_le(xh, x.at() + n - 8) == std.bytes.load_u64_le(yh, y.at() + n - 8)""", "true"),
+    Mutation("join_once", "a join finds only one row of a key that is hashed",
+             """} else { old += 1 }
+             spots[i] = t.heads[h]
+             }
+             old == 0""", """}
+             spots[i] = t.heads[h]
+             }
+             old == 0"""),
+    Mutation("join_order", "the rows that a key finds come in another order if it has more than a unit of them",
+             "let first = ix.shards[h >> 32].starts[h & 0xffffffff].to_u64() + inner", "let first = ix.shards[h >> 32].starts[(h & 0xffffffff) + 1].to_u64() - inner - k"),
+    Mutation("join_shuffle", "the rows of a key are numbered from the end of a unit",
+             "t.list[next[s].to_u64()] = (begins[u] + (if at.len() == 0 { j } else { at[j].to_u64() })).to_u32()",
+             "t.list[t.starts[s + 1].to_u64() - 1 - (next[s] - t.starts[s]).to_u64()] = (begins[u] + (if at.len() == 0 { j } else { at[j].to_u64() })).to_u32()"),
+    Mutation("join_nulls", "null keys match each other in a join of several keys",
+             "for w in 0..base.words(n) { out.valid[w] &= to[i].valid[w] }", ""),
+    Mutation("join_null_key", "a null key matches the key that has its bits",
+             "for i in 0..out.len() { if !set(valid, i) { out[i] = null } }", ""),
+    Mutation("join_unmet", "a full join forgets the rows of the other frame that nothing met",
+             "let lone: Vec<u32> = if how is .Full { unmet(ix.rows, right) } else { [] }", "let lone: Vec<u32> = []"),
+    Mutation("join_begin", "a unit of a join begins at the rows of the first",
+             "copy_rows(parts[u].left.view_of()[skip..skip + n], begins[u], mut out[j..j + n])", "copy_rows(parts[u].left.view_of()[skip..skip + n], 0, mut out[j..j + n])"),
+    Mutation("gather_null", "rows that a join found nothing for get the values of the first row",
+             "r.nulls = !all_there(picks)", "r.nulls = false"),
 ]
 
 
