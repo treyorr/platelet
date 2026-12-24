@@ -108,6 +108,12 @@ Layout.of(rows: [u64]) -> Layout                        where blocks of so many 
 struct Spot { shelf, column }                           one for each lane
 ```
 
+```
+TableScan.save(s, lanes: [u64], rows) -> Option<Vec<Block>> needs T, C !         the first rows of these lanes, without batches; nothing if a
+                                                        block would get more than MAX_HEAP of text, which Keep splits
+Column.reserve(mut c, n)                                room for n rows in all
+```
+
 A shelf is a table in memory, block by block. If it is `picked`, row i is its row `picks[i]`, or null for `NOWHERE`. A scan reads
 shelves side by side, so the columns of a sorted frame, or of both sides of a join, are gathered only when a step needs them.
 
@@ -172,6 +178,15 @@ distinct<K>(s, parts: [Numbered<K>], stays: Stays) -> Vec<u32> needs T, C !     
 struct Grouping { ids: [u32], starts: [u32], rows }     what `number` answered; without starts, all rows are one group
 shifted(by: i64, g: Grouping) -> Vec<u32> needs T, C !  for each row the one so many rows before it in its group, or NOWHERE
 rank(ties, by: By, g, stacks: [Stack])   running_sum(ty, g, stacks)   quantile(q, by, to: Type, g, stacks) -> blocks of one column
+
+Hold.new<K: Key>(types: [Type], nulls_equal: bool) -> Hold<K>                    implements Sink<HoldWorker<K>, Held<K>>: one side's keys, a lane each
+lookup<K>(s: Hold<K>, sides: [Held<K>], lists: bool) -> Lookup<K> needs T, C !   the index; without lists, only whether a key is there
+Lookup.once(ix) -> bool                                 whether no key has two rows
+enum How { Inner Left Full Semi Anti }
+struct Probe<K> { types, nulls_equal, how: How, index: [Lookup<K>] }             implements Sink<ProbeWorker, Met>: the other side; one index
+pairs<K>(how, ix: Lookup<K>, move parts: Vec<Met>) -> Pairs needs T, C !         the rows of the side that probes in order, then those of the index
+cross(left: u64, right: u64) -> Pairs needs T, C !      every row with every row
+struct Pairs { rows, left: Option<Vec<u32>>, right: Option<Vec<u32>> }           lists for shelves to pick; no list: all rows, or for Semi and Anti, none
 ```
 
 ## scalar

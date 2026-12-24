@@ -119,3 +119,16 @@ large("windows of all rows", lambda pl, t: t.select(
 for how in ("inner", "left", "full", "semi", "anti"):
     large(f"join {how}", lambda pl, t, how=how: (
         t.filter(pl.col("f") < 60).select("id", "many").join(pl.scan_parquet(kept(matches)), on="many", how=how)))
+
+    # Every key has 3 rows on the left and 4 on the right, so that units end within keys on all sides.
+    large(f"join {how}, several rows of a key on both sides", lambda pl, t, how=how: (
+        t.select("id", "sorted").join(t.select((pl.col("id") // 4 + 1000).alias("sorted"), "x"), on="sorted", how=how)))
+    large(f"join {how}, several rows of a text", lambda pl, t, how=how: (
+        t.select("id", "text_many").join(t.filter(pl.col("f") < 60).select("text_many", "x"), on="text_many", how=how)))
+    # 480,000 rows of one key, which is more than a unit.
+    large(f"join {how}, one huge key on the right", lambda pl, t, how=how: (
+        t.select("id", "skewed").head(5).join(t.select("skewed", "x"), on="skewed", how=how)))
+    large(f"join {how}, one huge key on the left", lambda pl, t, how=how: (
+        t.select("id", "skewed").join(t.select("skewed", "x").head(5), on="skewed", how=how)))
+large("join, two keys", lambda pl, t: t.select("id", "many", "text_many").join(t.select("many", "text_many", "x", "text_few").tail(500_000), on=["many", "text_many"], how="left"))
+large("join, columns of every kind", lambda pl, t: t.select("id", "v").join(t.filter(pl.col("f") < 60), on="id", how="left"))

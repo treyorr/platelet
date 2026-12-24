@@ -23,6 +23,15 @@ fn Found.none() -> Found { Found { fields: [], single: false, held: false, cut: 
 fn apply(mut f: Flow, mut st: Store, step: Node, want: Wanted, found: Found) -> bool needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let .Call { name, args, options } = step else { fail garbled() }
     f.forget()
+    // Steps with other frames in them come back here, see `evaluate`.
+    if name == "join" { join(mut f, mut st, args, options, want)? }
+    else if name == "concat" { concat(mut f, mut st, args, want)? }
+    else { return apply_alone(mut f, mut st, step, want, found)? }
+    false
+}
+@inline(never)
+fn apply_alone(mut f: Flow, mut st: Store, step: Node, want: Wanted, found: Found) -> bool needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let .Call { name, args, options } = step else { fail garbled() }
     match name {
         "filter" => filter(mut f, mut st, args)?,
         "select" => return project(mut f, mut st, args, want, found, false)?,
@@ -46,7 +55,6 @@ fn apply(mut f: Flow, mut st: Store, step: Node, want: Wanted, found: Found) -> 
             if options.len() != 1 { fail garbled() }
             unique(mut f, mut st, args, options)?
         },
-        "concat" => concat(mut f, mut st, args, want)?,
         "write_parquet" | "write_csv" => write(mut f, mut st, step)?,
         _ => fail base.unsupported("platelet has no step \"$name\" yet"),
     }
@@ -148,6 +156,7 @@ fn project(mut f: Flow, mut st: Store, args: [Node], want: Wanted, found: Found,
     } else if args.len() == 0 && !more {
         f.kind = if st.dry { .Nothing } else { .Table }
         f.rel = Rel.none()
+        f.width = 0
         f.tests = []
     }
     single

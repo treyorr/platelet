@@ -95,7 +95,7 @@ fn Rel.slice(mut r: Rel, mut st: Store, from: u64, n: u64) {
 fn Rel.pick(mut r: Rel, mut st: Store, move list: Vec<u32>) {
     r.rows = list.len()
     let known: Vec<(u64, u64)> = []
-    let fresh: Option<u64> = .None
+    let fresh = false
     for p in mut r.parts {
         if p.picked is .Some(i) {
             let done: Option<u64> = .None
@@ -108,13 +108,14 @@ fn Rel.pick(mut r: Rel, mut st: Store, move list: Vec<u32>) {
             }
             p.picked = done
         } else {
-            if fresh is .None {
-                st.picks.push(list.clone())
-                fresh = .Some(st.picks.len() - 1)
-            }
-            p.picked = fresh
+            // The place that the list itself will have, behind those made here.
+            fresh = true
+            p.picked = .Some(DEAD)
         }
     }
+    if !fresh { return }
+    st.picks.push(move list)
+    for p in mut r.parts { if p.picked is .Some(i) { if i == DEAD { p.picked = .Some(st.picks.len() - 1) } } }
 }
 
 /// A value of one row, for constants: a word, a text, and whether it is null.

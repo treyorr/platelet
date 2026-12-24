@@ -38,11 +38,14 @@ r, h = np.random.default_rng(3), hashlib.sha256()
 k = r.integers(0, 200_000, 900_000)
 t = pa.table({"k": k, "s": pa.array([f"a longer key {x}" if x % 3 else str(x) for x in k.tolist()]), "v": r.random(len(k))})
 for key in ("k", "s"):
-    out = pl.from_arrow(t).filter(pl.col("v") > .1).group_by(key).agg(pl.col("v").sum(), pl.len().alias("n"))
-    for column in pa.table(out).columns:
-        for chunk in column.chunks:
-            for b in chunk.buffers():
-                h.update(b or b"-")
+    f = pl.from_arrow(t)
+    groups = f.filter(pl.col("v") > .1).group_by(key).agg(pl.col("v").sum(), pl.len().alias("n"))
+    joined = f.join(f.filter(pl.col("v") > .8), on=key, how="full")
+    for out in (groups, joined):
+        for column in pa.table(out).columns:
+            for chunk in column.chunks:
+                for b in chunk.buffers():
+                    h.update(b or b"-")
 print(h.hexdigest())
 """
 
@@ -78,6 +81,75 @@ def test_the_deepest_expression_fits_half_of_a_small_stack(pl, chain):
     finally:
         threading.stack_size(before)
     assert seen[:4] == [2] * 4 and "nested" in seen[-1]
+
+
+@pytest.mark.parametrize("step", [lambda pl, f, g: f.join(g, on="k"), lambda pl, f, g: pl.concat([f.head(0), g])], ids=["join", "concat"])
+def test_the_deepest_frames_within_frames_fit_half_of_a_small_stack(pl, step):
+    """Each one is in the right side of the next."""
+    f = pl.from_arrow(pa.table({"k": [1, 2, 2], "a": [1, 2, 3]}))
+    seen = []
+
+    def work():
+        for depth in (30, 60, 90, 1000):
+            g = f.select("k").head(2)
+            try:
+                for _ in range(depth):
+                    g = step(pl, f.select("k").head(2), g)
+                g = f.join(g, on="k", how="left")
+                assert g.explain().count("frame: ") == depth + 2
+                seen.append(g.rows())
+            except pl.UnsupportedError as e:
+                seen.append(str(e))
+
+    before = threading.stack_size(256 * 1024)
+    try:
+        t = threading.Thread(target=work)
+        t.start()
+        t.join()
+    finally:
+        threading.stack_size(before)
+    assert seen[:3] == [[(1, 1), (2, 2), (2, 3)]] * 3 and "nested" in seen[3]
+
+
+@pytest.mark.parametrize("query", [
+    lambda pl, f: f.join(f, on="k"),
+    lambda pl, f: f.join(f, on="k", how="left"),
+    lambda pl, f: f.join(f, on="k", how="full"),
+    lambda pl, f: f.join(f, on="s"),
+    lambda pl, f: f.join(f.rename({"k": "k2", "s": "s2"}), how="cross"),
+])
+def test_a_join_with_too_many_rows_fails_before_it_takes_memory(pl, query):
+    f = pl.from_arrow(pa.table({"k": np.zeros(70_000, "i8"), "s": ["one key for all of them"] * 70_000}))
+    start = time.perf_counter()
+    with pytest.raises(pl.UnsupportedError, match="4900000000|70000 with 70000"):
+        query(pl, f).collect()
+    assert time.perf_counter() - start < 2  # the row numbers alone would be 40 GB
+
+
+def test_the_columns_of_a_join_that_nobody_wants_are_not_read(pl, tmp_path):
+    """The file has a column that can't be read, on either side."""
+    for name in ("l", "r"):
+        pq.write_table(pa.table({"k": [1, 2], name: [3, 4], f"bad_{name}": pa.array([[1], [2]])}), tmp_path / name)
+    l, r = pl.scan_parquet(tmp_path / "l"), pl.scan_parquet(tmp_path / "r")
+    for how in ("inner", "left", "full"):
+        assert l.join(r, on="k", how=how).select("l", "r").rows() == [(3, 3), (4, 4)]
+    with pytest.raises(pl.UnsupportedError, match="bad_r"):
+        l.drop("bad_l").join(r, on="k").collect()
+    assert l.join(r, on="k", how="semi").select("l").rows() == [(3,), (4,)]
+
+
+def test_explain_shows_what_a_join_reads(pl):
+    f = pl.from_arrow(pa.table({"k": [1], "s": ["a"], "x": [1]}))
+    g = f.join(f.rename({"x": "y"}).with_columns((pl.col("y") + 1).alias("z")), on=["k", "s"], how="left", validate="m:1").select("x", "z")
+    assert g.explain().splitlines() == [
+        "frame: all 3 columns",
+        'join left on "k" = "k", "s" = "s", validate m:1  [holds all rows]',
+        "    frame: all 3 columns",
+        '    rename "x", "y"',
+        '    with_columns ("y" + 1) as z',
+        'select "x", "z"']
+    assert "frame: 1 of 3 columns (k)" in f.join(f, on="k", how="semi").explain()
+    assert 'join cross  [' in f.join(f.select("x").rename({"x": "y"}), how="cross").explain()
 
 
 def test_ctrl_c_stops_a_query():

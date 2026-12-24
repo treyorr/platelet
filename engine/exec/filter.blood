@@ -64,7 +64,7 @@ fn leaf_of(prog: Program, i: u64, place: [u64]) -> Option<Leaf> {
     let .Apply { f, args } = prog.ops[i].act else { return .None }
     if f is .Not {
         let .Some(l) = leaf_of(prog, args[0], place) else { return .None }
-        // Null is unknown to every test but this one.
+        // Null is unknown to every test but this one. `negated` has seen to it that `args[0]` isn't a `~` too.
         if l.how is .Null { l.how = .Always } else { l.flip = !l.flip }
         return .Some(l)
     }

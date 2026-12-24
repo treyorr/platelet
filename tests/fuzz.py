@@ -10,6 +10,7 @@ group_by, but on Parquet files of any layout, with hostile values and up to 300,
 import datetime as dt
 import functools
 import random
+import re
 import time
 from dataclasses import dataclass, field, replace
 
@@ -79,11 +80,12 @@ class _Generator:
         self.seed = seed
         self.rng = random.Random(seed)
         self.fresh = 0
+        self.past = []
 
     def program(self):
         rng = self.rng
         self.schema = dict(KINDS)
-        steps = [rng.choice(self.STEPS)(self) for _ in range(rng.randint(1, 6))]
+        steps = [rng.choice(self.STEPS)(self) for _ in range(rng.randint(1, 8))]
         tables = {"t": self.table(rng.choice([0, 1, 3, 20, 65, 300])), "r": self.table(rng.choice([0, 1, 5, 12]))}
         approx = frozenset(c for c, kind in self.schema.items() if kind == "approx")
         return Program(self.seed, tuple(steps), tables, approx)
@@ -116,7 +118,7 @@ class _Generator:
             return f"({self.predicate(depth + 1)} {rng.choice('&|')} {self.predicate(depth + 1)})"
         if rng.random() < 0.1:
             return f"(~{self.predicate(depth + 1)})"
-        name = rng.choice(self.columns() or ["id"])
+        name = rng.choice(self.columns() or [None])
         kind = self.schema.get(name)
         column = f'pl.col("{name}")'
         if kind is None or rng.random() < 0.15:
@@ -132,7 +134,7 @@ class _Generator:
     def expression(self):
         """Returns (source, kind)."""
         rng = self.rng
-        name = rng.choice(self.columns() or ["id"])
+        name = rng.choice(self.columns() or [None])
         kind, column = self.schema.get(name), f'pl.col("{name}")'
         if kind is None:
             return "pl.lit(True)", "bool"
@@ -164,11 +166,19 @@ class _Generator:
         if rng.random() < 0.15 and self.columns():
             aggregate, result = self.aggregate()
             source = f'({aggregate}).over("{rng.choice(self.columns())}")'
+        elif rng.random() < 0.08:
+            running = [(f"{column}.shift({rng.choice([-1, 2])})", kind), (f'{column}.rank("ordinal").cast(pl.Int64)', "int")] if kind != "float" else [(f"{column}.shift(1)", kind)]
+            if kind == "int":
+                running.append((f"{column}.cum_sum() % 1000", "int"))
+            source, result = rng.choice(running)
+            source = f'({source}).over("{rng.choice(self.columns())}")'
+        elif rng.random() < 0.08:
+            source, result = self.aggregate()
         return source, result
 
     def aggregate(self):
         rng = self.rng
-        name = rng.choice(self.columns() or ["id"])
+        name = rng.choice(self.columns() or [None])
         kind, column = self.schema.get(name), f'pl.col("{name}")'
         options = [("pl.len().cast(pl.Int64)", "int")]
         if kind:
@@ -185,10 +195,20 @@ class _Generator:
     # Steps. Each returns a line of source and updates the schema.
 
     def filter(self):
+        numbers = self.columns("int", "float")
+        if numbers and self.rng.random() < 0.15:
+            name = self.rng.choice(numbers)
+            column = f'pl.col("{name}")' + ".fill_nan(None)" * (self.schema[name] == "float")
+            return f"f = f.filter({column} {self.rng.choice(['<', '<=', '>=', '!='])} {column}.{self.rng.choice(['mean', 'max', 'first'])}())"
         return f"f = f.filter({self.predicate()})"
 
     def with_columns(self):
         source, kind = self.expression()
+        # Now and then the words of an earlier step, which mean something else by now.
+        again = [(s, k) for s, k, names in self.past if all(self.schema.get(c) == of for c, of in names.items())]
+        if again and self.rng.random() < 0.5:
+            source, kind = self.rng.choice(again)
+        self.past.append((source, kind, {c: self.schema.get(c) for c in re.findall(r'"(\w+)"', source)}))
         name = self.rng.choice([self.name(), self.rng.choice(list(self.schema))])
         self.schema[name] = kind
         return f'f = f.with_columns(({source}).alias("{name}"))'

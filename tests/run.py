@@ -8,6 +8,7 @@ from collections import Counter
 from pathlib import Path
 
 TESTS = Path(__file__).parent
+RUNNING = TESTS.parent / ".cache" / "running"  # conftest.py keeps it
 
 
 def main():
@@ -18,7 +19,7 @@ def main():
     shards = [subprocess.Popen([*command, f"--shard={i}/{args.j}"], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
               for i in range(args.j)]
     totals, missing, crashed, worst = Counter(), Counter(), [], 0
-    for shard in shards:
+    for i, shard in enumerate(shards):
         output = shard.communicate()[0]
         progress, _, details = output.partition("= FAILURES =")
         if shard.returncode not in (0, 5):  # 5: this shard had nothing to do
@@ -27,7 +28,8 @@ def main():
         counts = re.findall(r"(\d+) (passed|failed|skipped|errors?)\b", output.splitlines()[-1] if output.strip() else "")
         totals.update({what: int(n) for n, what in counts})
         if shard.returncode not in (0, 1, 5) or shard.returncode == 1 and not counts:
-            crashed.append(f"a part of the suite CRASHED (exit {shard.returncode}), and its tests don't count above")
+            crashed.append(f"part {i} of the suite CRASHED or got stuck (exit {shard.returncode}) in {RUNNING.with_suffix(f'.{i}').read_text()}\n"
+                           "  its tests don't count above")
         _, _, summary = output.partition("= not implemented in platelet =")
         missing.update({feature: int(n) for n, feature in re.findall(r"^ *(\d+)  (.+)$", summary, re.M)})
     if missing:

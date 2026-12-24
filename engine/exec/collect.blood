@@ -44,8 +44,9 @@ pub fn check(schema: [u8], step: [u8]) -> Vec<u8> needs { std.sys.Fs, std.tasks.
 pub fn collect(plan: [u8], given: [Given], cols: [base.ColumnView]) -> base.Table needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let st = Store.new(false, given, cols)
     let nodes = take_plan(plan)?
-    let f = evaluate(nodes, mut st, Wanted.new(true))?
-    finish(f, mut st)?
+    let out: Vec<Flow> = []
+    evaluate(nodes, mut st, Wanted.new(true), mut out)?
+    finish(out[0], mut st)?
 }
 
 /// The rows of a source, before any step.
@@ -72,17 +73,28 @@ fn from_given(move g: Given, mut st: Store) -> Flow needs { base.Caller } {
 }
 
 /// Takes a plan to its last step. It is checked first, then the columns that each step needs are found from the end, and
-/// only then does it run.
-fn evaluate(nodes: [Node], mut st: Store, want: Wanted) -> Flow needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+/// only then does it run. Its flow is added to `out`.
+///
+/// Frames within frames come back here, and a hundred levels have to fit the stack of a thread, which has 512 KiB on macOS. So flows
+/// are kept on the heap, and what `evaluate`, `apply`, `other` and the steps that call it can leave to another function, they do.
+@inline(never)
+fn evaluate(nodes: [Node], mut st: Store, want: Wanted, mut out: Vec<Flow>) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let r = Run.of(nodes, mut st, want, mut out)?
+    let k = out.len() - 1
+    for i in 1..nodes.len() {
+        prune(mut out[k], r.wants[i - 1])
+        let _ = apply(mut out[k], mut st, nodes[i], r.wants[i], r.found[i])?
+    }
+    prune(mut out[k], want)
+}
+/// What each step of a plan finds and needs.
+struct Run { found: Vec<Found>, wants: Vec<Wanted> }
+@inline(never)
+fn Run.of(nodes: [Node], mut st: Store, want: Wanted, mut out: Vec<Flow>) -> Run needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let found = dry_run(nodes, st.frames)?
     let wants = needs_of(nodes[1..], found, want)?
-    let f = start(nodes[0], mut st)?
-    for i in 1..nodes.len() {
-        prune(mut f, wants[i - 1])
-        let _ = apply(mut f, mut st, nodes[i], wants[i], found[i])?
-    }
-    prune(mut f, want)
-    f
+    out.push(start(nodes[0], mut st)?)
+    Run { found: move found, wants: move wants }
 }
 
 /// The columns of the source and after each step.
@@ -100,12 +112,16 @@ fn dry_run(nodes: [Node], given: [Given]) -> Vec<Found> needs { std.sys.Fs, std.
 
 fn cuts(step: Node) -> bool { if step is .Call { name, .. } { name == "slice" || name == "tail" || name == "filter" } else { false } }
 
-/// Another frame that a step refers to, with the columns of it that are wanted.
-fn other(n: Node, mut st: Store, want: Wanted) -> Flow needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+/// Adds the frame that a step refers to, with the columns of it that are wanted.
+@inline(never)
+fn other(n: Node, mut st: Store, want: Wanted, mut out: Vec<Flow>) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let .Plan { schema, nodes } = n else { fail garbled() }
-    if !st.dry { return evaluate(nodes, mut st, want)? }
+    if st.dry { only_columns(schema, mut out)? } else { evaluate(nodes, mut st, want, mut out)? }
+}
+@inline(never)
+fn only_columns(schema: [u8], mut out: Vec<Flow>) needs { base.Caller } fails { base.Error } {
     let Schema { fields, .. } = Schema.decode(schema)?
-    Flow.new(.Nothing, Columns.of(move fields), Rel.none())
+    out.push(Flow.new(.Nothing, Columns.of(move fields), Rel.none()))
 }
 
 fn prune(mut f: Flow, want: Wanted) { for i in 0..f.ops.len() { if !want.has(f.cols.fields[i].name) { f.ops[i] = DEAD } } }
@@ -144,6 +160,11 @@ fn needs_before(step: Node, after: Wanted, fields: [base.Field]) -> Wanted needs
         "group_by" => {
             let .Int(keys) = options[0] else { fail garbled() }
             for i in 0..args.len() { if i < keys.to_u64() || after.has(name_of(args[i])?) { w.reads(args[i]) } }
+        },
+        "join" => {
+            // The names of the other side's keys mean nothing here.
+            for f in fields { if after.has(f.name) { w.add(f.name) } }
+            for i in 1..1 + args.len() / 2 { w.reads(args[i]) }
         },
         _ => {
             if name == "unique" && args.len() == 0 { return Wanted.new(true) }

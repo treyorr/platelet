@@ -88,11 +88,36 @@ MUTATIONS = [
     Mutation("half_quantile", "a quantile between two values is the lower one",
              "if x == y || part == 0.0 { x } else { part * (y - x) + x }", "x"),
     Mutation("same_words", "an aggregate that a step before had too keeps its value",
-             "f.forget() match name {", "match name {"),
+             "f.forget()\n    // Steps with other frames", "// Steps with other frames"),
+    Mutation("not_not", "a filter turns the negation of a negation into never",
+             "if f is .Not { return Val { op: args[0], plain: false, ..v.clone() } }", ""),
     Mutation("same_rows", "windows after a sort use the groups that rows were in before",
              "f.rel.pick(mut st, move rows) f.numbers = []", "f.rel.pick(mut st, move rows)"),
     Mutation("same_keys", "windows with other keys reuse the first numbers",
              "if f.numbers[i].keys == ops { return i }", "return i"),
+    Mutation("join_once", "a join finds only one row of a key that is hashed",
+             """} else { old += 1 }
+             spots[i] = t.heads[h]
+             }
+             old == 0""", """}
+             spots[i] = t.heads[h]
+             }
+             old == 0"""),
+    Mutation("join_order", "the rows that a key finds come in another order if it has more than a unit of them",
+             "let first = ix.shards[h >> 32].starts[h & 0xffffffff].to_u64() + inner", "let first = ix.shards[h >> 32].starts[(h & 0xffffffff) + 1].to_u64() - inner - k"),
+    Mutation("join_shuffle", "the rows of a key are numbered from the end of a unit",
+             "t.list[next[s].to_u64()] = (begins[u] + (if at.len() == 0 { j } else { at[j].to_u64() })).to_u32()",
+             "t.list[t.starts[s + 1].to_u64() - 1 - (next[s] - t.starts[s]).to_u64()] = (begins[u] + (if at.len() == 0 { j } else { at[j].to_u64() })).to_u32()"),
+    Mutation("join_nulls", "null keys match each other in a join of several keys",
+             "for w in 0..base.words(n) { out.valid[w] &= to[i].valid[w] }", ""),
+    Mutation("join_null_key", "a null key matches the key that has its bits",
+             "for i in 0..out.len() { if !set(valid, i) { out[i] = null } }", ""),
+    Mutation("join_unmet", "a full join forgets the rows of the other frame that nothing met",
+             "let lone: Vec<u32> = if how is .Full { unmet(ix.rows, right) } else { [] }", "let lone: Vec<u32> = []"),
+    Mutation("join_begin", "a unit of a join begins at the rows of the first",
+             "copy_rows(parts[u].left.view_of()[skip..skip + n], begins[u], mut out[j..j + n])", "copy_rows(parts[u].left.view_of()[skip..skip + n], 0, mut out[j..j + n])"),
+    Mutation("gather_null", "rows that a join found nothing for get the values of the first row",
+             "r.nulls = !all_there(picks)", "r.nulls = false"),
 ]
 
 

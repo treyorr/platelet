@@ -97,7 +97,13 @@ fn check_types(fields: [base.Field]) fails { base.Error } {
 /// Runs a flow and keeps these columns of the rows that are left, or of the first `limit`.
 fn keep(f: Flow, st: Store, outs: [Emit], fields: Vec<base.Field>, limit: u64) -> base.Table needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     check_types(fields)?
+    let plain = f.kind is .Table && f.tests.len() == 0
+    for e in outs { plain = plain && f.prog.ops[e.op].act is .Lane(_) && f.prog.ops[e.op].ty == e.ty }
     let blocks = with_input<Vec<base.Block>>(f, st, outs) { g, s => try {
+        if plain {
+            let lanes: Vec<u64> = [if g.prog.ops[e.op].act is .Lane(x) { g.place[x] } else { 0 } for e in outs]
+            if move s.table.save(lanes, limit)? is .Some(done) { return .Ok(move done) }
+        }
         let sink = base.Keep { types: [e.ty for e in outs] }
         let out: Vec<base.Block> = []
         let from: u64 = 0
@@ -217,6 +223,7 @@ fn finish(f: Flow, mut st: Store) -> base.Table needs { std.sys.Fs, std.tasks.Ta
 /// The table that the rows are, all of them and in its order, with no column used twice.
 fn whole(f: Flow, st: Store) -> Option<u64> {
     if !(f.kind is .Table) || f.tests.len() > 0 || f.rel.parts.len() != 1 || f.ops.len() == 0 || f.rel.parts[0].picked is .Some(_) { return .None }
+    if f.rel.parts[0].pieces.len() == 0 { return .None }        // rows whose columns nobody wants
     let owner = f.rel.parts[0].pieces[0].owner
     if owner == GIVEN || st.tables[owner].blocks.len() != f.rel.parts[0].rows.len() { return .None }
     let width = f.rel.parts[0].width

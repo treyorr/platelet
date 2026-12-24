@@ -1,4 +1,6 @@
+import faulthandler
 import fcntl
+import os
 from collections import Counter
 from pathlib import Path
 
@@ -28,8 +30,28 @@ def pytest_configure(config):
     global CONFIG  # pytest_runtest_logreport isn't given it
     CONFIG = config
     config.addinivalue_line("filterwarnings", "ignore:Comparisons with None")
+    config.stash[STDERR] = os.dup(2)  # pytest puts a file there while tests run
+    RUNNING.parent.mkdir(exist_ok=True)
     config.stash[MISSING] = Counter()
     config.stash[PASSED] = set()
+
+
+# A test that takes this many seconds is stuck. Polars 2.2.0 can be: once a streaming window spills to disk, every
+# thread of its pool may wait for another.
+STUCK = 120
+STDERR = pytest.StashKey[int]()
+RUNNING = Path(__file__).parent.parent / ".cache" / "running"  # .0, .1 ...: the test that each shard is at, for run.py
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_protocol(item):
+    """Ends the run with a trace of all threads if a test is stuck, since nothing else can stop native code."""
+    RUNNING.with_suffix("." + item.config.option.shard.split("/")[0]).write_text(item.nodeid)
+    faulthandler.dump_traceback_later(STUCK, exit=True, file=item.config.stash[STDERR])
+    try:
+        return (yield)
+    finally:
+        faulthandler.cancel_dump_traceback_later()
 
 
 def on_platelet(nodeid):

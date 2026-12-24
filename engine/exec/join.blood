@@ -1,0 +1,191 @@
+/// Rows of two frames whose keys match.
+namespace exec
+
+/// What a join is, from its options and the columns of both sides. `right` are the columns of the other frame that come after those of this one,
+/// and `fields` are the names and types of all.
+struct Joined {
+    how: Option<rows.How>            // nothing for a cross join
+    nulls_equal: bool
+    once_left: bool                  // whether every key must be there only once
+    once_right: bool
+    validate: str
+    keys: u64                        // of each side: arguments 1.. and those behind them
+    right: Vec<u64>
+    fields: Vec<base.Field>
+    twice: Option<str>               // a name that two columns would have
+}
+
+fn value_error(text: str) -> base.Error { base.Error { class: "ValueError", text: text.clone() } }
+
+fn Joined.of(args: [Node], options: [base.Literal], left: [base.Field], right: [base.Field]) -> Joined needs { base.Caller } fails { base.Error } {
+    if options.len() != 4 || args.len() % 2 == 0 { fail garbled() }
+    let .Text(how) = options[0] else { fail garbled() }
+    let .Text(suffix) = options[1] else { fail garbled() }
+    let .Bool(nulls_equal) = options[2] else { fail garbled() }
+    let .Text(validate) = options[3] else { fail garbled() }
+    let kind: Option<rows.How> = match how {
+        "inner" => .Some(.Inner),
+        "left" => .Some(.Left),
+        "full" => .Some(.Full),
+        "semi" => .Some(.Semi),
+        "anti" => .Some(.Anti),
+        "cross" => .None,
+        "right" => fail base.unsupported("platelet has no right joins yet\n  join the other way around: other.join(this, how=\"left\")"),
+        _ => fail value_error("how is \"inner\", \"left\", \"full\", \"semi\", \"anti\" or \"cross\", not \"$how\""),
+    }
+    if validate != "m:m" && validate != "1:m" && validate != "m:1" && validate != "1:1" { fail value_error("validate is \"m:m\", \"1:m\", \"m:1\" or \"1:1\", not \"$validate\"") }
+    let keys = args.len() / 2
+    if kind is .None && keys > 0 { fail value_error("a cross join takes no keys, because it pairs all rows") }
+    if kind is .Some(_) && keys == 0 { fail value_error("a join needs keys: on=, or left_on= and right_on=\n  to pair all rows: how=\"cross\"") }
+    let j = Joined { how: kind, nulls_equal, once_left: validate == "1:m" || validate == "1:1", once_right: validate == "m:1" || validate == "1:1", validate: validate.clone(), keys, right: [], fields: left.to_vec(), twice: .None }
+    if how == "semi" || how == "anti" {
+        if validate != "m:m" { fail value_error("validate has no meaning for a join with how=\"$how\", which never repeats a row") }
+        return j
+    }
+    // A key that is a column of the other frame has the same values as the one on the left.
+    let gone = Wanted.new(false)
+    if how == "inner" || how == "left" { for a in args[1 + keys..] { if a is .Column(name) { gone.add(name) } } }
+    let taken = Wanted.new(false)
+    for x in left { taken.add(x.name) }
+    let all = taken.clone()
+    for i in 0..right.len() {
+        if gone.has(right[i].name) { continue }
+        let name = if taken.has(right[i].name) { "${right[i].name}$suffix" } else { right[i].name.clone() }
+        if all.has(name) { j.twice = .Some(name.clone()) }
+        all.add(name)
+        j.fields.push(base.Field { name: move name, ..right[i].clone() })
+        j.right.push(i)
+    }
+    j
+}
+/// The columns of the other frame that the join needs, if these are wanted after it.
+fn Joined.needs(j: Joined, args: [Node], right: [base.Field], want: Wanted) -> Wanted needs { base.Caller } {
+    let w = Wanted.new(false)
+    let first = j.fields.len() - j.right.len()
+    for i in 0..j.right.len() { if want.has(j.fields[first + i].name) { w.add(right[j.right[i]].name) } }
+    for a in args[1 + j.keys..] { w.reads(a) }
+    w
+}
+
+@inline(never)
+fn join(mut f: Flow, mut st: Store, args: [Node], options: [base.Literal], want: Wanted) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let a = About.of(f.cols.fields, args, options, want)?
+    let g: Vec<Flow> = []
+    other(args[0], mut st, a.needs, mut g)?
+    meet(mut f, mut g[0], mut st, a.join, args, want)?
+}
+/// A join, and what it needs of the other frame.
+struct About { join: Joined, needs: Wanted }
+@inline(never)
+fn About.of(left: [base.Field], args: [Node], options: [base.Literal], want: Wanted) -> About needs { base.Caller } fails { base.Error } {
+    if args.len() == 0 { fail garbled() }
+    let .Plan { schema, .. } = args[0] else { fail garbled() }
+    let Schema { fields: right, .. } = Schema.decode(schema)?
+    let join = Joined.of(args, options, left, right)?
+    let needs = join.needs(args, right, want)
+    About { join: move join, needs: move needs }
+}
+
+/// Finds the rows, and puts the columns of both sides beside each other.
+@inline(never)
+fn meet(mut f: Flow, mut g: Flow, mut st: Store, j: Joined, args: [Node], want: Wanted) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    // Rows that found nothing have nulls, so what is computed from columns must be there before.
+    let ours = keys_of(mut f, mut st, args[1..1 + j.keys], if j.how is .Some(h) { h is .Full } else { false })?
+    let theirs = keys_of(mut g, mut st, args[1 + j.keys..], true)?
+    let left: Vec<Emit> = []
+    let right: Vec<Emit> = []
+    for i in 0..j.keys {
+        let ty = key_type(ours[i], theirs[i])?
+        left.push(Emit { op: ours[i].op, ty })
+        right.push(Emit { op: theirs[i].op, ty })
+    }
+    // Wrong keys are the mistake to report first.
+    if j.twice is .Some(name) { fail base.Error { class: "DuplicateColumnError", text: "the join would have two columns named \"$name\"\n  give another suffix, such as suffix=\"_other\", or rename one before" } }
+    let only = if j.how is .Some(h) { h is .Semi || h is .Anti } else { false }
+    if !st.dry {
+        let pairs = if j.how is .Some(how) {
+            if left.len() == 1 && !(left[0].ty.kind() is .Text) { find_pairs<u64>(f, g, st, left, right, j, how, args)? } else { find_pairs<base.View>(f, g, st, left, right, j, how, args)? }
+        } else { rows.cross(f.rel.rows, g.rel.rows)? }
+        let rows.Pairs { rows: n, left: a, right: b } = move pairs
+        if move a is .Some(list) { f.rel.pick(mut st, move list) }
+        if move b is .Some(list) { g.rel.pick(mut st, move list) }
+        f.rel.rows = n
+        if !only {
+            let shelves = f.rel.parts.len()
+            for p in move std.mem.take(mut g.rel.parts) { f.rel.parts.push(move p) }
+            for c in g.rel.cols { f.rel.cols.push(base.Spot { shelf: c.shelf + shelves, column: c.column }) }
+        }
+    }
+    f.numbers = []
+    if only { return }
+    let ops: Vec<u64> = f.ops.clone()
+    let k = ops.len()
+    // Every column of the other side is a lane, in the order that it has there.
+    let lanes: Vec<u64> = [DEAD for _ in g.ops]
+    for i in g.live() { lanes[i] = g.lane_at(g.ops[i]) }
+    let names: Vec<u64> = [DEAD for _ in 0..g.width]
+    for i in 0..lanes.len() { if lanes[i] != DEAD { names[lanes[i]] = i } }
+    let made: Vec<u64> = []
+    for l in 0..g.width {
+        let x = if names[l] == DEAD { base.Field.of("", .Int64) } else { g.cols.fields[names[l]].clone() }
+        made.push(f.add_lane(x, x.name).op)
+    }
+    for i in 0..j.right.len() {
+        let l = lanes[j.right[i]]
+        ops.push(if l == DEAD || !want.has(j.fields[k + i].name) { DEAD } else { made[l] })
+    }
+    f.cols = Columns.of(j.fields.clone())
+    f.ops = move ops
+}
+
+/// The keys of one side, whose rows are all in memory then. `all`: so are the values of its columns.
+fn keys_of(mut f: Flow, mut st: Store, keys: [Node], all: bool) -> Vec<Val> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if all || !f.settled() { settle(mut f, mut st, ALL)? }
+    let nodes: Vec<Node> = []
+    for k in keys {
+        if k is .Call { name, .. } { if name == "alias" { fail base.mismatch("a join key can't have a new name\n  give the column one before: .rename() or .with_columns()") } }
+        nodes.push(spread(k, [])?)
+    }
+    resolve(mut f, mut st, nodes, false)?
+    let out: Vec<Val> = []
+    for n in nodes {
+        let v = lower(mut f, n)?
+        out.push(typed(mut f.prog, v)?)
+    }
+    out
+}
+
+/// The type in which two keys are compared. Only integers may differ.
+fn key_type(a: Val, b: Val) -> base.Type fails { base.Error } {
+    if a.ty == b.ty && a.note == b.note { return a.ty }
+    if is_int(a.ty) && is_int(b.ty) { if wider(a.ty, b.ty) is .Some(ty) { return ty } }
+    // It is the integer that can become a float.
+    let hint = if a.ty.kind() is .Float && is_int(b.ty) { cast_hint(b, a) } else { cast_hint(a, b) }
+    fail base.mismatch("cannot join ${a.shown()} with ${b.shown()}${wide_note(a, b)}\n  cast one side: $hint")
+}
+
+priv fn hold<K: rows.Key + std.Copy + std.Storable>(f: Flow, st: Store, keys: [Emit], nulls_equal: bool, lists: bool) -> rows.Lookup<K> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let types: Vec<base.Type> = [k.ty for k in keys]
+    with_input<rows.Lookup<K>>(f, st, keys) { g, s => try {
+        let sink = rows.Hold.new<K>(types, nulls_equal)
+        rows.lookup<K>(sink, run<rows.HoldWorker<K>, rows.Held<K>, rows.Hold<K>>(g, s, sink, 0, s.units())?, lists)?
+    } }?
+}
+priv fn find_pairs<K: rows.Key + std.Copy + std.Storable>(f: Flow, g: Flow, st: Store, left: [Emit], right: [Emit], j: Joined, how: rows.How, args: [Node]) -> rows.Pairs needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if j.once_left {
+        let ix = hold<K>(f, st, left, j.nulls_equal, false)?
+        if !ix.once() { fail repeated("left", args[1..1 + j.keys], j.validate) }
+    }
+    let ix = hold<K>(g, st, right, j.nulls_equal, !j.once_right && !(how is .Semi) && !(how is .Anti))?
+    if j.once_right && !ix.once() { fail repeated("right", args[1 + j.keys..], j.validate) }
+    let index: Vec<rows.Lookup<K>> = [move ix]
+    let parts = with_input<Vec<rows.Met>>(f, st, left) { p, s => try {
+        let sink = rows.Probe<K> { types: [k.ty for k in left], nulls_equal: j.nulls_equal, how, index }
+        run<rows.ProbeWorker, rows.Met, rows.Probe<K>>(p, s, sink, 0, s.units())?
+    } }?
+    rows.pairs<K>(how, index[0], move parts)?
+}
+fn repeated(side: str, keys: [Node], validate: str) -> base.Error {
+    let shown: Vec<str> = [show_node(k) for k in keys]
+    base.Error { class: "PlateletError", text: "the join has validate=\"$validate\", but some rows on the $side have the same ${std.text.join(shown, ", ")}\n  to find them: .group_by(${std.text.join(shown, ", ")}).agg(pl.len()).filter(pl.col(\"len\") > 1)" }
+}

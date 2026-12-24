@@ -410,7 +410,11 @@ fn lower_call(mut p: Program, g: Function, vals: Vec<Val>, options: [base.Litera
         _ => lower_one(mut p, g, vals, options)?,
     }
 }
-fn negated(mut p: Program, v: Val) -> Val { kernel(mut p, "~", "~", .Not, [v.clone()], .Boolean, "") }
+/// Two `~` cancel out, so a filter never sees one around another.
+fn negated(mut p: Program, v: Val) -> Val {
+    if p.ops[v.op].act is .Apply { f, args } { if f is .Not { return Val { op: args[0], plain: false, ..v.clone() } } }
+    kernel(mut p, "~", "~", .Not, [v.clone()], .Boolean, "")
+}
 fn choose(mut p: Program, shown: str, args: [Val]) -> Val {
     let last = args[args.len() - 1].clone()
     if args.len() == 1 { return last }
