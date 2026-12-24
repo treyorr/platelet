@@ -1,0 +1,33 @@
+name: Bug report
+description: Report a crash, wrong result, or performance regression
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproducible example
+      description: Small Python snippet (and sample data shape/schema if relevant).
+      render: python
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: platelet version & Python version
+      placeholder: "e.g. platelet 0.1.0a1, Python 3.13.1"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS & hardware
+      placeholder: "e.g. macOS 15.3, Apple M4"
+    validations:
+      required: true

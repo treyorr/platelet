@@ -1,0 +1,16 @@
+name: Feature request
+description: Suggest an operator, file format, platform wheel, or API addition
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem are you trying to solve?
+      description: Share your use case and how you'd expect to write it with platelet.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Polars equivalent, data scale, or constraints.
