@@ -96,7 +96,13 @@ fn check_types(fields: [base.Field]) fails { base.Error } {
 /// Runs a flow and keeps these columns of the rows that are left, or of the first `limit`.
 fn keep(f: Flow, st: Store, outs: [Emit], fields: Vec<base.Field>, limit: u64) -> base.Table needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     check_types(fields)?
+    let plain = f.kind is .Table && f.tests.len() == 0
+    for e in outs { plain = plain && f.prog.ops[e.op].act is .Lane(_) && f.prog.ops[e.op].ty == e.ty }
     let blocks = with_input<Vec<base.Block>>(f, st, outs) { g, s => try {
+        if plain {
+            let lanes: Vec<u64> = [if g.prog.ops[e.op].act is .Lane(x) { g.place[x] } else { 0 } for e in outs]
+            if move s.table.save(lanes, limit)? is .Some(done) { return .Ok(move done) }
+        }
         let sink = base.Keep { types: [e.ty for e in outs] }
         let out: Vec<base.Block> = []
         let from: u64 = 0

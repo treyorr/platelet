@@ -219,6 +219,9 @@ each needs, and then runs them without the others. `explain()` prints what the d
 and are gathered by whichever step reads them next, a batch at a time. A column that no one reads costs nothing, and a filter
 after a sort gathers only the columns it tests.
 
+A result that is only picked from tables is written column by column straight to its place, a unit at a time, and not through the
+buffers of a batch. That takes a third off the time of a wide join.
+
 A sink is a trait. A source can't be one, because Blood's traits are pure and a source reads files. So every source has
 the same few functions, and `exec` holds a tag and picks the source once per batch and column, which costs nothing
 measurable. If units fail, the error of the first one in input order is raised, whatever the timing.

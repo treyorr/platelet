@@ -108,6 +108,12 @@ Layout.of(rows: [u64]) -> Layout                        where blocks of so many 
 struct Spot { shelf, column }                           one for each lane
 ```
 
+```
+TableScan.save(s, lanes: [u64], rows) -> Option<Vec<Block>> needs T, C !         the first rows of these lanes, without batches; nothing if a
+                                                        block would get more than MAX_HEAP of text, which Keep splits
+Column.reserve(mut c, n)                                room for n rows in all
+```
+
 A shelf is a table in memory, block by block. If it is `picked`, row i is its row `picks[i]`, or null for `NOWHERE`. A scan reads
 shelves side by side, so the columns of a sorted frame, or of both sides of a join, are gathered only when a step needs them.
 

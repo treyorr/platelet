@@ -99,6 +99,7 @@ impl Sink<KeepWorker, Vec<Block>> for Keep {
             w.finish()
             Sink.open<Keep>(s, mut w)
         }
+        if w.rows == 0 { for c in mut w.cols { c.reserve(std.num.min(std.num.max(n, expected), UNIT + BATCH)) } }
         for i in 0..lanes.len() { w.cols[i].append(lanes[i], mut w.scratch) }
         w.rows += n
         for c in w.cols { if c.heap.len() > MAX_HEAP { fail unsupported("more than 2 GiB of text in one part of a column isn't supported yet") } }
