@@ -118,7 +118,7 @@ export const page = ({ css, js, code, output }) => `<!doctype html>
     </div>
     <div class="memory">${query("q1", "Group by", "Sum by 100 strings, in memory", [TIME])}${query("j5", "Join", "Two tables of 10 million rows, in memory", [TIME])}${query("sort", "Sort", "10 million rows by a float, in memory", [TIME])}
     </div>
-    <p class="method">${environment.machine}. pandas ${environment.pandas}, and Polars ${environment.polars} with its streaming engine. Median of 25 warm runs. Each chart has its own scale. On data that is already in memory, grouping and sorting takes platelet up to ${extraMemory("polars")}% more memory than Polars. <a href="${GITHUB}#compared-with-pandas-and-polars">Method and caveats</a></p>
+    <p class="method">${environment.machine}. pandas ${environment.pandas}, and Polars ${environment.polars} with its streaming engine. Median of 25 warm runs. Each chart has its own scale. On data that is already in memory, grouping and sorting takes platelet up to ${extraMemory("polars")}% more memory than Polars, and up to ${extraMemory("pandas")}% more than pandas. <a href="${GITHUB}#compared-with-pandas-and-polars">Method and caveats</a></p>
     <details>
       <summary>All ${total} queries</summary>
       <div class="scroll" role="region" aria-label="All ${total} queries" tabindex="0">
