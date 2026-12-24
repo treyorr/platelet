@@ -10,8 +10,10 @@
     "preview": "python3 -m http.server 4173 --bind 127.0.0.1 --directory dist"
   },
   "devDependencies": {
-    "@fontsource-variable/schibsted-grotesk": "5.3.1",
     "@fontsource/commit-mono": "5.3.1",
-    "playwright-core": "1.66.1"
+    "@fontsource/gloock": "5.3.1",
+    "esbuild": "0.28.2",
+    "playwright-core": "1.66.1",
+    "subset-font": "2.10.0"
   }
 }
