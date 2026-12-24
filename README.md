@@ -156,7 +156,7 @@ pyarrow and Polars)
 
 ## Building it
 
-It takes Clang 16 or later and [Blood](https://github.com/anomalyco/blood) 0.0.21.
+It takes Clang 16 or later and [Blood](https://github.com/anomalyco/blood) 0.0.22.
 
 ```
 python build_engine.py     # the engine, into src/platelet
