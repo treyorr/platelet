@@ -1,6 +1,7 @@
-"""What bench/run.py measures: the input files, and one query per case that both libraries run.
+"""What bench/run.py measures: the input files, and one query per case that Polars and platelet both run.
+Most cases also have a pandas query, which returns the same rows and columns.
 
-Inputs are written by pyarrow with the settings below and a fixed seed, so that neither library reads a
+Inputs are written by pyarrow with the settings below and a fixed seed, so that no library reads a
 layout of its own making; only the case that says so reads a file that Polars wrote. Integers are Int64 throughout, so that no difference in sum types gets measured.
 """
 
@@ -162,6 +163,9 @@ class Case:
     counts: tuple[str, ...] = ()  # UInt32 in Polars, Int64 in platelet
     files: bool = False
     polars: Callable | None = None  # Polars' own spelling, where that is faster than the shared one
+    pandas: Callable | None = None  # (pd, inputs) -> DataFrame
+    pandas_ints: tuple[str, ...] = ()  # Int64 columns with nulls, or sums of them, which pandas holds as float64
+    pandas_arrow: bool = False  # frames in memory have Arrow dtypes, where that is faster than pandas' defaults
 
 
 def spike(key, table="events"):
@@ -201,48 +205,120 @@ def top_two(pl, f):
     return f["grouping"].select("id6", "v3", rank.alias("n")).filter(pl.col("n") <= 2).select("id6", "v3")
 
 
-def group(about, keys, *aggregates, approx=(), counts=()):
+def group(about, keys, *aggregates, approx=(), counts=(), pandas=None, pandas_arrow=False):
     return Case(about, ("grouping",), lambda pl, f: f["grouping"].group_by(*keys).agg(*(a(pl) for a in aggregates)),
-                key=keys, approx=approx, counts=counts)
+                key=keys, approx=approx, counts=counts, pandas=pandas, pandas_arrow=pandas_arrow)
 
 
-def join(about, other, on, how="inner"):
-    return Case(about, ("x", other), lambda pl, f: f["x"].join(f[other], on=on, how=how), key=("id3" if on != "id3" else on,))
+def join(about, other, on, how="inner", pandas_ints=()):
+    return Case(about, ("x", other), lambda pl, f: f["x"].join(f[other], on=on, how=how), key=("id3" if on != "id3" else on,),
+                pandas=lambda pd, f: pandas_join(f, other, on, how), pandas_ints=pandas_ints)
+
+
+# --- The same for pandas ---------------------------------------------------------------------------
+# Each is the fastest spelling we found with pandas 3.1.2 at 10M rows; the times are warm medians.
+
+
+def grouped(frame, keys):
+    """sort=False saves 65% where groups are many (spike_hc), and 5 to 15% elsewhere."""
+    return frame.groupby(keys, sort=False, as_index=False, observed=True)
+
+
+def pandas_spike(key):
+    """By k: 48 ms, against 62 ms with a boolean mask and 73 ms with Arrow dtypes. By id: 259, 280 and 313 ms."""
+    def query(pd, f):
+        kept = pd.read_parquet(f["events"], columns=[key, "v"], filters=[("v", ">", 0.5)])
+        return grouped(kept, key).agg(v_sum=("v", "sum"), len=("v", "size"))
+    return query
+
+
+def pandas_spike_str(pd, f):
+    """39 ms, against 56 ms with default dtypes and 135 ms without the file's dictionary."""
+    kept = pd.read_parquet(f["events"], columns=["cat", "v"], filters=[("v", ">", 0.5)], read_dictionary=["cat"], dtype_backend="pyarrow")
+    return grouped(kept, "cat").agg(v_sum=("v", "sum"), len=("v", "size")).astype({"cat": "str"})
+
+
+def pandas_slice_of_time(pd, f):
+    """8 ms, against 43 ms with a boolean mask, which can't skip row groups, and 10 ms with Arrow dtypes."""
+    rows = int(Path(f["events_by_time"]).parent.name)
+    kept = pd.read_parquet(f["events_by_time"], columns=["k", "v"], filters=[("at", ">=", rows * 45 // 100), ("at", "<", rows * 47 // 100)])
+    return grouped(kept, "k").agg(v_sum=("v", "sum"), len=("v", "size"))
+
+
+def pandas_scan_mem(pd, f):
+    """549 ms, against 734 ms and twice the memory with default dtypes, and 1,237 ms without the file's dictionary."""
+    kept = pd.read_parquet(f["events_x5"], columns=["cat", "v", "q", "k", "id"], filters=[("v", ">", 0.1)],
+                           read_dictionary=["cat"], dtype_backend="pyarrow")
+    return grouped(kept, "cat").agg({"v": "sum", "q": "sum", "k": "max", "id": "min"}).astype({"cat": "str"})
+
+
+def pandas_csv(pd, f):
+    """174 ms, against 240 ms with Arrow dtypes, and 823 ms with engine="c", which peaks at 0.8 GB instead of 1.9."""
+    return grouped(pd.read_csv(f["events_csv"], usecols=["k", "v", "q"], engine="pyarrow"), "k")[["v", "q"]].sum()
+
+
+def pandas_range(pd, f):
+    group = f["grouping"].groupby("id3", sort=False)
+    return (group["v1"].max() - group["v2"].min()).rename("range").reset_index()
+
+
+def pandas_join(f, other, on, how):
+    """j5: 1,378 ms, against 1,602 ms with Arrow dtypes. Joining to an index is within 2% on j2 to j5, and 4% slower on j1."""
+    return f["x"].merge(f[other], on=on, how=how, suffixes=("", "_right"))
+
+
+def pandas_sort(pd, f):
+    """1,076 ms, against 1,121 ms with sort_values, 1,491 ms if stable, and 3,091 ms with Arrow dtypes."""
+    frame = f["events"][["v", "id"]]
+    return frame.take(np.argsort(frame["v"].to_numpy())).reset_index(drop=True)
+
+
+def pandas_filter(pd, f):
+    """19 ms, against 21 ms with .loc and a mask, and 63 ms with Arrow dtypes."""
+    kept = f["events"][["id", "v", "q"]].take(np.flatnonzero(f["events"]["v"] > 0.5))
+    return pd.DataFrame({"id": kept["id"], "z": kept["v"] * 2 + kept["q"]}, copy=False).reset_index(drop=True)
 
 
 CASES = {
-    "spike": Case("Parquet scan, filter, group by 1,000 integers", ("events",), spike("k"), ("k",), ("v_sum",), counts=("len",), files=True),
-    "spike_str": Case("the same by 100 strings", ("events",), spike("cat"), ("cat",), ("v_sum",), counts=("len",), files=True),
-    "spike_hc": Case("the same by a nearly unique integer", ("events",), spike("id"), ("id",), ("v_sum",), counts=("len",), files=True),
+    "spike": Case("Parquet scan, filter, group by 1,000 integers", ("events",), spike("k"), ("k",), ("v_sum",), counts=("len",), files=True, pandas=pandas_spike("k")),
+    "spike_str": Case("the same by 100 strings", ("events",), spike("cat"), ("cat",), ("v_sum",), counts=("len",), files=True, pandas=pandas_spike_str),
+    "spike_hc": Case("the same by a nearly unique integer", ("events",), spike("id"), ("id",), ("v_sum",), counts=("len",), files=True, pandas=pandas_spike("id")),
     "spike_polars": Case("spike on a file that Polars wrote with its defaults", ("events_polars",), spike("k", "events_polars"),
                          ("k",), ("v_sum",), counts=("len",), files=True),
     "spike_nulls": Case("spike with 10% nulls in the key, filter and value columns", ("events_with_nulls",), spike("k", "events_with_nulls"),
                         ("k",), ("v_sum",), counts=("len",), files=True),
     "skip": Case("filter on a sorted column: statistics rule out 9 of 10 row groups", ("events_by_time",), slice_of_time,
-                 ("k",), ("v_sum",), counts=("len",), files=True),
-    "q1": group("sum by id1", ("id1",), lambda pl: pl.col("v1").sum()),
-    "q2": group("sum by id1, id2", ("id1", "id2"), lambda pl: pl.col("v1").sum()),
-    "q3": group("sum, mean by id3", ("id3",), lambda pl: pl.col("v1").sum(), lambda pl: pl.col("v3").mean(), approx=("v3",)),
+                 ("k",), ("v_sum",), counts=("len",), files=True, pandas=pandas_slice_of_time),
+    # pandas: with Arrow dtypes q1, q2, q3 and q7 take 68, 167, 206 and 181 ms, against 71, 171, 213 and 183 ms, but q5 169 against 119 ms.
+    "q1": group("sum by id1", ("id1",), lambda pl: pl.col("v1").sum(),
+                pandas=lambda pd, f: grouped(f["grouping"], "id1")["v1"].sum(), pandas_arrow=True),
+    "q2": group("sum by id1, id2", ("id1", "id2"), lambda pl: pl.col("v1").sum(),
+                pandas=lambda pd, f: grouped(f["grouping"], ["id1", "id2"])["v1"].sum(), pandas_arrow=True),
+    "q3": group("sum, mean by id3", ("id3",), lambda pl: pl.col("v1").sum(), lambda pl: pl.col("v3").mean(), approx=("v3",),
+                pandas=lambda pd, f: grouped(f["grouping"], "id3").agg({"v1": "sum", "v3": "mean"}), pandas_arrow=True),
     "q4": group("three means by id4", ("id4",), *(lambda pl, c=c: pl.col(c).mean() for c in ("v1", "v2", "v3")), approx=("v1", "v2", "v3")),
-    "q5": group("three sums by id6", ("id6",), *(lambda pl, c=c: pl.col(c).sum() for c in ("v1", "v2", "v3")), approx=("v3",)),
+    "q5": group("three sums by id6", ("id6",), *(lambda pl, c=c: pl.col(c).sum() for c in ("v1", "v2", "v3")), approx=("v3",),
+                pandas=lambda pd, f: grouped(f["grouping"], "id6")[["v1", "v2", "v3"]].sum()),
     "q6": group("median, sd by id4, id5", ("id4", "id5"), lambda pl: pl.col("v3").median().alias("median"),
                 lambda pl: pl.col("v3").std().alias("sd"), approx=("sd",)),
-    "q7": group("max - min by id3", ("id3",), lambda pl: (pl.col("v1").max() - pl.col("v2").min()).alias("range")),
+    "q7": group("max - min by id3", ("id3",), lambda pl: (pl.col("v1").max() - pl.col("v2").min()).alias("range"), pandas=pandas_range, pandas_arrow=True),
     "q8": Case("two largest by id6", ("grouping",), top_two, ("id6", "v3")),
     "q9": Case("r squared by id2, id4", ("grouping",), r_squared, ("id2", "id4"), ("r2",), floor=1.0, polars=r_squared_polars),
     "q10": group("sum, count by six keys", ("id1", "id2", "id3", "id4", "id5", "id6"), lambda pl: pl.col("v3").sum(),
                  lambda pl: pl.len(), approx=("v3",), counts=("len",)),
     "j1": join("inner join, small", "small", "id1"),
     "j2": join("inner join, medium", "medium", "id2"),
-    "j3": join("left join, medium", "medium", "id2", "left"),
+    "j3": join("left join, medium", "medium", "id2", "left", pandas_ints=("id1_right",)),
     "j4": join("inner join, medium, on strings", "medium", "id5"),
     "j5": join("inner join, big", "big", "id3"),
-    "sort": Case("sort by a float", ("events",), lambda pl, f: f["events"].select("v", "id").sort("v")),
+    "sort": Case("sort by a float", ("events",), lambda pl, f: f["events"].select("v", "id").sort("v"), pandas=pandas_sort),
     "filter": Case("filter and project half the rows", ("events",), lambda pl, f: (
-        f["events"].filter(pl.col("v") > 0.5).select("id", (pl.col("v") * 2 + pl.col("q")).alias("z")))),
+        f["events"].filter(pl.col("v") > 0.5).select("id", (pl.col("v") * 2 + pl.col("q")).alias("z"))), pandas=pandas_filter),
     "csv": Case("CSV scan, group by 1,000 integers", ("events_csv",), lambda pl, f: (
-        pl.scan_csv(f["events_csv"]).group_by("k").agg(pl.col("v").sum(), pl.col("q").sum())), ("k",), ("v",), files=True),
+        pl.scan_csv(f["events_csv"]).group_by("k").agg(pl.col("v").sum(), pl.col("q").sum())), ("k",), ("v",), files=True,
+                pandas=pandas_csv, pandas_ints=("q",)),
     "scan_mem": Case("Parquet scan of 5x the rows, all columns", ("events_x5",), lambda pl, f: (
         pl.scan_parquet(f["events_x5"]).filter(pl.col("v") > 0.1).group_by("cat")
-        .agg(pl.col("v").sum(), pl.col("q").sum(), pl.col("k").max(), pl.col("id").min())), ("cat",), ("v",), files=True),
+        .agg(pl.col("v").sum(), pl.col("q").sum(), pl.col("k").max(), pl.col("id").min())), ("cat",), ("v",), files=True,
+                     pandas=pandas_scan_mem),
 }
