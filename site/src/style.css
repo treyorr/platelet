@@ -1,0 +1,168 @@
+@font-face {
+  font-family: "Schibsted Grotesk";
+  src: url("/fonts/schibsted-grotesk.woff2") format("woff2");
+  font-weight: 400 900;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Commit Mono";
+  src: url("/fonts/commit-mono.woff2") format("woff2");
+  font-weight: 400;
+  font-display: swap;
+}
+
+:root {
+  --ink: #0b0b0a;
+  --paper: #f4f1e8;
+  --plasma: #f5c542;
+  --muted: #8f8a7e;
+  --line: #26251f;
+  --polars: #8f8a7e;
+  --pandas: #625e55;
+  --sans: "Schibsted Grotesk", system-ui, sans-serif;
+  --mono: "Commit Mono", ui-monospace, Menlo, monospace;
+  color-scheme: dark;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+* { margin: 0; }
+html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+body {
+  background: var(--ink);
+  color: var(--paper);
+  font: 400 1.0625rem/1.55 var(--sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+main, footer { max-width: 1168px; margin-inline: auto; padding-inline: 24px; }
+h1, h2, h3 { font-weight: 600; text-wrap: balance; }
+h2 { font-size: 2rem; line-height: 1.2; letter-spacing: -0.02em; }
+h3 { font-size: 1.0625rem; line-height: 1.4; }
+p, li { text-wrap: pretty; }
+code, pre, samp, td { font-family: var(--mono); font-variant-ligatures: none; }
+a { color: inherit; text-decoration-color: var(--muted); text-decoration-thickness: 1px; text-underline-offset: 0.2em; transition: text-decoration-color 0.15s; }
+a:hover { text-decoration-color: currentColor; }
+:focus-visible { outline: 2px solid var(--paper); outline-offset: 3px; border-radius: 2px; }
+.muted { color: var(--muted); }
+.hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+section { padding-block: 96px 0; }
+
+/* Hero */
+.hero { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 64px; align-items: end; padding-top: 80px; }
+h1 { font-size: 6rem; line-height: 1; letter-spacing: -0.045em; margin-left: -0.05em; }
+.lede { margin-top: 24px; max-width: 24em; font-size: 1.5rem; line-height: 1.4; letter-spacing: -0.01em; text-wrap: balance; }
+.install { margin-top: 36px; max-width: 480px; border: 0; padding: 0; min-width: 0; }
+.switch { display: flex; gap: 24px; }
+.switch label { position: relative; padding-block: 12px; color: var(--muted); font: 0.875rem/1.4 var(--mono); cursor: pointer; transition: color 0.15s; }
+.switch label:hover, .switch label:has(:checked) { color: var(--paper); }
+.switch label:has(:checked) { box-shadow: 0 1px 0 var(--paper); }
+.switch label:has(:focus-visible) { outline: 2px solid var(--paper); outline-offset: 3px; border-radius: 2px; }
+.switch input { position: absolute; inset: 0; opacity: 0; margin: 0; cursor: pointer; }
+.command { display: flex; align-items: center; min-height: 56px; border-block: 1px solid var(--line); }
+.command code { display: none; flex: 1; font-size: 1.125rem; }
+.install:has([value="uv"]:checked) [data-for="uv"],
+.install:has([value="uv-pip"]:checked) [data-for="uv-pip"],
+.install:has([value="pip"]:checked) [data-for="pip"] { display: block; }
+button { min-height: 44px; padding: 0 0 0 16px; border: 0; background: none; color: var(--muted); font: 0.875rem/1 var(--mono); cursor: pointer; transition: color 0.15s; }
+button:hover { color: var(--paper); }
+.links { display: flex; gap: 24px; margin-top: 24px; }
+.status { margin-top: 24px; font-size: 0.9375rem; color: var(--muted); }
+
+/* Download sizes, as discs whose areas are to scale */
+.discs { display: grid; grid-template-columns: repeat(3, auto); gap: 0 24px; align-items: end; --unit: clamp(168px, 22vw, 264px); }
+.discs div { display: grid; justify-items: center; gap: 16px; }
+.discs i { display: block; width: calc(var(--unit) * var(--d)); aspect-ratio: 1; border-radius: 50%; }
+.discs span { display: block; text-align: center; font-size: 0.9375rem; line-height: 1.4; }
+.discs b { display: block; white-space: nowrap; font: 400 0.9375rem/1.4 var(--mono); }
+figcaption { grid-column: 1 / -1; width: 0; min-width: 100%; margin-top: 24px; font-size: 0.875rem; line-height: 1.5; color: var(--muted); text-align: center; text-wrap: balance; }
+.pandas { background: var(--pandas); }
+.polars { background: var(--polars); }
+.platelet { background: var(--plasma); }
+
+/* Benchmarks */
+.intro { max-width: 42em; margin-top: 16px; }
+.files { margin-top: 48px; }
+.query { display: grid; grid-template-columns: 264px minmax(0, 1fr); gap: 32px; padding-block: 24px; }
+.files .query, .memory { border-top: 1px solid var(--line); }
+.query p { font-size: 0.9375rem; color: var(--muted); }
+.bars { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.bars th { font-weight: 400; text-align: start; font-size: 0.9375rem; line-height: 28px; padding: 0; }
+.bars thead th { font-size: 0.875rem; color: var(--muted); }
+.bars td { padding: 0 24px 0 0; font-size: 0.875rem; line-height: 28px; white-space: nowrap; }
+.bars col:first-child { width: 88px; }
+.bar { display: flex; align-items: center; gap: 12px; }
+.bar i { flex: none; width: calc((100% - 104px) * var(--v)); height: 12px; border-radius: 0 2px 2px 0; }
+.memory { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 32px; }
+.memory .query { display: block; }
+.memory .bars { margin-top: 16px; }
+.memory .bars col:first-child { width: 72px; }
+.memory .bars td { padding-right: 0; }
+.method { margin-top: 24px; max-width: 50em; font-size: 0.9375rem; color: var(--muted); }
+.method a { color: var(--paper); }
+
+details { margin-top: 24px; border-block: 1px solid var(--line); }
+summary { padding-block: 16px; cursor: pointer; font-size: 0.9375rem; }
+.scroll { position: relative; overflow-x: auto; padding-bottom: 24px; }
+.all { border-collapse: collapse; width: 100%; font-size: 0.8125rem; line-height: 1.4; white-space: nowrap; }
+.all th, .all td { padding: 6px 0 6px 20px; text-align: end; }
+.all th:first-child { padding-left: 0; text-align: start; }
+.all th { font-weight: 400; }
+.all thead th { color: var(--muted); }
+
+/* Example and features */
+.example { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 32px; margin-top: 32px; align-items: end; }
+.example pre:first-child { grid-column: span 2; }
+pre { overflow-x: auto; font-size: 0.9375rem; line-height: 1.65; }
+pre + pre { position: relative; color: var(--muted); }
+.features { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 40px 32px; margin-top: 72px; }
+.features p { margin-top: 8px; color: var(--muted); }
+.features code { font-size: 0.9em; }
+
+/* What it can't do */
+.not { display: grid; grid-template-columns: 264px minmax(0, 1fr); gap: 32px; }
+.not ul { padding: 0; list-style: none; }
+.not li { padding-block: 16px; border-top: 1px solid var(--line); }
+.not li:first-child { padding-top: 0; border: 0; }
+
+footer { display: flex; flex-wrap: wrap; gap: 8px 24px; margin-top: 104px; padding-block: 32px 48px; font-size: 0.9375rem; }
+
+@media (max-width: 1160px) {
+  .features, .example { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .example pre:first-child { grid-column: auto; }
+}
+@media (max-width: 1040px) {
+  .hero { gap: 40px; }
+  .query { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .not { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 900px) {
+  h1 { font-size: 4.5rem; }
+  .discs { gap: 0 16px; }
+  .memory, .example { grid-template-columns: minmax(0, 1fr); }
+  .memory .query + .query { border-top: 1px solid var(--line); }
+  .example { gap: 24px; }
+}
+@media (max-width: 700px) {
+  section { padding-top: 80px; }
+  .hero { grid-template-columns: minmax(0, 1fr); padding-top: 56px; gap: 56px; }
+  h1 { font-size: 4rem; }
+  h2 { font-size: 1.625rem; }
+  .lede { font-size: 1.3125rem; }
+  .discs { justify-self: start; --unit: min((100vw - 144px) / 1.606, 264px); }
+  figcaption { text-align: start; }
+  .files { margin-top: 32px; }
+  .features { grid-template-columns: minmax(0, 1fr); gap: 32px; margin-top: 56px; }
+  pre { font-size: 0.78125rem; }
+  footer { margin-top: 80px; }
+}
+@media (max-width: 560px) {
+  /* The figure goes above its bar, so that the bar keeps a readable length. */
+  .files .bars col:first-child { width: 72px; }
+  .files .bars tbody th { vertical-align: top; }
+  .files .bars td { padding: 0 16px 12px 0; }
+  .files .bar { flex-direction: column-reverse; align-items: start; gap: 2px; }
+  .files .bar i { width: calc(100% * var(--v)); height: 8px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; }
+}
