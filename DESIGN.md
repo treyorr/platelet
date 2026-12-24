@@ -53,7 +53,7 @@ under their Polars names, so Polars lazy code runs unchanged. `lazy()` returns t
 alias cast  sum mean min max count len n_unique std var median quantile first last
 is_null is_not_null is_nan is_in is_between fill_null fill_nan abs round clip
 over shift cum_sum rank
-str: contains starts_with ends_with replace slice to_lowercase to_uppercase strip_chars len_chars to_date
+str: contains starts_with ends_with replace replace_all slice to_lowercase to_uppercase strip_chars len_chars to_date
 dt:  year month day hour weekday truncate
 ```
 

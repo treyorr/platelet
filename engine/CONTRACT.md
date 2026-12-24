@@ -156,3 +156,37 @@ scan(source: bytes) -> bytes   check(schema: bytes, step: bytes) -> bytes   coll
 from_arrow(capsule) -> Frame                            takes an "arrow_array_stream" capsule
 Frame.handle: int   Frame.schema() -> bytes   Frame.stream() -> capsule   len(Frame)
 ```
+
+## Names in plans
+
+What Python writes and `exec/functions.blood` answers. Arguments are nodes; what follows `;` are options, which are literals.
+`x..` repeats. A name that isn't built yet fails with `UnsupportedError`.
+
+```
+sources   scan_parquet(; path)   frame(; handle)   scan_csv(; path, separator, has_header, null_values.. )
+
+steps     filter(predicate..)                 select(expr..)                 with_columns(expr..)
+          group_by(key.., aggregate..; number of keys)
+          sort(key..; descending.., nulls_last..)                            one Bool per key, twice
+          unique(column..; keep)              no columns: all of them. keep: first last none
+          slice(; offset, length or null)     tail(; n)                      head(n) is slice(0, n)
+          drop(column..)                      rename(; old, new, ..)
+          concat(plan..)                      rows of this frame, then of the others
+          join(plan, left key.., right key..; how, suffix, nulls_equal, validate)
+                                              how: inner left full semi anti cross. validate: m:m 1:m m:1 1:1
+
+naming    alias(x; name)
+number    add sub mul truediv floordiv mod (x, y)   neg(x)   abs(x)   round(x; decimals)   clip(x, low or null, high or null)
+compare   eq ne lt le gt ge (x, y)   is_between(x, low, high; closed)   is_in(x; value..)     closed: both left right none
+logic     and or (x, y)   not(x)
+missing   is_null(x)   is_not_null(x)   is_nan(x)   fill_null(x, y)   fill_nan(x, y)   coalesce(x..)
+choice    when(condition, value, .., otherwise)     as many pairs as there are branches; otherwise is a null value if absent
+type      cast(x; type name, strict, time zone or empty)
+reduce    len()   count sum mean min max n_unique median first last (x)   std var (x; ddof)   quantile(x; q)
+window    over(x, key..)   shift(x, fill or null; n)   cum_sum(x)   rank(x; method, descending)
+text      str.contains(x; pattern, literal)   str.starts_with str.ends_with (x; text)
+          str.replace str.replace_all (x; pattern, value, literal)   str.slice(x; offset, length or null)
+          str.to_lowercase str.to_uppercase str.len_chars (x)   str.strip_chars(x; characters or null)
+          str.to_date(x; format or null)
+time      dt.year dt.month dt.day dt.hour dt.weekday (x)   dt.truncate(x; every)
+```
