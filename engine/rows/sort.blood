@@ -1,15 +1,15 @@
-/// Sorting: every key becomes a 64-bit word whose order is the order asked for, and as many keys as fit share one. Rows
-/// are split into ranges of the first word, and each range is sorted on its own. Text is compared by its first 8 bytes, and in full
-/// where those are equal.
+/// Sorting. Every key becomes a number whose order is the order asked for, and the bits of all keys, laid end to end, are what rows
+/// are sorted by. The first 64 of them cut the rows into ranges, and each range is sorted by one worker. Only rows that tie there look
+/// at the rest. Of text, the first 8 bytes take part, and the others only where these are equal.
 namespace rows
 
 /// One key: its type, whether large values come first, and whether nulls come last.
 @derive(Copy)
 pub struct By { pub ty: base.Type, pub down: bool, pub last: bool }
 
-/// The sink that keeps the keys of all rows.
+/// The sink that keeps the keys of all rows. The first lanes are the keys, and those behind them are kept as they are.
 pub struct Pile { pub by: Vec<By> }
-/// The keys of one unit. `words` compare as unsigned numbers; for text they are the first bytes, and `views` and `heap` have the rest.
+/// The keys of one unit. `words` compare as unsigned numbers; for text they are the first bytes, and `views` and `heap` have it all.
 pub struct Stack { rows: u64, keys: Vec<Heap> }
 struct Heap { words: Vec<u64>, valid: Vec<u8>, views: Vec<base.View>, heap: Vec<u8>, low: u64, high: u64 }
 pub struct PileWorker { loaded: base.Register, now: Stack }
@@ -18,41 +18,52 @@ fn Stack.new(keys: u64) -> Stack { Stack { rows: 0, keys: [Heap { words: [], val
 
 impl base.Sink<PileWorker, Stack> for Pile {
     fn start(s: Pile) -> PileWorker { PileWorker { loaded: base.Register.new(), now: Stack.new(0) } }
-    fn open(s: Pile, mut w: PileWorker) { w.now = Stack.new(s.by.len()) }
+    fn open(s: Pile, mut w: PileWorker) { w.now = Stack.new(0) }
     fn take(s: Pile, mut w: PileWorker, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } {
         let from = w.now.rows
-        for i in 0..s.by.len() {
+        if from == 0 {
+            w.now = Stack.new(lanes.len())
+            for i in 0..lanes.len() {
+                w.now.keys[i].words = Vec.with_capacity(expected + n)
+                if lanes[i].ty.kind() is .Text { w.now.keys[i].views = Vec.with_capacity(expected + n) }
+            }
+        }
+        for i in 0..lanes.len() {
             lanes[i].load(mut w.loaded)
             append_flags(mut w.now.keys[i].valid, from, w.loaded.flags(), n)
-            if s.by[i].ty.kind() is .Text {
+            if lanes[i].ty.kind() is .Text {
                 for r in 0..n {
                     let v = if base.has(w.loaded.flags(), r) { base.View.keep(w.loaded.views[r], lanes[i].heap, mut w.now.keys[i].heap) } else { base.NO_VIEW }
                     w.now.keys[i].views.push(v)
-                    w.now.keys[i].words.push(first_bytes(v, w.now.keys[i].heap))
+                    w.now.keys[i].words.push(chunk(v, w.now.keys[i].heap, 0))
                 }
                 check_heap(w.now.keys[i].heap.len())?
             } else {
-                rank_words(s.by[i].ty.kind(), mut w.loaded.words.slice_mut(0, n))
+                if i < s.by.len() { rank_words(lanes[i].ty.kind(), mut w.loaded.words.slice_mut(0, n)) }
                 base.append<u64>(mut w.now.keys[i].words, w.loaded.words.view_of()[0..n])
             }
         }
         w.now.rows = from + n
     }
     fn close(s: Pile, mut w: PileWorker) -> Stack fails { base.Error } {
-        for k in mut w.now.keys {
-            let (low, high) = extent(k.words, k.valid)
-            k.low = low
-            k.high = high
+        for i in 0..std.num.min(s.by.len(), w.now.keys.len()) {
+            let (low, high) = extent(w.now.keys[i].words, w.now.keys[i].valid)
+            w.now.keys[i].low = low
+            w.now.keys[i].high = high
         }
         std.mem.replace(mut w.now, Stack.new(0))
     }
 }
 
-/// The first 8 bytes as a number that compares like them.
-fn first_bytes(v: base.View, heap: [u8]) -> u64 {
+/// Bytes `8 * c` to `8 * c + 7` of a text as a number that compares like them. Behind its end there are zeros.
+fn chunk(v: base.View, heap: [u8], c: u64) -> u64 {
     let n = v.len()
-    let next: u64 = if n <= base.INLINE { v.b & 0xffffffff } else { std.bytes.load_u32_le(heap, v.at() + 4).to_u64() }
-    ((v.a >> 32) | (next << 32)).swap_bytes()
+    if n <= c * 8 { return 0 }
+    if n <= base.INLINE { return (if c == 0 { (v.a >> 32) | (v.b << 32) } else { v.b >> 32 }).swap_bytes() }
+    if n >= c * 8 + 8 { return std.bytes.load_u64_le(heap, v.at() + c * 8).swap_bytes() }
+    // The last bytes, with those before them shifted out.
+    let k = n - c * 8
+    (std.bytes.load_u64_le(heap, v.at() + n - 8) >> ((64 - k * 8) & 63)).swap_bytes()
 }
 
 @inline(never)
@@ -87,20 +98,23 @@ fn extent(xs: [u64], valid: [u8]) -> (u64, u64) {
     (low, high)
 }
 
-/// Where a key goes: `bits` of word `word`, from `shift` on. The value of a row is its distance from `low`, or from `high` if large values come
-/// first, plus one where nulls take the zero. A flag takes a bit of its own, and is set for the rows that come later.
+/// Where the bits of a key go. The value of a row is its distance from `low`, or from `high` if large values come first, plus one where
+/// nulls take the zero. If that needs a 65th bit, a flag comes first, which is set for the rows that come later.
 @derive(Copy)
-struct Field { key: u64, flag: bool, low: u64, high: u64, bits: u64, word: u64, shift: u64, slot: u64, null: u64 }
-struct Plan { fields: Vec<Field>, words: u64 }
+struct Field { key: u64, flag: bool, low: u64, high: u64, at: u64, bits: u64, slot: u64, null: u64 }
+/// The keys of a sort. If there are `ids`, rows are sorted by the group that they give each row, and by the keys within it.
+struct Plan { by: Vec<By>, fields: Vec<Field>, ids: u64, whole: bool }      // ids: their bits. whole: 64 bits say it all
 
-fn plan(by: [By], stacks: [Stack]) -> Plan {
-    let p = Plan { fields: [], words: 1 }
-    let left: u64 = 64
+fn plan(by: [By], stacks: [Stack], groups: u64) -> Plan {
+    let ids = if groups > 1 { 64 - (groups - 1).leading_zeros() } else { 0 }
+    let p = Plan { by: by.to_vec(), fields: [], ids, whole: true }
+    let at = ids
     for k in 0..by.len() {
         let low = std.u64.MAX
         let high: u64 = 0
         let nulls = false
         for s in stacks {
+            if s.rows == 0 { continue }
             low = std.num.min(low, s.keys[k].low)
             high = std.num.max(high, s.keys[k].high)
             nulls = nulls || s.keys[k].valid.len() > 0
@@ -108,12 +122,6 @@ fn plan(by: [By], stacks: [Stack]) -> Plan {
         if low > high {
             low = 0
             high = 0
-        }
-        // Words of text only begin to tell the order, so they stay whole.
-        let text = by[k].ty.kind() is .Text
-        if text {
-            low = 0
-            high = std.u64.MAX
         }
         let bits = 64 - (high - low).leading_zeros()
         let slot: u64 = 0
@@ -123,42 +131,50 @@ fn plan(by: [By], stacks: [Stack]) -> Plan {
             slot = if by[k].last { 0 } else { 1 }
             null = if by[k].last { high - low + 1 } else { 0 }
         } else if nulls {
-            if left == 0 {
-                p.words += 1
-                left = 64
-            }
-            left -= 1
-            p.fields.push(Field { key: k, flag: true, low, high, bits: 1, word: p.words - 1, shift: left, slot: 0, null: 0 })
+            p.fields.push(Field { key: k, flag: true, low, high, at, bits: 1, slot: 0, null: 0 })
+            at += 1
         }
-        if bits > left {
-            p.words += 1
-            left = 64
+        p.fields.push(Field { key: k, flag: false, low, high, at, bits, slot, null })
+        at += bits
+        // What follows a text can't count before all of the text has.
+        if by[k].ty.kind() is .Text {
+            p.whole = false
+            break
         }
-        left -= bits
-        p.fields.push(Field { key: k, flag: false, low, high, bits, word: p.words - 1, shift: left, slot, null })
     }
+    p.whole = p.whole && at <= 64
     p
 }
 
-/// Adds a field to the words of one unit.
+/// Adds what a field has in the first word to the words of the rows `from..`.
+@inline(never)
 @overflow(wrap)
-fn add_field(f: Field, by: By, h: Heap, mut out: [u64]) {
-    if f.bits == 0 { return }
+fn add_field(f: Field, by: By, h: Heap, from: u64, mut out: [u64]) {
+    if f.bits == 0 || f.at >= 64 { return }
+    let up = 64 - std.num.min(f.at + f.bits, 64u64)
+    let down = std.num.max(f.at + f.bits, 64u64) - 64
     if f.flag {
-        for i in 0..out.len() { if (h.valid.len() > 0 && h.valid[i] == 0) == by.last { out[i] |= 1u64 << f.shift } }
+        for i in 0..out.len() { if (h.valid.len() > 0 && h.valid[from + i] == 0) == by.last { out[i] |= 1u64 << up } }
         return
     }
-    let sh = f.shift & 63
     let (low, high, slot) = (f.low, f.high, f.slot)
+    let xs = h.words.view_of()[from..from + out.len()]
     if h.valid.len() == 0 {
-        if by.down { for i in 0..out.len() { out[i] |= (high - h.words[i] + slot) << sh } }
-        else { for i in 0..out.len() { out[i] |= (h.words[i] - low + slot) << sh } }
+        if by.down { for i in 0..out.len() { out[i] |= ((high - xs[i] + slot) >> down) << up } }
+        else { for i in 0..out.len() { out[i] |= ((xs[i] - low + slot) >> down) << up } }
         return
     }
+    let flags = h.valid.view_of()[from..from + out.len()]
     for i in 0..out.len() {
-        let x = if by.down { high - h.words[i] + slot } else { h.words[i] - low + slot }
-        out[i] |= (if h.valid[i] != 0 { x } else { f.null }) << sh
+        let x = if by.down { high - xs[i] + slot } else { xs[i] - low + slot }
+        out[i] |= ((if flags[i] != 0 { x } else { f.null }) >> down) << up
     }
+}
+/// The first words of rows `from..` of a unit, whose groups are `ids`.
+fn Plan.words(p: Plan, s: Stack, ids: [u32], from: u64, mut out: [u64]) {
+    if out.len() == 0 { return }
+    if p.ids == 0 { for x in mut out { x = 0 } } else { for i in 0..out.len() { out[i] = ids[from + i].to_u64() << ((64 - p.ids) & 63) } }
+    for f in p.fields { add_field(f, p.by[f.key], s.keys[f.key], from, mut out) }
 }
 
 /// Rows in a range that is sorted at once.
@@ -166,50 +182,50 @@ const RANGE: u64 = 32768
 const MAX_RANGES: u64 = 1024
 
 /// The numbers of all rows, in order. Rows with equal keys stay as they were.
-pub fn order(by: [By], move stacks: Vec<Stack>) -> Vec<u32> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
-    let starts: Vec<u64> = [0]
-    for s in stacks { starts.push(starts[starts.len() - 1] + s.rows) }
-    let total = starts[stacks.len()]
-    if total >= NONE.to_u64() { fail base.unsupported("platelet can't sort more than 4,294,967,294 rows yet") }
-    let p = plan(by, stacks)
-    let units = base.Queue.of(stacks.len())
-    let words = base.in_order(std.tasks.run_workers(units.width()) { _ => word_worker(p, by, stacks, units) })?
-    let cuts = splitters(words, total)
-    let split = base.Queue.of(stacks.len())
-    let parts = base.in_order(std.tasks.run_workers(split.width()) { _ => split_worker(words, cuts, split) })?
-    let texts = false
-    for b in by { texts = texts || b.ty.kind() is .Text }
-    let ranges = base.Queue.of(cuts.len() + 1)
-    let done = base.in_order(std.tasks.run_workers(ranges.width()) { _ => range_worker(by, stacks, words, parts, starts, p.words > 1 || texts, ranges) })?
-    let out: Vec<u32> = Vec.with_capacity(total)
+pub fn order(by: [By], stacks: [Stack]) -> Vec<u32> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let done = sorted(by, stacks, [], 1)?
+    let n: u64 = 0
+    for s in stacks { n += s.rows }
+    let out: Vec<u32> = Vec.with_capacity(n)
     for d in done { base.append<u32>(mut out, d) }
     out
 }
 
-/// The packed words of each unit, one list for each word of the plan.
-fn word_worker(p: Plan, by: [By], stacks: [Stack], q: base.Queue) -> base.Lot<Vec<Vec<u64>>> needs { base.Caller } {
-    let out = base.Lot.new<Vec<Vec<u64>>>()
-    while q.take() is .Some(u) {
-        let words: Vec<Vec<u64>> = [Vec.filled(stacks[u].rows, 0u64) for _ in 0..p.words]
-        for f in p.fields { add_field(f, by[f.key], stacks[u].keys[f.key], mut words[f.word].view_of_mut()) }
-        out.put(q, u, .Ok(move words))
-    }
-    out
+/// The same in ranges that follow each other, and by the group first that each row has in `ids`, if there is more than one. Rows
+/// that are equal are in one range.
+fn sorted(by: [By], stacks: [Stack], ids: [u32], groups: u64) -> Vec<Vec<u32>> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let starts = starts_of(stacks)
+    let total = starts[stacks.len()]
+    if total >= NONE.to_u64() { fail base.unsupported("platelet can't sort more than 4,294,967,294 rows yet") }
+    let p = plan(by, stacks, groups)
+    let cuts = splitters(p, stacks, ids, starts)
+    let units = base.Queue.of(stacks.len())
+    let parts = base.in_order(std.tasks.run_workers(units.width()) { _ => split_worker(p, stacks, ids, starts, cuts, units) })?
+    let ranges = base.Queue.of(cuts.len() + 1)
+    base.in_order(std.tasks.run_workers(ranges.width()) { _ => range_worker(p, stacks, parts, starts, ranges) })?
 }
+fn starts_of(stacks: [Stack]) -> Vec<u64> {
+    let starts: Vec<u64> = [0]
+    for s in stacks { starts.push(starts[starts.len() - 1] + s.rows) }
+    starts
+}
+fn ids_of(ids: [u32], starts: [u64], u: u64) -> [u32] from { ids } { if ids.len() == 0 { ids } else { ids[starts[u]..starts[u + 1]] } }
 
-/// Words that split the rows into ranges of about the same size, from a sample at fixed places.
-fn splitters(words: [Vec<Vec<u64>>], total: u64) -> Vec<u64> {
+/// Words that cut the rows into ranges of about the same size, from a sample at fixed places.
+fn splitters(p: Plan, stacks: [Stack], ids: [u32], starts: [u64]) -> Vec<u64> {
+    let total = starts[stacks.len()]
     let ranges = std.num.min(total / RANGE, MAX_RANGES)
     if ranges < 2 { return [] }
     let step = std.num.max(total / (ranges * 32), 1)
     let sample: Vec<u64> = []
     let at: u64 = 0
-    for w in words {
-        while at < w[0].len() {
-            sample.push(w[0][at])
+    let word: [u64; 1] = [0; 1]
+    for u in 0..stacks.len() {
+        while at < starts[u + 1] {
+            p.words(stacks[u], ids_of(ids, starts, u), at - starts[u], mut word)
+            sample.push(word[0])
             at += step
         }
-        at -= w[0].len()
     }
     sample.sort()
     let out: Vec<u64> = []
@@ -220,26 +236,29 @@ fn splitters(words: [Vec<Vec<u64>>], total: u64) -> Vec<u64> {
     out
 }
 
-/// The rows of a unit by range, in order within each, and where the ranges end.
-struct Split { rows: Vec<u32>, ends: Vec<u32> }
-fn split_worker(words: [Vec<Vec<u64>>], cuts: [u64], q: base.Queue) -> base.Lot<Split> needs { base.Caller } {
+/// The rows of a unit and their words by range, in order within each, and where the ranges end.
+struct Split { rows: Vec<u32>, words: Vec<u64>, ends: Vec<u32> }
+fn split_worker(p: Plan, stacks: [Stack], ids: [u32], starts_at: [u64], cuts: [u64], q: base.Queue) -> base.Lot<Split> needs { base.Caller } {
     let out = base.Lot.new<Split>()
     // A complete tree of cuts, so that every row takes the same steps down.
     let deep: u64 = 0
     while (1u64 << deep) <= cuts.len() { deep += 1 }
     let tree: Vec<u64> = Vec.filled(1u64 << deep, std.u64.MAX)
     plant(cuts, 1, 0, 1u64 << deep, mut tree)
+    let words: Vec<u64> = []
     let to: Vec<u16> = []
     while q.take() is .Some(u) {
-        let n = words[u][0].len()
-        if to.len() < n { to = Vec.filled(n, 0u16) }
-        descend(words[u][0], tree, deep, cuts.len(), mut to.slice_mut(0, n))
+        let n = stacks[u].rows
+        base.grow(mut words, n, 0)
+        base.grow(mut to, n, 0)
+        p.words(stacks[u], ids_of(ids, starts_at, u), 0, mut words.slice_mut(0, n))
+        let s = Split { rows: Vec.filled(n, 0), words: Vec.filled(n, 0), ends: [] }
+        descend(words.view_of()[0..n], tree, deep, cuts.len(), mut to.slice_mut(0, n))
         let counts: Vec<u32> = Vec.filled(cuts.len() + 1, 0)
-        for i in 0..n { counts[to[i].to_u64()] += 1 }
-        let ends = starts(mut counts)
-        let rows: Vec<u32> = Vec.filled(n, 0)
-        place_rows(to.view_of()[0..n], mut counts.view_of_mut(), mut rows.view_of_mut())
-        out.put(q, u, .Ok(Split { rows: move rows, ends: move ends }))
+        for r in to.view_of()[0..n] { counts[r.to_u64()] = counts[r.to_u64()].wrapping_add(1) }
+        s.ends = starts(mut counts)
+        place_rows(to.view_of()[0..n], words.view_of()[0..n], starts_at[u].to_u32(), mut counts.view_of_mut(), mut s.rows.view_of_mut(), mut s.words.view_of_mut())
+        out.put(q, u, .Ok(move s))
     }
     out
 }
@@ -260,60 +279,81 @@ fn descend(xs: [u64], tree: [u64], deep: u64, last: u64, mut out: [u16]) require
         out[i] = std.num.min(at - tree.len(), last).to_u16()
     }
 }
-/// Puts each row where its range goes on, which `next` says.
+/// Puts each row, counted from `first`, where its range goes on, which `next` says.
 @inline(never)
-fn place_rows(to: [u16], mut next: [u32], mut out: [u32]) {
+@overflow(wrap)
+fn place_rows(to: [u16], words: [u64], first: u32, mut next: [u32], mut rows: [u32], mut out: [u64]) requires to.len == words.len && rows.len == out.len {
     for i in 0..to.len() {
         let r = to[i].to_u64()
-        out[next[r].to_u64()] = i.to_u32()
-        next[r] = next[r].wrapping_add(1)
+        let k = next[r].to_u64()
+        rows[k] = first + i.to_u32()
+        out[k] = words[i]
+        next[r] += 1
     }
 }
 
 /// Buffers of one worker.
 struct Sorter { keys: Vec<u64>, rows: Vec<u32>, keys2: Vec<u64>, rows2: Vec<u32> }
 
-fn range_worker(by: [By], stacks: [Stack], words: [Vec<Vec<u64>>], parts: [Split], starts: [u64], more: bool, q: base.Queue) -> base.Lot<Vec<u32>> needs { base.Caller } {
+fn range_worker(p: Plan, stacks: [Stack], parts: [Split], starts: [u64], q: base.Queue) -> base.Lot<Vec<u32>> needs { base.Caller } {
     let out = base.Lot.new<Vec<u32>>()
     let s = Sorter { keys: [], rows: [], keys2: [], rows2: [] }
     while q.take() is .Some(r) {
         s.keys.clear()
         s.rows.clear()
-        for u in 0..parts.len() {
-            let (a, b) = range(parts[u].ends, r)
-            for i in a..b {
-                let row = parts[u].rows[i].to_u64()
-                s.keys.push(words[u][0][row])
-                s.rows.push((starts[u] + row).to_u32())
-            }
+        for x in parts {
+            let (a, b) = range(x.ends, r)
+            base.append<u64>(mut s.keys, x.words.view_of()[a..b])
+            base.append<u32>(mut s.rows, x.rows.view_of()[a..b])
         }
-        radix(mut s)
-        if more { break_ties(by, stacks, words, starts, mut s) }
+        let n = s.keys.len()
+        base.grow(mut s.keys2, n, 0)
+        base.grow(mut s.rows2, n, 0)
+        radix(mut s, 0, n)
+        if !p.whole { each_run(p, stacks, starts, mut s, 0, n, 0, 0) }
         out.put(q, r, .Ok(s.rows.clone()))
     }
     out
 }
 
 const DIGIT: u64 = 11
+/// Up to so many rows are sorted by insertion.
+const FEW: u64 = 32
 
-/// Sorts by key, keeping the order of rows whose keys are equal.
-fn radix(mut s: Sorter) {
-    let n = s.keys.len()
-    if n < 2 { return }
-    let (low, high) = extent(s.keys, [])
+/// Sorts rows `from..to` by key, and keeps the order of those whose keys are equal. The first digits come first, as few as may tell so
+/// many rows apart, and then the rows that they leave together are looked at again.
+fn radix(mut s: Sorter, from: u64, to: u64) {
+    let n = to - from
+    if n <= FEW { return insertion(mut s.keys.slice_mut(from, to), mut s.rows.slice_mut(from, to)) }
+    let (low, high) = extent(s.keys.view_of()[from..to], [])
+    if low == high { return }
     let bits = 64 - (high - low).leading_zeros()
-    if n <= 64 { return insertion(mut s.keys.view_of_mut(), mut s.rows.view_of_mut()) }
-    base.grow(mut s.keys2, n, 0)
-    base.grow(mut s.rows2, n, 0)
-    let passes = (bits + DIGIT - 1) / DIGIT
+    let passes = std.num.min((bits + DIGIT - 1) / DIGIT, (68 - n.leading_zeros() + DIGIT - 1) / DIGIT)
+    let rest = bits - std.num.min(passes * DIGIT, bits)
     for p in 0..passes {
-        if p % 2 == 0 { digit_pass(s.keys.view_of()[0..n], s.rows.view_of()[0..n], low, p * DIGIT, mut s.keys2.slice_mut(0, n), mut s.rows2.slice_mut(0, n)) }
-        else { digit_pass(s.keys2.view_of()[0..n], s.rows2.view_of()[0..n], low, p * DIGIT, mut s.keys.slice_mut(0, n), mut s.rows.slice_mut(0, n)) }
+        if p % 2 == 0 { digit_pass(s.keys.view_of()[from..to], s.rows.view_of()[from..to], low, rest + p * DIGIT, mut s.keys2.slice_mut(from, to), mut s.rows2.slice_mut(from, to)) }
+        else { digit_pass(s.keys2.view_of()[from..to], s.rows2.view_of()[from..to], low, rest + p * DIGIT, mut s.keys.slice_mut(from, to), mut s.rows.slice_mut(from, to)) }
     }
     if passes % 2 == 1 {
-        s.keys.items.copy_from_slice(0, s.keys2, 0, n)
-        s.rows.items.copy_from_slice(0, s.rows2, 0, n)
+        s.keys.items.copy_from_slice(from, s.keys2, from, n)
+        s.rows.items.copy_from_slice(from, s.rows2, from, n)
     }
+    if rest == 0 { return }
+    let a = from
+    while a < to {
+        let b = run_end(s.keys.view_of()[a..to], low, rest) + a
+        if b - a > 1 { radix(mut s, a, b) }
+        a = b
+    }
+}
+/// How many of the first keys are equal but for their last `rest` bits.
+@inline
+@overflow(wrap)
+fn run_end(keys: [u64], low: u64, rest: u64) -> u64 {
+    let k = (keys[0] - low) >> (rest & 63)
+    let i: u64 = 1
+    while i < keys.len() && (keys[i] - low) >> (rest & 63) == k { i += 1 }
+    i
 }
 @inline(never)
 @overflow(wrap)
@@ -336,6 +376,7 @@ fn digit_pass(keys: [u64], rows: [u32], low: u64, shift: u64, mut keys2: [u64], 
         rows2[to] = rows[i]
     }
 }
+@inline(never)
 fn insertion(mut keys: [u64], mut rows: [u32]) requires keys.len == rows.len {
     for i in 1..keys.len() {
         let (k, r) = (keys[i], rows[i])
@@ -350,26 +391,71 @@ fn insertion(mut keys: [u64], mut rows: [u32]) requires keys.len == rows.len {
     }
 }
 
-/// Orders the rows whose first words are equal by all that the first word doesn't say.
-fn break_ties(by: [By], stacks: [Stack], words: [Vec<Vec<u64>>], starts: [u64], mut s: Sorter) {
-    let n = s.keys.len()
-    let from: u64 = 0
-    while from < n {
-        let to = from + 1
-        while to < n && s.keys[to] == s.keys[from] { to += 1 }
-        if to - from > 1 {
-            let run: Vec<(u32, u32)> = []
-            for i in from..to {
-                let (u, r) = home(starts, s.rows[i].to_u64())
-                run.push((u.to_u32(), r.to_u32()))
-            }
-            run.sort_by { a, b => compare_rows(by, stacks, words, a, b) }
-            for i in 0..run.len() { s.rows[from + i] = (starts[run[i].0.to_u64()] + run[i].1.to_u64()).to_u32() }
-        }
-        from = to
+/// Orders the rows of each run of equal words by what comes after: key `k` from its part `c` on.
+fn each_run(p: Plan, stacks: [Stack], starts: [u64], mut s: Sorter, from: u64, to: u64, k: u64, c: u64) {
+    let a = from
+    while a < to {
+        let b = run_end(s.keys.view_of()[a..to], 0, 0) + a
+        if b - a > 1 { refine(p, stacks, starts, mut s, a, b, k, c) }
+        a = b
     }
 }
+/// Text is compared in chunks up to this one, and then as a whole.
+const CHUNKS: u64 = 16
+
+/// Orders rows `from..to`, which are equal in all keys before `k`, and in the parts of that one before `c`. Part 0 is whether it is null. A
+/// number has one more, and text one for every 8 bytes.
+fn refine(p: Plan, stacks: [Stack], starts: [u64], mut s: Sorter, from: u64, to: u64, k: u64, c: u64) {
+    if k == p.by.len() { return }
+    if to - from <= FEW || c > CHUNKS { return compare_all(p, stacks, starts, mut s, from, to) }
+    let by = p.by[k]
+    let text = by.ty.kind() is .Text
+    let longest: u64 = 0
+    let shortest = std.u64.MAX
+    for i in from..to {
+        let (u, r) = home(starts, s.rows[i].to_u64())
+        let there = stacks[u].keys[k].valid.len() == 0 || stacks[u].keys[k].valid[r] != 0
+        let x: u64 = 0
+        if c == 0 { x = if there == by.last { 0 } else { 1 } }
+        else if there {
+            if text {
+                let v = stacks[u].keys[k].views[r]
+                longest = std.num.max(longest, v.len())
+                shortest = std.num.min(shortest, v.len())
+                x = chunk(v, stacks[u].keys[k].heap, c - 1)
+            } else { x = stacks[u].keys[k].words[r] }
+            if by.down { x = ~x }
+        }
+        s.keys[i] = x
+    }
+    radix(mut s, from, to)
+    if c == 0 { return each_run(p, stacks, starts, mut s, from, to, k, 1) }
+    // Texts of different lengths that have ended differ in zeros at most.
+    if text && longest > c * 8 { return each_run(p, stacks, starts, mut s, from, to, k, c + 1) }
+    if text && longest > shortest {
+        let a = from
+        while a < to {
+            let b = run_end(s.keys.view_of()[a..to], 0, 0) + a
+            compare_all(p, stacks, starts, mut s, a, b)
+            a = b
+        }
+        return
+    }
+    each_run(p, stacks, starts, mut s, from, to, k + 1, 0)
+}
+
+fn compare_all(p: Plan, stacks: [Stack], starts: [u64], mut s: Sorter, from: u64, to: u64) {
+    if to - from < 2 { return }
+    let run: Vec<(u32, u32)> = []
+    for i in from..to {
+        let (u, r) = home(starts, s.rows[i].to_u64())
+        run.push((u.to_u32(), r.to_u32()))
+    }
+    run.sort_by { a, b => compare_rows(p.by, stacks, a, b) }
+    for i in 0..run.len() { s.rows[from + i] = (starts[run[i].0.to_u64()] + run[i].1.to_u64()).to_u32() }
+}
 /// The unit and the row in it.
+@inline
 fn home(starts: [u64], row: u64) -> (u64, u64) {
     let lo: u64 = 0
     let hi = starts.len() - 1
@@ -380,22 +466,27 @@ fn home(starts: [u64], row: u64) -> (u64, u64) {
     // Units without rows begin where the next one does.
     (lo, row - starts[lo])
 }
-fn compare_rows(by: [By], stacks: [Stack], words: [Vec<Vec<u64>>], a: (u32, u32), b: (u32, u32)) -> Ordering {
+/// Compares by all keys, and rows that are equal by where they are.
+fn compare_rows(by: [By], stacks: [Stack], a: (u32, u32), b: (u32, u32)) -> Ordering {
     let (ua, ra) = (a.0.to_u64(), a.1.to_u64())
     let (ub, rb) = (b.0.to_u64(), b.1.to_u64())
     for k in 0..by.len() {
-        let va = stacks[ua].keys[k].valid.len() == 0 || stacks[ua].keys[k].valid[ra] != 0
-        let vb = stacks[ub].keys[k].valid.len() == 0 || stacks[ub].keys[k].valid[rb] != 0
-        if va != vb { return if va == by[k].last { .Less } else { .Greater } }
-        if !va { continue }
-        let (x, y) = (stacks[ua].keys[k].words[ra], stacks[ub].keys[k].words[rb])
-        let less = x < y
-        let more = x > y
-        if x == y && by[k].ty.kind() is .Text {
-            less = base.View.less(stacks[ua].keys[k].views[ra], stacks[ua].keys[k].heap, stacks[ub].keys[k].views[rb], stacks[ub].keys[k].heap)
-            more = !less && base.View.less(stacks[ub].keys[k].views[rb], stacks[ub].keys[k].heap, stacks[ua].keys[k].views[ra], stacks[ua].keys[k].heap)
-        }
-        if less || more { return if less != by[k].down { .Less } else { .Greater } }
+        let o = compare_key(by[k], stacks[ua].keys[k], ra, stacks[ub].keys[k], rb)
+        if !(o is .Equal) { return o }
     }
     if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
+}
+fn compare_key(by: By, a: Heap, ra: u64, b: Heap, rb: u64) -> Ordering {
+    let va = a.valid.len() == 0 || a.valid[ra] != 0
+    let vb = b.valid.len() == 0 || b.valid[rb] != 0
+    if va != vb { return if va == by.last { .Less } else { .Greater } }
+    if !va { return .Equal }
+    let (x, y) = (a.words[ra], b.words[rb])
+    let less = x < y
+    let more = x > y
+    if x == y && by.ty.kind() is .Text {
+        less = base.View.less(a.views[ra], a.heap, b.views[rb], b.heap)
+        more = !less && base.View.less(b.views[rb], b.heap, a.views[ra], a.heap)
+    }
+    if !less && !more { .Equal } else if less != by.down { .Less } else { .Greater }
 }

@@ -15,8 +15,10 @@ fn Wanted.reads(mut w: Wanted, n: Node) {
     }
 }
 
-/// What checking a step found out, for running it: the columns after it, and whether it answers one row whatever comes in.
-struct Found { fields: Vec<base.Field>, single: bool }
+/// What checking a step found out, for running it: the columns after it, and whether it answers one row whatever comes in,
+/// and whether an expression in it needs all rows in memory.
+struct Found { fields: Vec<base.Field>, single: bool, held: bool }
+fn Found.none() -> Found { Found { fields: [], single: false, held: false } }
 
 fn apply(mut f: Flow, mut st: Store, step: Node, want: Wanted, found: Found) -> bool needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let .Call { name, args, options } = step else { fail garbled() }
@@ -38,6 +40,10 @@ fn apply(mut f: Flow, mut st: Store, step: Node, want: Wanted, found: Found) -> 
             let .Int(keys) = options[0] else { fail garbled() }
             if keys < 0 || keys.to_u64() > args.len() { fail garbled() }
             group_by(mut f, mut st, args, keys.to_u64(), want, found)?
+        },
+        "unique" => {
+            if options.len() != 1 { fail garbled() }
+            unique(mut f, mut st, args, options)?
         },
         "concat" => concat(mut f, mut st, args, want)?,
         "write_parquet" | "write_csv" => write(mut f, mut st, step)?,
@@ -241,11 +247,8 @@ fn sort(mut f: Flow, mut st: Store, args: [Node], options: [base.Literal]) needs
         keys.push(Emit { op: v.op, ty: v.ty })
     }
     if st.dry || keys.len() == 0 { return }
-    let order = with_input<Vec<u32>>(f, st, keys) { g, s => try {
-        let sink = rows.Pile { by: by.clone() }
-        rows.order(by, run<rows.PileWorker, rows.Stack, rows.Pile>(g, s, sink, 0, s.units())?)?
-    } }?
-    f.rel.pick(mut st, move order)
+    let stacks = pile(f, st, by, keys)?
+    f.rel.pick(mut st, rows.order(by, stacks)?)
 }
 
 /// One row for each group: the keys, then the aggregates.
@@ -273,26 +276,29 @@ fn group_by(mut f: Flow, mut st: Store, args: [Node], keys: u64, want: Wanted, f
     let first: Vec<Node> = by.clone()
     for c in calls { if c is .Call { args: inner, .. } { for a in inner { first.push(a.clone()) } } }
     resolve(mut f, mut st, first, false)?
+    let held = false
+    for c in calls { held = held || !is_running(c)? }
+    st.held = st.held || held
+    if held && !f.settled() {
+        settle(mut f, mut st, ALL)?
+        resolve(mut f, mut st, first, false)?
+    }
     let vals: Vec<Val> = []
     for n in by {
         let v = lower(mut f, n)?
         vals.push(typed(mut f.prog, v)?)
     }
-    let t = Tally.new(vals)
-    t.show_keys()
-    for c in calls { tally(mut f, mut t, c)? }
-    let made = if st.dry { base.Table { fields: t.fields.clone(), blocks: [] } } else { group_stage(f, st, t)? }
-    let part = st.add(move made)
-    let g = Flow.over(st, move part)
+    let r = reduce_all(mut f, mut st, vals, calls)?
+    let g = Flow.over(st, move r.rel)
     let fields: Vec<base.Field> = []
     let ops: Vec<u64> = []
     for i in 0..keys {
-        let v = g.add_lane(t.fields[i], t.fields[i].name)
+        let v = g.add_lane(r.fields[i], r.fields[i].name)
         fields.push(base.Field { name: names[i].clone(), ty: v.ty, note: v.note.clone() })
         ops.push(v.op)
     }
     for i in 0..calls.len() {
-        let v = g.add_lane(t.fields[keys + i], t.fields[keys + i].name)
+        let v = g.add_lane(r.fields[keys + i], r.fields[keys + i].name)
         g.remember(node_key(calls[i]), move v)
     }
     g.outside = .Some(Columns.of(f.cols.fields.clone()))

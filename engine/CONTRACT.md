@@ -161,8 +161,15 @@ Group<K> implements Sink<GroupWorker<K>, Part<K>>       the first lanes are the 
 finish<K>(s: Group<K>, move parts: Vec<Part<K>>) -> Vec<Block> needs T, C !         groups in first-seen order
 
 struct By { ty: Type, down: bool, last: bool }          last: nulls go last
-struct Pile { by: Vec<By> }                             implements Sink<PileWorker, Stack>: the keys of a sort, one lane each
-order(by: [By], move stacks: Vec<Stack>) -> Vec<u32> needs T, C !                the rows in order, for a shelf to pick
+struct Pile { by: Vec<By> }                             implements Sink<PileWorker, Stack>: the keys of a sort, one lane each. More lanes stay as they are
+order(by: [By], stacks: [Stack]) -> Vec<u32> needs T, C !                        the rows in order, for a shelf to pick
+
+Number.new<K: Key>(keys, input) -> Number<K> needs C    implements Sink<NumberWorker<K>, Numbered<K>>: the lanes are keys, of a table without tests
+number<K>(s, parts: [Numbered<K>]) -> Ids needs T, C !  the group of each row, in first-seen order, and where each group begins once rows are sorted by it
+distinct<K>(s, parts: [Numbered<K>], stays: Stays) -> Vec<u32> needs T, C !      the first or last row of each group, or those that are alone
+struct Grouping { ids: [u32], starts: [u32], rows }     what `number` answered; without starts, all rows are one group
+shifted(by: i64, g: Grouping) -> Vec<u32> needs T, C !  for each row the one so many rows before it in its group, or NOWHERE
+rank(ties, by: By, g, stacks: [Stack])   running_sum(ty, g, stacks)   quantile(q, by, to: Type, g, stacks) -> blocks of one column
 ```
 
 ## scalar

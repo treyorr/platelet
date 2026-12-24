@@ -50,7 +50,7 @@ MUTATIONS = [
     Mutation("unit_from", "every unit of a large row group starts at the same row",
              "u = Unit { group: g, from: e, rows: groups[g] - e }", "u = Unit { group: g, from: u.from, rows: groups[g] - e }"),
     Mutation("known_stale", "groups found through one dictionary are reused for the next",
-             "if w.known_dict != key.dict || w.known.len() < dict.len() {", "if w.known.len() < dict.len() {"),
+             "if k.known_dict != key.dict || k.known.len() < dict.len() {", "if k.known.len() < dict.len() {"),
     Mutation("no_carry", "128-bit sums lose the carry",
              "acc[g * 2 + 1] += hi + carry", "acc[g * 2 + 1] += hi"),
     Mutation("heap_place", "a long string's view forgets where its bytes are",
@@ -62,6 +62,23 @@ MUTATIONS = [
                  i += 8
              }
              std.bytes.load_u64_le(xh, x.at() + n - 8) == std.bytes.load_u64_le(yh, y.at() + n - 8)""", "true"),
+    Mutation("sort_long", "long texts that begin the same keep the order they had",
+             "if to - from <= FEW || c > CHUNKS { return compare_all(p, stacks, starts, mut s, from, to) }",
+             "if c > CHUNKS { return }"),
+    Mutation("unique_units", "every unit keeps the first row of its own groups",
+             ".First => t >= old,", ".First => true,"),
+    Mutation("alone_units", "a row counts as alone if it is so in its unit",
+             ".Alone => matched[p].counts[t.to_u64()] == 1,", ".Alone => parts[u].counts[parts[u].order[i].to_u64()] == 1,"),
+    Mutation("group_sizes", "groups are as large as in the unit that has them first",
+             "= matched[p].counts[t.to_u64()] }", "= parts[u].counts[g] }"),
+    Mutation("dense_carry", "a dense rank starts again where the sorted rows were cut",
+             "if begin < from[r] { carry[r] } else { 0 }", "0u64"),
+    Mutation("null_rank", "null has a rank",
+             "k -= 1 valid[k] = 0", "k -= 1"),
+    Mutation("half_quantile", "a quantile between two values is the lower one",
+             "if x == y || part == 0.0 { x } else { part * (y - x) + x }", "x"),
+    Mutation("same_keys", "windows with other keys reuse the first numbers",
+             "if f.numbers[i].keys == ops { return i }", "return i"),
 ]
 
 

@@ -55,18 +55,21 @@ fn resolve(mut f: Flow, mut st: Store, nodes: [Node], last: bool) needs { std.sy
         let deep = false
         for n in nodes { deep = find_wide(n, f.done, mut ready)? || deep }
         if ready.len() == 0 { return }
-        let windows = false
-        for n in ready { if n is .Call { name, args, .. } { windows = windows || !(called(name, args, options_of(n))?.role is .Reduce(_) || name == "len") || nested(args)? } }
-        if first && !f.settled() && (!last || windows) { settle(mut f, mut st, ALL)? }
-        first = false
-        let whole: Vec<Node> = []
+        let whole: Vec<Node> = []            // aggregates of all rows
+        let others: Vec<Node> = []
+        let held = false                     // whether anything needs the rows in memory
         for i in 0..ready.len() {
-            let simple = if ready[i] is .Call { name, .. } {
-                let role = function(name)?.role
-                role is .Rows || role is .Reduce(_)
-            } else { false }
-            if simple { whole.push(ready[i].clone()) } else { window(mut f, mut st, ready[i])? }
+            let simple = is_reduce(ready[i])?
+            let inner = if ready[i] is .Call { args, .. } { nested(args)? } else { false }
+            held = held || !simple || inner || !is_running(ready[i])?
+            if simple { whole.push(ready[i].clone()) } else { others.push(ready[i].clone()) }
         }
+        if first && (!last || held) {
+            st.held = true
+            if !f.settled() { settle(mut f, mut st, ALL)? }
+        }
+        first = false
+        windows(mut f, mut st, others)?
         if whole.len() > 0 { totals(mut f, mut st, whole)? }
     }
 }
@@ -74,7 +77,6 @@ fn nested(args: [Node]) -> bool fails { base.Error } {
     for a in args { if has_wide(a)? { return true } }
     false
 }
-fn options_of(n: Node) -> Vec<base.Literal> { if n is .Call { options, .. } { options.clone() } else { [] } }
 
 /// Adds one aggregate, whose arguments are known, to a tally.
 fn tally(mut f: Flow, mut t: Tally, n: Node) fails { base.Error } {
@@ -91,17 +93,14 @@ fn nothing() -> Val { Val { op: 0, ty: .Int64, note: "", lit: .None, about: "", 
 
 /// Aggregates of all rows, which become constants.
 fn totals(mut f: Flow, mut st: Store, nodes: [Node]) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    let t = Tally.new([])
-    for n in nodes { tally(mut f, mut t, n)? }
-    let made = if st.dry { base.Table { fields: [], blocks: [] } } else { group_stage(f, st, t)? }
+    let r = reduce_all(mut f, mut st, [], nodes)?
     for i in 0..nodes.len() {
-        let (word, text, null) = if st.dry { (0u64, "", true) } else { value_at(column_view(made, i), 0) }
-        let v = constant(mut f.prog, word, text, null, t.fields[i].ty, t.fields[i].note)
-        f.remember(node_key(nodes[i]), Val { about: t.fields[i].name.clone(), ..v })
+        let field = r.fields[i].clone()
+        let (word, text, null) = if st.dry { (0u64, "", true) } else {
+            let at = r.rel.cols[i]
+            value_at(piece_view(st, r.rel.parts[at.shelf].pieces[at.column], 1), 0)
+        }
+        let v = constant(mut f.prog, word, text, null, field.ty, field.note)
+        f.remember(node_key(nodes[i]), Val { about: field.name.clone(), ..v })
     }
-}
-
-fn window(mut f: Flow, mut st: Store, n: Node) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    let .Call { name, .. } = n else { fail garbled() }
-    fail base.unsupported("platelet can't compute \"$name\" yet")
 }

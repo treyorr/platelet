@@ -262,6 +262,10 @@ columns("window", {
     "cum_sum over": lambda pl, c: c("i").cum_sum().over("k"),
     "rank over": lambda pl, c: c("i").rank().over("k"),
     "share of group": lambda pl, c: c("i") - c("i").min().over("k"),
+    "sums over different keys": lambda pl, c: c("i").sum().over("k") - c("i").sum().over("s"),
+    "shifts over different keys": lambda pl, c: c("i").shift(1).over("k") - c("i").shift(1).over("b"),
+    "median over": lambda pl, c: c("j").median().over("k") + c("j").median(),
+    "aggregate of a window": lambda pl, c: (c("i") - c("i").shift(1).over("k")).max().over("s"),
     "shift back": lambda pl, c: c("s").shift(-2),
     "shift too far": lambda pl, c: c("i").shift(300_000),
     "shift fill_value": lambda pl, c: c("i").shift(1, fill_value=0),
@@ -296,7 +300,7 @@ AGGREGATES = {
 }
 COUNTS = {"count", "len", "n_unique"}
 ANY_TYPE = COUNTS | {"min", "max", "first", "last"}
-ALLOWED = {**dict.fromkeys(NUMBERS, set(AGGREGATES)), "b": ANY_TYPE | {"sum", "mean"}, "s": ANY_TYPE,
+ALLOWED = {**dict.fromkeys(NUMBERS, set(AGGREGATES)), "b": ANY_TYPE | {"sum", "mean", "median", "std", "var"}, "s": ANY_TYPE,
            "d": ANY_TYPE | {"mean", "median"}, "ts": ANY_TYPE | {"mean", "median"}, "f": ANY_TYPE - {"max"},
            "dur": ANY_TYPE | {"sum", "mean", "median"}}
 WIDER_SUM = {"i32": pa.int64(), "u8": pa.uint64(), "u16": pa.uint64(), "u32": pa.uint64()}

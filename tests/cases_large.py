@@ -94,6 +94,18 @@ for key in ("few", "many", "skewed", "text_many"):
 large("sort descending, two keys", lambda pl, t: t.select("id", "few", "g").sort("few", "g", descending=[True, False], nulls_last=True))
 large("sort after a filter", lambda pl, t: t.filter(pl.col("f") < 60).select("id", "y").sort("y"))
 large("unique, two keys", lambda pl, t: t.select("few", "text_skewed").unique())
+for key in ("few", "many", "skewed", "text_skewed"):
+    large(f"windows over {key}", lambda pl, t, k=key: t.select(
+        "id", pl.col("v").sum().over(k), pl.col("f").median().over(k).alias("m"), pl.col("id").shift(1).over(k).alias("before"),
+        pl.col("f").cum_sum().over(k).alias("so far"), pl.col("g").rank("ordinal", descending=True).over(k).cast(pl.Int64).alias("place")))
+    large(f"ranks over {key}", lambda pl, t, k=key: t.select(
+        "id", *(pl.col("f").rank(m).over(k).cast(pl.Float64).alias(m) for m in ("average", "min", "max", "dense"))))
+    large(f"medians by {key}", lambda pl, t, k=key: t.group_by(k).agg(
+        pl.len().cast(pl.Int64), pl.col("v").median(), pl.col("text_few").n_unique().cast(pl.Int64), pl.col("y").sum()), approx={"y": 1e-11})
+    large(f"unique, last of {key}", lambda pl, t, k=key: t.select("id", k).unique(k, keep="last"))
+    large(f"unique, once in {key}", lambda pl, t, k=key: t.select("id", k).unique(k, keep="none"))
+large("windows of all rows", lambda pl, t: t.select(
+    "id", pl.col("id").shift(-300_000).alias("later"), pl.col("f").cum_sum(), pl.col("v").rank("dense").cast(pl.Int64), pl.col("g").median()))
 for how in ("inner", "left", "full", "semi", "anti"):
     large(f"join {how}", lambda pl, t, how=how: (
         t.filter(pl.col("f") < 60).select("id", "many").join(pl.scan_parquet(kept(matches)), on="many", how=how)))

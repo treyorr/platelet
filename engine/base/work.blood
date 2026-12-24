@@ -21,7 +21,8 @@ pub fn Queue.take(q: Queue) -> Option<u64> needs { Caller } {
     }
     // The last worker to get here finds nothing under way.
     if q.done.value.load(.SeqCst) >= std.num.min(q.next.value.load(.SeqCst), q.n) { q.idle.notify_all() }
-    while Caller.listens() && !q.idle.wait_timeout(NAP) { if Caller.stopped() { break } }
+    // A worker that trapped never finishes what it took. The scope that they all run in knows, and passes the trap on.
+    while Caller.listens() && !std.tasks.scope_cancelled() && !q.idle.wait_timeout(NAP) { if Caller.stopped() { break } }
     .None
 }
 /// How many workers to start.

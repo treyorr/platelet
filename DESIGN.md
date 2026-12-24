@@ -266,6 +266,14 @@ share a word. The rows are cut into ranges of about equal count by their first w
 and each range is radix-sorted by one worker. Rows that tie are ordered by the words after it, and last by position. Text gives
 its first eight bytes, and only ties look at the rest.
 
+**Windows.** `over` moves inwards to the aggregates and windows it is around. The rows are numbered by group, in the order in which
+groups first appear; windows with the same keys share the numbers. An aggregate over groups is a group-by whose result is not copied to
+the rows: the numbers are a list of picked rows into it. A shift is a list of picked rows too. Ranks and running sums sort the rows by group
+(ranks by value within it) and bring the results home. Medians, quantiles and counts of different values can't be kept in a group
+table as rows come by, so `group_by` uses the same numbers for them, and holds the rows in memory.
+
+**Unique** numbers groups the same way, and keeps the first or last row of each. The rows that stay are a picked list in input order.
+
 **Join.** Small builds use one shared read-only table, large ones partition both sides. Output is assembled in
 probe order.
 

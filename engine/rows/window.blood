@@ -1,0 +1,371 @@
+/// What needs the rows of a group in order: ranks, running sums, shifts and quantiles. The rows are sorted by group first, and by value
+/// within it where that matters. Results for rows are found in that order, and then brought back to where the rows are.
+namespace rows
+
+/// Rows that belong together: the group of each row, and where the rows of each group begin once they are sorted by it. Without `starts`
+/// all rows are one group. There are `rows` of them, in units of `base.UNIT`.
+@derive(Copy)
+pub struct Grouping { pub ids: [u32], pub starts: [u32], pub rows: u64 }
+fn Grouping.count(g: Grouping) -> u64 { if g.starts.len() == 0 { 1 } else { g.starts.len() - 1 } }
+/// Where group `i` begins and ends.
+fn Grouping.span(g: Grouping, i: u64) -> (u64, u64) { if g.starts.len() == 0 { (0, g.rows) } else { (g.starts[i].to_u64(), g.starts[i + 1].to_u64()) } }
+/// The group that has sorted row `at`.
+fn Grouping.group_at(g: Grouping, at: u64) -> u64 {
+    if g.starts.len() == 0 { return 0 }
+    let lo: u64 = 0
+    let hi = g.starts.len() - 1
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if g.starts[mid].to_u64() <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// Results for some rows, in the order of the units that these are in: `ends` says where each unit ends. `rows` count from its start.
+struct Loose { rows: Vec<u32>, words: Vec<u64>, valid: Vec<u8>, ends: Vec<u32> }
+fn loose(rows: [u32], words: [u64], valid: [u8], units: u64) -> Loose requires rows.len == words.len {
+    let next: Vec<u32> = Vec.filled(units, 0)
+    for r in rows { next[r.to_u64() / base.UNIT] += 1 }
+    let ends = starts(mut next)
+    let out = Loose { rows: Vec.filled(rows.len(), 0), words: Vec.filled(rows.len(), 0), valid: Vec.filled(valid.len(), 0), ends: move ends }
+    for i in 0..rows.len() {
+        let u = rows[i].to_u64() / base.UNIT
+        let k = next[u].to_u64()
+        next[u] = next[u].wrapping_add(1)
+        out.rows[k] = (rows[i].to_u64() % base.UNIT).to_u32()
+        out.words[k] = words[i]
+        if valid.len() > 0 { out.valid[k] = valid[i] }
+    }
+    out
+}
+fn units_of(rows: u64) -> u64 { (rows + base.UNIT - 1) / base.UNIT }
+
+/// Brings results home, as a column of blocks of a unit each.
+fn gathered(parts: [Loose], ty: base.Type, rows: u64) -> Vec<base.Block> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let q = base.Queue.of(units_of(rows))
+    base.in_order(std.tasks.run_workers(q.width()) { _ => home_worker(parts, ty, rows, q) })?
+}
+fn home_worker(parts: [Loose], ty: base.Type, rows: u64, q: base.Queue) -> base.Lot<base.Block> needs { base.Caller } {
+    let out = base.Lot.new<base.Block>()
+    while q.take() is .Some(u) {
+        let n = std.num.min(base.UNIT, rows - u * base.UNIT)
+        let c = base.Column.sized(ty, n)
+        for p in parts {
+            let (a, b) = range(p.ends, u)
+            c.put(p.words.view_of()[a..b], p.rows.view_of()[a..b])
+            if p.valid.len() > 0 { for i in a..b { if p.valid[i] == 0 { c.set_null(p.rows[i].to_u64()) } } }
+        }
+        out.put(q, u, .Ok(base.Block { rows: n, cols: [move c] }))
+    }
+    out
+}
+
+/// How rows that are equal rank.
+@derive(Copy, Eq)
+pub enum Ties { Average, Min, Max, Dense, Ordinal }
+
+/// The rank of every row in its group by the only key of `stacks`, from 1 on. Null has none, and must come last.
+pub fn rank(ties: Ties, by: By, g: Grouping, stacks: [Stack]) -> Vec<base.Block> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let keys: [By; 1] = [by]
+    let order = sorted(keys, stacks, g.ids, g.count())?
+    let from: Vec<u64> = [0]
+    for o in order { from.push(from[from.len() - 1] + o.len()) }
+    let starts = starts_of(stacks)
+    // Dense ranks go on where the range before left the group.
+    let carry: Vec<u64> = Vec.filled(order.len(), 0)
+    if ties is .Dense {
+        let q = base.Queue.of(order.len())
+        let counts = base.in_order(std.tasks.run_workers(q.width()) { _ => dense_worker(by, g, stacks, starts, order, from, q) })?
+        for r in 1..order.len() { carry[r] = counts[r - 1].0 + (if counts[r - 1].1 { carry[r - 1] } else { 0 }) }
+    }
+    let q = base.Queue.of(order.len())
+    let parts = base.in_order(std.tasks.run_workers(q.width()) { _ => rank_worker(ties, by, g, stacks, starts, order, from, carry, q) })?
+    gathered(parts, if ties is .Average { .Float64 } else { .Int64 }, g.rows)?
+}
+@inline
+fn same_rows(by: By, stacks: [Stack], starts: [u64], a: u32, b: u32) -> bool {
+    let (ua, ra) = home(starts, a.to_u64())
+    let (ub, rb) = home(starts, b.to_u64())
+    compare_key(by, stacks[ua].keys[0], ra, stacks[ub].keys[0], rb) is .Equal
+}
+fn null_at(stacks: [Stack], starts: [u64], row: u32) -> bool {
+    let (u, r) = home(starts, row.to_u64())
+    stacks[u].keys[0].valid.len() != 0 && stacks[u].keys[0].valid[r] == 0
+}
+/// How many different values the group that is open at the end of a range has in it, and whether it was open at the start.
+fn dense_worker(by: By, g: Grouping, stacks: [Stack], starts: [u64], order: [Vec<u32>], from: [u64], q: base.Queue) -> base.Lot<(u64, bool)> needs { base.Caller } {
+    let out = base.Lot.new<(u64, bool)>()
+    while q.take() is .Some(r) {
+        let n = order[r].len()
+        if n == 0 {
+            out.put(q, r, .Ok((0, true)))
+            continue
+        }
+        let (begin, _) = g.span(g.group_at(from[r] + n - 1))
+        let first = std.num.max(begin, from[r]) - from[r]
+        let count: u64 = 1
+        for i in first + 1..n { if !same_rows(by, stacks, starts, order[r][i - 1], order[r][i]) { count += 1 } }
+        // A group that begins with this range isn't the one before it.
+        out.put(q, r, .Ok((count, begin < from[r])))
+    }
+    out
+}
+fn rank_worker(ties: Ties, by: By, g: Grouping, stacks: [Stack], starts: [u64], order: [Vec<u32>], from: [u64], carry: [u64], q: base.Queue) -> base.Lot<Loose> needs { base.Caller } {
+    let out = base.Lot.new<Loose>()
+    let nulls = false
+    for s in stacks { if s.rows > 0 { nulls = nulls || s.keys[0].valid.len() > 0 } }
+    let words: Vec<u64> = []
+    let valid: Vec<u8> = []
+    while q.take() is .Some(r) {
+        let n = order[r].len()
+        base.grow(mut words, n, 0)
+        valid.clear()
+        if nulls { valid.resize_u8(n, 1) }
+        let i: u64 = 0
+        let group = if n > 0 { g.group_at(from[r]) } else { 0 }
+        while i < n {
+            let (begin, end) = g.span(group)
+            let stop = std.num.min(end, from[r] + n) - from[r]
+            let first = from[r] + i - begin + 1      // the rank of the row at `i`, if there were no equal ones
+            if ties is .Ordinal { for k in i..stop { words[k] = first + (k - i) } }
+            else {
+                let dense = if begin < from[r] { carry[r] } else { 0 }
+                let a = i
+                while a < stop {
+                    let b = a + 1
+                    while b < stop && same_rows(by, stacks, starts, order[r][a], order[r][b]) { b += 1 }
+                    dense += 1
+                    let x = match ties {
+                        .Average => ((first + (a - i) + first + (b - 1 - i)).to_f64() / 2.0).to_bits(),
+                        .Min => first + (a - i),
+                        .Max => first + (b - 1 - i),
+                        _ => dense,
+                    }
+                    for k in a..b { words[k] = x }
+                    a = b
+                }
+            }
+            if nulls {
+                let k = stop
+                while k > i && null_at(stacks, starts, order[r][k - 1]) {
+                    k -= 1
+                    valid[k] = 0
+                }
+            }
+            i = stop
+            group += 1
+        }
+        out.put(q, r, .Ok(loose(order[r], words.view_of()[0..n], valid, units_of(g.rows))))
+    }
+    out
+}
+
+/// The sum of each row and those before it in its group, which the only lane of `stacks` has as it is. Null adds nothing and stays null.
+/// Answers nothing if an integer doesn't fit.
+pub fn running_sum(ty: base.Type, g: Grouping, stacks: [Stack]) -> Option<Vec<base.Block>> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if g.starts.len() == 0 {
+        let out: Vec<base.Block> = []
+        let sum: u64 = 0
+        for s in stacks {
+            if base.Caller.stopped() { fail base.stopped() }
+            let words: Vec<u64> = Vec.filled(s.rows, 0)
+            let at: Vec<u32> = [i.to_u32() for i in 0..s.rows]
+            if !sums(ty, s.keys[0].words, s.keys[0].valid, mut sum, mut words.view_of_mut()) { return .None }
+            let c = base.Column.sized(ty, s.rows)
+            c.put(words, at)
+            if s.keys[0].valid.len() > 0 { for i in 0..s.rows { if s.keys[0].valid[i] == 0 { c.set_null(i) } } }
+            out.push(base.Block { rows: s.rows, cols: [move c] })
+        }
+        return .Some(move out)
+    }
+    let order = sorted([], stacks, g.ids, g.count())?
+    let from: Vec<u64> = [0]
+    for o in order { from.push(from[from.len() - 1] + o.len()) }
+    let q = base.Queue.of(order.len())
+    let parts = base.in_order(std.tasks.run_workers(q.width()) { _ => sum_worker(ty, g, stacks, starts_of(stacks), order, from, q) })?
+    let all: Vec<Loose> = []
+    for p in move parts { if move p is .Some(x) { all.push(move x) } else { return .None } }
+    .Some(gathered(all, ty, g.rows)?)
+}
+/// Groups are in one range as a whole here, since they are all that the rows were sorted by.
+fn sum_worker(ty: base.Type, g: Grouping, stacks: [Stack], starts: [u64], order: [Vec<u32>], from: [u64], q: base.Queue) -> base.Lot<Option<Loose>> needs { base.Caller } {
+    let out = base.Lot.new<Option<Loose>>()
+    let nulls = false
+    for s in stacks { if s.rows > 0 { nulls = nulls || s.keys[0].valid.len() > 0 } }
+    while q.take() is .Some(r) {
+        let n = order[r].len()
+        let xs: Vec<u64> = Vec.with_capacity(n)
+        let valid: Vec<u8> = []
+        for row in order[r] {
+            let (u, i) = home(starts, row.to_u64())
+            xs.push(stacks[u].keys[0].words[i])
+            if nulls { valid.push(if stacks[u].keys[0].valid.len() == 0 { 1 } else { stacks[u].keys[0].valid[i] }) }
+        }
+        let words: Vec<u64> = Vec.filled(n, 0)
+        let fits = true
+        let i: u64 = 0
+        let group = if n > 0 { g.group_at(from[r]) } else { 0 }
+        while i < n && fits {
+            let stop = g.span(group).1 - from[r]
+            let sum: u64 = 0
+            fits = sums(ty, xs.view_of()[i..stop], if nulls { valid.view_of()[i..stop] } else { valid.view_of()[0..0] }, mut sum, mut words.slice_mut(i, stop))
+            i = stop
+            group += 1
+        }
+        let made: Option<Loose> = if fits { .Some(loose(order[r], words, valid, units_of(g.rows))) } else { .None }
+        out.put(q, r, .Ok(move made))
+    }
+    out
+}
+/// Goes on with a sum over `xs`. False if it doesn't fit.
+@inline(never)
+fn sums(ty: base.Type, xs: [u64], valid: [u8], mut sum: u64, mut out: [u64]) -> bool requires xs.len == out.len {
+    let kind = ty.kind()
+    if kind is .Float {
+        let small = ty is .Float32
+        let acc = std.f64.from_bits(sum)
+        for i in 0..xs.len() {
+            if valid.len() == 0 || valid[i] != 0 {
+                acc = acc + std.f64.from_bits(xs[i])
+                if small { acc = acc.to_f32().to_f64() }
+            }
+            out[i] = acc.to_bits()
+        }
+        sum = acc.to_bits()
+        return true
+    }
+    let bad: u64 = 0
+    for i in 0..xs.len() {
+        let x = if valid.len() == 0 || valid[i] != 0 { xs[i] } else { 0 }
+        let next = sum.wrapping_add(x)
+        bad |= if kind is .UInt { if next < sum { 1u64 << 63 } else { 0 } } else { (sum ^ next) & (x ^ next) }
+        sum = next
+        out[i] = next
+    }
+    bad >> 63 == 0
+}
+
+/// For every row the one `by` rows before it in its group, or `base.NOWHERE`.
+pub fn shifted(by: i64, g: Grouping) -> Vec<u32> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let back = by.unsigned_abs()
+    let out: Vec<u32> = Vec.with_capacity(g.rows)
+    if g.starts.len() == 0 {
+        let gap = std.num.min(back, g.rows)
+        if by >= 0 { for _ in 0..gap { out.push(base.NOWHERE) } }
+        for i in 0..g.rows - gap { out.push((if by >= 0 { i } else { i + gap }).to_u32()) }
+        if by < 0 { for _ in 0..gap { out.push(base.NOWHERE) } }
+        return out
+    }
+    let stacks: Vec<Stack> = []
+    let left = g.rows
+    while left > 0 {
+        let n = std.num.min(left, base.UNIT)
+        stacks.push(Stack { rows: n, keys: [] })
+        left -= n
+    }
+    let order = sorted([], stacks, g.ids, g.count())?
+    let from: Vec<u64> = [0]
+    for o in order { from.push(from[from.len() - 1] + o.len()) }
+    let q = base.Queue.of(order.len())
+    let parts = base.in_order(std.tasks.run_workers(q.width()) { _ => shift_worker(by >= 0, back, g, order, from, q) })?
+    let units = base.Queue.of(stacks.len())
+    for list in base.in_order(std.tasks.run_workers(units.width()) { _ => pick_worker(parts, g.rows, units) })? { base.append<u32>(mut out, list) }
+    out
+}
+fn shift_worker(down: bool, back: u64, g: Grouping, order: [Vec<u32>], from: [u64], q: base.Queue) -> base.Lot<Loose> needs { base.Caller } {
+    let out = base.Lot.new<Loose>()
+    while q.take() is .Some(r) {
+        let n = order[r].len()
+        let words: Vec<u64> = Vec.filled(n, base.NOWHERE.to_u64())
+        let i: u64 = 0
+        let group = if n > 0 { g.group_at(from[r]) } else { 0 }
+        while i < n {
+            let stop = g.span(group).1 - from[r]
+            if back < stop - i {
+                for k in i..stop - back {
+                    if down { words[k + back] = order[r][k].to_u64() } else { words[k] = order[r][k + back].to_u64() }
+                }
+            }
+            i = stop
+            group += 1
+        }
+        out.put(q, r, .Ok(loose(order[r], words, [], units_of(g.rows))))
+    }
+    out
+}
+fn pick_worker(parts: [Loose], rows: u64, q: base.Queue) -> base.Lot<Vec<u32>> needs { base.Caller } {
+    let out = base.Lot.new<Vec<u32>>()
+    while q.take() is .Some(u) {
+        let list: Vec<u32> = Vec.filled(std.num.min(base.UNIT, rows - u * base.UNIT), 0)
+        for p in parts {
+            let (a, b) = range(p.ends, u)
+            for i in a..b { list[p.rows[i].to_u64()] = p.words[i].to_u32() }
+        }
+        out.put(q, u, .Ok(move list))
+    }
+    out
+}
+
+/// A quantile of each group: `q` is from 0 to 1, and between two values it is as far from one to the other as `q` is.
+/// `stacks` have the values as the only key, null last, and then again as they are. A group without values gets null.
+pub fn quantile(q: f64, by: By, to: base.Type, g: Grouping, stacks: [Stack]) -> Vec<base.Block> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let keys: [By; 1] = [by]
+    let lists = sorted(keys, stacks, g.ids, g.count())?
+    let order: Vec<u32> = Vec.with_capacity(g.rows)
+    for l in lists { base.append<u32>(mut order, l) }
+    let units = base.Queue.of((g.count() + BLOCK - 1) / BLOCK)
+    base.in_order(std.tasks.run_workers(units.width()) { _ => quantile_worker(q, by, to, g, stacks, starts_of(stacks), order, units) })?
+}
+fn quantile_worker(q: f64, by: By, to: base.Type, g: Grouping, stacks: [Stack], starts: [u64], order: [u32], units: base.Queue) -> base.Lot<base.Block> needs { base.Caller } {
+    let out = base.Lot.new<base.Block>()
+    while units.take() is .Some(b) {
+        let first = b * BLOCK
+        let n = std.num.min(BLOCK, g.count() - first)
+        let c = base.Column.sized(to, n)
+        let words: Vec<u64> = Vec.filled(n, 0)
+        let at: Vec<u32> = [i.to_u32() for i in 0..n]
+        let none: Vec<u64> = []
+        for i in 0..n {
+            let (from, end) = g.span(first + i)
+            // The first null, or the end.
+            let lo = from
+            let hi = end
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if null_at(stacks, starts, order[mid]) { hi = mid } else { lo = mid + 1 }
+            }
+            if lo == from {
+                none.push(i)
+                continue
+            }
+            let place = (lo - from - 1).to_f64() * q
+            let below = place.to_u64()
+            let part = place - below.to_f64()
+            let x = value_at(stacks, starts, order[from + below])
+            words[i] = between(x, if part > 0.0 { value_at(stacks, starts, order[from + below + 1]) } else { x }, part, by.ty, to)
+        }
+        c.put(words, at)
+        for i in none { c.set_null(i) }
+        out.put(units, b, .Ok(base.Block { rows: n, cols: [move c] }))
+    }
+    out
+}
+fn value_at(stacks: [Stack], starts: [u64], row: u32) -> u64 {
+    let (u, r) = home(starts, row.to_u64())
+    stacks[u].keys[1].words[r]
+}
+/// The value that is `part` of the way from `a` to `b`. Times are exact in the middle, and rounded down.
+@overflow(wrap)
+fn between(a: u64, b: u64, part: f64, from: base.Type, to: base.Type) -> u64 {
+    if to.kind() is .Int {
+        let gap = b - a
+        return a + (if part == 0.5 { gap / 2 } else { (gap.to_f64() * part).to_u64() })
+    }
+    let (x, y) = match from.kind() {
+        .Float => (std.f64.from_bits(a), std.f64.from_bits(b)),
+        .UInt => (a.to_f64(), b.to_f64()),
+        _ => (a.to_i64().to_f64(), b.to_i64().to_f64()),
+    }
+    let out = if x == y || part == 0.0 { x } else { part * (y - x) + x }
+    (if to is .Float32 { out.to_f32().to_f64() } else { out }).to_bits()
+}

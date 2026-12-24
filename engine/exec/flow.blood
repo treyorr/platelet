@@ -12,6 +12,7 @@ struct Flow {
     ops: Vec<u64>
     prog: Program
     tests: Vec<u64>
+    numbers: Vec<Numbering>          // groups that windows asked for
     made: Vec<Val>                   // what aggregates and windows came to
     done: std.SecureMap<str, u64>    // which one, by `node_key`
     outside: Option<Columns>         // columns that only aggregates can use here
@@ -21,7 +22,7 @@ const ALL: u64 = 18446744073709551615
 
 fn Flow.new(kind: Kind, move cols: Columns, move rel: Rel) -> Flow needs { base.Caller } {
     let f = Flow {
-        kind, file: File.none(), rel: move rel, width: cols.fields.len(), cols: move cols, ops: [], prog: Program.new(), tests: [], made: []
+        kind, file: File.none(), rel: move rel, width: cols.fields.len(), cols: move cols, ops: [], prog: Program.new(), tests: [], numbers: [], made: []
         done: std.SecureMap.with_key<str, u64>(base.Caller.seed().key()), outside: .None
     }
     f.all_lanes()
@@ -162,6 +163,7 @@ fn settle(mut f: Flow, mut st: Store, limit: u64) needs { std.sys.Fs, std.tasks.
 fn Flow.restart(mut f: Flow) needs { base.Caller } {
     f.prog = Program.new()
     f.tests = []
+    f.numbers = []
     f.done = std.SecureMap.with_key<str, u64>(base.Caller.seed().key())
     f.made = []
     f.all_lanes()

@@ -48,7 +48,7 @@ fn Tally.add(mut t: Tally, mut p: Program, r: Reduce, shown: str, v: Val, ddof: 
         return t.out(about, ty, "", .Cell(c))
     }
     // Averages of dates are times.
-    let x = if r is .Mean { moment(mut p, v) } else if r is .Var || r is .Std { widen(mut p, as_number(v), .Float64) } else { v.clone() }
+    let x = if r is .Mean { moment(mut p, v) } else if r is .Var || r is .Std { widen(mut p, as_number(mut p, v), .Float64) } else { v.clone() }
     let s = t.value(x)
     let made: rows.Made = match r {
         .Count => .Cell(t.cell(.Count, s)),
@@ -77,21 +77,20 @@ fn Tally.add(mut t: Tally, mut p: Program, r: Reduce, shown: str, v: Val, ddof: 
     }
     t.out(about, ty, if x.ty is .Datetime && ty is .Datetime { x.note } else { "" }, made)
 }
-/// A Boolean as the integer that it is in flight.
-fn as_number(v: Val) -> Val { if v.ty is .Boolean { Val { ty: .Int64, ..v.clone() } } else { v.clone() } }
+/// A Boolean as an integer, for what computes with numbers only.
+fn as_number(mut p: Program, v: Val) -> Val { if v.ty is .Boolean { convert(mut p, v, .Int64, "", true) } else { v.clone() } }
 fn no_reduce(shown: str, v: Val) -> base.Error {
     let what = match v.ty { .String => "a number", .Date | .Datetime => if shown == "sum" { "a number or a Duration" } else { "a number" }, _ => "a number" }
     base.mismatch("cannot take the $shown of ${v.shown()}\n  it needs $what")
 }
 
-/// Whether the group table computes it as rows come by. The others need all values of a group at once.
-fn is_running(r: Reduce) -> bool { !(r is .Median || r is .Quantile || r is .Unique) }
-
 /// One row for each group of the rows that are left, in the order in which they first appear.
 fn group_stage(f: Flow, st: Store, t: Tally) -> base.Table needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    let blocks = if t.keys.len() == 0 || (t.keys.len() == 1 && !(t.keys[0].ty.kind() is .Text)) { grouped<u64>(f, st, t)? } else { grouped<base.View>(f, st, t)? }
+    let blocks = if one_word(t.keys) { grouped<u64>(f, st, t)? } else { grouped<base.View>(f, st, t)? }
     base.Table { fields: t.fields.clone(), blocks: move blocks }
 }
+/// Whether keys are words, or none; otherwise they are texts.
+fn one_word(keys: [Val]) -> bool { keys.len() == 0 || (keys.len() == 1 && !(keys[0].ty.kind() is .Text)) }
 fn grouped<K: rows.Key + std.Copy + std.Storable>(f: Flow, st: Store, t: Tally) -> Vec<base.Block> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let outs: Vec<Emit> = [Emit { op: k.op, ty: k.ty } for k in t.keys]
     for v in t.values { outs.push(v) }
@@ -102,5 +101,5 @@ fn grouped<K: rows.Key + std.Copy + std.Storable>(f: Flow, st: Store, t: Tally) 
     } }?
 }
 
-/// A flow over a table that a stage made. Its columns are lanes, which nobody can name yet.
-fn Flow.over(st: Store, move part: Part) -> Flow needs { base.Caller } { Flow.new(if st.dry { .Nothing } else { .Table }, Columns.of([]), Rel.of(move part)) }
+/// A flow over rows that a stage made. Its columns are lanes, which nobody can name yet.
+fn Flow.over(st: Store, move rel: Rel) -> Flow needs { base.Caller } { Flow.new(if st.dry { .Nothing } else { .Table }, Columns.of([]), move rel) }

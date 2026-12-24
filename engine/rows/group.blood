@@ -36,9 +36,14 @@ pub fn Group.new<K: Key + std.Copy>(move types: Vec<base.Type>, lanes: u64, cell
         if !(c.fold is .Rows) && !(c.fold is .Count) { values[c.source] = true }
         texts = texts || c.fold.texts()
     }
-    let bits: u64 = 0
-    while types.len() > 0 && bits < MAX_PART_BITS && (input >> (bits + 1)) >= PART_ROWS { bits += 1 }
+    let bits = if types.len() == 0 { 0 } else { part_bits(input) }
     Group<K> { seed: base.Caller.seed(), types: move types, blank: Key.blank<K>(), cells: cells.to_vec(), outs: move outs, values: move values, texts, part_bits: bits }
+}
+/// How many partitions there are for that many rows, as a power of two.
+fn part_bits(input: u64) -> u64 {
+    let bits: u64 = 0
+    while bits < MAX_PART_BITS && (input >> (bits + 1)) >= PART_ROWS { bits += 1 }
+    bits
 }
 
 /// The selected rows of a unit after its table was given up: in file order while the unit runs, and
@@ -67,11 +72,9 @@ fn Rest.new<K: std.Copy>(sources: u64) -> Rest<K> {
 
 /// What one worker reuses from unit to unit.
 pub struct GroupWorker<K> {
-    keyed: Vec<base.Register>    // per key, and one more for several keys packed
+    keyed: Keyed
     loaded: Vec<base.Register>   // per lane behind the keys
     index: Index
-    known: Vec<u32>         // dictionary code -> group
-    known_dict: u64         // the dictionary that `known` is about
     ids: Vec<u32>
     // the unit
     groups: Groups<K>
@@ -83,14 +86,14 @@ pub struct GroupWorker<K> {
 impl<K: Key + std.Copy + std.Storable> base.Sink<GroupWorker<K>, Part<K>> for Group<K> {
     fn start(s: Group<K>) -> GroupWorker<K> {
         GroupWorker<K> {
-            keyed: [base.Register.new() for _ in 0..s.types.len() + 1], loaded: [base.Register.new() for _ in s.values], index: Index { slots: [] }, known: [], known_dict: 0, ids: Vec.filled(base.BATCH, 0)
+            keyed: Keyed.new(s.types.len()), loaded: [base.Register.new() for _ in s.values], index: Index { slots: [] }, ids: Vec.filled(base.BATCH, 0)
             groups: Groups.new<K>(0, s.seed), rest: Rest.new<K>(s.values.len()), spilling: false, hits: 0
         }
     }
     fn open(s: Group<K>, mut w: GroupWorker<K>) {
         w.groups = Groups.new<K>(s.cells.len(), s.seed)
         reset_index(mut w.index, 0)
-        w.known_dict = 0
+        w.keyed.known_dict = 0
         w.spilling = false
         w.hits = 0
     }
@@ -101,18 +104,7 @@ impl<K: Key + std.Copy + std.Storable> base.Sink<GroupWorker<K>, Part<K>> for Gr
             w.hits += n
             return all_rows<K>(s, lanes, n, mut w)?
         }
-        if keys > 1 {
-            for i in 0..keys { lanes[i].load(mut w.keyed[i]) }
-            let to = std.mem.replace(mut w.keyed[keys], base.Register.new())
-            pack(lanes[0..keys], w.keyed, n, mut to)
-            w.keyed[keys] = move to
-        } else if lanes[0].held is .Codes && !w.spilling && !(lanes[0].ty.kind() is .Float) {
-            lanes[0].load_nulls(mut w.keyed[0])
-            lanes[0].load_codes(mut w.keyed[0])
-        } else {
-            lanes[0].load(mut w.keyed[0])
-            if lanes[0].ty.kind() is .Float { for i in 0..n { w.keyed[0].words[i] = base.canonical(w.keyed[0].words[i]) } }
-        }
+        w.keyed.load(lanes, n, !w.spilling)
         if w.spilling { spill<K>(s, lanes, n, mut w)? }
         else {
             aggregate<K>(s, lanes, n, mut w)?
@@ -166,16 +158,7 @@ fn only_group<K: Key + std.Copy>(mut g: Groups<K>, cells: [Cell]) {
 fn aggregate<K: Key + std.Copy>(s: Group<K>, lanes: [base.Lane], n: u64, mut w: GroupWorker<K>) fails { base.Error } {
     let row = w.hits
     let keys = s.types.len()
-    let key = lanes[0]
-    if keys > 1 { assign<K>(Key.loaded<K>(w.keyed[keys]), w.keyed[keys].heap, [], row, mut w.groups, mut w.index, mut w.ids.slice_mut(0, n)) }
-    else if key.held is .Codes && !(key.ty.kind() is .Float) {
-        let dict = Key.dict<K>(key)
-        if w.known_dict != key.dict || w.known.len() < dict.len() {
-            w.known = Vec.filled(dict.len(), NONE)
-            w.known_dict = key.dict
-        }
-        assign_codes<K>(w.keyed[0].codes.view_of()[0..n], dict, key.heap, w.keyed[0].flags(), row, mut w.known, mut w.groups, mut w.index, mut w.ids.slice_mut(0, n))
-    } else { assign<K>(Key.loaded<K>(w.keyed[0]), key.heap, w.keyed[0].flags(), row, mut w.groups, mut w.index, mut w.ids.slice_mut(0, n)) }
+    Keyed.assign<K>(mut w.keyed, lanes, n, row, mut w.groups, mut w.index, mut w.ids.slice_mut(0, n))
     widen<K>(mut w.groups, s.cells)
     for c in 0..s.cells.len() {
         let x = s.cells[c].source
@@ -198,10 +181,10 @@ fn check_heap(len: u64) fails { base.Error } {
 fn spill<K: Key + std.Copy>(s: Group<K>, lanes: [base.Lane], n: u64, mut w: GroupWorker<K>) fails { base.Error } {
     let before = w.rest.rows.len()
     let keys = s.types.len()
-    if keys > 1 { Key.store<K>(Key.loaded<K>(w.keyed[keys]), w.keyed[keys].heap, mut w.rest.keys, mut w.rest.heap) }
+    if keys > 1 { Key.store<K>(Key.loaded<K>(w.keyed.columns[keys]), w.keyed.columns[keys].heap, mut w.rest.keys, mut w.rest.heap) }
     else {
-        Key.store<K>(Key.loaded<K>(w.keyed[0]), lanes[0].heap, mut w.rest.keys, mut w.rest.heap)
-        append_flags(mut w.rest.key_valid, before, w.keyed[0].flags(), n)
+        Key.store<K>(Key.loaded<K>(w.keyed.columns[0]), lanes[0].heap, mut w.rest.keys, mut w.rest.heap)
+        append_flags(mut w.rest.key_valid, before, w.keyed.columns[0].flags(), n)
     }
     check_heap(w.rest.heap.len())?
     for i in 0..n { w.ids[i] = (w.hits + i).to_u32() }

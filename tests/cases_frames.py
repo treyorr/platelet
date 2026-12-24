@@ -56,6 +56,9 @@ frame("sort/mixed directions", lambda pl, f: f.t.sort("k", "f", descending=[True
 frame("sort/list of keys", lambda pl, f: f.t.sort(["b", "k"], descending=[False, True], nulls_last=[True, False]))
 frame("sort/expression", lambda pl, f: f.t.sort(pl.col("i").abs()))
 frame("sort/then head", lambda pl, f: f.t.sort("i").head(10))
+LONG = {"id": range(400), "s": [None if i % 13 == 0 else "a prefix they share " * (i % 5 * 4) + str(i * 7919 % 101) for i in range(400)]}
+frame("sort/long texts", lambda pl, f: f.t.sort("s"), tables={"t": LONG})
+frame("sort/long texts descending", lambda pl, f: f.t.sort("s", descending=True, nulls_last=True), tables={"t": LONG})
 frame("sort/twice is stable", lambda pl, f: f.t.sort("i").sort("k"))
 
 # --- Unique --------------------------------------------------------------------------------------

@@ -239,3 +239,22 @@ test "rows are picked from several blocks" {
         }
     } }
 }
+
+/// Every worker waits for the others, as the one on the caller's thread does.
+layer Listening: Caller {
+    fn seed() -> Seed { Seed.of(1) }
+    fn stopped() -> bool { false }
+    fn listens() -> bool { true }
+}
+test "nobody waits for what a trapped worker had taken" {
+    provide { std.tasks.PoolTasks, Listening } {
+        let q = Queue.of(2)
+        let _ = q.take()         // and never finishes it
+        let rest: u64 = 0
+        scope {
+            std.tasks.scope_token().cancel()     // as a trap does
+            while q.take() is .Some(_) { rest += 1 }
+        }
+        assert rest == 1
+    }
+}
