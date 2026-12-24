@@ -222,7 +222,7 @@ function reactOnce() {
   setTimeout(() => { icon.href = rest; document.title = title; }, 2400);
 }
 
-// ---- Benchmarks. Press one and it runs again: both bars at one speed, so the race is true to the numbers.
+// ---- Benchmarks. Press one and it runs again: all bars at one speed, so the race is true to the numbers.
 
 const SLOW = [100, 10, 1];  // how many times slower than real; the slowest that ends within a race's length
 const RACE = 2700, FILL = 2048;  // ms; MiB per second
@@ -243,7 +243,7 @@ function run(section, button) {
     one.end = duration;
     if (!calm.matches) {
       one.moves = [bar.animate([{ clipPath: "inset(0 100% 0 0)" }, { clipPath: "inset(0)" }], { duration })];
-      if (ours) for (const word of [$(".who", lane), one.text]) one.moves.push(word.animate([{ transform: `translateX(${-bar.offsetWidth}px)` }, { transform: "none" }], { duration }));
+      if (lane.matches(".ours, .out")) for (const word of [$(".who", lane), one.text]) one.moves.push(word.animate([{ transform: `translateX(${-bar.offsetWidth}px)` }, { transform: "none" }], { duration }));
     }
     if (ours) play("tick", { pitch: pitchOf(x) }, duration / 1000);
     else play("thump", { pitch: pitchOf(x), length: 0.7 + 0.25 * Math.log10(x) }, duration / 1000);

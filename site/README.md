@@ -8,7 +8,7 @@ npm run build      # writes dist/
 npm run preview    # serves it at http://127.0.0.1:4173
 ```
 
-**Numbers** come from `../bench/results.json`, and `src/data.mjs` formats them. The build stops if a number on the page differs from the tables in `../docs/benchmarks.md`. Multiples are rounded down.
+**Numbers** come from `../bench/results.json`, and `src/data.mjs` formats them. The build stops if a number on the page differs from the tables in `../docs/benchmarks.md`. Every row of the benchmarks shows pandas, Polars and platelet; its multiple is against Polars, rounded down, and to a tenth if it is below 3. Import times are shown to a tenth of a millisecond, and the docs round them to whole ones.
 
 **The example** is `src/example.py`. After changing it, or the engine, run `npm run example`: it runs the code on the built engine, as the Python prompt does, and saves the output. `src/highlight.mjs` colours the code at build time.
 

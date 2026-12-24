@@ -25,31 +25,37 @@ const check = (row, column, text) => {
   if (text !== expected) throw new Error(`${row}, ${column}: results.json gives "${text}", docs/benchmarks.md says "${expected}"`);
 };
 
+/** Every row shows all three libraries. The multiple is against Polars and rounded down, to a tenth where it is small. `share` is a part of the longest bar. */
+const row = (id, title, task, words, unit, values, texts) => {
+  const most = Math.max(...Object.values(values)), times = values.polars / values.platelet;
+  const bars = LIBRARIES.map((library) => ({ library, text: texts[library], x: values[library], share: values[library] / most }));
+  return { id, title, task, words, unit, times: times < 3 ? (Math.floor(times * 10) / 10).toFixed(1) : String(Math.floor(times)), bars };
+};
+const each = (make) => Object.fromEntries(LIBRARIES.map((library) => [library, make(library)]));
 const FIELDS = {
   median: { unit: "ms", format: ms, raw: (x) => x * 1000, column: "" },
   peak_rss: { unit: "MiB", format: mib, raw: (x) => x / 2 ** 20, column: ", peak" },
 };
-/** One result against one other library. Multiples are rounded down. `share` is platelet's part of the other's bar. */
-const claim = (query, row, field, other, title, task, words) => {
-  const { unit, format, raw, column } = FIELDS[field];
-  const bars = [other, "platelet"].map((library) => {
-    const x = results.tables["10"][query][library][field], text = format(x);
-    check(row, `${NAMES[library]}${column}`, text);
-    return { library, text, x: raw(x) };
-  });
-  const [theirs, ours] = bars.map(({ x }) => x);
-  if (field === "median") check(row, `vs. ${NAMES[other]}`, `${number(theirs / ours, other === "pandas" ? 1 : 2)}x`);
-  return { id: query, title, task, words, unit, times: Math.floor(theirs / ours), share: ours / theirs, bars };
+const claim = (query, published, field, title, task, words) => {
+  const { unit, format, raw, column } = FIELDS[field], result = each((library) => results.tables["10"][query][library][field]);
+  const texts = each((library) => format(result[library]));
+  for (const library of LIBRARIES) check(published, `${NAMES[library]}${column}`, texts[library]);
+  if (field === "median") check(published, "vs. Polars", `${number(result.polars / result.platelet, 2)}x`);
+  return row(query, title, task, words, unit, each((library) => raw(result[library])), texts);
 };
+/** Milliseconds on top of starting Python. docs/benchmarks.md rounds them to whole ones. */
+const imports = each((library) => results.import_ms[library].median - results.import_ms.python.median);
 export const claims = [
-  claim("scan_mem", "Parquet: 50M rows, all columns, group by", "peak_rss", "pandas", "Memory", "to group a 50M-row Parquet file", "less memory"),
-  claim("sort", "Sort by a float", "median", "pandas", "Sorting", "10M rows by a float", "faster"),
-  claim("skip", "Parquet: filter on a sorted column", "median", "polars", "Filtering", "a sorted 10M-row Parquet file", "faster"),
+  claim("scan_mem", "Parquet: 50M rows, all columns, group by", "peak_rss", "Memory", "to group a 50M-row Parquet file", "less memory"),
+  claim("skip", "Parquet: filter on a sorted column", "median", "Filter", "a sorted 10M-row Parquet file", "faster"),
+  claim("j3", "j3: medium table, left join", "median", "Left join", "10M rows to a 10k-row table", "faster"),
+  row("import", "Import", "on top of starting Python", "faster", "ms", imports, each((library) => `${number(imports[library], 1)} ms`)),
 ];
 
 export const download = Object.fromEntries(LIBRARIES.map((library) => [library, results.bytes[library].wheel]));
-export const importMs = `${number(results.import_ms.platelet.median - results.import_ms.python.median, 0)} ms`;
-for (const [name, texts] of [["Download", LIBRARIES.map((library) => mb(download[library]))], ["`import`, on top of starting Python", [, , importMs]]]) {
+const whole = each((library) => `${number(imports[library], 0)} ms`);
+export const importMs = whole.platelet;
+for (const [name, texts] of [["Download", LIBRARIES.map((library) => mb(download[library]))], ["`import`, on top of starting Python", LIBRARIES.map((library) => whole[library])]]) {
   const expected = cells(lines.find((line) => line.startsWith(`| ${name} |`))).slice(1);
   texts.forEach((text, i) => { if (text !== expected[i]) throw new Error(`${name}: results.json gives "${text}", docs/benchmarks.md says "${expected[i]}"`); });
 }

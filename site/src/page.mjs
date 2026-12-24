@@ -68,13 +68,25 @@ const ending = `<footer>
 const X = "M-5 0V-10Q8 -12 24 -28Q44 -52 73 -93L181 -242Q176 -250 161 -276Q146 -302 130 -327Q114 -353 97.5 -380Q81 -407 64 -436Q43 -469 29 -482.5Q15 -496 -5 -498V-508H255V-498Q223 -496 220.5 -470Q218 -444 237 -412Q252 -386 266 -362Q280 -338 294 -315L361 -409Q386 -444 382.5 -470Q379 -496 349 -498V-508H494V-498Q472 -495 457 -481Q434 -455 406 -415L312 -285Q336 -243 371 -185.5Q406 -128 447 -61Q464 -34 476.5 -23Q489 -12 508 -10V0H248V-10Q279 -12 284 -36Q289 -60 267 -97Q250 -128 233 -156.5Q216 -185 199 -213L111 -89Q88 -57 96.5 -34.5Q105 -12 140 -10V0Z";
 const times = (n) => `<span class="times">${n}<svg viewBox="-5 -508 513 508" aria-hidden="true"><path d="${X}"/></svg><span class="hidden">x</span></span>`;
 
-const race = ({ id, title, task, words, unit, times: n, share: part, bars }) => `
+// What fits into a bar, in hundredths of the page, of which a bar has 90 at most. A label that doesn't fit stands behind its bar, and the cuts keep away from it.
+const WIDE = { pad: 1.6, name: 6, digit: 1, short: 8 }, NARROW = { pad: 3, name: 10, digit: 2.85, short: 10 }, EMS = { pandas: 3.15, polars: 2.67 };
+const fit = ({ library, text, share: part }) => {
+  if (library === "platelet") return "ours";
+  const long = 90 * part, name = (at) => at.pad + EMS[library] * at.name, all = (at) => name(at) + at.pad + text.length * at.digit;
+  const out = long < all(WIDE);
+  if (out !== long < name(NARROW)) throw new Error(`${library}, ${text}: its name fits on one kind of screen only`);
+  if (out) return "theirs out short";
+  const half = long < all(NARROW) + NARROW.pad;  // on a narrow screen only its name fits
+  return ["theirs", half && "half", long - 47 < all(WIDE) && "short", long - NARROW.short < (half ? name : all)(NARROW) && "plain"].filter(Boolean).join(" ");
+};
+
+const race = ({ id, title, task, words, unit, times: n, bars }) => `
   <section class="race" aria-labelledby="${id}" data-unit="${unit}">
     <div class="task"><h2 id="${id}">${title}</h2> <p>${task}</p></div>
-    <div class="lanes">${bars.map(({ library, text, x }) => `
-      <p class="lane ${library === "platelet" ? "ours" : "theirs"}" style="--v:${library === "platelet" ? part.toFixed(5) : 1}" data-x="${x.toFixed(3)}"><i></i><span class="who">${NAMES[library]}</span> <b>${text}</b></p>`).join("")}
+    <div class="lanes">${bars.map((bar) => `
+      <p class="lane ${fit(bar)}" style="--v:${round(bar.share)}" data-x="${bar.x.toFixed(3)}"><i></i><span class="who">${NAMES[bar.library]}</span> <b>${bar.text}</b></p>`).join("")}
     </div>
-    <p class="less">${times(n)} <span class="words">${words} <br>than ${NAMES[bars[0].library]}</span></p>
+    <p class="less">${times(n)} <span class="words">${words} <br>than Polars</span></p>
   </section>`;
 
 // ---- Page
@@ -84,7 +96,7 @@ const FEATURES = ["No dependencies.", `Imports in ${importMs.replace(" ", "&nbsp
 const image = ({ d, width, height }, paint) => `url("data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><path ${paint} d="${d}"/></svg>`).replaceAll("%20", " ").replaceAll("%2F", "/").replaceAll("%3D", "=")}")`;
 /** The style sheet with the drawings of the bars filled in. */
 export const styled = (css) => css
-  .replace("$RODS", image(rod({ width: 432, clean: 360, seed: 6 }), 'fill="#090807"'))
+  .replace("$RODS", image(rod({ width: 432, clean: 372, seed: 6 }), 'fill="#090807"'))
   .replace("$ROD", image(rod({ width: 666, clean: 270 }), 'fill="#090807"'))
   .replace("$GRAIN", image(grain(), 'fill="none" stroke="#090807" stroke-width="1.7" stroke-linecap="round"'));
 
