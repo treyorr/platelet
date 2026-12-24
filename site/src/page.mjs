@@ -141,8 +141,8 @@ export const page = ({ css, js, code, output }) => `<!doctype html>
   </section>
 
   <section class="speed" aria-labelledby="speed">
-    <h2 id="speed">Polars wins two of ${total}${stop(31)}</h2>
-    <p class="intro">platelet is faster in the other ${wins}, and in all ${withPandas.length} that have a pandas version.<span class="live"> Press a row to run it.</span></p>
+    <h2 id="speed">Faster in ${wins} of ${total}${stop(31)}</h2>
+    <p class="intro">Polars wins the other two. pandas wins none of its ${withPandas.length}.<br>The dot is platelet. Bars are to scale against it.<span class="live"> Press a row to run it.</span></p>
     <table class="five" role="table" aria-label="Five of the ${total} queries">
       ${head("Query")}
       <tbody role="rowgroup">${five}

@@ -113,7 +113,7 @@ stop.addEventListener("click", (event) => {
   play("knock", { pitch: 1.25 - stuck * 0.022 }, calm.matches ? 0 : 0.14);
   play("thread", { length: 0.8 });
   const enough = stuck === FULL ? " About one Polars. It holds." : stuck === Math.floor(pandas / platelet) ? " About one pandas." : ` Polars is ${megabytes(polars)}.`;
-  note.textContent = `${stuck} × ${megabytes(platelet)} MB = ${megabytes(stuck * platelet)} MB.${enough}`;
+  note.textContent = `${stuck} ${stuck === 1 ? "platelet" : "platelets"}, ${megabytes(stuck * platelet)} MB.${enough}`;
   if (stuck === FULL) play("thump", { pitch: 0.8, length: 1.4 }, 0.3);
 });
 
