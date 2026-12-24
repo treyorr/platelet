@@ -1,0 +1,109 @@
+/// The sink that writes a CSV file.
+namespace platelet.csv
+
+/// Rows as text. The parts are the text of each unit, for `finish`.
+pub struct Write { fields: Vec<base.Field>, sep: u8, header: bool, awkward: bool }     // awkward: numbers may hold the separator
+pub struct WriteWorker { text: std.bytes.Bytes, columns: Vec<base.Register>, raw: str }
+
+/// `separator` is one byte, neither a quote nor a newline.
+pub fn Write.new(fields: [base.Field], separator: str, header: bool) -> Write fails { base.Error } {
+    if separator.len() != 1 || separator == "\"" || separator == "\n" { fail base.broken("a CSV file can't be separated by that") }
+    for f in fields {
+        if f.ty is .Duration || f.ty is .Other { fail base.unsupported("column \"${f.name}\" has type ${f.shown()}, which CSV has no form for") }
+        if f.ty is .Datetime && f.note != "" && f.note != "UTC" {
+            fail base.unsupported("column \"${f.name}\" has times in the zone ${f.note}, which platelet can't write to CSV yet\n  write a Parquet file, or cast the column to Datetime in UTC")
+        }
+    }
+    let sep = separator.byte(0)
+    let awkward = (sep >= '0' && sep <= '9') || ((sep | 32) >= 'a' && (sep | 32) <= 'z') || sep == '.' || sep == '-' || sep == '+' || sep == ':'
+    Write { fields: fields.to_vec(), sep, header, awkward }
+}
+
+impl base.Sink<WriteWorker, Vec<u8>> for Write {
+    fn start(s: Write) -> WriteWorker { WriteWorker { text: std.bytes.Bytes.new(), columns: [base.Register.new() for _ in s.fields], raw: "" } }
+    fn open(s: Write, mut w: WriteWorker) { w.text.clear() }
+    fn take(s: Write, mut w: WriteWorker, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } {
+        for i in 0..lanes.len() { lanes[i].load(mut w.columns[i]) }
+        for row in 0..n {
+            for i in 0..lanes.len() {
+                if i > 0 { w.text.push_byte(s.sep) }
+                let c = w.columns[i]
+                if c.nulls && !base.has(c.valid, row) { continue }
+                if s.fields[i].ty is .String {
+                    let v = c.views[row]
+                    let k = v.len()
+                    if k > base.INLINE { put_text(mut w.text, lanes[i].heap[v.at()..v.at() + k], s.sep) }
+                    else {
+                        let short = v.bytes()
+                        put_text(mut w.text, short[0..k], s.sep)
+                    }
+                    continue
+                }
+                let from = w.text.len()
+                put_value(mut w.text, s.fields[i], c.words[row], mut w.raw)
+                if s.awkward { quote_from(mut w.text, from, s.sep) }
+            }
+            w.text.push_byte('\n')
+        }
+    }
+    fn close(s: Write, mut w: WriteWorker) -> Vec<u8> fails { base.Error } { w.text.view_of().to_vec() }
+}
+
+fn put_value(mut to: std.bytes.Bytes, f: base.Field, x: u64, mut raw: str) {
+    match f.ty {
+        .Boolean => to.push_str(if x != 0 { "true" } else { "false" }),
+        .Float32 | .Float64 => base.push_float(mut to, std.f64.from_bits(x), f.ty is .Float32, mut raw),
+        .Date => base.push_date(mut to, x.to_i64()),
+        .Datetime => {
+            base.push_time(mut to, x.to_i64(), 'T')
+            if f.note != "" { to.push_str("+0000") }
+        },
+        _ => if f.ty.kind() is .UInt { to.push_u64(x) } else { to.push_i64(x.to_i64()) },
+    }
+}
+
+/// Text needs quotes if it would be read as something else without them, and so does empty text, which would be null.
+fn put_text(mut to: std.bytes.Bytes, b: [u8], sep: u8) {
+    let odd = b.len() == 0
+    for x in b { odd = odd || x == sep || x == '"' || x == '\n' || x == '\r' }
+    if !odd { return to.push_bytes(b) }
+    to.push_byte('"')
+    for x in b {
+        if x == '"' { to.push_byte('"') }
+        to.push_byte(x)
+    }
+    to.push_byte('"')
+}
+/// Quotes what was written from byte `from` on, if it holds the separator.
+fn quote_from(mut to: std.bytes.Bytes, from: u64, sep: u8) {
+    let b = to.view_of()[from..].to_vec()
+    if !b.contains(sep) { return }
+    to.truncate(from)
+    put_text(mut to, b, sep)
+}
+
+/// Writes the header and the parts to a file, and puts it in its place.
+pub fn Write.finish(s: Write, move file: base.NewFile, move parts: Vec<Vec<u8>>) needs { std.sys.Fs, base.Caller } fails { base.Error } {
+    let done = try {
+        if s.header {
+            let head = std.bytes.Bytes.new()
+            for i in 0..s.fields.len() {
+                if i > 0 { head.push_byte(s.sep) }
+                put_text(mut head, std.bytes.of_str(s.fields[i].name), s.sep)
+            }
+            head.push_byte('\n')
+            file.write(head)?
+        }
+        for p in move parts {
+            if base.Caller.stopped() { fail base.stopped() }
+            file.write(p)?
+        }
+    }
+    match move done {
+        .Ok(_) => file.place()?,
+        .Err(e) => {
+            file.drop()
+            fail move e
+        },
+    }
+}

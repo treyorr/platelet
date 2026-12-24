@@ -210,7 +210,5 @@ fn true_at(m: Machine, i: u64, row: u64) -> bool { base.has(m.slots[i].r.words, 
 fn value_text(a: scalar.Arg, row: u64) -> str {
     if !base.has(a.valid, row) { return "null" }
     if a.ty.kind() is .Text { return "\"${a.views[row].text(a.heap)}\"" }
-    let out = ""
-    scalar.write_value(a.ty, false, if a.ty is .Boolean { (a.words[row >> 6] >> (row & 63)) & 1 } else { a.words[row] }, mut out)
-    out
+    scalar.shown(a.ty, if a.ty is .Boolean { (a.words[row >> 6] >> (row & 63)) & 1 } else { a.words[row] })
 }

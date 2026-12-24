@@ -1,0 +1,48 @@
+/// From the values that a file holds to values at rest, for the types where the two differ.
+namespace parquet
+
+/// How the PLAIN values of a column relate to platelet's.
+@derive(Copy, Eq)
+enum Form {
+    Same             // as at rest, 4 or 8 bytes
+    Bits             // Booleans
+    Text
+    Low              // the low bytes of 4: a type of 1 or 2 bytes
+    Times(i64)       // 8 bytes of a unit of so many microseconds
+    Nanos            // 8 bytes of nanoseconds
+    Int96            // nanoseconds of a day, and the number of the day
+}
+
+const PHYS_WIDTHS: [u64; 6] = [0, 4, 8, 12, 4, 8]
+/// Bytes that a value of a physical type takes. Zero for Booleans and text.
+fn phys_width(phys: i64) -> u64 { if phys >= 0 && phys < 6 { PHYS_WIDTHS[phys.to_u64()] } else { 0 } }
+
+const DAY: i64 = 86400000000
+
+/// Turns `n` values at `b[0..]` into values of `width` bytes in `out`, followed by slack. The numbers of those that
+/// microseconds can't express go to `odd`.
+fn settle(b: [u8], n: u64, form: Form, width: u64, mut out: Vec<u8>, mut odd: Vec<u64>) {
+    let size = n * width + base.SLACK
+    if out.len() < size { out = Vec.zeroed_u8(size) }
+    match form {
+        .Low => if width == 1 { for i in 0..n { out[i] = b[i * 4] } } else { for i in 0..n { std.bytes.store_u16_le(mut out.items, i * 2, std.bytes.load_u16_le(b, i * 4)) } },
+        .Times(k) => for i in 0..n { put_time(times(std.bytes.load_i64_le(b, i * 8), k), i, mut out, mut odd) },
+        .Nanos => for i in 0..n { put_time(whole(std.bytes.load_i64_le(b, i * 8)), i, mut out, mut odd) },
+        .Int96 => for i in 0..n {
+            let nanos = whole(std.bytes.load_i64_le(b, i * 12))
+            let day = std.bytes.load_u32_le(b, i * 12 + 8).to_i64() - 2440588
+            put_time(if nanos is .Some(us) { try { day.checked_mul(DAY)?.checked_add(us)? }.ok() } else { .None }, i, mut out, mut odd)
+        },
+        _ => (),
+    }
+}
+@inline
+fn put_time(us: Option<i64>, i: u64, mut out: Vec<u8>, mut odd: Vec<u64>) {
+    if us is .Some(x) { std.bytes.store_u64_le(mut out.items, i * 8, x.to_u64()) } else { odd.push(i) }
+}
+/// Another unit as microseconds, if they can count that far.
+@inline
+fn times(x: i64, k: i64) -> Option<i64> { (try x.checked_mul(k)).ok() }
+/// Nanoseconds as microseconds, if nothing is lost.
+@inline
+fn whole(ns: i64) -> Option<i64> { if ns % 1000 == 0 { .Some(ns / 1000) } else { .None } }

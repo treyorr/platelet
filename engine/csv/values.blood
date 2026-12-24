@@ -1,0 +1,223 @@
+/// Values from their text.
+namespace platelet.csv
+
+/// How a file is written.
+struct Format { sep: u8, nulls: Vec<Vec<u8>> }
+
+/// A field without its quotes.
+@derive(Copy)
+struct Value { from: u64, to: u64, quoted: bool, null: bool }
+
+/// The field that begins at `from`, with the next one at `next`. `crs`: the line may end in a carriage return.
+@inline(always)
+@overflow(wrap)
+fn value(d: [u8], from: u64, next: u64, how: Format, crs: bool) -> Value {
+    let v = Value { from, to: next - 1, quoted: false, null: false }
+    if v.from >= v.to { return Value { to: from, null: true, ..v } }
+    if crs {
+        v.to = trimmed(d, v.from, v.to)
+        if v.from == v.to { return Value { null: true, ..v } }
+    }
+    if d[from] == '"' {
+        v.quoted = true
+        v.from += 1
+        v.to -= 1
+    }
+    if how.nulls.len() > 0 { v.null = how.is_null(d[v.from..v.to]) }
+    v
+}
+fn Format.is_null(how: Format, b: [u8]) -> bool {
+    for n in how.nulls { if n.view_of() == b { return true } }
+    false
+}
+
+/// The text isn't a value of the type.
+@derive(Copy)
+struct Unfit {}
+
+/// Eight ASCII digits, the first in the lowest byte.
+@inline(always)
+@overflow(wrap)
+fn eight(w: u64) -> u64 {
+    let v = w - 0x3030303030303030
+    v = v * 10 + (v >> 8)
+    ((v & 0x000000FF000000FF) * 0x000F424000000064 + ((v >> 16) & 0x000000FF000000FF) * 0x0000271000000001) >> 32
+}
+@inline(always)
+@overflow(wrap)
+fn all_digits(w: u64) -> bool { ((w & 0xF0F0F0F0F0F0F0F0) | (((w + 0x0606060606060606) & 0xF0F0F0F0F0F0F0F0) >> 4)) == 0x3333333333333333 }
+
+/// Whether zeros lead, as in the postcode 01234, which as a number would lose them.
+@inline(always)
+@overflow(wrap)
+fn padded(b: [u8], from: u64) -> bool { b[from] == '0' && from + 1 < b.len() && b[from + 1] >= '0' && b[from + 1] <= '9' }
+
+/// The whole number in `d[from..to]`, which has digits only.
+@inline(always)
+@overflow(wrap)
+fn natural(d: [u8], from: u64, to: u64) -> u64 fails { Unfit } {
+    let n = to - from
+    if n - 1 < 8 && from + 8 <= d.len() {
+        // Filled up with zeros in front, so that up to 8 digits take one path.
+        let w = std.bytes.load_u64_le(d, from)
+        if n < 8 { w = (w << (64 - n * 8)) | (0x3030303030303030u64 >> (n * 8)) }
+        if !all_digits(w) { fail Unfit {} }
+        return eight(w)
+    }
+    long_natural(d, from, to)?
+}
+@inline(never)
+fn long_natural(d: [u8], from: u64, to: u64) -> u64 fails { Unfit } {
+    if from == to { fail Unfit {} }
+    let x: u64 = 0
+    let p = from
+    while p < to {
+        let b = d[p]
+        if b < '0' || b > '9' { fail Unfit {} }
+        let digit = (b - '0').to_u64()
+        if x > 1844674407370955161 || (x == 1844674407370955161 && digit > 5) { fail Unfit {} }
+        x = x * 10 + digit
+        p += 1
+    }
+    x
+}
+
+/// Reads values of one type, in flight.
+trait Reads { fn read(r: Self, d: [u8], from: u64, to: u64) -> u64 fails { Unfit }; }
+@derive(Copy) struct Ints {}
+@derive(Copy) struct UInts {}
+@derive(Copy) struct Floats {}
+@derive(Copy) struct Bools {}
+
+/// Polars takes spaces before a number and a plus once it knows the type, though not to infer it, and so do we.
+fn number_from(d: [u8], from: u64, to: u64) -> u64 {
+    let p = from
+    while p < to && d[p] == ' ' { p += 1 }
+    if p + 1 < to && d[p] == '+' && d[p + 1] != '-' { p + 1 } else { p }
+}
+/// Refuses what `padded` finds in a whole number.
+fn check_padding(d: [u8], from: u64, to: u64) fails { Unfit } {
+    let b = d[from..to]
+    let p: u64 = if b.len() > 0 && b[0] == '-' { 1 } else { 0 }
+    if p < b.len() && padded(b, p) && digits_from(b, p) == b.len() { fail Unfit {} }
+}
+
+impl Reads for Ints {
+    @inline(always)
+    @overflow(wrap)
+    fn read(r: Ints, d: [u8], from: u64, to: u64) -> u64 fails { Unfit } {
+        if to - from <= 8 && (d[from] - '1' < 9 || to - from == 1) { return natural(d, from, to) catch { _ => any_int(d, from, to)? } }
+        any_int(d, from, to)?
+    }
+}
+@inline(never)
+fn any_int(d: [u8], from: u64, to: u64) -> u64 fails { Unfit } {
+    let p = number_from(d, from, to)
+    check_padding(d, p, to)?
+    (std.num.parse_i64_bytes(d[p..to]) catch { _ => fail Unfit {} }).to_u64()
+}
+impl Reads for UInts {
+    @inline(always)
+    fn read(r: UInts, d: [u8], from: u64, to: u64) -> u64 fails { Unfit } {
+        let p = number_from(d, from, to)
+        check_padding(d, p, to)?
+        natural(d, p, to)?
+    }
+}
+impl Reads for Floats {
+    @inline(always)
+    @overflow(wrap)
+    fn read(r: Floats, d: [u8], from: u64, to: u64) -> u64 fails { Unfit } {
+        // What begins like this has no zeros that `check_padding` refuses.
+        if d[from] - '1' < 9 || (d[from] == '0' && d[from + 1] == '.') { return (std.num.parse_f64_bytes(d[from..to]) catch { _ => return any_float(d, from, to)? }).to_bits() }
+        any_float(d, from, to)?
+    }
+}
+@inline(never)
+fn any_float(d: [u8], from: u64, to: u64) -> u64 fails { Unfit } {
+    let p = number_from(d, from, to)
+    check_padding(d, p, to)?
+    (std.num.parse_f64_bytes(d[p..to]) catch { _ => fail Unfit {} }).to_bits()
+}
+impl Reads for Bools {
+    @inline(always)
+    fn read(r: Bools, d: [u8], from: u64, to: u64) -> u64 fails { Unfit } {
+        let b = d[from..to]
+        if b.len() == 4 && lower(b, 0) == 0x65757274 { return 1 }
+        if b.len() == 5 && lower(b, 0) == 0x736c6166 && (b[4] | 32) == 'e' { return 0 }
+        fail Unfit {}
+    }
+}
+/// Four letters in lower case.
+@inline(always)
+fn lower(b: [u8], at: u64) -> u32 { std.bytes.load_u32_le(b, at) | 0x20202020 }
+
+/// Which fields of a batch are the values of one column: field `column` of `rows` rows of `width` fields, which begin
+/// at `at`.
+@derive(Copy)
+struct Fields { at: [u32], rows: u64, width: u64, column: u64, crs: bool }
+@inline(always)
+@overflow(wrap)
+fn Fields.value(f: Fields, d: [u8], row: u64, how: Format) -> Value {
+    let k = row * f.width + f.column
+    value(d, f.at[k].to_u64(), f.at[k + 1].to_u64(), how, f.crs)
+}
+
+/// Reads a column of numbers or Booleans. Empty text is null, even in quotes. `nulls` counts them. Answers
+/// the first row that doesn't fit the type, if one does not.
+@inline(never)
+@overflow(wrap)
+fn read_values<R: Reads + std.Copy>(r: R, d: [u8], f: Fields, how: Format, mut out: [u64], mut valid: [u64], mut nulls: u64) -> Option<u64> {
+    let bits: u64 = 0
+    for row in 0..f.rows {
+        let v = f.value(d, row, how)
+        if v.null || v.from == v.to {
+            out[row] = 0
+            nulls += 1
+        } else {
+            let .Ok(x) = try Reads.read<R>(r, d, v.from, v.to) else { return .Some(row) }
+            out[row] = x
+            bits |= 1u64 << (row & 63)
+        }
+        if (row & 63) == 63 || row + 1 == f.rows {
+            valid[row >> 6] = bits
+            bits = 0
+        }
+    }
+    .None
+}
+
+/// Reads a column of text, as views into `d`, where doubled quotes become single ones. `checked`: all of it is UTF-8.
+/// Answers the first row that isn't.
+@inline(never)
+@overflow(wrap)
+fn read_texts(mut d: [u8], f: Fields, how: Format, checked: bool, mut out: [base.View], mut valid: [u64], mut nulls: u64) -> Option<u64> {
+    let bits: u64 = 0
+    for row in 0..f.rows {
+        let v = f.value(d, row, how)
+        if v.null {
+            out[row] = base.NO_VIEW
+            nulls += 1
+        } else {
+            if !checked && !d[v.from..v.to].is_valid_utf8() { return .Some(row) }
+            if v.quoted { v.to = undouble(mut d, v.from, v.to) }
+            out[row] = base.view_at(d, v.from, v.to - v.from)
+            bits |= 1u64 << (row & 63)
+        }
+        if (row & 63) == 63 || row + 1 == f.rows {
+            valid[row >> 6] = bits
+            bits = 0
+        }
+    }
+    .None
+}
+
+/// Packs `n` words of 0 and 1 into a bitmap, in place.
+@overflow(wrap)
+fn pack(mut words: [u64], n: u64) {
+    for w in 0..base.words(n) {
+        let bits: u64 = 0
+        for i in 0..std.num.min(n - w * 64, 64) { bits |= words[w * 64 + i] << i }
+        words[w] = bits
+    }
+}

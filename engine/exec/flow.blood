@@ -5,8 +5,7 @@ namespace exec
 /// for a row to exist. Both are operations of `prog`, whose lanes are the `width` columns of the source.
 struct Flow {
     kind: Kind
-    path: Vec<u8>                    // of a file
-    schema: Vec<u8>                  // that a file must have
+    file: File                       // if `kind` is one of a file
     rel: Rel                         // rows in memory
     width: u64
     cols: Columns
@@ -22,7 +21,7 @@ const ALL: u64 = 18446744073709551615
 
 fn Flow.new(kind: Kind, move cols: Columns, move rel: Rel) -> Flow needs { base.Caller } {
     let f = Flow {
-        kind, path: [], schema: [], rel: move rel, width: cols.fields.len(), cols: move cols, ops: [], prog: Program.new(), tests: [], made: []
+        kind, file: File.none(), rel: move rel, width: cols.fields.len(), cols: move cols, ops: [], prog: Program.new(), tests: [], made: []
         done: std.SecureMap.with_key<str, u64>(base.Caller.seed().key()), outside: .None
     }
     f.all_lanes()
@@ -59,20 +58,21 @@ fn Flow.settled(f: Flow) -> bool { f.kind is .Nothing || (f.kind is .Table && f.
 /// Opens the source and runs `work` on it.
 fn with_input<T>(f: Flow, st: Store, outs: [Emit], work: (Stage, Input) -> Result<T, base.Error>) -> T needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let g = Stage.of(f.prog, f.tests, outs)
-    if f.kind is .Parquet {
-        let file = parquet.Scan.open(f.path)?
+    if f.kind is .Parquet || f.kind is .Csv {
+        let file = f.file.open()?
         let done = try {
-            if (Schema { grouped: false, fields: file.fields() }).encode() != f.schema {
-                fail base.Error { class: "ParseError", text: "${parquet.show_path(f.path)} changed after it was scanned: its columns are different now\n  scan it again" }
+            if (Schema { grouped: false, fields: file.fields() }).encode() != f.file.schema {
+                fail base.Error { class: "ParseError", text: "${base.show_path(f.file.path)} changed after it was scanned: its columns are different now\n  scan it again" }
             }
-            file.project(g.columns, g.filter.bounds)?
-            let s = Input { kind: .Parquet, parquet: move file, table: base.TableScan.of([], [], 0) }
+            if f.kind is .Csv { file.csv.project(g.columns) } else { file.parquet.project(g.columns, g.filter.bounds)? }
+            let Opened { parquet, csv } = move file
+            let s = Input { kind: f.kind, parquet: move parquet, csv: move csv, table: base.TableScan.of([], [], 0) }
             let r = work(g, s)
-            let Input { parquet: back, .. } = move s
-            file = move back
+            let Input { parquet: a, csv: b, .. } = move s
+            file = Opened { parquet: move a, csv: move b }
             (move r)?
         }
-        file.close()
+        file.shut()
         return (move done)?
     }
     let layouts: Vec<base.Layout> = [base.Layout.of(p.rows) for p in f.rel.parts]
@@ -84,13 +84,18 @@ fn with_input<T>(f: Flow, st: Store, outs: [Emit], work: (Stage, Input) -> Resul
     }
     let views: Vec<base.ColumnView> = [piece_view(st, x.0, x.1) for x in all]
     let shelves: Vec<base.Shelf> = [base.Shelf.of(layouts[i], f.rel.parts[i].width, views.view_of()[ends[i]..ends[i + 1]], f.rel.parts[i].picked is .Some(_), picks_of(st, f.rel.parts[i])) for i in 0..layouts.len()]
-    let s = Input { kind: .Table, parquet: parquet.Scan.none(), table: base.TableScan.of(shelves, [f.rel.cols[c] for c in g.columns], f.rel.rows) }
+    let s = Input { kind: .Table, table: base.TableScan.of(shelves, [f.rel.cols[c] for c in g.columns], f.rel.rows), parquet: parquet.Scan.none(), csv: platelet.csv.Scan.none() }
     work(g, s)?
+}
+
+/// Refuses columns of types that platelet doesn't have, which a file may hold as long as no one reads them.
+fn check_types(fields: [base.Field]) fails { base.Error } {
+    for x in fields { if x.ty is .Other { fail base.unsupported("column \"${x.name}\" has type ${x.shown()}, which platelet can't read yet") } }
 }
 
 /// Runs a flow and keeps these columns of the rows that are left, or of the first `limit`.
 fn keep(f: Flow, st: Store, outs: [Emit], fields: Vec<base.Field>, limit: u64) -> base.Table needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    for x in fields { if x.ty is .Other { fail base.unsupported("column \"${x.name}\" has type ${x.shown()}, which platelet can't read yet") } }
+    check_types(fields)?
     let blocks = with_input<Vec<base.Block>>(f, st, outs) { g, s => try {
         let sink = base.Keep { types: [e.ty for e in outs] }
         let out: Vec<base.Block> = []

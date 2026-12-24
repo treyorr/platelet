@@ -32,22 +32,10 @@ fn shown_literal(l: base.Literal) -> str {
         .Bool(x) => if x { "True" } else { "False" },
         .Int(x) => "$x",
         .Huge(x) => x.clone(),
-        .Float(x) => {
-            let t = ""
-            scalar.write_value(.Float64, false, x.to_bits(), mut t)
-            t
-        },
+        .Float(x) => scalar.shown(.Float64, x.to_bits()),
         .Text(x) => "\"$x\"",
-        .Date(x) => {
-            let t = ""
-            scalar.write_value(.Date, false, x.to_u64(), mut t)
-            t
-        },
-        .Datetime { us, .. } => {
-            let t = ""
-            scalar.write_value(.Datetime, false, us.to_u64(), mut t)
-            t
-        },
+        .Date(x) => scalar.shown(.Date, x.to_u64()),
+        .Datetime { us, .. } => scalar.shown(.Datetime, us.to_u64()),
         .Duration(x) => "$x microseconds",
         .Bytes(_) => "bytes",
         .Other(t) => t.clone(),

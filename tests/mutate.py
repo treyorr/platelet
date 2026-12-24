@@ -31,6 +31,16 @@ class Mutation(NamedTuple):
 
 
 MUTATIONS = [
+    Mutation("csv_quotes", "a unit of a CSV file doesn't know that it begins within quotes",
+             "odd = odd != (q == 2)", ""),
+    Mutation("csv_edge", "a CSV row that begins right where a unit does is lost",
+             "if b[0] == '\\n' && !quoted { 1 } else", "if false { 1 } else"),
+    Mutation("csv_odd", "misplaced quotes in a CSV file go unnoticed",
+             "if b.odd {", "if false {"),
+    Mutation("nan_stats", "the statistics of a written column hide that it has NaN",
+             "if c.ty.kind() is .Float { for i in 0..k", "if false { for i in 0..k"),
+    Mutation("small_groups", "blocks that wait to be joined are written after the row group that follows them",
+             "s.write_small(file, std.mem.take(mut small), mut at, mut groups)?", ""),
     Mutation("null_mask", "filters keep rows whose value is null",
              "if x.valid.len() != 0 { bits &= x.valid[w] }", ""),
     Mutation("unit_order", "units are merged in reverse",
@@ -96,7 +106,8 @@ def suite(copy: Path, *options) -> tuple[list[str], str]:
     if not used.stdout.startswith(str(copy)):
         raise Unplantable(f"the suite would not test this copy but {used.stdout or used.stderr}")
     command = [sys.executable, "-m", "pytest", str(TESTS / "test_parity.py"), str(TESTS / "test_design.py"),
-               "-q", "--tb=no", "-rfE", "-p", "no:cacheprovider", "-k", "platelet or design", *options]
+               *(str(TESTS / f"test_{name}.py") for name in ("parquet", "csv", "write")),
+               "-q", "--tb=no", "-rfE", "-p", "no:cacheprovider", "-k", "platelet or design or test_parquet or test_csv or test_write", *options]
     try:
         run = subprocess.run(command, cwd=ROOT, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
     except subprocess.TimeoutExpired:

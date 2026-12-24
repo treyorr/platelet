@@ -1,0 +1,250 @@
+/// Where rows and fields end. A separator or a newline counts unless an odd number of quotes comes before it, which
+/// is the only rule by which a file can be cut without reading it from the start.
+namespace platelet.csv
+
+/// Bytes that must be readable after those that `split` looks at.
+const TAIL: u64 = 64
+
+@derive(Copy)
+enum Stop {
+    Full    // it has as many rows as it may take, or the next one begins at `stop` or after
+    Out     // the bytes ran out
+    Long    // the row at `next` has more fields than the header
+}
+@derive(Copy)
+struct Split {
+    rows: u64
+    next: u64      // where the row after them begins
+    stop: Stop
+    crs: bool      // a carriage return comes before some newline
+    odd: bool      // a quote opens or closes in the middle of something, so `sound` has to look at every field
+}
+
+/// What quotes mean from one block of 64 bytes to the next.
+@derive(Copy)
+struct Quotes { inside: u64, closed: u64, fresh: u64, odd: bool }     // all ones within quotes; the byte before closes them; it ends a field or is a quote
+fn Quotes.new() -> Quotes { Quotes { inside: 0, closed: 0, fresh: 1, odd: false } }
+
+/// Takes the bits out of `ends` that lie within quotes. `q` and `cr` are the block's quotes and carriage returns.
+@inline(always)
+@overflow(wrap)
+fn Quotes.take(mut s: Quotes, ends: u64, q: u64, cr: u64, known: u64) -> u64 {
+    let x = q.prefix_xor() ^ s.inside
+    let opens = q & x
+    let closes = q & ~x
+    let odd = (opens & ~(((ends | q) << 1) | s.fresh)) | (((closes << 1) | s.closed) & known & ~(ends | q | cr))
+    s.odd = s.odd || odd != 0
+    s.inside = 0 - (x >> 63)
+    s.closed = closes >> 63
+    s.fresh = (ends | q) >> 63
+    ends & ~x
+}
+
+/// Splits the rows that begin in `from..stop`, `most` at most, of which all that ends before `to` is known. `at` gets
+/// where each field begins, and one more. So field `k` ends at `at[k + 1] - 1`, and one that a short row lacks ends
+/// before it begins.
+fn split(d: [u8], from: u64, to: u64, stop: u64, sep: u8, width: u64, most: u64, mut at: [u32]) -> Split requires to + TAIL <= d.len {
+    split_even(d, from, to, stop, sep, width, most, mut at) ?? split_any(d, from, to, stop, sep, width, most, mut at)
+}
+/// Elements that `split` needs after the last one it writes for good.
+const SPARE: u64 = 80
+
+/// Splits rows that all have `width` fields, and answers nothing if one has not. It writes down where fields end before
+/// it looks at which of them end a row, so the processor has no branch to guess wrong.
+@inline(never)
+@overflow(wrap)
+fn split_even(d: [u8], from: u64, to: u64, stop: u64, sep: u8, width: u64, most: u64, mut at: [u32]) -> Option<Split> {
+    let all = most * width
+    let block = from
+    let quotes = Quotes.new()
+    let any = false
+    let k: u64 = 0
+    let lines: u64 = 0
+    at[0] = from.to_u32()
+    while block < to && k < all {
+        let v = std.simd.u8x64.load(d, block)
+        let known = base.low_bits(to - block)
+        let nl = (v == '\n').bitmask() & known
+        let m = nl | ((v == sep).bitmask() & known)
+        let q = (v == '"').bitmask() & known
+        if any || q != 0 {
+            if !any && block > from { quotes.fresh = if d[block - 1] == sep || d[block - 1] == '\n' { 1 } else { 0 } }
+            any = true
+            m = quotes.take(m, q, (v == '\r').bitmask(), known)
+        }
+        lines += (nl & m).popcount()
+        let end = k + m.popcount()
+        loop {
+            write_eight(mut at[k + 1..k + 9], block + 1, m)
+            k += 8
+            if k >= end { break }
+            for _ in 0..8 { m &= m - 1 }
+        }
+        k = end
+        block += 64
+    }
+    let rows = std.num.min(k / width, most)
+    if rows == 0 { return .None }
+    for i in rows * width + 1..=k { if d[at[i].to_u64() - 1] == '\n' { lines -= 1 } }
+    if lines != rows { return .None }
+    // As many newlines as rows: if each row ends in one, no other field does.
+    let wrong: u64 = 0
+    let crs: u64 = 0
+    for r in 1..=rows {
+        let e = at[r * width].to_u64()
+        wrong |= (d[e - 1] ^ '\n').to_u64()
+        if e > 1 { crs |= if d[e - 2] == '\r' { 1 } else { 0 } }
+    }
+    if wrong != 0 { return .None }
+    // Rows after `stop` belong to the next unit.
+    let lo: u64 = 1
+    let hi = rows
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if at[mid * width].to_u64() >= stop { hi = mid } else { lo = mid + 1 }
+    }
+    .Some(Split { rows: lo, next: at[lo * width].to_u64(), stop: .Full, crs: crs != 0, odd: quotes.odd })
+}
+@inline(always)
+@overflow(wrap)
+fn write_eight(mut at: [u32], after: u64, bits: u64) requires at.len == 8 {
+    let m = bits
+    for i in 0..8 {
+        at[i] = (after + m.trailing_zeros()).to_u32()
+        m &= m - 1
+    }
+}
+
+/// Splits any rows.
+@inline(never)
+@overflow(wrap)
+fn split_any(d: [u8], from: u64, to: u64, stop: u64, sep: u8, width: u64, most: u64, mut at: [u32]) -> Split requires to + TAIL <= d.len {
+    let s = Split { rows: 0, next: from, stop: .Out, crs: false, odd: false }
+    let block = from
+    let quotes = Quotes.new()
+    let k: u64 = 0
+    let last = width            // where in `at` the row's end goes
+    at[0] = from.to_u32()
+    while block < to {
+        let v = std.simd.u8x64.load(d, block)
+        let known = base.low_bits(to - block)
+        let ends = ((v == '\n') | (v == sep)).bitmask() & known
+        let m = quotes.take(ends, (v == '"').bitmask() & known, (v == '\r').bitmask(), known)
+        s.odd = quotes.odd
+        while m != 0 {
+            let p = block + m.trailing_zeros()
+            k += 1
+            if d[p] == '\n' {
+                while k <= last {
+                    at[k] = (p + 1).to_u32()
+                    k += 1
+                }
+                k = last
+                last += width
+                s.rows += 1
+                s.next = p + 1
+                if p > 0 && d[p - 1] == '\r' { s.crs = true }
+                if s.rows == most || s.next >= stop {
+                    s.stop = .Full
+                    return s
+                }
+            } else {
+                if k == last {
+                    s.stop = .Long
+                    return s
+                }
+                at[k] = (p + 1).to_u32()
+            }
+            m &= m - 1
+        }
+        block += 64
+    }
+    s
+}
+
+/// The row at `from`: where its fields begin, and one more, as `split` writes it. Answers where the next row begins, or
+/// nothing if this one doesn't end before `to`.
+fn row_at(d: [u8], from: u64, to: u64, sep: u8, mut at: Vec<u64>) -> Option<u64> {
+    at.clear()
+    at.push(from)
+    let inside = false
+    for p in from..to {
+        let b = d[p]
+        if b == '"' { inside = !inside }
+        if inside || (b != sep && b != '\n') { continue }
+        at.push(p + 1)
+        if b == '\n' { return .Some(p + 1) }
+    }
+    .None
+}
+
+/// Whether an odd number of quotes lies in `d[from..to]`.
+@overflow(wrap)
+fn odd_quotes(d: [u8], from: u64, to: u64) -> bool {
+    let n: u64 = 0
+    let p = from
+    while p + 64 <= to {
+        n += (std.simd.u8x64.load(d, p) == '"').bitmask().popcount()
+        p += 64
+    }
+    while p < to {
+        if d[p] == '"' { n += 1 }
+        p += 1
+    }
+    (n & 1) == 1
+}
+
+/// The first row that begins at `from` or after, given whether `from` lies within quotes. At `to` or after if none does
+/// before it.
+fn next_row(d: [u8], from: u64, to: u64, quoted: bool) -> u64 {
+    let inside = quoted
+    for p in from..to {
+        if d[p] == '"' { inside = !inside }
+        if d[p] == '\n' && !inside { return p + 1 }
+    }
+    to
+}
+
+/// The end of a field without the carriage return of the line's end.
+@inline(always)
+@overflow(wrap)
+fn trimmed(d: [u8], from: u64, to: u64) -> u64 { if to > from && d[to - 1] == '\r' && d[to] == '\n' { to - 1 } else { to } }
+
+/// Whether the quotes in a field are as they should be: around all of it, and doubled within, or none of them hides a
+/// separator or a newline.
+fn sound(d: [u8], from: u64, end: u64, sep: u8) -> bool {
+    let to = trimmed(d, from, end)
+    if from >= to { return true }
+    if d[from] != '"' {
+        let quote = false
+        let hides = false
+        for p in from..to {
+            quote = quote || d[p] == '"'
+            hides = hides || d[p] == sep || d[p] == '\n'
+        }
+        return !(quote && hides)
+    }
+    let p = from + 1
+    while p < to {
+        if d[p] == '"' {
+            if p + 1 == to { return true }
+            if d[p + 1] != '"' { return false }
+            p += 1
+        }
+        p += 1
+    }
+    false
+}
+
+/// Turns the doubled quotes in `d[from..to]` into single ones, in place. Answers where the text ends now.
+@overflow(wrap)
+fn undouble(mut d: [u8], from: u64, to: u64) -> u64 {
+    let out = from
+    let p = from
+    while p < to {
+        d[out] = d[p]
+        p += if d[p] == '"' { 2 } else { 1 }
+        out += 1
+    }
+    out
+}

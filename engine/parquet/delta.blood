@@ -1,0 +1,121 @@
+/// The encodings that aren't read in place. A page in one of them is first turned into PLAIN.
+namespace parquet
+
+/// Decodes DELTA_BINARY_PACKED numbers from `b[p..end]`, of which there must be `n`, and moves `p` behind them.
+@overflow(wrap)
+fn read_deltas(b: [u8], mut p: u64, end: u64, n: u64, mut out: Vec<u64>) fails { Bad } {
+    let block = varint(b, mut p)?
+    let minis = varint(b, mut p)?
+    let total = varint(b, mut p)?
+    let x = zigzag(b, mut p)?.to_u64()
+    if p > end { fail .Truncated }
+    if minis == 0 || minis > 4096 || block == 0 || block > 1048576 || block % (minis * 8) != 0 { fail .Runs }
+    if total != n { fail .Rows }
+    base.grow(mut out, n + 1, 0)
+    if n == 0 { return }
+    out[0] = x
+    let each = block / minis
+    let at: u64 = 1
+    while at < n {
+        let least = zigzag(b, mut p)?.to_u64()
+        let widths = p
+        p += minis
+        if p > end { fail .Truncated }
+        for m in 0..minis {
+            // Those that hold nothing have a width but no bytes.
+            if at == n { break }
+            let width = b[widths + m].to_u64()
+            let size = each / 8 * width
+            if width > 64 { fail .Runs }
+            if size > end - p { fail .Truncated }
+            let take = std.num.min(each, n - at)
+            add_deltas(b, p, width, least, mut x, mut out.slice_mut(at, at + take))
+            p += size
+            at += take
+        }
+    }
+}
+/// Running sums of the packed deltas from byte `p` on, each plus `least`.
+@inline(never)
+@overflow(wrap)
+fn add_deltas(b: [u8], p: u64, width: u64, least: u64, mut last: u64, mut out: [u64]) {
+    let x = last
+    if width <= 56 {
+        let bit = p * 8
+        for slot in mut out {
+            x += least + code_at(b, bit, width)
+            slot = x
+            bit += width
+        }
+    } else {
+        for i in 0..out.len() {
+            let bit = p * 8 + i * width
+            let sh = bit & 7
+            let w = std.bytes.load_u64_le(b, bit >> 3) >> sh
+            if sh != 0 { w |= b[(bit >> 3) + 8].to_u64() << (64 - sh) }
+            x += least + (w & base.low_bits(width))
+            out[i] = x
+        }
+    }
+    last = x
+}
+
+/// Decodes `n` numbers of `width` bytes to PLAIN.
+fn plain_of_deltas(b: [u8], from: u64, end: u64, n: u64, width: u64, mut words: Vec<u64>, mut out: Vec<u8>) fails { Bad } {
+    let p = from
+    read_deltas(b, mut p, end, n, mut words)?
+    room(mut out, n * width)
+    if width == 4 { for i in 0..n { std.bytes.store_u32_le(mut out.items, i * 4, words[i].to_u32()) } }
+    else { for i in 0..n { std.bytes.store_u64_le(mut out.items, i * 8, words[i]) } }
+}
+
+/// Decodes `n` texts of DELTA_LENGTH_BYTE_ARRAY to PLAIN, or of DELTA_BYTE_ARRAY if `front`: there each text starts
+/// with so many bytes of the one before. Answers how many bytes they take.
+@overflow(wrap)
+fn plain_of_texts(b: [u8], from: u64, end: u64, n: u64, front: bool, mut words: Vec<u64>, mut kept: Vec<u64>, mut out: Vec<u8>) -> u64 fails { Bad } {
+    let p = from
+    if front { read_deltas(b, mut p, end, n, mut kept)? }
+    read_deltas(b, mut p, end, n, mut words)?
+    // Everything is checked before memory is set aside, as short texts can stand for very long ones.
+    let size: u64 = 0
+    let left = end - p
+    let before: u64 = 0
+    for i in 0..n {
+        let len = words[i]
+        let same = if front { kept[i] } else { 0 }
+        if len > left || same > before { fail .Truncated }
+        left -= len
+        before = same + len
+        size += 4 + before
+        if size > MAX_PAGE { fail .Page }
+    }
+    room(mut out, size)
+    let at: u64 = 0
+    let last: u64 = 0       // where the text before starts
+    for i in 0..n {
+        let len = words[i]
+        let same = if front { kept[i] } else { 0 }
+        std.bytes.store_u32_le(mut out.items, at, (same + len).to_u32())
+        at += 4
+        if same > 0 { out.items.copy_within(at, last, same) }
+        out.items.copy_from_slice(at + same, b, p, len)
+        last = at
+        at += same + len
+        p += len
+    }
+    size
+}
+
+/// Puts the bytes of BYTE_STREAM_SPLIT values back together: first come the first bytes of all `n`, then the second.
+@inline(never)
+@overflow(wrap)
+fn plain_of_streams(b: [u8], n: u64, width: u64, mut out: Vec<u8>) {
+    room(mut out, n * width)
+    for k in 0..width {
+        let s = b[k * n..k * n + n]
+        for i in 0..n { out[i * width + k] = s[i] }
+    }
+}
+
+/// Makes room for a page of `size` bytes and the slack behind it.
+fn room(mut out: Vec<u8>, size: u64) { if out.len() < size + base.SLACK { out = Vec.zeroed_u8(size + base.SLACK) } }

@@ -1,0 +1,75 @@
+/// Tests of what the Python suite can't see: that both ways to split agree, and what types samples show.
+namespace platelet.csv
+
+/// A splitmix step, for tests that need many different texts.
+@overflow(wrap)
+fn mix(x: u64) -> u64 {
+    let z = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+test "splitting even rows is splitting" {
+    let pieces: [str; 8] = ["1", "word", "", "\"a,b\"", "\"two\nlines\"", "\"say \"\"hi\"\"\"", "x\r", "a value that is longer than others, though without a comma".replace(",", "")]
+    let even: u64 = 0
+    for seed in 0..200u64 {
+        let text: str = ""
+        for f in 0..120u64 {
+            let r = mix(seed * 1000 + f)
+            text.push(pieces[r % 8])
+            // Now and then a row is short.
+            text.push(if f % 3 == 2 || r % 1013 == 0 { "\n" } else { "," })
+        }
+        let d = std.bytes.of_str(text)
+        let to = d.len()
+        d.resize_u8(to + TAIL, 0)
+        let stop = to - mix(seed) % 300
+        let a: Vec<u32> = Vec.filled(400, 0)
+        let b: Vec<u32> = Vec.filled(400, 0)
+        let slow = split_any(d, 0, to, stop, ',', 3, 30, mut b.view_of_mut())
+        let .Some(fast) = split_even(d, 0, to, stop, ',', 3, 30, mut a.view_of_mut()) else { continue }
+        even += 1
+        assert fast.rows == slow.rows && fast.next == slow.next && fast.odd == slow.odd && fast.crs == slow.crs
+        let n = fast.rows * 3 + 1
+        assert a.view_of()[0..n] == b.view_of()[0..n]
+    }
+    assert even > 100
+}
+
+test "a row that is too long" {
+    let d = std.bytes.of_str("1,2\n1,2,3\n")
+    let to = d.len()
+    d.resize_u8(to + TAIL, 0)
+    let at: Vec<u32> = Vec.filled(100, 0)
+    let s = split(d, 0, to, to, ',', 2, 10, mut at.view_of_mut())
+    assert s.stop is .Long && s.next == 4
+}
+
+test "what values look like" {
+    let all: [(str, u64); 20] = [
+        ("1", INT), ("-1", INT | NEG), ("0", INT), ("-0", INT | NEG), ("01", TEXT), ("+1", TEXT), ("9223372036854775807", INT), ("9223372036854775808", BIG)
+        ("18446744073709551616", HUGE), ("-9223372036854775809", HUGE), ("1.", FLOAT), (".5", FLOAT), (".", TEXT), ("1.e5", TEXT), ("1e5", FLOAT), ("5e", TEXT)
+        ("NaN", FLOAT), ("nan", TEXT), ("tRue", BOOL), ("-", TEXT)
+    ]
+    for (text, kind) in all { assert looks(std.bytes.of_str(text)) == kind }
+}
+
+test "whole numbers of every length" {
+    let x: u64 = 0
+    for n in 1..=19u64 {
+        x = x * 10 + n % 10
+        let b = std.bytes.of_str("$x,")
+        assert (natural(b, 0, b.len() - 1) catch { Unfit {} => 0 }) == x
+    }
+    for bad in ["", "1x", "x1", "12345678x", "18446744073709551616"] {
+        let b = std.bytes.of_str(bad)
+        assert (try natural(b, 0, b.len())).is_err()
+    }
+}
+
+test "quotes in and out of place" {
+    for (text, good) in [("\"a\"\"b\"\n", true), ("\"a\"b\n", false), ("\"\n", false), ("5\"6\"\n", true), ("5\" x,6\"\n", false), ("\"\"\r\n", true)] {
+        let b = std.bytes.of_str(text)
+        assert sound(b, 0, b.len() - 1, ',') == good
+    }
+}

@@ -14,69 +14,30 @@ fn load_window(mut w: Window, fd: i32, at: u64, need: u64) needs { std.sys.Fs } 
     w.at = at
     w.len = keep
     w.bytes.reserve(need - keep + base.SLACK)
-    let file = std.os.from_raw(fd)
-    let read = try std.sys.Fs.read_at(file, at + keep, need - keep, mut w.bytes)
-    let _ = std.os.into_raw(move file)
-    let got = match read { .Ok(n) => n, .Err(e) => fail .Io { errno: errno_of(e.kind) } }
+    let got = base.read_file(fd, at + keep, need - keep, mut w.bytes) catch { base.Refused { errno } => fail .Io { errno } }
     if got != need - keep { fail .Truncated }
     w.len = need
     w.bytes.resize(need + base.SLACK, 0)
 }
 
-/// Opens a file to read. The number stays valid until `close_file`.
-fn open_file(path: [u8]) -> i32 needs { std.sys.Fs } fails { base.Error } {
-    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_bytes(path), .Read, 0) catch { std.sys.IoError { kind, .. } => fail io_error(kind, path) }
-    std.os.into_raw(move fd)
-}
-
-/// Closes a file that was only read, where a failure changes nothing.
-fn close_file(fd: i32) needs { std.sys.Fs } {
-    let _ = try { std.sys.Fs.close(std.os.from_raw(fd))?; true } catch { std.sys.IoError { .. } => false }
-}
-
-fn io_error(kind: std.sys.IoKind, path: [u8]) -> base.Error { base.os_error(errno_of(kind), path) }
-
-/// The number that `std.sys` made a kind of.
-fn errno_of(kind: std.sys.IoKind) -> i32 {
-    match kind {
-        .NotFound => std.os.ENOENT,
-        .Denied => std.os.EACCES,
-        .Exists => std.os.EEXIST,
-        .NotDir => std.os.ENOTDIR,
-        .IsDir => std.os.EISDIR,
-        .Invalid => std.os.EINVAL,
-        .NotEmpty => std.os.ENOTEMPTY,
-        .TimedOut => std.os.ETIMEDOUT,
-        .BrokenPipe => std.os.EPIPE,
-        .WouldBlock => std.os.EAGAIN,
-        .UnexpectedEof => std.os.EIO,
-        .Other { code } => code,
-    }
-}
-
-pub fn show_path(path: [u8]) -> str { std.text.from_utf8_lossy(path) }
-
 /// Reads the footer with one read when it fits in the last 64 KiB.
 fn read_footer(fd: i32, path: [u8]) -> Footer needs { std.sys.Fs } fails { base.Error } {
-    let file = std.os.from_raw(fd)
-    let size = try std.sys.Fs.size(file)
-    let _ = std.os.into_raw(move file)
-    let len = match size { .Ok(n) => n, .Err(e) => fail io_error(e.kind, path) }
-    let not_parquet = base.Error { class: "ParseError", text: "${show_path(path)} is not a Parquet file" }
+    let len = base.file_size(fd) catch { base.Refused { errno } => fail base.os_error(errno, path) }
+    let not_parquet = base.Error { class: "ParseError", text: "${base.show_path(path)} is not a Parquet file" }
     if len < 12 { fail move not_parquet }
     let w = Window.new()
     let tail: u64 = std.num.min(len, 65536u64)
-    try { load_window(mut w, fd, len - tail, tail)? } catch { b => fail b.error(show_path(path), path) }
+    try { load_window(mut w, fd, len - tail, tail)? } catch { b => fail b.error(base.show_path(path), path) }
     let b = w.bytes.view_of()
     let magic = std.bytes.load_u32_le(b, tail - 4)
-    if magic == 0x45524150 { fail base.unsupported("${show_path(path)} is encrypted, which platelet can't read") }
+    if magic == 0x45524150 { fail base.unsupported("${base.show_path(path)} is encrypted, which platelet can't read") }
     if magic != MAGIC { fail move not_parquet }
     let size = std.bytes.load_u32_le(b, tail - 8).to_u64()
-    if size > len - 12 { fail Bad.Truncated.error("the footer of ${show_path(path)}", path) }
+    if size > len - 12 { fail Bad.Truncated.error("the footer of ${base.show_path(path)}", path) }
     let at = len - 8 - size
     try {
         load_footer(mut w, fd, at, size, len)?
-    } catch { b => fail b.error("the footer of ${show_path(path)}", path) }
+    } catch { b => fail b.error("the footer of ${base.show_path(path)}", path) }
 }
 
 fn load_footer(mut w: Window, fd: i32, at: u64, size: u64, len: u64) -> Footer needs { std.sys.Fs } fails { Bad } {

@@ -3,22 +3,66 @@ namespace exec
 
 /// `Nothing` is for plans that are only checked.
 @derive(Copy, Eq)
-enum Kind { Nothing, Parquet, Table }
+enum Kind { Nothing, Parquet, Csv, Table }
 
-/// Only the half that `kind` names is in use; the other is empty and costs nothing.
-struct Input { kind: Kind, parquet: parquet.Scan, table: base.TableScan }
-struct Cursor { parquet: parquet.Cursor, table: base.TableCursor }
+/// Only the one that `kind` names is in use; the others are empty and cost nothing.
+struct Input { kind: Kind, parquet: parquet.Scan, csv: platelet.csv.Scan, table: base.TableScan }
+struct Cursor { parquet: parquet.Cursor, csv: platelet.csv.Cursor, table: base.TableCursor }
 
-fn Input.units(s: Input) -> u64 { match s.kind { .Parquet => s.parquet.units(), _ => s.table.units() } }
-fn Input.rows(s: Input, unit: u64) -> u64 { match s.kind { .Parquet => s.parquet.rows(unit), _ => s.table.rows(unit) } }
+fn Input.units(s: Input) -> u64 { match s.kind { .Parquet => s.parquet.units(), .Csv => s.csv.units(), _ => s.table.units() } }
+fn Input.rows(s: Input, unit: u64) -> u64 { match s.kind { .Parquet => s.parquet.rows(unit), .Csv => s.csv.rows(unit), _ => s.table.rows(unit) } }
 /// About how many rows there are.
 fn Input.total(s: Input) -> u64 {
     let n: u64 = 0
     for u in 0..s.units() { n += s.rows(u) }
     n
 }
-fn Input.cursor(s: Input) -> Cursor { Cursor { parquet: s.parquet.cursor(), table: s.table.cursor() } }
-fn Cursor.open(mut c: Cursor, s: Input, unit: u64) { match s.kind { .Parquet => c.parquet.open(s.parquet, unit), _ => c.table.open(s.table, unit) } }
-fn Cursor.next(mut c: Cursor, s: Input) -> u64 needs { std.sys.Fs } fails { base.Error } { match s.kind { .Parquet => c.parquet.next(s.parquet)?, _ => c.table.next(s.table) } }
-fn Cursor.load(mut c: Cursor, s: Input, i: u64) needs { std.sys.Fs } fails { base.Error } { match s.kind { .Parquet => c.parquet.load(s.parquet, i)?, _ => c.table.load(s.table, i) } }
-fn Cursor.lane(c: Cursor, s: Input, i: u64) -> base.Lane from { c, s } { match s.kind { .Parquet => c.parquet.lane(s.parquet, i), _ => c.table.lane(s.table, i) } }
+fn Input.cursor(s: Input) -> Cursor { Cursor { parquet: s.parquet.cursor(), csv: s.csv.cursor(), table: s.table.cursor() } }
+fn Cursor.open(mut c: Cursor, s: Input, unit: u64) { match s.kind { .Parquet => c.parquet.open(s.parquet, unit), .Csv => c.csv.open(s.csv, unit), _ => c.table.open(s.table, unit) } }
+fn Cursor.next(mut c: Cursor, s: Input) -> u64 needs { std.sys.Fs } fails { base.Error } { match s.kind { .Parquet => c.parquet.next(s.parquet)?, .Csv => c.csv.next(s.csv)?, _ => c.table.next(s.table) } }
+fn Cursor.load(mut c: Cursor, s: Input, i: u64) needs { std.sys.Fs } fails { base.Error } { match s.kind { .Parquet => c.parquet.load(s.parquet, i)?, .Csv => c.csv.load(s.csv, i)?, _ => c.table.load(s.table, i) } }
+fn Cursor.lane(c: Cursor, s: Input, i: u64) -> base.Lane from { c, s } { match s.kind { .Parquet => c.parquet.lane(s.parquet, i), .Csv => c.csv.lane(s.csv, i), _ => c.table.lane(s.table, i) } }
+
+/// A file that a plan names, and the schema that it must have. `csv` says how to read one of those.
+struct File { kind: Kind, path: Vec<u8>, schema: Vec<u8>, csv: platelet.csv.Options }
+fn File.none() -> File { File { kind: .Nothing, path: [], schema: [], csv: platelet.csv.Options { separator: ",", has_header: true, nulls: [] } } }
+fn file_of(n: Node) -> File fails { base.Error } {
+    let .Call { name, options, .. } = n else { fail garbled() }
+    let f = File.none()
+    if options.len() == 0 { fail garbled() }
+    if options[0] is .Bytes(path) { f.path = path.clone() }
+    let rest: u64 = 1
+    match name {
+        "scan_parquet" => f.kind = .Parquet,
+        "scan_csv" => {
+            if options.len() < 3 { fail garbled() }
+            let .Text(separator) = options[1] else { fail garbled() }
+            let .Bool(has_header) = options[2] else { fail garbled() }
+            f.kind = .Csv
+            f.csv = platelet.csv.Options { separator: separator.clone(), has_header, nulls: [] }
+            rest = 3
+        },
+        _ => fail base.unsupported("platelet has no source \"$name\" yet"),
+    }
+    for i in rest..options.len() {
+        match options[i] {
+            .Text(t) => f.csv.nulls.push(t.clone()),
+            .Bytes(s) => f.schema = s.clone(),
+            _ => fail garbled(),
+        }
+    }
+    f
+}
+
+/// The scan of a file, whichever it is, and one of nothing. Give both to `shut` in the end.
+struct Opened { parquet: parquet.Scan, csv: platelet.csv.Scan }
+fn File.open(f: File) -> Opened needs { std.sys.Fs, base.Caller } fails { base.Error } {
+    if f.kind is .Csv { Opened { parquet: parquet.Scan.none(), csv: platelet.csv.Scan.open(f.path, f.csv)? } }
+    else { Opened { parquet: parquet.Scan.open(f.path)?, csv: platelet.csv.Scan.none() } }
+}
+fn Opened.fields(s: Opened) -> Vec<base.Field> { if s.csv.fields().len() > 0 { s.csv.fields() } else { s.parquet.fields() } }
+fn Opened.shut(move s: Opened) needs { std.sys.Fs } {
+    let Opened { parquet, csv } = move s
+    parquet.close()
+    csv.close()
+}

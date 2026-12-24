@@ -6,6 +6,8 @@ struct Column {
     field: base.Field
     leaf: u64        // index among the file's leaf columns
     optional: bool
+    phys: i64        // the Parquet type: 0 BOOLEAN, 1 INT32, 2 INT64, 3 INT96, 4 FLOAT, 5 DOUBLE, 6 BYTE_ARRAY
+    form: Form
 }
 
 @derive(Copy)
@@ -15,11 +17,14 @@ struct Chunk {
     values: u64
     start: u64
     end: u64
+    stats: u64       // where they are in the footer; zero for none
 }
 
 struct Group { rows: u64, chunks: Vec<Chunk> }
 
-struct Footer { columns: Vec<Column>, groups: Vec<Group> }
+/// `bytes` are kept for the statistics, which are parsed only when a query can use them. They compare values as the
+/// standard says for the leaves in `ordered`.
+struct Footer { columns: Vec<Column>, groups: Vec<Group>, ordered: Vec<bool>, bytes: Vec<u8> }
 
 const MAGIC: u32 = 0x31524150
 const MAX_ROWS: u64 = 1099511627776
@@ -31,6 +36,8 @@ fn parse_footer(b: [u8], file_len: u64) -> Footer fails { Bad } {
     let columns: Vec<Column> = []
     let leaves: u64 = 0
     let groups: Vec<Group> = []
+    let ordered: Vec<bool> = []
+    let hints: Vec<Hint> = []
     while field(b, mut p, mut id)? is .Some(t) {
         if id == 2 && t == 9 { leaves = schema(b, mut p, mut columns)? }
         else if id == 4 && t == 9 {
@@ -38,8 +45,28 @@ fn parse_footer(b: [u8], file_len: u64) -> Footer fails { Bad } {
             if et != 12 && n > 0 { fail .Thrift }
             for _ in 0..n { groups.push(row_group(b, mut p)?) }
         }
+        else if id == 5 && t == 9 {
+            let (et, n) = list(b, mut p)?
+            if et != 12 && n > 0 { fail .Thrift }
+            for _ in 0..n { if arrow_schema(b, mut p)? is .Some(v) { hints = read_hints(v) } }
+        }
+        else if id == 7 && t == 9 {
+            let (et, n) = list(b, mut p)?
+            if et != 12 && n > 0 { fail .Thrift }
+            for _ in 0..n {
+                let order: i64 = 0
+                let known = false
+                while field(b, mut p, mut order)? is .Some(ot) {
+                    known = known || order == 1
+                    skip(b, mut p, ot, 0)?
+                }
+                ordered.push(known)
+            }
+        }
         else { skip(b, mut p, t, 0)? }
     }
+    if ordered.len() != leaves { ordered = Vec.filled(leaves, false) }
+    if hints.len() == columns.len() { for i in 0..columns.len() { apply_hint(mut columns[i], hints[i]) } }
     if columns.len() == 0 && groups.len() > 0 { fail .Thrift }
     let total: u64 = 0
     for g in groups {
@@ -48,10 +75,35 @@ fn parse_footer(b: [u8], file_len: u64) -> Footer fails { Bad } {
         if total > MAX_ROWS { fail .Page }
         for c in g.chunks { if c.end > file_len || c.start > c.end { fail .Truncated } }
     }
-    Footer { columns, groups }
+    Footer { columns, groups, ordered, bytes: b.to_vec() }
 }
 
-struct Element { ty: i64, repeat: i64, name: str, kids: u64, converted: i64, logical: i64, unsigned: bool }
+/// Reads one key and its value, and answers the value if it is Arrow's schema.
+fn arrow_schema(b: [u8], mut p: u64) -> Option<[u8]> from { b } fails { Bad } {
+    let key = b[0..0]
+    let value = b[0..0]
+    let id: i64 = 0
+    while field(b, mut p, mut id)? is .Some(t) {
+        if id == 1 && t == 8 { key = binary(b, mut p)? }
+        else if id == 2 && t == 8 { value = binary(b, mut p)? }
+        else { skip(b, mut p, t, 0)? }
+    }
+    if key.eq(b"ARROW:schema") { .Some(value) } else { .None }
+}
+
+fn apply_hint(mut c: Column, h: Hint) {
+    match h {
+        .Duration { scale } => if c.phys == 2 && c.field.ty is .Int64 {
+            c.field.ty = .Duration
+            c.form = match scale { 0 => .Nanos, 1 => .Same, _ => .Times(scale) }
+        },
+        // Parquet itself says whether there is a time zone, and Arrow which one.
+        .Zone(z) => if c.field.ty is .Datetime && c.field.note.len() > 0 && z.len() > 0 { c.field.note = z.clone() },
+        .None => (),
+    }
+}
+
+struct Element { ty: i64, repeat: i64, name: str, kids: u64, converted: i64, logical: i64, bits: u8, unsigned: bool, utc: bool, unit: i64 }
 
 /// Reads the flattened schema tree and keeps the top level. Answers the number of leaves.
 fn schema(b: [u8], mut p: u64, mut out: Vec<Column>) -> u64 fails { Bad } {
@@ -78,15 +130,15 @@ fn schema(b: [u8], mut p: u64, mut out: Vec<Column>) -> u64 fails { Bad } {
                 open += k.kids
             }
         }
-        let (ty, note) = type_of(e)
-        out.push(Column { field: base.Field { name: e.name.clone(), ty, note }, leaf: first, optional: e.repeat == 1 })
+        let (ty, form, note) = type_of(e)
+        out.push(Column { field: base.Field { name: e.name.clone(), ty, note }, leaf: first, optional: e.repeat == 1, phys: e.ty, form })
     }
     if left != 0 { fail .Thrift }
     leaves
 }
 
 fn element(b: [u8], mut p: u64) -> Element fails { Bad } {
-    let e = Element { ty: -1, repeat: 0, name: "", kids: 0, converted: -1, logical: 0, unsigned: false }
+    let e = Element { ty: -1, repeat: 0, name: "", kids: 0, converted: -1, logical: 0, bits: 0, unsigned: false, utc: false, unit: 0 }
     let id: i64 = 0
     while field(b, mut p, mut id)? is .Some(t) {
         if id == 1 && t == 5 { e.ty = zigzag(b, mut p)? }
@@ -103,7 +155,7 @@ fn element(b: [u8], mut p: u64) -> Element fails { Bad } {
     e
 }
 
-/// The LogicalType union: which member is set, and for integers whether they are signed.
+/// The LogicalType union: which member is set, and what integers and times say about themselves.
 fn logical(b: [u8], mut p: u64, mut e: Element) fails { Bad } {
     let id: i64 = 0
     while field(b, mut p, mut id)? is .Some(t) {
@@ -114,34 +166,61 @@ fn logical(b: [u8], mut p: u64, mut e: Element) fails { Bad } {
         }
         let sub: i64 = 0
         while field(b, mut p, mut sub)? is .Some(st) {
-            if id == 10 && sub == 2 && st <= 2 { e.unsigned = st == 2 } else { skip(b, mut p, st, 0)? }
+            if id == 10 && sub == 2 && st <= 2 { e.unsigned = st == 2 }
+            else if id == 10 && sub == 1 && st == 3 {
+                let at = p
+                advance(b, mut p, 1)?
+                e.bits = b[at]
+            }
+            else if id == 8 && sub == 1 && st <= 2 { e.utc = st == 1 }
+            else if id == 8 && sub == 2 && st == 12 {
+                let unit: i64 = 0
+                while field(b, mut p, mut unit)? is .Some(ut) {
+                    e.unit = unit
+                    skip(b, mut p, ut, 0)?
+                }
+            }
+            else { skip(b, mut p, st, 0)? }
         }
     }
 }
 
-/// The type, and for `Other` what it really is.
-fn type_of(e: Element) -> (base.Type, str) {
-    if e.kids > 0 { return (.Other, if e.converted == 3 || e.logical == 3 { "List" } else if e.converted == 1 || e.logical == 2 { "Map" } else { "Struct" }) }
-    if e.repeat == 2 { return (.Other, "List") }
+/// The type, how the file holds it, and the note: for `Other` what it really is.
+fn type_of(e: Element) -> (base.Type, Form, str) {
+    if e.kids > 0 { return other(if e.converted == 3 || e.logical == 3 { "List" } else if e.converted == 1 || e.logical == 2 { "Map" } else { "Struct" }) }
+    if e.repeat == 2 { return other("List") }
     let c = e.converted
     let l = e.logical
-    if l == 11 { return (.Other, "Null") }
-    if l == 5 || c == 5 { return (.Other, "Decimal") }
-    if l == 6 || c == 6 { return (.Other, "Date") }
-    if l == 7 || c == 7 || c == 8 { return (.Other, "Time") }
-    if l == 8 || c == 9 || c == 10 { return (.Other, "Datetime") }
-    if e.unsigned || (c >= 11 && c <= 14) { return (.Other, "Unsigned integer") }
+    if l == 11 { return other("Null") }
+    if l == 5 || c == 5 { return other("Decimal") }
+    if l == 7 || c == 7 || c == 8 { return other("Time") }
     match e.ty {
-        0 => (.Other, "Boolean"),
-        1 => (.Other, "Int32"),
-        2 => (.Int64, ""),
-        3 => (.Other, "Int96 timestamp"),
-        4 => (.Other, "Float32"),
-        5 => (.Float64, ""),
-        6 => if l == 1 || c == 0 { (.String, "") } else { (.Other, "Binary") },
-        _ => (.Other, "Binary"),
+        0 => (.Boolean, .Bits, ""),
+        1 => {
+            if l == 6 || c == 6 { return (.Date, .Same, "") }
+            let bits: u64 = if l == 10 { e.bits.to_u64() } else if c == 11 || c == 15 { 8 } else if c == 12 || c == 16 { 16 } else { 32 }
+            let unsigned = if l == 10 { e.unsigned } else { c >= 11 && c <= 14 }
+            match bits {
+                8 => (if unsigned { .UInt8 } else { .Int8 }, .Low, ""),
+                16 => (if unsigned { .UInt16 } else { .Int16 }, .Low, ""),
+                _ => (if unsigned { .UInt32 } else { .Int32 }, .Same, ""),
+            }
+        },
+        2 => {
+            if l == 8 { return (.Datetime, match e.unit { 1 => .Times(1000), 3 => .Nanos, _ => .Same }, if e.utc { "UTC" } else { "" }) }
+            // The older way to say it means UTC.
+            if c == 9 || c == 10 { return (.Datetime, if c == 9 { .Times(1000) } else { .Same }, "UTC") }
+            (if (l == 10 && e.unsigned) || c == 14 { .UInt64 } else { .Int64 }, .Same, "")
+        },
+        3 => (.Datetime, .Int96, ""),
+        4 => (.Float32, .Same, ""),
+        5 => (.Float64, .Same, ""),
+        // Text, the names of an enum, or JSON.
+        6 => if l == 1 || l == 4 || l == 12 || c == 0 || c == 4 || c == 19 { (.String, .Text, "") } else { other("Binary") },
+        _ => other(if l == 15 { "Float16" } else { "Binary" }),
     }
 }
+fn other(what: str) -> (base.Type, Form, str) { (.Other, .Same, what.clone()) }
 
 fn row_group(b: [u8], mut p: u64) -> Group fails { Bad } {
     let g = Group { rows: 0, chunks: [] }
@@ -159,7 +238,7 @@ fn row_group(b: [u8], mut p: u64) -> Group fails { Bad } {
 }
 
 fn chunk(b: [u8], mut p: u64) -> Chunk fails { Bad } {
-    let c = Chunk { ty: -1, codec: 0, values: 0, start: 0, end: 0 }
+    let c = Chunk { ty: -1, codec: 0, values: 0, start: 0, end: 0, stats: 0 }
     let len: u64 = 0
     let dict: u64 = 0
     let id: i64 = 0
@@ -176,7 +255,10 @@ fn chunk(b: [u8], mut p: u64) -> Chunk fails { Bad } {
             else if sub == 7 && st == 6 { len = size(b, mut p)? }
             else if sub == 9 && st == 6 { c.start = size(b, mut p)? }
             else if sub == 11 && st == 6 { dict = size(b, mut p)? }
-            else { skip(b, mut p, st, 0)? }
+            else {
+                if sub == 12 && st == 12 { c.stats = p }
+                skip(b, mut p, st, 0)?
+            }
         }
     }
     if dict > 0 && dict < c.start { c.start = dict }

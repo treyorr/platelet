@@ -8,20 +8,6 @@ pub enum Part { Year, Month, Day, Hour, Weekday }
 @derive(Copy)
 pub struct Every { months: i64, us: i64, base: i64 }
 
-/// Year, month and day of a day.
-@inline(always)
-@overflow(wrap)
-fn civil(day: i64) -> (i64, i64, i64) {
-    // Eras of 400 years that begin on the first of March.
-    let z = day + 719468
-    let era = z.div_floor(146097)
-    let doe = z - era * 146097
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
-    let mp = (5 * doy + 2) / 153
-    let m = if mp < 10 { mp + 3 } else { mp - 9 }
-    (yoe + era * 400 + (if m <= 2 { 1 } else { 0 }), m, doy - (153 * mp + 2) / 5 + 1)
-}
 @inline(always)
 @overflow(wrap)
 fn day_of(year: i64, m: i64, d: i64) -> i64 {
@@ -49,9 +35,9 @@ fn of_time(g: Function, a: Arg, n: u64, mut out: base.Register) {
             out.words[i] = (match p {
                 .Hour => x.rem_floor(DAY) / 3600000000,
                 .Weekday => (day + 3).rem_floor(7) + 1,
-                .Year => civil(day).0,
-                .Month => civil(day).1,
-                .Day => civil(day).2,
+                .Year => base.civil(day).0,
+                .Month => base.civil(day).1.to_i64(),
+                .Day => base.civil(day).2.to_i64(),
             }).to_u64()
         },
         .Truncate(e) => for i in 0..n { out.words[i] = (if dates { floor_time(e, a.words[i].to_i64().wrapping_mul(DAY)).div_floor(DAY) } else { floor_time(e, a.words[i].to_i64()) }).to_u64() },
@@ -62,8 +48,8 @@ fn of_time(g: Function, a: Arg, n: u64, mut out: base.Register) {
 @overflow(wrap)
 fn floor_time(e: Every, us: i64) -> i64 {
     if e.months == 0 { return us - (us - e.base).rem_floor(e.us) }
-    let (y, m, _) = civil(us.div_floor(DAY))
-    let k = y * 12 + m - 1
+    let (y, m, _) = base.civil(us.div_floor(DAY))
+    let k = y * 12 + m.to_i64() - 1
     let to = k - k.rem_floor(e.months)
     day_of(to.div_floor(12), to.rem_floor(12) + 1, 1) * DAY
 }

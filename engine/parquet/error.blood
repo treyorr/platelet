@@ -12,6 +12,7 @@ enum Bad {
     Levels
     Utf8
     Rows
+    Time
     Encoding { id: i64 }
     Compression { id: i64 }
     Io { errno: i32 }
@@ -31,15 +32,16 @@ fn Bad.error(b: Bad, place: str, path: [u8]) -> base.Error {
         .Levels => base.Error { class: parse, text: "$place has malformed null markers; the file is damaged" },
         .Utf8 => base.Error { class: parse, text: "$place holds text that is not UTF-8" },
         .Rows => base.Error { class: parse, text: "$place holds a different number of rows than its row group; the file is damaged" },
+        .Time => base.Error { class: "CastError", text: "$place holds a time that isn't a whole number of microseconds, or beyond what they can count\n  platelet has no finer times: round them where the file is written" },
         .Io { errno } => base.os_error(errno, path),
     }
 }
 
 fn encoding_name(id: i64) -> str {
     match id {
-        3 => "RLE", 4 => "BIT_PACKED", 5 => "DELTA_BINARY_PACKED", 6 => "DELTA_LENGTH_BYTE_ARRAY", 7 => "DELTA_BYTE_ARRAY", 9 => "BYTE_STREAM_SPLIT", _ => "number $id"
+        4 => "BIT_PACKED", _ => "number $id"
     }
 }
 fn codec_name(id: i64) -> str {
-    match id { 3 => "LZO", 4 => "Brotli", 5 => "LZ4", 7 => "LZ4_RAW", _ => "unknown (number $id)" }
+    match id { 3 => "LZO", 5 => "LZ4 with Hadoop's framing", _ => "unknown (number $id)" }
 }

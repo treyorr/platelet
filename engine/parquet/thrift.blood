@@ -92,3 +92,69 @@ fn skip(b: [u8], mut p: u64, ty: u8, depth: u64) fails { Bad } {
         _ => fail .Thrift,
     }
 }
+
+/// Writes structs. `last` holds the number of the last field of each struct that is open.
+struct Thrift { b: Vec<u8>, last: Vec<i64> }
+fn Thrift.new() -> Thrift { Thrift { b: [], last: [0] } }
+
+fn push_varint(mut b: Vec<u8>, x: u64) {
+    let left = x
+    while left >= 0x80 {
+        b.push((left & 0x7f).to_u8() | 0x80)
+        left >>= 7
+    }
+    b.push(left.to_u8())
+}
+@overflow(wrap)
+fn push_zigzag(mut b: Vec<u8>, x: i64) { push_varint(mut b, ((x << 1) ^ (x >> 63)).to_u64()) }
+
+/// The head of field `id`. Fields come in ascending order, less than 16 apart.
+fn Thrift.field(mut t: Thrift, id: i64, ty: u8) {
+    let top = t.last.len() - 1
+    t.b.push(((id - t.last[top]).to_u8() << 4) | ty)
+    t.last[top] = id
+}
+fn Thrift.flag(mut t: Thrift, id: i64, x: bool) { t.field(id, if x { 1 } else { 2 }) }
+fn Thrift.byte(mut t: Thrift, id: i64, x: u8) {
+    t.field(id, 3)
+    t.b.push(x)
+}
+fn Thrift.i16(mut t: Thrift, id: i64, x: i64) {
+    t.field(id, 4)
+    push_zigzag(mut t.b, x)
+}
+fn Thrift.i32(mut t: Thrift, id: i64, x: i64) {
+    t.field(id, 5)
+    push_zigzag(mut t.b, x)
+}
+fn Thrift.i64(mut t: Thrift, id: i64, x: i64) {
+    t.field(id, 6)
+    push_zigzag(mut t.b, x)
+}
+fn Thrift.bytes(mut t: Thrift, id: i64, x: [u8]) {
+    t.field(id, 8)
+    t.item(x)
+}
+/// Begins a struct, as field `id` or, for zero, as an item of a list.
+fn Thrift.open(mut t: Thrift, id: i64) {
+    if id > 0 { t.field(id, 12) }
+    t.last.push(0)
+}
+fn Thrift.close(mut t: Thrift) {
+    t.b.push(0)
+    let _ = t.last.pop() catch { NotFound {} => 0 }
+}
+/// Begins a list of `n` items of a type, which follow.
+fn Thrift.list(mut t: Thrift, id: i64, ty: u8, n: u64) {
+    t.field(id, 9)
+    if n < 15 { t.b.push((n.to_u8() << 4) | ty) }
+    else {
+        t.b.push(0xf0 | ty)
+        push_varint(mut t.b, n)
+    }
+}
+/// Bytes in a list.
+fn Thrift.item(mut t: Thrift, x: [u8]) {
+    push_varint(mut t.b, x.len())
+    t.b.push_bytes(x)
+}

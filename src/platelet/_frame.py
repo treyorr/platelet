@@ -6,7 +6,7 @@ import os
 from struct import unpack_from
 
 from . import _engine, _plan
-from ._args import a_flag, a_length, a_text, an_int, flat, named, refuse, selected
+from ._args import a_flag, a_separator, a_length, a_text, an_int, flat, named, refuse, selected
 from ._errors import UnsupportedError
 from ._types import NAMES, DataType, Datetime, type_at
 
@@ -236,11 +236,13 @@ class DataFrame:
 
     def write_parquet(self, path: str | os.PathLike[str], *, compression: str = "zstd") -> None:
         """Run the query and write the result to a Parquet file."""
-        self._write("write_parquet", [path_of("write_parquet", path), a_text("compression", compression)])
+        if a_text("compression", compression) not in (names := ("zstd", "snappy", "gzip", "lz4", "uncompressed", "brotli")):
+            raise ValueError(f"compression must be one of {', '.join(names)}, not {compression!r}")
+        self._write("write_parquet", [path_of("write_parquet", path), compression])
 
     def write_csv(self, path: str | os.PathLike[str], *, separator: str = ",", include_header: bool = True) -> None:
         """Run the query and write the result to a CSV file."""
-        self._write("write_csv", [path_of("write_csv", path), a_text("separator", separator), a_flag("include_header", include_header)])
+        self._write("write_csv", [path_of("write_csv", path), a_separator(separator), a_flag("include_header", include_header)])
 
     def _write(self, name, options):
         _engine.collect(_plan.many(self._then(name, options=options)._steps))

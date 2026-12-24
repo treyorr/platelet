@@ -40,6 +40,15 @@ pub fn view_of_text(s: str) -> (View, Vec<u8>) {
     (view_at(heap, 0, len), heap)
 }
 
+/// The bytes of text that lies in its view, and zeros.
+@inline(always)
+pub fn View.bytes(v: View) -> [u8; 16] {
+    let b: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut b[0..8], 0, v.a >> 32)
+    std.bytes.store_u64_le_slice(mut b[4..12], 0, v.b)
+    b
+}
+
 /// The bytes of a view as text, for messages and tests.
 pub fn View.text(v: View, heap: [u8]) -> str {
     let out: Vec<u8> = []

@@ -1,2 +1,2 @@
-/// Reads and writes CSV files. The namespace leaves `csv` to the package of Blood that tokenizes them.
+/// Reads and writes CSV files. The namespace isn't `csv`, since a package of Blood is called that.
 Package { name: "platelet.csv", deps: [Dep { name: "base" }] }

@@ -117,8 +117,8 @@ case("parquet/write", write_and_read_back, shapes=FEW_SHAPES)
 # --- CSV -----------------------------------------------------------------------------------------
 
 
-def csv(name, content, query=lambda pl, t: t, **options):
-    case(f"csv/{name}", lambda pl, f: query(pl, pl.scan_csv(text(content), **options)), tables={})
+def csv(name, content, query=lambda pl, t: t, diverges=(), expect=None, **options):
+    case(f"csv/{name}", lambda pl, f: query(pl, pl.scan_csv(text(content), **options)), tables={}, diverges=diverges, expect=expect)
 
 
 csv("infers types", "i,f,b,s\n1,1.5,true,x\n-2,2,false,y\n")
@@ -133,7 +133,6 @@ csv("int then float", "a\n1\n2.5\n")
 csv("int then text", "a\n1\nx\n")
 csv("special floats", "a\ninf\n-inf\nNaN\n1e5\n.5\n")
 csv("float precision", "a\n0.1\n1e-320\n1.7976931348623157e308\n123456789.123456789\n0.30000000000000004\n")
-csv("leading zeros", "a\n01234\n")
 csv("spaces are kept", "a, b\n 1,2\n")
 csv("null-like words are text", "a\n1\nNA\nnull\n")
 csv("dates stay text", "a\n2024-01-01\n")
@@ -150,6 +149,52 @@ csv("projection and filter", "a,b,c\n" + "".join(f"{i},{i % 3},x\n" for i in ran
     lambda pl, t: t.filter(pl.col("b") == 1).select("a"))
 csv("head", "a\n" + "1\n" * 5000, lambda pl, t: t.head(3))
 
+# What isn't obvious about the format.
+csv("blank lines", "\n\na,b\n\n1,2\n\n3,4\n\n")
+csv("blank lines, CRLF", "a,b\r\n\r\n1,2\r\n")
+csv("blank lines, one column", "a\n1\n\n2\n")
+csv("blank lines, no header", "\n1,2\n", has_header=False)
+csv("mixed line ends", "a,b\r\n1,x\n3,y\r\n")
+csv("a carriage return ends the file", "a,b\n1,2\r")
+csv("CRLF in quotes", 'a,b\r\n"x\r\ny",1\r\n')
+csv("quoted header", '"a b","e,f","two\nlines"\n1,2,3\n')
+csv("byte order mark before a quote", b'\xef\xbb\xbf"a",b\n1,2\n')
+csv("header without rows or a newline", "a,b")
+csv("empty names", ",,\n1,2,3\n")
+csv("trailing separator", "a,b,\n1,2,3\n")
+csv("short first row", "a,b,c\n1,2\n1,2,3\n")
+csv("rows of growing length, no header", "1\n1,2\n", has_header=False)
+csv("three times the same name", "a,a,a\n1,2,3\n")
+csv("quotes inside a plain value", 'a,b\n5"6",1\n "x",2\n')
+csv("only quotes", 'a,b\n"""",1\n"""x""",2\n"""""",3\n')
+csv("tabs", "a\tb\n1\t2\n", separator="\t")
+csv("zero bytes", b"a,b\n\x00,1\n")
+csv("several null_values", 'a,b,c\nNA,-,"NA"\n1,x,y\n,"",-\n', null_values=["NA", "-"])
+csv("null_values that are numbers", "a\n1\n2\n", null_values="1")
+csv("null_values leave the header alone", "NA,b\n1,2\n", null_values="NA")
+csv("empty null_value", 'a,b\nx,1\n"",2\n', null_values="")
+csv("types of numbers", "a,b,c,d,e,f,g\n1.,.5,1e5,+1.5,-.5,1E-5,1e+5\n")
+csv("types of what is almost a number", "a,b,c,d,e,f,g,h,i,j\n+1,1.e5,5e,1e5.5,--1,-,1_000,0x10,1 , 1\n")
+csv("types of special floats", "a,b,c,d,e,f,g,h\ninf,+inf,-inf,-NaN,nan,Infinity,INF,infinity\n")
+csv("types of Booleans", "a,b,c,d,e\ntrue,True,TRUE,tRue,true \nfalse,False,FALSE,false,false\n")
+csv("types in quotes", 'a,b,c\n"1","1.5","true"\n2,2.5,false\n')
+csv("mixed types", "a,b,c\n1,true,1.5\ntrue,1.5,2\n")
+csv("huge number beside a float", f"a\n{2**64}\n1.5\n")
+csv("zeros", "a,b,c\n0,-0,00.5\n")
+# Once the type is known, more is taken for a value of it.
+for kind, first, later in [
+    ("Int64", "1", ["+1", " 1", '"5"', '""', str(2**63 - 1), str(-(2**63)), "123456789", "12345678", "-12345678"]),
+    ("Float64", "1.5", ["+1", " 1.5", "nan", "Infinity", "INF", "-inf", "1e400", "1.e5", "-NaN", '"1.5"', '""', "9" * 23, "7"]),
+    ("Boolean", "true", ["tRue", "FALSE", '"true"', '""']),
+]:
+    csv(f"later values of {kind}", "a,z\n" + f"{first},1\n" * 200 + "".join(f"{v},1\n" for v in later))
+case("csv/a type that the first rows don't show", lambda pl, f: pl.scan_csv(text("a\n" + "1\n" * 30_000 + "x\n" * 30_000)), tables={},
+     polars_raises=("ComputeError",), diverges="csv-samples", expect=exactly(a=["1"] * 30_000 + ["x"] * 30_000))
+csv("leading zeros", "a,b,c\n01234,-01,01\n1,1,1.5\n", diverges="csv-leading-zeros",
+    expect=exactly(a=["01234", "1"], b=["-01", "1"], c=["01", "1.5"]))
+csv("doubled quotes in a name", '"c""d"\n1\n', diverges="csv-quotes-in-names", expect=exactly(**{'c"d': [1]}))
+csv("carriage return within a line", "a,b\n1\r,2\n", diverges="csv-carriage-returns", expect=exactly(a=["1\r"], b=[2]))
+
 for name, values, expected in [
     ("fit UInt64", [1, 2**63, 2**64 - 1], pa.array([1, 2**63, 2**64 - 1], pa.uint64())),
     ("too large", [1, 2**64], ["1", str(2**64)]),
@@ -164,6 +209,19 @@ error("csv/value of the wrong type", lambda pl, f: pl.scan_csv(text(BAD_ROW)), "
       at="collect", polars="ComputeError")
 error("csv/long row", lambda pl, f: pl.scan_csv(text("a,b\n" + "1,2\n" * 200 + "1,2,3\n")), "ParseError", ".csv", "202",
       at="collect", polars="ComputeError")
+def csv_error(name, content, *says, at="collect", **options):
+    error(f"csv/{name}", lambda pl, f: pl.scan_csv(text(content)), "ParseError", ".csv", *says, at=at, **options)
+
+
+ONES = "a,b\n" + "1,x\n" * 200
+csv_error("leading zeros after the samples", ONES + "007,x\n", "row 202", '"a"', "007", diverges="csv-leading-zeros")
+csv_error("text after a quoted value", 'a,b\n1,x\n"x"y"z",2\n', "row 3", "quote", diverges="csv-misplaced-quotes")
+csv_error("quotes that hide a newline", 'a,b\n5" pipe,1\nq,2\n6" pipe,3\n', "row 2", "quote", polars="ComputeError")
+csv_error("quote never closed", 'a,b\nx,1\n"y', "row 3", "quote", polars="ComputeError")
+csv_error("text that isn't UTF-8", b"a,b\nx,1\n\xff,1\n", "row 3", '"a"', "UTF-8", polars="ComputeError")
+csv_error("number too large for the type", ONES + f"{2**63},x\n", "row 202", '"a"', str(2**63), polars="ComputeError")
+for name, content in {"only newlines": "\n\n", "only a byte order mark": b"\xef\xbb\xbf"}.items():
+    csv_error(name, content, "empty", at="call", polars="NoDataError")
 error("csv/empty file", lambda pl, f: pl.scan_csv(text("")), "ParseError", ".csv", polars="NoDataError")
 
 

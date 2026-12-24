@@ -1,0 +1,33 @@
+/// Tests of what the writer makes, read by the reader.
+namespace parquet
+
+test "codes come back" {
+    for width in 0..=17u64 {
+        for n in [1u64, 7, 8, 9, 24, 25, 1000] {
+            for style in 0..4u64 {
+                let top = base.low_bits(width)
+                // Changing all the time, in long runs, in runs of every length, and one long run at an odd place.
+                let codes: Vec<u32> = [((match style { 0 => i * 7919, 1 => i / 100, 2 => (i * i) / 300, _ => if i < 5 { i } else { 3 } }) & top).to_u32() for i in 0..n]
+                let b: Vec<u8> = []
+                write_codes(codes, width, mut b)
+                let end = b.len()
+                b.resize_u8(end + base.SLACK, 0)
+                let all: Vec<u8> = [width.to_u8()]
+                all.push_bytes(b)
+                let r = Runs.at(all, 0, end + 1)?
+                let out: Vec<u32> = Vec.filled(n + 64, 0)
+                let _ = read_codes(mut r, all, mut out.slice_mut(0, n))?
+                assert out.view_of()[0..n] == codes.view_of()
+            }
+        }
+    }
+}
+
+test "hints come back" {
+    let fields = [base.Field.of("a", .Int8), base.Field.of("a longer name", .Duration), base.Field { name: "t", ty: .Datetime, note: "Asia/Tokyo" }, base.Field.of("", .String), base.Field.of("u", .Datetime)]
+    let hints = read_hints(std.bytes.of_str(write_hints(fields)))
+    assert hints.len() == 5
+    assert hints[0] is .None && hints[3] is .None
+    assert (if hints[1] is .Duration { scale } { scale } else { 0 }) == 1
+    assert (if hints[2] is .Zone(z) { z.clone() } else { "" }) == "Asia/Tokyo"
+}

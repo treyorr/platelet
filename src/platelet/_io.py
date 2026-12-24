@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from . import _engine, _plan
-from ._args import a_flag, a_text, flat, refuse
+from ._args import a_flag, a_separator, a_text, flat, refuse
 from ._frame import DataFrame, path_of
 
 TYPE_CHECKING = False
@@ -27,7 +27,7 @@ def scan_csv(source: str | os.PathLike[str], *, separator: str = ",", has_header
              null_values: str | Iterable[str] | None = None) -> DataFrame:
     """A frame over a CSV file. Only samples are read, to infer the types, until the query runs."""
     nulls = [] if null_values is None else [a_text("null_values", v) for v in flat([null_values])]
-    return _scan("scan_csv", [path_of("scan_csv", source), a_text("separator", separator), a_flag("has_header", has_header), *nulls])
+    return _scan("scan_csv", [path_of("scan_csv", source), a_separator(separator), a_flag("has_header", has_header), *nulls])
 
 
 read_parquet, read_csv = scan_parquet, scan_csv

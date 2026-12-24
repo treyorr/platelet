@@ -99,6 +99,7 @@ is a column name, keyword arguments included: `select(total="revenue")` renames.
 - `head`, `tail` and `slice` lengths can't be negative.
 - A bare column in `agg` raises: there is no list type to return.
 - Timestamps in milliseconds are read as microseconds. Nanoseconds are too if nothing is lost, and raise `CastError` otherwise.
+- CSV values with leading zeros are text.
 - CSV integers beyond `Int64` are inferred as `UInt64` if they fit, else String.
 - `str.contains` and `str.replace` take a regular expression, or plain text with `literal=True`.
 - The mean and median of a Date, Datetime or Duration are exact, rounded down to a microsecond.
@@ -146,7 +147,7 @@ engine/rows       operators that need many rows at once: group tables, join, sor
 engine/scalar     functions from values to values: arithmetic, comparison, logic, cast, text, time
 engine/parquet    Parquet reader and writer
 engine/csv        CSV reader and writer
-engine/base       types, columns, batches, bitmaps, text views, errors, workers, the scan of tables in memory
+engine/base       types, columns, batches, bitmaps, text views, errors, files, workers, the scan of tables in memory
 ```
 
 `base` depends on nothing, `ffi` on `exec`, `exec` on the rest; the four in the middle know only `base`. Each is a
@@ -275,13 +276,48 @@ don't spill to disk yet; Polars does.
 ## 8. Files
 
 **Parquet.** Our own page decoder and footer parser. `pkg/parquet` rejects files with nested columns and drops logical
-types, so we don't use it. Snappy, zstd and gzip come from Blood. Dictionary-encoded columns stay codes: a filter is
+types, so we don't use it. The codecs come from Blood. A page is read in place if its values are PLAIN and lie as they do at
+rest. Any other is turned into that first, whole: the delta encodings, split bytes, small integers (Parquet has none under
+32 bits), and times that don't count microseconds. Durations, which Parquet has no type for, are recognized by the Arrow
+schema that writers leave in the footer, and so are the names of time zones. A type we don't have is `Other`, and its column
+may be there as long as no one touches it. Dictionary-encoded columns stay codes: a filter is
 evaluated once per dictionary entry, and a key is hashed once per entry. The largest code of a batch is checked against
 the dictionary before any lookup, so a corrupt code is an error, not a trap. A dictionary is read only when a page needs it, because
 writers also leave one in front of columns that turned out plain. Page checksums aren't verified.
 
-**CSV.** `pkg/csv` tokenizes; we own chunking, inference and typed parsing. Values with leading zeros, such as
-`01234`, stay String. Inference samples several places in the file.
+A row group is skipped if its statistics show that no row can pass the filter. They are trusted only as far as the format
+defines them: not for `>` on floats, since NaN is the largest float and writers leave it out, not where a file doesn't say
+how it compared unsigned numbers or text, and cut-off text counts as the bound it is. What is skipped isn't looked at, so
+damage there, or a time that isn't a whole microsecond, goes unnoticed. The page index isn't used.
+
+**CSV.** Types are inferred from 100 rows at the beginning and at eight more places. Values with leading zeros, such as
+`01234`, stay String, and one that turns up in a column of numbers after all is an error, as is any other value that isn't of
+the column's type. If the first rows hold text of several lines, only they are looked at, since a sample from within such a
+text could pass for rows.
+
+A separator or a newline counts unless an odd number of quotes comes before it. `pkg/csv` has another rule, which can only
+be followed from the start of the file, so we split rows ourselves. A unit is 2 MiB of the file and the rows that begin in it.
+The worker that reads it counts its quotes and tells the others, so each knows whether its unit begins within a quoted text
+without anyone reading the file twice, or to its end for the first few rows. By that rule a stray quote turns text
+into data and data into text. So wherever a quote opens or closes in the middle of something, the fields of the batch are
+checked, and a value whose quotes hide a separator or a newline is an error.
+
+First a batch's fields are found, then the columns that the query needs are parsed, one after the other. Text isn't copied
+but points into the bytes read.
+
+**Writing.** A sink encodes each unit in the worker that has it, and a last step writes the parts in order. Until then the
+whole encoded file is in memory. It is written beside its target and renamed, so a failure leaves no half-written file and
+an old one stays as it was, and a query may write to the file it reads. The file is created before the query runs, so that
+a bad path fails first.
+
+A Parquet row group is one unit. Units that a filter left with fewer than 65,536 rows are joined first. A column gets a
+dictionary if that takes less room than its values, up to 65,536 entries; one that shows more than 4,096 in its first 16,384
+values isn't tried further. Types are Parquet's logical ones, and Arrow's schema in the footer adds durations and the names
+of time zones. Least and greatest values are left out for a column with NaN, about which readers disagree, or with text of more than 128
+bytes; zeros are widened to -0.0 and 0.0. Blood's brotli only decompresses, so we don't write it.
+
+CSV looks as Polars writes it, with quotes only where a value would be read as something else without them. Durations have
+no form there, in Polars neither. Times in a zone other than UTC wait for the time zone database.
 
 **Reading.** Files are read into worker buffers rather than mapped. Mapping saved less than 10% of the time in the group-by
 benchmarks and added 100 to 190 MiB of peak memory. A mapped file that another process truncates also kills the

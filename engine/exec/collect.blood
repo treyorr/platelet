@@ -21,24 +21,13 @@ fn list_frames(nodes: [Node], mut out: Vec<u64>) {
     }
 }
 
-/// The path and the schema that a file source names.
-fn file_of(n: Node) -> (Kind, Vec<u8>, Vec<u8>) fails { base.Error } {
-    let .Call { name, options, .. } = n else { fail garbled() }
-    if name != "scan_parquet" { fail base.unsupported("platelet has no source \"$name\" yet") }
-    if options.len() == 0 { fail garbled() }
-    let .Bytes(path) = options[0] else { fail garbled() }
-    let schema: Vec<u8> = []
-    if options.len() > 1 { if options[1] is .Bytes(s) { schema = s.clone() } }
-    (.Parquet, path.clone(), schema)
-}
-
 /// The schema of a file. `source` is one node.
 pub fn scan(source: [u8]) -> Schema needs { std.sys.Fs, base.Caller } fails { base.Error } {
-    let (_, path, _) = file_of(take_one(source)?)?
-    let file = parquet.Scan.open(path)?
-    let fields = file.fields()
-    file.close()
-    base.check_names(fields, parquet.show_path(path))?
+    let file = file_of(take_one(source)?)?
+    let s = file.open()?
+    let fields = s.fields()
+    s.shut()
+    base.check_names(fields, base.show_path(file.path))?
     Schema { grouped: false, fields }
 }
 
@@ -69,11 +58,10 @@ fn start(n: Node, given: [Given], mut st: Store) -> Flow needs { base.Caller } f
             fail base.broken("a plan refers to a frame that is gone")
         }
     }
-    let (kind, path, schema) = file_of(n)?
-    let Schema { fields, .. } = Schema.decode(schema)?
-    let f = Flow.new(if st.dry { .Nothing } else { kind }, Columns.of(move fields), Rel.none())
-    f.path = move path
-    f.schema = move schema
+    let file = file_of(n)?
+    let Schema { fields, .. } = Schema.decode(file.schema)?
+    let f = Flow.new(if st.dry { .Nothing } else { file.kind }, Columns.of(move fields), Rel.none())
+    f.file = move file
     f
 }
 fn from_given(g: Given, mut st: Store) -> Flow needs { base.Caller } {

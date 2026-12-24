@@ -1,0 +1,85 @@
+/// Files by path and number, as every format reads them.
+namespace base
+
+/// The system refused. Whoever knows the path makes an `Error` of it with `os_error`.
+@derive(Copy, Eq)
+pub struct Refused { pub errno: i32 }
+
+/// Opens a file to read. The number stays valid until `close_file`.
+pub fn open_file(path: [u8]) -> i32 needs { std.sys.Fs } fails { Error } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_bytes(path), .Read, 0) catch { std.sys.IoError { kind, .. } => fail os_error(errno_of(kind), path) }
+    std.os.into_raw(move fd)
+}
+
+/// Closes a file that was only read, where a failure changes nothing.
+pub fn close_file(fd: i32) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.close(std.os.from_raw(fd))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn file_size(fd: i32) -> u64 needs { std.sys.Fs } fails { Refused } {
+    let file = std.os.from_raw(fd)
+    let size = try std.sys.Fs.size(file)
+    let _ = std.os.into_raw(move file)
+    match size { .Ok(n) => n, .Err(e) => fail Refused { errno: errno_of(e.kind) } }
+}
+
+/// Appends `n` bytes of the file from byte `at` on. Answers how many there were, which is less only at its end.
+pub fn read_file(fd: i32, at: u64, n: u64, mut to: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Refused } {
+    let file = std.os.from_raw(fd)
+    let read = try std.sys.Fs.read_at(file, at, n, mut to)
+    let _ = std.os.into_raw(move file)
+    match read { .Ok(got) => got, .Err(e) => fail Refused { errno: errno_of(e.kind) } }
+}
+
+/// The number that `std.sys` made a kind of.
+fn errno_of(kind: std.sys.IoKind) -> i32 {
+    match kind {
+        .NotFound => std.os.ENOENT,
+        .Denied => std.os.EACCES,
+        .Exists => std.os.EEXIST,
+        .NotDir => std.os.ENOTDIR,
+        .IsDir => std.os.EISDIR,
+        .Invalid => std.os.EINVAL,
+        .NotEmpty => std.os.ENOTEMPTY,
+        .TimedOut => std.os.ETIMEDOUT,
+        .BrokenPipe => std.os.EPIPE,
+        .WouldBlock => std.os.EAGAIN,
+        .UnexpectedEof => std.os.EIO,
+        .Other { code } => code,
+    }
+}
+
+/// A path as errors write it.
+pub fn show_path(path: [u8]) -> str { std.text.from_utf8_lossy(path) }
+
+/// A file that is written beside the one it will replace, which stays as it was until `place`. Whoever has one gives it
+/// either to `place` or to `drop`.
+pub linear struct NewFile { file: std.sys.AtomicFile, path: Vec<u8> }
+
+pub fn NewFile.create(path: [u8]) -> NewFile needs { std.sys.Fs } fails { Error } {
+    let to = std.path.OsPath.from_bytes(path)
+    let mode: u32 = 0o666
+    // What isn't there yet has no mode to keep. Any other trouble shows when the file is created.
+    if (try std.sys.Fs.stat_follow_os(to)) is .Ok(old) {
+        if old.kind is .Dir { fail os_error(std.os.EISDIR, path) }
+        mode = (old.mode & 0o777).to_u32()
+        // Replaces what a link points to, not the link.
+        if (try std.sys.Fs.stat_os(to)) is .Ok(own) {
+            if own.kind is .Symlink { to = std.path.OsPath.from_str(std.sys.Fs.resolve(show_path(path)) catch { std.sys.IoError { .. } => show_path(path) }) }
+        }
+    }
+    let file = std.sys.AtomicFile.create_os(to, mode) catch { std.sys.IoError { kind, .. } => fail os_error(errno_of(kind), path) }
+    NewFile { file: move file, path: path.to_vec() }
+}
+pub fn NewFile.write(f: NewFile, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    std.sys.AtomicFile.write_all(f.file, bytes) catch { std.sys.IoError { kind, .. } => fail os_error(errno_of(kind), f.path) }
+}
+/// Puts the file in its place, or removes it if that fails.
+pub fn NewFile.place(move f: NewFile) needs { std.sys.Fs } fails { Error } {
+    let NewFile { file, path } = move f
+    std.sys.AtomicFile.commit(move file) catch { std.sys.IoError { kind, .. } => fail os_error(errno_of(kind), path) }
+}
+pub fn NewFile.drop(move f: NewFile) needs { std.sys.Fs } {
+    let NewFile { file, .. } = move f
+    std.sys.AtomicFile.abort(move file)
+}

@@ -1,0 +1,57 @@
+/// The last step of a plan that ends in a file.
+namespace exec
+
+enum Target { Parquet { path: Vec<u8>, codec: parquet.Codec }, Csv { path: Vec<u8>, separator: str, header: bool } }
+
+/// The file that a step names.
+fn target_of(step: Node) -> Target fails { base.Error } {
+    let .Call { name, options, .. } = step else { fail garbled() }
+    if options.len() < 2 { fail garbled() }
+    let .Bytes(path) = options[0] else { fail garbled() }
+    let .Text(how) = options[1] else { fail garbled() }
+    if name == "write_parquet" { return .Parquet { path: path.clone(), codec: parquet.Codec.of(how)? } }
+    if options.len() != 3 { fail garbled() }
+    let .Bool(header) = options[2] else { fail garbled() }
+    .Csv { path: path.clone(), separator: how.clone(), header }
+}
+
+/// Runs a flow into a file, and leaves its columns without rows. The file is created first, so that a bad path fails before
+/// the work, not after it.
+fn write(mut f: Flow, mut st: Store, step: Node) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let all: Vec<u64> = [i for i in 0..f.ops.len()]
+    let fields = f.cols.fields.clone()
+    let outs = f.emits(all)
+    match target_of(step)? {
+        .Parquet { path, codec } => {
+            let sink = parquet.Write.new(fields, codec)
+            if st.dry { return }
+            check_types(fields)?
+            let file = base.NewFile.create(path)?
+            match move try parts<parquet.WriteWorker, Vec<parquet.Part>, parquet.Write>(f, st, outs, sink) {
+                .Ok(made) => sink.finish(move file, move made)?,
+                .Err(e) => {
+                    file.drop()
+                    fail move e
+                },
+            }
+        },
+        .Csv { path, separator, header } => {
+            let sink = platelet.csv.Write.new(fields, separator, header)?
+            if st.dry { return }
+            let file = base.NewFile.create(path)?
+            match move try parts<platelet.csv.WriteWorker, Vec<u8>, platelet.csv.Write>(f, st, outs, sink) {
+                .Ok(made) => sink.finish(move file, move made)?,
+                .Err(e) => {
+                    file.drop()
+                    fail move e
+                },
+            }
+        },
+    }
+    let part = st.add(base.Table { fields: move fields, blocks: [] })
+    f = Flow.over(st, move part)
+}
+/// What the sink makes of the rows, a unit at a time.
+fn parts<W, P, S: base.Sink<W, P>>(f: Flow, st: Store, outs: [Emit], sink: S) -> Vec<P> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    with_input<Vec<P>>(f, st, outs) { g, s => try { run<W, P, S>(g, s, sink, 0, s.units())? } }?
+}

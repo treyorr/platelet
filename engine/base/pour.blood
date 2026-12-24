@@ -1,0 +1,33 @@
+/// Tables that are in memory already, into a sink.
+namespace base
+
+/// What the sink makes of the rows of a table, in parts that follow each other.
+pub fn pour<W, P, S: Sink<W, P>>(t: TableView, sink: S) -> Vec<P> needs { std.tasks.Tasks, Caller } fails { Error } {
+    let l = Layout.of(t.rows)
+    let shelves: Vec<Shelf> = [Shelf.of(l, t.width, t.cols, false, [])]
+    let rows: u64 = 0
+    for r in t.rows { rows += r }
+    let s = TableScan.of(shelves, [Spot { shelf: 0, column: i } for i in 0..t.width], rows)
+    let units = Queue.of(s.units())
+    in_order(std.tasks.run_workers(units.width()) { _ => pour_worker<W, P, S>(s, sink, units) })?
+}
+fn pour_worker<W, P, S: Sink<W, P>>(s: TableScan, sink: S, units: Queue) -> Lot<P> needs { Caller } {
+    let out = Lot.new<P>()
+    let c = s.cursor()
+    let w = Sink.start<S>(sink)
+    while units.take() is .Some(i) { out.put(units, i, try pour_unit<W, P, S>(s, sink, i, mut c, mut w)) }
+    out
+}
+fn pour_unit<W, P, S: Sink<W, P>>(s: TableScan, sink: S, unit: u64, mut c: TableCursor, mut w: W) -> P needs { Caller } fails { Error } {
+    c.open(s, unit)
+    Sink.open<S>(sink, mut w)
+    loop {
+        if Caller.stopped() { fail stopped() }
+        let n = c.next(s)
+        if n == 0 { break }
+        for i in 0..s.spots.len() { c.load(s, i) }
+        let lanes: Vec<Lane> = [c.lane(s, i) for i in 0..s.spots.len()]
+        Sink.take<S>(sink, mut w, lanes, n, s.rows(unit))?
+    }
+    Sink.close<S>(sink, mut w)?
+}

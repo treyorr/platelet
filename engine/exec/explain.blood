@@ -12,7 +12,7 @@ fn write_plan(nodes: [Node], given: [Given], indent: str, mut out: Vec<str>) nee
     let found = dry_run(nodes, given)?
     let wants = needs_of(nodes[1..], found, Wanted.new(true))?
     let read: Vec<str> = [f.name.clone() for f in found[0].fields if wants[0].has(f.name)]
-    let source = if nodes[0] is .Call { name, .. } { if name == "frame" { "frame" } else { "$name ${parquet.show_path(file_of(nodes[0])?.1)}" } } else { "" }
+    let source = if nodes[0] is .Call { name, .. } { if name == "frame" { "frame" } else { "$name ${base.show_path(file_of(nodes[0])?.path)}" } } else { "" }
     out.push("$indent$source: ${if read.len() == found[0].fields.len() { "all" } else { "${read.len()} of" }} ${found[0].fields.len()} columns${if read.len() < found[0].fields.len() && read.len() > 0 { " (${std.text.join(read, ", ")})" } else { "" }}")
     for s in nodes[1..] {
         let .Call { name, args, options } = s else { continue }

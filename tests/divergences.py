@@ -95,6 +95,31 @@ DIVERGENCES = {
         "UInt64 if every value of the column fits, else String",
         "platelet has no 128-bit integers",
     ),
+    "csv-leading-zeros": Divergence(
+        "a CSV column of 01234 is Int64",
+        "it is String; and if a later value has leading zeros after the samples had none, ParseError",
+        "postcodes and account numbers would lose their zeros",
+    ),
+    "csv-samples": Divergence(
+        "types come from the first 100 rows of a CSV file, so a later value of another type fails the query",
+        "they come from 100 rows at each of nine places in the file",
+        "the first rows often don't show what a column holds",
+    ),
+    "csv-misplaced-quotes": Divergence(
+        'the CSV value "x"y"z" is read as xyz, and ""x"" as x',
+        "ParseError",
+        "it isn't CSV, and may be a sign that rows are torn",
+    ),
+    "csv-quotes-in-names": Divergence(
+        'a doubled quote in a column\'s name stays doubled: "c""d" is called c""d',
+        'the name is c"d',
+        "values are read that way, and write_csv writes names that way",
+    ),
+    "csv-carriage-returns": Divergence(
+        "a carriage return at the end of any CSV value is dropped",
+        "only one that ends a line is",
+        "no silent change of a value",
+    ),
     "strict-types": Divergence(
         "Booleans act as numbers, numbers turn into strings in when/then, coalesce and fill_null, "
         "and a Date compares with a Datetime",

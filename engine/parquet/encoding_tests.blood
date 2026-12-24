@@ -1,0 +1,200 @@
+namespace parquet
+
+/// Numbers as DELTA_BINARY_PACKED, in blocks of 128 with four miniblocks.
+@overflow(wrap)
+fn packed(xs: [u64]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for x in [128u64, 4, xs.len()] { push_varint(mut b, x) }
+    let first: i64 = if xs.len() > 0 { xs[0].to_i64() } else { 0 }
+    push_varint(mut b, ((first << 1) ^ (first >> 63)).to_u64())
+    let at: u64 = 1
+    while at < xs.len() {
+        let n = std.num.min(xs.len() - at, 128u64)
+        let least = std.i64.MAX
+        for i in at..at + n { least = std.num.min(least, (xs[i] - xs[i - 1]).to_i64()) }
+        push_varint(mut b, ((least << 1) ^ (least >> 63)).to_u64())
+        let bits: Vec<u8> = []
+        for m in 0..4u64 {
+            let width: u64 = 0
+            for i in m * 32..std.num.min(n, m * 32 + 32) { width = std.num.max(width, 64 - (xs[at + i] - xs[at + i - 1] - least.to_u64()).leading_zeros()) }
+            b.push(width.to_u8())
+            if m * 32 >= n { continue }
+            let mini: Vec<u8> = Vec.zeroed_u8(width * 4)
+            for i in m * 32..std.num.min(n, m * 32 + 32) {
+                let d = xs[at + i] - xs[at + i - 1] - least.to_u64()
+                for k in 0..width { if ((d >> k) & 1) == 1 { mini[((i - m * 32) * width + k) / 8] |= 1u8 << (((i - m * 32) * width + k) % 8).to_u8() } }
+            }
+            bits.push_bytes(mini)
+        }
+        b.push_bytes(bits)
+        at += n
+    }
+    b
+}
+
+@overflow(wrap)
+fn numbers(n: u64, width: u64) -> Vec<u64> { [std.hash.wymix(i + 1, 0x9E3779B97F4A7C15) & base.low_bits(width) for i in 0..n] }
+
+test "deltas of any width come back" {
+    for width in [0u64, 1, 7, 31, 32, 55, 57, 63, 64] {
+        for n in [0u64, 1, 2, 33, 129, 300] {
+            let xs = numbers(n, width)
+            let b = packed(xs)
+            let end = b.len()
+            let p: u64 = 0
+            let out: Vec<u64> = []
+            read_deltas(padded(b), mut p, end, n, mut out)?
+            assert p == end
+            for i in 0..n { assert out[i] == xs[i] }
+        }
+    }
+}
+
+fn delta_failure(b: [u8], n: u64) -> Option<Bad> {
+    let p: u64 = 0
+    let out: Vec<u64> = []
+    try { read_deltas(padded(b), mut p, b.len(), n, mut out)?; .None } catch { e => .Some(e) }
+}
+
+test "malformed deltas fail" {
+    let b = packed(numbers(300, 20))
+    for cut in 0..b.len() { assert delta_failure(b.view_of()[0..cut], 300) is .Some(_) }
+    assert delta_failure(b, 299) is .Some(.Rows)
+    assert delta_failure([0, 4, 5, 0], 5) is .Some(.Runs)               // blocks of nothing
+    assert delta_failure([128, 1, 0, 5, 0], 5) is .Some(.Runs)          // no miniblocks
+    assert delta_failure([128, 1, 4, 5, 0, 0, 65, 0, 0, 0], 5) is .Some(.Runs)   // numbers of 65 bits
+}
+
+fn texts(b: [u8], n: u64, front: bool) -> Vec<u8> fails { Bad } {
+    let out: Vec<u8> = []
+    let words: Vec<u64> = []
+    let kept: Vec<u64> = []
+    let size = plain_of_texts(padded(b), 0, b.len(), n, front, mut words, mut kept, mut out)?
+    out.truncate(size)
+    out
+}
+
+test "texts share the front of the one before" {
+    let b = packed([0, 2, 5])
+    b.push_bytes(packed([3, 3, 0]))
+    b.push_bytes(b"abcxyz")
+    assert texts(b, 3, true)? == [3u8, 0, 0, 0, 'a', 'b', 'c', 5, 0, 0, 0, 'a', 'b', 'x', 'y', 'z', 5, 0, 0, 0, 'a', 'b', 'x', 'y', 'z']
+}
+
+test "texts that lie about their lengths fail" {
+    let long = packed([2, 9])
+    long.push_bytes(b"abc")
+    assert (try texts(long, 2, false)) is .Err(.Truncated)
+    let first = packed([1])            // there is no text before it to share
+    first.push_bytes(packed([1]))
+    first.push_byte('a')
+    assert (try texts(first, 1, true)) is .Err(.Truncated)
+    // 100,000 texts of a megabyte each, from a megabyte.
+    let same: Vec<u64> = Vec.filled(100000, 1000000)
+    same[0] = 0
+    let own: Vec<u64> = Vec.filled(100000, 0)
+    own[0] = 1000000
+    let bomb = packed(same)
+    bomb.push_bytes(packed(own))
+    bomb.push_bytes(Vec.zeroed_u8(1000000))
+    assert (try texts(bomb, 100000, true)) is .Err(.Page)
+}
+
+test "streams of bytes are put together" {
+    let out: Vec<u8> = []
+    plain_of_streams([1, 2, 3, 4, 5, 6, 7, 8], 2, 4, mut out)
+    assert out.view_of()[0..8].eq([1u8, 3, 5, 7, 2, 4, 6, 8])
+}
+
+test "times become microseconds or are marked" {
+    let b: Vec<u8> = []
+    for x in [-1000i64, 1500, std.i64.MIN, 2000] { b.push_u64_le(x.to_u64()) }
+    let out: Vec<u8> = []
+    let odd: Vec<u64> = []
+    settle(b, 4, .Nanos, 8, mut out, mut odd)
+    assert odd == [1u64, 2]
+    assert std.bytes.load_i64_le(out, 0) == -1 && std.bytes.load_i64_le(out, 24) == 2
+    odd.clear()
+    settle(b, 4, .Times(1000), 8, mut out, mut odd)
+    assert odd == [2u64]
+    assert std.bytes.load_i64_le(out, 0) == -1000000
+}
+
+/// Statistics as a footer has them: field numbers with their values, ascending.
+fn stats_of(fields: [(u8, Vec<u8>)]) -> Vec<u8> {
+    let b: Vec<u8> = [0]     // place zero means that there are none
+    let last: u8 = 0
+    for f in fields {
+        b.push(((f.0 - last) << 4) | 8)
+        b.push(f.1.len().to_u8())
+        b.push_bytes(f.1)
+        last = f.0
+    }
+    b.push(0)
+    b
+}
+fn column_of(ty: base.Type, phys: i64, form: Form) -> Column { Column { field: base.Field.of("a", ty), leaf: 0, optional: true, phys, form } }
+fn word_of(x: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u64_le(x)
+    b
+}
+fn skipped(b: [u8], c: Column, ordered: bool, op: base.Compare, value: base.Literal) -> bool {
+    rules_out(b, Chunk { ty: c.phys, codec: 0, values: 10, start: 0, end: 0, stats: 1 }, c, ordered, base.Bound { column: 0, op, value: value.clone() })
+}
+
+test "statistics rule out what lies outside" {
+    let b = stats_of([(5, word_of(20)), (6, word_of(10))])
+    let c = column_of(.Int64, 2, .Same)
+    assert skipped(b, c, true, .Eq, .Int(9)) && skipped(b, c, true, .Eq, .Int(21)) && !skipped(b, c, true, .Eq, .Int(10))
+    assert skipped(b, c, true, .Lt, .Int(10)) && !skipped(b, c, true, .Le, .Int(10))
+    assert skipped(b, c, true, .Gt, .Int(20)) && !skipped(b, c, true, .Ge, .Int(20))
+    assert !skipped(b, c, true, .Ne, .Int(9))
+    assert !skipped(b, c, false, .Eq, .Int(9))        // compared in no defined order
+    assert !skipped(b, c, true, .Eq, .Text("9")) && !skipped(b, c, true, .Eq, .Date(9))
+}
+
+test "older statistics count for signed numbers only" {
+    let b = stats_of([(1, word_of(20)), (2, word_of(10))])
+    assert skipped(b, column_of(.Int64, 2, .Same), false, .Eq, .Int(9))
+    assert !skipped(b, column_of(.UInt64, 2, .Same), true, .Eq, .Int(9))
+    assert !skipped(b, column_of(.String, 6, .Text), true, .Eq, .Text("~"))
+}
+
+test "unsigned statistics are compared as such" {
+    let b = stats_of([(5, word_of(std.u64.MAX)), (6, word_of(10))])
+    let c = column_of(.UInt64, 2, .Same)
+    assert !skipped(b, c, true, .Gt, .Int(100)) && skipped(b, c, true, .Lt, .Int(10)) && !skipped(b, c, true, .Gt, .Int(-1))
+}
+
+test "NaN may hide behind the largest float" {
+    let b = stats_of([(5, word_of(20.0f64.to_bits())), (6, word_of((-0.0f64).to_bits()))])
+    let c = column_of(.Float64, 5, .Same)
+    assert !skipped(b, c, true, .Gt, .Float(20.0)) && !skipped(b, c, true, .Ge, .Float(30.0)) && skipped(b, c, true, .Eq, .Float(30.0))
+    assert skipped(b, c, true, .Lt, .Float(0.0)) && !skipped(b, c, true, .Le, .Float(0.0)) && !skipped(b, c, true, .Eq, .Float(0.0))
+    let nan = 0.0f64 / 0.0f64
+    assert !skipped(b, c, true, .Eq, .Float(nan)) && !skipped(b, c, true, .Lt, .Float(nan))
+    let bad = stats_of([(5, word_of(nan.to_bits())), (6, word_of(nan.to_bits()))])
+    assert !skipped(bad, c, true, .Eq, .Float(1.0))
+}
+
+test "nanoseconds are rounded away from what lies between" {
+    let b = stats_of([(5, word_of(2001)), (6, word_of((-1001i64).to_u64()))])
+    let c = column_of(.Datetime, 2, .Nanos)
+    assert !skipped(b, c, true, .Ge, .Datetime { us: 3, zone: "" }) && skipped(b, c, true, .Gt, .Datetime { us: 3, zone: "" })
+    assert !skipped(b, c, true, .Le, .Datetime { us: -2, zone: "" }) && skipped(b, c, true, .Lt, .Datetime { us: -2, zone: "" })
+    assert !skipped(b, c, true, .Eq, .Datetime { us: 9, zone: "UTC" })
+}
+
+test "damaged statistics rule out nothing" {
+    let b = stats_of([(5, word_of(20)), (6, word_of(10))])
+    let c = column_of(.Int64, 2, .Same)
+    for cut in 1..b.len() - 1 { assert !skipped(b.view_of()[0..cut], c, true, .Eq, .Int(9)) }
+    assert !skipped(stats_of([(5, [1, 2]), (6, [])]), c, true, .Eq, .Int(9))
+}
+
+test "a damaged Arrow schema is no schema" {
+    assert read_hints(b"not base64!").len() == 0
+    let some: Vec<u8> = [0xff, 0xff, 0xff, 0xff, 16, 0, 0, 0, 4, 0, 0, 0, 200, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]
+    for cut in 0..some.len() { assert (try hints(some.view_of()[0..cut])) is .Err(_) }
+}

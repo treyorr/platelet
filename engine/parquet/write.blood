@@ -1,0 +1,218 @@
+/// The sink that writes a Parquet file.
+namespace parquet
+
+/// A unit with fewer rows waits for its neighbours, so that a filter that leaves little doesn't make tiny row groups.
+const LEAST: u64 = 65536
+
+/// Row groups, each encoded by the worker that has the unit. The parts are for `finish`.
+pub struct Write { fields: Vec<base.Field>, codec: Codec, seed: base.Seed, least: u64, keep: base.Keep }
+pub struct WriteWorker { keep: base.KeepWorker, encoder: Encoder, group: Vec<u8> }
+pub enum Part { Rows(base.Block), Group { rows: u64, bytes: Vec<u8>, columns: Vec<Written> } }
+
+pub fn Write.new(fields: [base.Field], codec: Codec) -> Write needs { base.Caller } {
+    Write { fields: fields.to_vec(), codec, seed: base.Caller.seed(), least: LEAST, keep: base.Keep { types: [f.ty for f in fields] } }
+}
+
+impl base.Sink<WriteWorker, Vec<Part>> for Write {
+    fn start(s: Write) -> WriteWorker { WriteWorker { keep: base.Sink.start<base.Keep>(s.keep), encoder: Encoder.new(s.codec, s.seed), group: [] } }
+    fn open(s: Write, mut w: WriteWorker) { base.Sink.open<base.Keep>(s.keep, mut w.keep) }
+    fn take(s: Write, mut w: WriteWorker, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } { base.Sink.take<base.Keep>(s.keep, mut w.keep, lanes, n, expected)? }
+    fn close(s: Write, mut w: WriteWorker) -> Vec<Part> fails { base.Error } {
+        let out: Vec<Part> = []
+        for b in move base.Sink.close<base.Keep>(s.keep, mut w.keep)? {
+            if b.rows == 0 { continue }
+            if b.rows < s.least {
+                out.push(.Rows(move b))
+                continue
+            }
+            w.group.clear()
+            let columns: Vec<Written> = []
+            for c in b.cols { columns.push(w.encoder.column(c, mut w.group)?) }
+            out.push(.Group { rows: b.rows, bytes: w.group.view_of().to_vec(), columns: move columns })
+        }
+        out
+    }
+}
+
+/// Writes the parts to a file, and puts it in its place.
+pub fn Write.finish(s: Write, move file: base.NewFile, move parts: Vec<Vec<Part>>) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let all: Vec<Part> = []
+    for p in move parts { Vec.append_move(mut all, move p) }
+    let done = try s.write(file, move all)
+    match move done {
+        .Ok(_) => file.place()?,
+        .Err(e) => {
+            file.drop()
+            fail move e
+        },
+    }
+}
+
+/// What the footer says about a row group, and where it begins in the file.
+struct Placed { at: u64, rows: u64, len: u64, columns: Vec<Written> }
+
+fn Write.write(s: Write, file: base.NewFile, move parts: Vec<Part>) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let magic = "PAR1"
+    file.write(std.bytes.of_str(magic))?
+    let at: u64 = 4
+    let groups: Vec<Placed> = []
+    let small: Vec<base.Block> = []
+    for p in move parts {
+        match move p {
+            .Rows(b) => small.push(move b),
+            .Group { rows, bytes, columns } => {
+                s.write_small(file, std.mem.take(mut small), mut at, mut groups)?
+                file.write(bytes)?
+                groups.push(Placed { at, rows, len: bytes.len(), columns: move columns })
+                at += bytes.len()
+            },
+        }
+        if base.Caller.stopped() { fail base.stopped() }
+    }
+    s.write_small(file, move small, mut at, mut groups)?
+    let foot = s.footer(groups)
+    file.write(foot)?
+    let tail = std.bytes.Bytes.new()
+    tail.push_u32_le(foot.len().to_u32())
+    tail.push_str(magic)
+    file.write(tail)?
+}
+
+/// Joins small blocks that follow each other to row groups of the usual size.
+fn Write.write_small(s: Write, file: base.NewFile, move blocks: Vec<base.Block>, mut at: u64, mut groups: Vec<Placed>) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if blocks.len() == 0 { return }
+    let t = base.Table { fields: s.fields.clone(), blocks: move blocks }
+    let all = Write { fields: s.fields.clone(), codec: s.codec, seed: s.seed, least: 0, keep: base.Keep { types: s.keep.types.clone() } }
+    for made in move base.pour<WriteWorker, Vec<Part>, Write>(t.view(), all)? {
+        for p in move made {
+            if move p is .Group { rows, bytes, columns } {
+                file.write(bytes)?
+                groups.push(Placed { at, rows, len: bytes.len(), columns: move columns })
+                at += bytes.len()
+            }
+        }
+    }
+}
+
+fn Write.footer(s: Write, groups: [Placed]) -> Vec<u8> {
+    let t = Thrift.new()
+    t.i32(1, 2)
+    t.list(2, 12, s.fields.len() + 1)
+    t.open(0)
+    t.bytes(4, std.bytes.of_str("schema"))
+    t.i32(5, s.fields.len().to_i64())
+    t.close()
+    for f in s.fields { put_field(mut t, f) }
+    let rows: u64 = 0
+    for g in groups { rows += g.rows }
+    t.i64(3, rows.to_i64())
+    t.list(4, 12, groups.len())
+    for k in 0..groups.len() { s.put_group(mut t, groups[k], k) }
+    t.list(5, 12, 1)
+    t.open(0)
+    t.bytes(1, std.bytes.of_str("ARROW:schema"))
+    t.bytes(2, std.bytes.of_str(write_hints(s.fields)))
+    t.close()
+    t.bytes(6, std.bytes.of_str("platelet"))
+    // Every column is compared as its type says, which makes its statistics mean something.
+    t.list(7, 12, s.fields.len())
+    for _ in s.fields {
+        t.open(0)
+        t.open(1)
+        t.close()
+        t.close()
+    }
+    t.close()
+    std.mem.take(mut t.b)
+}
+
+/// The number of a type as Parquet stores it.
+fn phys_of(ty: base.Type) -> i64 {
+    match ty { .Boolean => 0, .Float32 => 4, .Float64 => 5, .String | .Other => 6, _ => if ty.width() == 8 { 2 } else { 1 } }
+}
+
+/// A field of the schema. Older readers know the converted type, field 6, and newer ones the logical one.
+fn put_field(mut t: Thrift, f: base.Field) {
+    t.open(0)
+    t.i32(1, phys_of(f.ty))
+    t.i32(3, 1)
+    t.bytes(4, std.bytes.of_str(f.name))
+    match f.ty {
+        .String | .Date => {
+            let text = f.ty is .String
+            t.i32(6, if text { 0 } else { 6 })
+            t.open(10)
+            t.open(if text { 1 } else { 6 })
+            t.close()
+            t.close()
+        },
+        .Datetime => {
+            if f.note != "" { t.i32(6, 10) }
+            t.open(10)
+            t.open(8)
+            t.flag(1, f.note != "")
+            t.open(2)
+            t.open(2)
+            t.close()
+            t.close()
+            t.close()
+            t.close()
+        },
+        .Int8 | .Int16 | .Int32 | .UInt8 | .UInt16 | .UInt32 | .UInt64 => {
+            let signed = f.ty.kind() is .Int
+            let size: i64 = match f.ty.width() { 1 => 0, 2 => 1, 4 => 2, _ => 3 }
+            t.i32(6, size + (if signed { 15 } else { 11 }))
+            t.open(10)
+            t.open(10)
+            t.byte(1, (f.ty.width() * 8).to_u8())
+            t.flag(2, signed)
+            t.close()
+            t.close()
+        },
+        _ => {},
+    }
+    t.close()
+}
+
+fn Write.put_group(s: Write, mut t: Thrift, g: Placed, number: u64) {
+    t.open(0)
+    t.list(1, 12, g.columns.len())
+    let raw: u64 = 0
+    for i in 0..g.columns.len() {
+        let w = g.columns[i]
+        raw += w.raw
+        t.open(0)
+        t.i64(2, 0)
+        t.open(3)
+        t.i32(1, phys_of(s.fields[i].ty))
+        t.list(2, 5, if w.codes { 3 } else { 2 })
+        push_zigzag(mut t.b, PLAIN)
+        push_zigzag(mut t.b, RLE)
+        if w.codes { push_zigzag(mut t.b, RLE_DICTIONARY) }
+        t.list(3, 8, 1)
+        t.item(std.bytes.of_str(s.fields[i].name))
+        t.i32(4, s.codec.id())
+        t.i64(5, w.values.to_i64())
+        t.i64(6, w.raw.to_i64())
+        t.i64(7, w.len.to_i64())
+        t.i64(9, (g.at + w.data).to_i64())
+        if w.codes { t.i64(11, (g.at + w.dict).to_i64()) }
+        t.open(12)
+        t.i64(3, w.nulls.to_i64())
+        if w.high is .Some(x) { t.bytes(5, x) }
+        if w.low is .Some(x) { t.bytes(6, x) }
+        if w.low.is_some() {
+            t.flag(7, true)
+            t.flag(8, true)
+        }
+        t.close()
+        t.close()
+        t.close()
+    }
+    t.i64(2, raw.to_i64())
+    t.i64(3, g.rows.to_i64())
+    t.i64(5, g.at.to_i64())
+    t.i64(6, g.len.to_i64())
+    if number <= 32767 { t.i16(7, number.to_i64()) }
+    t.close()
+}
