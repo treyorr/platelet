@@ -2,7 +2,7 @@
 namespace base
 
 /// `Other` is a column we can name but not read. Its field says what it is.
-@derive(Copy, Eq)
+@derive(Copy, Eq, Hash)
 pub enum Type { Boolean, Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64, Float32, Float64, String, Date, Datetime, Duration, Other }
 
 /// How values look in flight: `Int` as `i64`, `UInt` as `u64`, `Float` as `f64`, all three in 64-bit words, and

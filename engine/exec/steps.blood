@@ -16,12 +16,13 @@ fn Wanted.reads(mut w: Wanted, n: Node) {
 }
 
 /// What checking a step found out, for running it: the columns after it, and whether it answers one row whatever comes in,
-/// and whether an expression in it needs all rows in memory.
-struct Found { fields: Vec<base.Field>, single: bool, held: bool }
-fn Found.none() -> Found { Found { fields: [], single: false, held: false } }
+/// whether an expression in it needs all rows in memory, and whether the next step may leave most rows out.
+struct Found { fields: Vec<base.Field>, single: bool, held: bool, cut: bool }
+fn Found.none() -> Found { Found { fields: [], single: false, held: false, cut: false } }
 
 fn apply(mut f: Flow, mut st: Store, step: Node, want: Wanted, found: Found) -> bool needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let .Call { name, args, options } = step else { fail garbled() }
+    f.forget()
     match name {
         "filter" => filter(mut f, mut st, args)?,
         "select" => return project(mut f, mut st, args, want, found, false)?,
@@ -34,7 +35,7 @@ fn apply(mut f: Flow, mut st: Store, step: Node, want: Wanted, found: Found) -> 
             let .Int(n) = options[0] else { fail garbled() }
             cut_rows(mut f, mut st, 0 - n, .Some(n.to_u64()))?
         },
-        "sort" => sort(mut f, mut st, args, options)?,
+        "sort" => sort(mut f, mut st, args, options, found)?,
         "group_by" => {
             if options.len() != 1 { fail garbled() }
             let .Int(keys) = options[0] else { fail garbled() }
@@ -225,9 +226,10 @@ fn cut_rows(mut f: Flow, mut st: Store, from: i64, n: Option<u64>) needs { std.s
     let short = if from < 0 && back > rows { back - rows } else { 0 }
     let count = if n is .Some(k) { std.num.min(k - std.num.min(k, short), rows - start) } else { rows - start }
     f.rel.slice(mut st, start, count)
+    f.numbers = []
 }
 
-fn sort(mut f: Flow, mut st: Store, args: [Node], options: [base.Literal]) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+fn sort(mut f: Flow, mut st: Store, args: [Node], options: [base.Literal], found: Found) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     if options.len() != args.len() * 2 { fail garbled() }
     let nodes: Vec<Node> = []
     for a in args { nodes.push(spread(a, [])?) }
@@ -247,9 +249,25 @@ fn sort(mut f: Flow, mut st: Store, args: [Node], options: [base.Literal]) needs
         keys.push(Emit { op: v.op, ty: v.ty })
     }
     if st.dry || keys.len() == 0 { return }
+    // Columns that are likely to be read as a whole move along with the keys, if there are too many rows for the cache.
+    let live = f.live()
+    let along: Vec<u64> = [i for i in live if f.rel.rows > CARRY && !found.cut && f.bare(i) && !(f.cols.fields[i].ty.kind() is .Text) && !(f.cols.fields[i].ty is .Other)]
+    if along.len() > MANY { along = [] }
+    let types: Vec<base.Type> = [f.cols.fields[i].ty for i in along]
+    for e in f.emits(along) { keys.push(e) }
     let stacks = pile(f, st, by, keys)?
-    f.rel.pick(mut st, rows.order(by, stacks)?)
+    let rows.Order { rows, blocks } = move rows.order(by, stacks, types)?
+    f.rel.pick(mut st, move rows)
+    f.numbers = []
+    if along.len() == 0 { return }
+    let shelf = f.rel.parts.len()
+    let part = st.add(base.Table { fields: f.fields(along), blocks: move blocks })
+    f.rel.parts.push(move part)
+    for k in 0..along.len() { f.rel.cols[f.lane_at(f.ops[along[k]])] = base.Spot { shelf, column: k } }
 }
+/// More rows than this are sorted with their columns, unless these are too many.
+const CARRY: u64 = 524288
+const MANY: u64 = 8
 
 /// One row for each group: the keys, then the aggregates.
 fn group_by(mut f: Flow, mut st: Store, args: [Node], keys: u64, want: Wanted, found: Found) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
@@ -265,7 +283,7 @@ fn group_by(mut f: Flow, mut st: Store, args: [Node], keys: u64, want: Wanted, f
     for a in args[0..keys] { by.push(spread(a, [])?) }
     let of: Vec<Node> = []
     let which: Vec<u64> = []
-    let calls: Vec<Node> = []
+    let calls = Distinct.new()
     for i in keys..args.len() {
         if !want.has(names[i]) { continue }
         let n = in_groups(args[i], by, mut calls)?
@@ -274,10 +292,10 @@ fn group_by(mut f: Flow, mut st: Store, args: [Node], keys: u64, want: Wanted, f
     }
     // What the aggregates and the keys are computed from may need several rows itself.
     let first: Vec<Node> = by.clone()
-    for c in calls { if c is .Call { args: inner, .. } { for a in inner { first.push(a.clone()) } } }
+    for c in calls.nodes { if c is .Call { args: inner, .. } { for a in inner { first.push(a.clone()) } } }
     resolve(mut f, mut st, first, false)?
     let held = false
-    for c in calls { held = held || !is_running(c)? }
+    for c in calls.nodes { held = held || !is_running(c)? }
     st.held = st.held || held
     if held && !f.settled() {
         settle(mut f, mut st, ALL)?
@@ -288,7 +306,7 @@ fn group_by(mut f: Flow, mut st: Store, args: [Node], keys: u64, want: Wanted, f
         let v = lower(mut f, n)?
         vals.push(typed(mut f.prog, v)?)
     }
-    let r = reduce_all(mut f, mut st, vals, calls)?
+    let r = reduce_all(mut f, mut st, vals, calls.nodes)?
     let g = Flow.over(st, move r.rel)
     let fields: Vec<base.Field> = []
     let ops: Vec<u64> = []
@@ -297,9 +315,9 @@ fn group_by(mut f: Flow, mut st: Store, args: [Node], keys: u64, want: Wanted, f
         fields.push(base.Field { name: names[i].clone(), ty: v.ty, note: v.note.clone() })
         ops.push(v.op)
     }
-    for i in 0..calls.len() {
+    for i in 0..calls.nodes.len() {
         let v = g.add_lane(r.fields[keys + i], r.fields[keys + i].name)
-        g.remember(node_key(calls[i]), move v)
+        g.remember(node_key(calls.nodes[i]), move v)
     }
     g.outside = .Some(Columns.of(f.cols.fields.clone()))
     let k: u64 = 0
@@ -322,21 +340,27 @@ fn group_by(mut f: Flow, mut st: Store, args: [Node], keys: u64, want: Wanted, f
 }
 
 /// Collects the aggregates of an expression in `agg`. Aggregates and windows inside them see the rows of one group.
-fn in_groups(n: Node, by: [Node], mut calls: Vec<Node>) -> Node fails { base.Error } {
-    let .Call { name, args, options } = n else { return n.clone() }
+fn in_groups(n: Node, by: [Node], mut calls: Distinct) -> Node fails { base.Error } {
+    let .Call { args, .. } = n else { return n.clone() }
+    if is_wide_call(n)? { return group_call(n, by, mut calls)? }
+    let inner: Vec<Node> = []
+    for a in args { inner.push(in_groups(a, by, mut calls)?) }
+    with_args(n, move inner)
+}
+@inline(never)
+fn group_call(n: Node, by: [Node], mut calls: Distinct) -> Node fails { base.Error } {
+    let .Call { name, args, options } = n else { fail garbled() }
     let role = called(name, args, options)?.role
     if role is .Over { fail base.unsupported("over() inside agg() isn't supported yet") }
-    if is_wide(role) && !(role is .Rows || role is .Reduce(_)) { fail base.mismatch("$name() has many values in a group, and platelet has no lists\n  aggregate it, such as .sum(), or .first()") }
+    if !(role is .Rows || role is .Reduce(_)) { fail base.mismatch("$name() has many values in a group, and platelet has no lists\n  aggregate it, such as .sum(), or .first()") }
     let inner: Vec<Node> = []
-    if is_wide(role) {
-        for a in args { inner.push(spread(a, by)?) }
-        let out: Node = .Call { name: name.clone(), args: move inner, options: options.clone() }
-        let key = node_key(out)
-        let there = false
-        for c in calls { there = there || node_key(c) == key }
-        if !there { calls.push(out.clone()) }
-        return out
-    }
-    for a in args { inner.push(in_groups(a, by, mut calls)?) }
-    .Call { name: name.clone(), args: move inner, options: options.clone() }
+    for a in args { inner.push(spread(a, by)?) }
+    let out = with_args(n, move inner)
+    calls.add(out)
+    out
+}
+/// The same call with other arguments.
+@inline(never)
+fn with_args(n: Node, move args: Vec<Node>) -> Node {
+    if n is .Call { name, options, .. } { .Call { name: name.clone(), args: move args, options: options.clone() } } else { n.clone() }
 }

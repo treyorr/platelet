@@ -14,14 +14,14 @@ pub struct Numbered<K> { groups: Groups<K>, ids: Vec<u32>, counts: Vec<u32>, ord
 fn Numbered.new<K: std.Copy>(seed: base.Seed) -> Numbered<K> { Numbered<K> { groups: Groups.new<K>(0, seed), ids: [], counts: [], order: [], ends: [] } }
 
 impl<K: Key + std.Copy + std.Storable> base.Sink<NumberWorker<K>, Numbered<K>> for Number<K> {
-    fn start(s: Number<K>) -> NumberWorker<K> { NumberWorker<K> { keyed: Keyed.new(s.keys), index: Index { slots: [] }, batch: Vec.filled(base.BATCH, 0), now: Numbered.new<K>(s.seed) } }
+    fn start(s: Number<K>) -> NumberWorker<K> { NumberWorker<K> { keyed: Keyed.new(s.keys, s.seed), index: Index { slots: [] }, batch: Vec.filled(base.BATCH, 0), now: Numbered.new<K>(s.seed) } }
     fn open(s: Number<K>, mut w: NumberWorker<K>) {
         w.now = Numbered.new<K>(s.seed)
         reset_index(mut w.index, 0)
-        w.keyed.known_dict = 0
+        w.keyed.open()
     }
     fn take(s: Number<K>, mut w: NumberWorker<K>, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } {
-        w.keyed.load(lanes, n, true)
+        w.keyed.load(lanes, n, false)
         Keyed.assign<K>(mut w.keyed, lanes, n, w.now.ids.len(), mut w.now.groups, mut w.index, mut w.batch.slice_mut(0, n))
         base.append<u32>(mut w.now.ids, w.batch.view_of()[0..n])
         check_heap(w.now.groups.heap.len())?

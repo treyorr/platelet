@@ -31,16 +31,21 @@ fn write_plan(nodes: [Node], given: [Given], indent: str, mut out: Vec<str>) nee
 
 /// An expression, near enough to how it was written.
 fn show_node(n: Node) -> str {
+    let parts: Vec<str> = []
+    if n is .Call { args, .. } { for a in args { parts.push(show_node(a)) } }
+    show_with(n, parts)
+}
+@inline(never)
+fn show_with(n: Node, parts: [str]) -> str {
     match n {
         .Column(name) => "\"$name\"",
         .Value(l) => shown_literal(l),
-        .Call { name, args, options } => {
+        .Call { name, options, .. } => {
             let shown = try { function(name)?.shown } catch { base.Error { .. } => name.clone() }
-            let parts: Vec<str> = [show_node(a) for a in args]
             if name == "alias" && options.len() == 1 { if options[0] is .Text(to) { return "${parts[0]} as $to" } }
-            if args.len() == 2 && shown.len() <= 2 { return "(${parts[0]} $shown ${parts[1]})" }
+            if parts.len() == 2 && shown.len() <= 2 { return "(${parts[0]} $shown ${parts[1]})" }
             if parts.len() == 0 { return "$shown()" }
-            let rest: Vec<str> = parts.view_of()[1..].to_vec()
+            let rest: Vec<str> = parts[1..].to_vec()
             for o in options { rest.push(shown_literal(o)) }
             "${parts[0]}.$shown(${std.text.join(rest, ", ")})"
         },

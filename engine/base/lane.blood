@@ -78,6 +78,10 @@ pub fn Register.coded(r: Register, ty: Type, words: [u64], views: [View], heap: 
 /// Decodes the rows that count into `r`, in flight. Views keep pointing into the lane's heap.
 pub fn Lane.load(l: Lane, mut r: Register) {
     l.load_nulls(mut r)
+    l.load_values(mut r)
+}
+/// The same behind `load_nulls`.
+fn Lane.load_values(l: Lane, mut r: Register) {
     if l.ty.kind() is .Text {
         grow(mut r.views, l.kept + 64, NO_VIEW)
         match l.held {

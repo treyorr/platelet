@@ -159,21 +159,37 @@ pub fn compact_bits(bits: [u64], n: u64, sel: [u64], mut out: [u64]) -> u64 {
     let word: u64 = 0
     for w in 0..words(n) {
         let x = if sel.len() == 0 { low_bits(n - w * 64) } else { sel[w] }
-        let v = bits[w]
-        while x != 0 {
-            let bit = (v >> x.trailing_zeros()) & 1
-            word |= bit << (j & 63)
-            set += bit
-            j += 1
-            if (j & 63) == 0 {
-                out[(j >> 6) - 1] = word
-                word = 0
-            }
-            x &= x - 1
+        if x == 0 { continue }
+        let k = x.popcount()
+        let found = bits[w] & x
+        let ones = found.popcount()
+        set += ones
+        let now = if x == std.u64.MAX { found } else { squeeze_bits(found, x, k, ones) }
+        let at = j & 63
+        word |= now << at
+        j += k
+        if at + k >= 64 {
+            out[(j >> 6) - 1] = word
+            word = if at == 0 { 0 } else { now >> (64 - at) }
         }
     }
     if (j & 63) != 0 { out[j >> 6] = word }
     set
+}
+/// The bits of `found` at the places that are set in `x`, moved together. Of its `k` places, `ones` are set in `found`. Takes as
+/// many steps as there are zeros or ones, whatever is less.
+@inline(always)
+@overflow(wrap)
+priv fn squeeze_bits(found: u64, x: u64, k: u64, ones: u64) -> u64 {
+    let few = ones * 2 < k
+    let left = if few { found } else { x ^ found }
+    let out: u64 = 0
+    while left != 0 {
+        let bit = left & (0 - left)
+        out |= 1u64 << (x & (bit - 1)).popcount()
+        left ^= bit
+    }
+    if few { out } else { ~out & low_bits(k) }
 }
 
 /// Selects among the rows that `sel` selects: the k-th of them stays if bit k of `hits` is set.

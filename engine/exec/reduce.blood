@@ -2,18 +2,23 @@
 namespace exec
 
 /// What a group stage is asked for. Lanes and cells that several aggregates need are there once.
-struct Tally { keys: Vec<Val>, values: Vec<Emit>, cells: Vec<rows.Cell>, outs: Vec<rows.Out>, fields: Vec<base.Field> }
-fn Tally.new(keys: [Val]) -> Tally { Tally { keys: keys.to_vec(), values: [], cells: [], outs: [], fields: [] } }
+struct Tally {
+    keys: Vec<Val>, values: Vec<Emit>, cells: Vec<rows.Cell>, outs: Vec<rows.Out>, fields: Vec<base.Field>
+    value_at: Map<Emit, u64>, cell_at: Map<rows.Cell, u64>       // where each of them stands
+}
+fn Tally.new(keys: [Val]) -> Tally { Tally { keys: keys.to_vec(), values: [], cells: [], outs: [], fields: [], value_at: Map.new(), cell_at: Map.new() } }
 
 fn Tally.value(mut t: Tally, v: Val) -> u64 {
     let e = Emit { op: v.op, ty: v.ty }
-    for i in 0..t.values.len() { if t.values[i] == e { return i } }
+    if t.value_at.lookup(e) is .Some(i) { return i }
+    t.value_at.insert(e, t.values.len())
     t.values.push(e)
     t.values.len() - 1
 }
 fn Tally.cell(mut t: Tally, fold: rows.Fold, source: u64) -> u64 {
     let c = rows.Cell { fold, source }
-    for i in 0..t.cells.len() { if t.cells[i] == c { return i } }
+    if t.cell_at.lookup(c) is .Some(i) { return i }
+    t.cell_at.insert(c, t.cells.len())
     t.cells.push(c)
     t.cells.len() - 1
 }

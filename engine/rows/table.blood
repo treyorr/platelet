@@ -78,9 +78,12 @@ fn reset_index(mut ix: Index, groups: u64) {
 fn reserve_index<K: Key + std.Copy>(mut ix: Index, g: Groups<K>, more: u64) {
     let want = ix.slots.len()
     while want < (g.keys.len() + more) * 2 { want *= 2 }
-    if want == ix.slots.len() { return }
-    ix.slots = Vec.filled(want, 0)
-    let mask = want - 1
+    if want != ix.slots.len() { build_index<K>(mut ix, g, want) }
+}
+/// Puts all groups into a new index.
+fn build_index<K: Key + std.Copy>(mut ix: Index, g: Groups<K>, slots: u64) {
+    ix.slots = Vec.filled(slots, 0)
+    let mask = slots - 1
     for i in 0..g.keys.len() {
         if i == g.null.to_u64() { continue }
         let hv = Key.hash<K>(g.keys[i], g.heap, g.seed)
@@ -151,49 +154,11 @@ fn assign_codes<K: Key + std.Copy>(codes: [u32], dict: [K], heap: [u8], valid: [
     }
 }
 
-/// The keys of a batch, one a row, which are the first lanes.
-struct Keyed {
-    columns: Vec<base.Register>  // per key, and one more for several keys packed
-    known: Vec<u32>              // dictionary code -> group
-    known_dict: u64              // the dictionary that `known` is about
-}
-fn Keyed.new(keys: u64) -> Keyed { Keyed { columns: [base.Register.new() for _ in 0..keys + 1], known: [], known_dict: 0 } }
-/// Loads them, or only codes if there are some and `coded` says that these will do.
-fn Keyed.load(mut k: Keyed, lanes: [base.Lane], n: u64, coded: bool) {
-    let keys = k.columns.len() - 1
-    if keys > 1 {
-        for i in 0..keys { lanes[i].load(mut k.columns[i]) }
-        let to = std.mem.replace(mut k.columns[keys], base.Register.new())
-        pack(lanes[0..keys], k.columns, n, mut to)
-        k.columns[keys] = move to
-    } else if lanes[0].held is .Codes && coded && !(lanes[0].ty.kind() is .Float) {
-        lanes[0].load_nulls(mut k.columns[0])
-        lanes[0].load_codes(mut k.columns[0])
-    } else {
-        lanes[0].load(mut k.columns[0])
-        if lanes[0].ty.kind() is .Float { for i in 0..n { k.columns[0].words[i] = base.canonical(k.columns[0].words[i]) } }
-    }
-}
-/// The groups of what was loaded, with codes. `row` numbers the first.
-fn Keyed.assign<K: Key + std.Copy>(mut k: Keyed, lanes: [base.Lane], n: u64, row: u64, mut g: Groups<K>, mut ix: Index, mut out: [u32]) {
-    let keys = k.columns.len() - 1
-    let key = lanes[0]
-    if keys > 1 { assign<K>(Key.loaded<K>(k.columns[keys]), k.columns[keys].heap, [], row, mut g, mut ix, mut out) }
-    else if key.held is .Codes && !(key.ty.kind() is .Float) {
-        let dict = Key.dict<K>(key)
-        if k.known_dict != key.dict || k.known.len() < dict.len() {
-            k.known = Vec.filled(dict.len(), NONE)
-            k.known_dict = key.dict
-        }
-        assign_codes<K>(k.columns[0].codes.view_of()[0..n], dict, key.heap, k.columns[0].flags(), row, mut k.known, mut g, mut ix, mut out)
-    } else { assign<K>(Key.loaded<K>(k.columns[0]), key.heap, k.columns[0].flags(), row, mut g, mut ix, mut out) }
-}
-
 /// One array of aggregate state. `source` is the number of a lane behind the keys. `Moments` are for the variance, and take floats.
 /// `First` and `Last` count nulls as values. The folds that end in S are for text.
-@derive(Copy, Eq)
+@derive(Copy, Eq, Hash)
 pub enum Fold { Rows, Count, SumI, SumU, SumF, MinI, MaxI, MinU, MaxU, MinF, MaxF, First, Last, MinS, MaxS, FirstS, LastS, Moments }
-@derive(Copy, Eq)
+@derive(Copy, Eq, Hash)
 pub struct Cell { pub fold: Fold, pub source: u64 }
 
 /// Words of state per group: integer sums are 128 bits wide, so only the final value can overflow. A first or last value
@@ -219,10 +184,10 @@ fn Fold.start(f: Fold) -> u64 {
     }
 }
 
-/// Gives new groups their starting state.
-fn widen<K: std.Copy>(mut g: Groups<K>, cells: [Cell]) {
+/// Gives new groups their starting state. Integer sums that are `narrow` have one word.
+fn widen<K: std.Copy>(mut g: Groups<K>, cells: [Cell], narrow: [bool]) {
     for c in 0..cells.len() {
-        let want = g.keys.len() * cells[c].fold.width()
+        let want = g.keys.len() * (if narrow.len() > 0 && narrow[c] { 1 } else { cells[c].fold.width() })
         let start: [u64; 64] = [cells[c].fold.start(); 64]
         let have = g.cells[c].len()
         while have < want {
@@ -286,6 +251,22 @@ fn add_wide(mut acc: [u64], g: u64, lo: u64, hi: u64) {
     let carry: u64 = if sum < lo { 1 } else { 0 }
     acc[g * 2] = sum
     acc[g * 2 + 1] += hi + carry
+}
+/// Whether the sum of 2^30 of these integers, which is more than a unit has, is sure to fit 64 bits.
+@inline(never)
+fn small(xs: [u64]) -> bool {
+    let bits: u64 = 0
+    for x in xs { bits |= x ^ sign(x) }
+    bits < 1u64 << 32
+}
+/// Sums of one word each, with the high words that they lack.
+fn wide(xs: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(xs.len() * 2)
+    for x in xs {
+        out.push(x)
+        out.push(sign(x))
+    }
+    out
 }
 /// The high word of a 64-bit integer widened to 128 bits.
 @inline(always)

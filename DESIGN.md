@@ -209,14 +209,18 @@ flow so far as one pipeline: a source (Parquet, CSV or a frame), the program and
 table, sort keys, a file). What comes out is a table in the query's store, and the flow goes on from there.
 
 An expression may need all rows in the middle, as in `x - x.mean()`. Such parts are computed first, become columns of the source,
-and the rest of the expression goes on as if they had always been there.
+and the rest of the expression goes on as if they had always been there. They are known by their words, `sum(x)`, for one step only: in
+the next one, `x` or the rows may be others.
+
+Expressions nest, up to 200 deep, and any thread may call us, with a stack of 512 KiB on macOS. So the functions that recurse over an
+expression keep what needs room in functions of its own, and a level costs about 500 bytes. A test runs the deepest one on 256 KiB.
 
 **Checking runs the same code.** `check` applies the step to a flow without rows, so an expression that passes is one that can run,
 and the rules are written once. `collect()` too first applies the steps dry, then goes back over them to see which columns
 each needs, and then runs them without the others. `explain()` prints what the dry run did.
 
 **Rows are picked, not moved.** A sort leaves a list of row numbers, and so does a join for each side. The columns stay where they are
-and are gathered by whichever step reads them next, a batch at a time. A column that no one reads costs nothing, and a filter
+and are gathered by whichever step reads them next, a batch at a time. Large sorts make an exception (below). A column that no one reads costs nothing, and a filter
 after a sort gathers only the columns it tests.
 
 A sink is a trait. A source can't be one, because Blood's traits are pure and a source reads files. So every source has
@@ -253,9 +257,16 @@ compacted once, after the last test, and only then loaded.
 reports the rows where it did, and they count only if the row is still selected and `when/then` chose that branch.
 
 **Group-by.** A single key that isn't text is a word, and a single text a view. Several keys are packed into one text of a few bytes
-per value, so there are two kinds of tables whatever the keys. A unit aggregates into its own small table. If its keys turn out mostly distinct, judged by how often the
-first rows repeat a key, the table is given up and the unit's remaining rows are partitioned by hash. Each partition is
-then merged into a table sized from its row count. The choice depends only on the data.
+per value, so there are two kinds of tables whatever the keys. A unit aggregates into its own small table. If its keys turn out mostly
+distinct, or the table gets more groups than an eighth of the unit's rows, the table is given up and the unit's remaining rows are
+partitioned by hash, in runs of 65,536 so that a run fits the cache. Each partition is then merged into a table sized from its row
+count. The choice depends only on the data.
+
+Packing several keys is slow, so a unit first numbers the values of each key by itself. The numbers are the digits of a code that finds
+the group in a list, and only a new group is packed. If more than 262,144 codes are possible, the unit packs from there on.
+
+Sums of integers are 128 bits wide, so only a result can overflow. As long as a unit's values are below 2^32, 64 bits are enough for the
+unit, and it adds with those.
 
 **First-seen order** needs no sort. Every group remembers its first row. Marking those rows in a bitmap makes
 the output position of a group the number of marks before it, and groups inside a partition are already in
@@ -264,7 +275,9 @@ ascending order, so the output is filled in parallel, one chunk at a time.
 **Sort.** Every key becomes a number whose unsigned order is the order asked for, nulls and descending included, and as many as fit
 share a word. The rows are cut into ranges of about equal count by their first word, at values found in a sample taken at fixed places,
 and each range is radix-sorted by one worker. Rows that tie are ordered by the words after it, and last by position. Text gives
-its first eight bytes, and only ties look at the rest.
+its first eight bytes, and only ties look at the rest. When there are more rows than the cache holds, up to eight columns of fixed width
+move along with the keys, because gathering them afterwards would read memory at random. A step that keeps only some of the rows
+turns that off.
 
 **Windows.** `over` moves inwards to the aggregates and windows it is around. The rows are numbered by group, in the order in which
 groups first appear; windows with the same keys share the numbers. An aggregate over groups is a group-by whose result is not copied to

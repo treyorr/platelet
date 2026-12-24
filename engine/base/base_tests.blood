@@ -44,6 +44,13 @@ test "selection kernels agree with a plain loop" {
         assert compact<u64, Words>(Words { xs }, n, sel, mut got.view_of_mut()) == want.len()
         assert got.view_of()[0..want.len()] == want.view_of()
         assert count_bits(sel) == want.len()
+        for flags in [0u64, std.u64.MAX, 0x5555555555555555, 0xfffffffffffffff7, 0x0000100000000001] {
+            let bits: Vec<u64> = [flags.rotate_left(w) & low_bits(n - w * 64) for w in 0u64..words(n)]
+            let kept: Vec<bool> = [has(bits, x / 3) for x in want]
+            let moved: Vec<u64> = Vec.filled(words(n) + 1, 0)
+            assert compact_bits(bits, n, sel, mut moved.view_of_mut()) == count_bits(moved)
+            for i in 0..want.len() { assert ((moved[i / 64] >> (i % 64)) & 1 == 1) == kept[i] }
+        }
     }
 }
 

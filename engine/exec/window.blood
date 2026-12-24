@@ -284,7 +284,9 @@ fn unique(mut f: Flow, mut st: Store, args: [Node], options: [base.Literal]) nee
     let outs = f.emits(which)
     check_types(f.fields(which))?
     let list = if outs.len() == 1 && !(outs[0].ty.kind() is .Text) { different<u64>(f, st, outs, stays)? } else { different<base.View>(f, st, outs, stays)? }
-    if list.len() < f.rel.rows { f.rel.pick(mut st, move list) }
+    if list.len() == f.rel.rows { return }
+    f.rel.pick(mut st, move list)
+    f.numbers = []
 }
 fn different<K: rows.Key + std.Copy + std.Storable>(f: Flow, st: Store, outs: [Emit], stays: rows.Stays) -> Vec<u32> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     with_input<Vec<u32>>(f, st, outs) { g, s => try {

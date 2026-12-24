@@ -156,13 +156,15 @@ enum Fold { Rows Count SumI .. LastS Moments }          what is kept of a group 
 enum Made { .. }                                        how an output is made of keys and cells: rows/group.blood
 struct Out { name: str, ty: Type, made: Made }
 trait Key                                               u64 for one key that isn't text, else View. Several keys are packed into one text
+struct Keyed                                            from key lanes to the group of each row: .open(), .load(lanes, n, whole), .assign<K>(..)
 Group.new<K: Key>(move types: Vec<Type>, lanes, cells: [Cell], move outs: Vec<Out>, input) -> Group<K> needs C       types: of the keys
 Group<K> implements Sink<GroupWorker<K>, Part<K>>       the first lanes are the keys; without any, all rows are one group
 finish<K>(s: Group<K>, move parts: Vec<Part<K>>) -> Vec<Block> needs T, C !         groups in first-seen order
 
 struct By { ty: Type, down: bool, last: bool }          last: nulls go last
 struct Pile { by: Vec<By> }                             implements Sink<PileWorker, Stack>: the keys of a sort, one lane each. More lanes stay as they are
-order(by: [By], stacks: [Stack]) -> Vec<u32> needs T, C !                        the rows in order, for a shelf to pick
+order(by: [By], stacks: [Stack], carried: [Type]) -> Order needs T, C !          the rows in order, for a shelf to pick; lanes after the keys move along
+struct Order { rows: Vec<u32>, blocks: Vec<Block> }     blocks: the carried columns, in the new order
 
 Number.new<K: Key>(keys, input) -> Number<K> needs C    implements Sink<NumberWorker<K>, Numbered<K>>: the lanes are keys, of a table without tests
 number<K>(s, parts: [Numbered<K>]) -> Ids needs T, C !  the group of each row, in first-seen order, and where each group begins once rows are sorted by it
@@ -209,7 +211,7 @@ Program  expressions over the columns of an input, each operation once
 Flow     a source (rows in memory or a File), a program, the tests its rows must pass, and what each column of the frame is made of
 settle   runs a flow and leaves one that reads what came out
 resolve  replaces the parts of an expression that need all rows (aggregates, windows) by columns
-apply    one step of a plan, on a flow
+apply    one step of a plan, on a flow; what `resolve` found out is forgotten when the next begins
 Stage    the operations one run needs, in order   Machine   one worker's buffers for them   Filter   tests that need no buffers
 ```
 

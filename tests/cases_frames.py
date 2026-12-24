@@ -153,6 +153,26 @@ frame("pipeline/unused columns", lambda pl, f: f.t.with_columns((pl.col("i") // 
 frame("pipeline/a frame used twice", lambda pl, f: (
     lambda g: g.join(g.group_by("k").agg(pl.col("i").max().alias("top")), on="k").filter(pl.col("i") == pl.col("top")))(f.t.select("k", "i", "id")))
 
+# The same expression before and after a step that changes what it means.
+AGAIN = {
+    "filter": lambda pl, t: t.filter(pl.col("id") > pl.col("id").mean()),
+    "two filters": lambda pl, t: t.filter(pl.col("id") * 3 > pl.len()).filter(pl.col("id") * 2 > pl.len()),
+    "head": lambda pl, t: t.head(7),
+    "sort": lambda pl, t: t.sort("i", "id", descending=True, nulls_last=True),
+    "unique": lambda pl, t: t.unique("i", keep="first").sort("id"),
+    "another column": lambda pl, t: t.with_columns(pl.col("id") * 2 + 1),
+    "another key": lambda pl, t: t.with_columns(pl.col("id") % 3 == 0).with_columns(k=pl.col("id")),
+    "rename": lambda pl, t: t.rename({"id": "k", "k": "id"}),
+    "select": lambda pl, t: t.select("t", "o", "c", "i", id="k", k="id"),
+}
+for name, step in AGAIN.items():
+    def again(pl, f, step=step, name=name):
+        def known(a, b, c):
+            return (pl.col("id").cast(pl.Int64).sum().alias(a), pl.col("id").cast(pl.Int64).sum().over("k").alias(b), pl.col("id").cast(pl.Int64).cum_sum().over("k").alias(c))
+        return step(pl, f.t.select("id", "k", "i").with_columns(*known("t", "o", "c"))).with_columns(*known("t2", "o2", "c2"))
+    frame(f"again/{name}", again)
+frame("again/group_by", lambda pl, f: f.t.filter(pl.col("id") > pl.col("id").mean()).group_by("k").agg((pl.col("id") - pl.col("id").mean()).max(), pl.len()), **COUNT)
+
 # --- Leaving the library -------------------------------------------------------------------------
 
 SMALL = {"t": {"a": [1, 2, None], "b": [0.5, NAN, -0.0], "s": ["x", None, ""], "d": [dt.date(2024, 1, 1), None, dt.date(1969, 1, 1)]}}

@@ -1,0 +1,175 @@
+/// From the key lanes of a batch to a group for each row.
+namespace rows
+
+/// What the codes of a dictionary are.
+struct Known { ids: Vec<u32>, dict: u64 }
+fn Known.none() -> Known { Known { ids: [], dict: 0 } }
+
+/// Several keys are packed into one text, which is slow to make and to look up. As long as few combinations are possible, the values of each
+/// key are numbered instead, and the numbers are the digits of a code that finds the group in a list. Only new groups are packed then.
+struct Keyed {
+    columns: Vec<base.Register>   // per key, and one more for several keys packed
+    known: Known                  // for a single key
+    digits: Vec<Digit>            // for several
+    seen: Vec<u32>                // code -> group
+    codes: Vec<u32>               // group -> code
+    batch: Vec<u32>
+    packs: bool                   // too many combinations
+}
+/// The values of one of several keys, numbered. There is room for `cap` of them in a code.
+struct Digit { words: Groups<u64>, views: Groups<base.View>, index: Index, known: Known, ids: Vec<u32>, cap: u64 }
+
+/// So many codes a list may have.
+const MAX_CODES: u64 = 262144
+
+fn Keyed.new(keys: u64, seed: base.Seed) -> Keyed {
+    let digits: Vec<Digit> = [Digit { words: Groups.new<u64>(0, seed), views: Groups.new<base.View>(0, seed), index: Index { slots: Vec.filled(1024, 0) }, known: Known.none(), ids: [], cap: 1 } for _ in 0..keys if keys > 1]
+    Keyed { columns: [base.Register.new() for _ in 0..keys + 1], known: Known.none(), digits: move digits, seen: [], codes: [], batch: [], packs: false }
+}
+/// Forgets the groups.
+fn Keyed.open(mut k: Keyed) {
+    k.known.dict = 0
+    for d in mut k.digits { d.known.dict = 0 }
+    for x in mut k.seen { x = NONE }
+    k.codes.clear()
+}
+
+fn by_code(l: base.Lane) -> bool { l.held is .Codes && !(l.ty.kind() is .Float) }
+/// Loads a key, or only its codes if it has some and `coded` says that these will do.
+fn load_key(l: base.Lane, n: u64, coded: bool, mut r: base.Register) {
+    if coded && by_code(l) {
+        l.load_nulls(mut r)
+        l.load_codes(mut r)
+        return
+    }
+    l.load(mut r)
+    if l.ty.kind() is .Float { for i in 0..n { r.words[i] = base.canonical(r.words[i]) } }
+}
+/// Loads the keys. If they have to be `whole`, several are packed.
+fn Keyed.load(mut k: Keyed, lanes: [base.Lane], n: u64, whole: bool) {
+    let keys = k.columns.len() - 1
+    let packs = keys > 1 && (whole || k.packs)
+    for i in 0..keys { load_key(lanes[i], n, !whole && !packs, mut k.columns[i]) }
+    if packs {
+        let to = std.mem.replace(mut k.columns[keys], base.Register.new())
+        pack(lanes[0..keys], k.columns, n, mut to)
+        k.columns[keys] = move to
+    }
+}
+
+/// The groups of what was loaded, but not as a whole. `row` numbers the first.
+fn Keyed.assign<K: Key + std.Copy>(mut k: Keyed, lanes: [base.Lane], n: u64, row: u64, mut g: Groups<K>, mut ix: Index, mut out: [u32]) {
+    let keys = k.columns.len() - 1
+    if keys == 1 { return assign_column<K>(lanes[0], k.columns[0], n, row, mut k.known, mut g, mut ix, mut out) }
+    if !k.packs {
+        if combine<K>(mut k, lanes[0..keys], n, row, mut g, mut out) { return }
+        k.packs = true
+        let slots: u64 = 1024
+        while slots < (g.keys.len() + n) * 2 { slots *= 2 }
+        build_index<K>(mut ix, g, slots)
+        k.load(lanes, n, false)
+    }
+    assign<K>(Key.loaded<K>(k.columns[keys]), k.columns[keys].heap, [], row, mut g, mut ix, mut out)
+}
+fn assign_column<K: Key + std.Copy>(l: base.Lane, r: base.Register, n: u64, row: u64, mut known: Known, mut g: Groups<K>, mut ix: Index, mut out: [u32]) {
+    if !by_code(l) { return assign<K>(Key.loaded<K>(r)[0..n], l.heap, r.flags(), row, mut g, mut ix, mut out) }
+    let dict = Key.dict<K>(l)
+    if known.dict != l.dict || known.ids.len() < dict.len() {
+        known.ids = Vec.filled(dict.len(), NONE)
+        known.dict = l.dict
+    }
+    assign_codes<K>(r.codes.view_of()[0..n], dict, l.heap, r.flags(), row, mut known.ids, mut g, mut ix, mut out)
+}
+
+/// Finds groups by their codes. False, and nothing has changed for the groups, if there are too many combinations.
+fn combine<K: Key + std.Copy>(mut k: Keyed, lanes: [base.Lane], n: u64, row: u64, mut g: Groups<K>, mut out: [u32]) -> bool {
+    let caps: Vec<u64> = []
+    let total: u64 = 1
+    for c in 0..lanes.len() {
+        base.grow(mut k.digits[c].ids, n, 0)
+        let to = std.mem.take(mut k.digits[c].ids)
+        if lanes[c].ty.kind() is .Text { assign_column<base.View>(lanes[c], k.columns[c], n, 0, mut k.digits[c].known, mut k.digits[c].views, mut k.digits[c].index, mut to.slice_mut(0, n)) }
+        else { assign_column<u64>(lanes[c], k.columns[c], n, 0, mut k.digits[c].known, mut k.digits[c].words, mut k.digits[c].index, mut to.slice_mut(0, n)) }
+        k.digits[c].ids = move to
+        let count = std.num.max(k.digits[c].words.keys.len(), k.digits[c].views.keys.len())
+        let cap = k.digits[c].cap
+        caps.push(if count > cap { count + count / 4 + 1 } else { cap })
+        total *= caps[c]
+        if total > MAX_CODES { return false }
+    }
+    if total != k.seen.len() {
+        // Codes have other digits now.
+        k.seen = Vec.filled(total, NONE)
+        for i in 0..k.codes.len() {
+            let left = k.codes[i].to_u64()
+            let code: u64 = 0
+            let unit: u64 = 1
+            for c in 0..caps.len() {
+                code += left % k.digits[c].cap * unit
+                left /= k.digits[c].cap
+                unit *= caps[c]
+            }
+            k.codes[i] = code.to_u32()
+            k.seen[code] = i.to_u32()
+        }
+        for c in 0..caps.len() { k.digits[c].cap = caps[c] }
+    }
+    base.grow(mut k.batch, n, 0)
+    let unit: u64 = 1
+    for c in 0..caps.len() {
+        add_digit(k.digits[c].ids.view_of()[0..n], unit.to_u32(), c == 0, mut k.batch.slice_mut(0, n))
+        unit *= caps[c]
+    }
+    let fresh = look_up(k.batch.view_of()[0..n], mut k.seen.view_of_mut(), mut k.codes, mut out)
+    if fresh.len() > 0 { open_groups<K>(mut k, lanes, fresh, row, mut g) }
+    true
+}
+@inline(never)
+@overflow(wrap)
+fn add_digit(ids: [u32], unit: u32, first: bool, mut out: [u32]) requires ids.len == out.len {
+    if first { for i in 0..ids.len() { out[i] = ids[i] } } else { for i in 0..ids.len() { out[i] += ids[i] * unit } }
+}
+/// Answers the rows that open a group.
+@inline(never)
+fn look_up(batch: [u32], mut seen: [u32], mut codes: Vec<u32>, mut out: [u32]) -> Vec<u32> requires batch.len == out.len {
+    let fresh: Vec<u32> = []
+    for i in 0..batch.len() {
+        let x = batch[i].to_u64()
+        let id = seen[x]
+        if id == NONE {
+            id = codes.len().to_u32()
+            seen[x] = id
+            codes.push(batch[i])
+            fresh.push(i.to_u32())
+        }
+        out[i] = id
+    }
+    fresh
+}
+/// Packs the keys of rows that open groups, from the values that their digits stand for.
+fn open_groups<K: Key + std.Copy>(mut k: Keyed, lanes: [base.Lane], fresh: [u32], row: u64, mut g: Groups<K>) {
+    let n = fresh.len()
+    let regs: Vec<base.Register> = []
+    for c in 0..lanes.len() {
+        let d = k.digits[c]
+        let r = base.Register.new()
+        r.rows = n
+        r.valid = Vec.filled(base.words(n), 0)
+        let text = lanes[c].ty.kind() is .Text
+        let null = if text { d.views.null } else { d.words.null }
+        for i in 0..n {
+            let id = d.ids[fresh[i].to_u64()]
+            if text { r.views.push(d.views.keys[id.to_u64()]) } else { r.words.push(d.words.keys[id.to_u64()]) }
+            if id == null { r.nulls = true } else { r.valid[i >> 6] |= 1u64 << (i & 63) }
+        }
+        regs.push(move r)
+    }
+    let values: Vec<base.Lane> = [base.Lane { heap: k.digits[c].views.heap, ..lanes[c] } for c in 0..lanes.len()]
+    let to = base.Register.new()
+    pack(values, regs, n, mut to)
+    let packed = Key.loaded<K>(to)
+    for i in 0..n {
+        g.keys.push(Key.keep<K>(packed[i], to.heap, mut g.heap))
+        g.first.push(row.wrapping_add(fresh[i].to_u64()).to_u32())
+    }
+}

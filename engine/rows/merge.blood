@@ -50,11 +50,16 @@ fn scatter<K: Key + std.Copy>(r: Rest<K>, bits: u64, seed: base.Seed) -> (Rest<K
         at[p] = at[p].wrapping_add(1)
     }
     let ends = starts(mut at)
-    out.keys = Vec.filled(n, Key.blank<K>())
-    scatter_by(part, r.keys, at, mut out.keys.view_of_mut())
+    let keys: Vec<K> = Vec.filled(n, Key.blank<K>())
+    scatter_by(part, r.keys, at, mut keys.view_of_mut())
+    // Texts are copied, so that those of a partition lie together too.
+    if r.heap.len() == 0 { out.keys = move keys } else {
+        out.keys = Vec.with_capacity(n)
+        out.heap = Vec.with_capacity(r.heap.len())
+        Key.store<K>(keys, r.heap, mut out.keys, mut out.heap)
+    }
     out.rows = Vec.filled(n, 0)
     scatter_by(part, r.rows, at, mut out.rows.view_of_mut())
-    out.heap = r.heap.clone()
     if r.key_valid.len() != 0 {
         out.key_valid = Vec.filled(n, 0)
         scatter_by(part, r.key_valid, at, mut out.key_valid.view_of_mut())
@@ -100,8 +105,11 @@ fn merge_partition<K: Key + std.Copy>(parts: [Part<K>], p: u64, cells: [Cell], s
     let most: u64 = 0
     for x in parts {
         let (a, b) = range(x.ends, p)
-        let (c, d) = range(x.rest_ends, p)
-        most += (b - a) + (d - c)
+        most += b - a
+        for r in x.runs {
+            let (c, d) = range(r.ends, p)
+            most += d - c
+        }
     }
     reset_index(mut m.index, most)
     let t = Table<K> { groups: Groups.new<K>(cells.len(), seed), ends: Vec.with_capacity(parts.len()) }
@@ -111,12 +119,14 @@ fn merge_partition<K: Key + std.Copy>(parts: [Part<K>], p: u64, cells: [Cell], s
     for x in parts {
         let (a, b) = range(x.ends, p)
         merge_groups(x, x.order.view_of()[a..b], cells, mut m, mut t.groups)
-        let (c, d) = range(x.rest_ends, p)
-        let i = c
-        while i < d {
-            let to = std.num.min(i + STEP, d)
-            merge_rows(x.rest, i, to, cells, mut m, mut t.groups)
-            i = to
+        for r in x.runs {
+            let (c, d) = range(r.ends, p)
+            let i = c
+            while i < d {
+                let to = std.num.min(i + STEP, d)
+                merge_rows(r.rows, i, to, cells, mut m, mut t.groups)
+                i = to
+            }
         }
         t.ends.push(t.groups.keys.len().to_u32())
     }
@@ -145,7 +155,7 @@ fn merge_groups<K: Key + std.Copy>(x: Part<K>, from: [u32], cells: [Cell], mut m
         let row = x.groups.first[i].to_u64()
         ids.push(if o == x.groups.null { find_null<K>(row, mut g) } else { find<K>(x.groups.keys[i], x.groups.heap, row, mut g, mut m.index.slots.view_of_mut()) })
     }
-    widen<K>(mut g, cells)
+    widen<K>(mut g, cells, [])
     for c in 0..cells.len() { merge(cells[c].fold, ids, from, x.groups.cells[c], x.groups.heap, mut g.cells[c].view_of_mut(), mut g.heap) }
 }
 
@@ -154,7 +164,7 @@ fn merge_rows<K: Key + std.Copy>(r: Rest<K>, a: u64, b: u64, cells: [Cell], mut 
     assign<K>(r.keys.view_of()[a..b], r.heap, bits_of(r.key_valid, a, b), 0, mut g, mut m.index, mut m.ids.slice_mut(0, b - a))
     // `assign` numbered new groups by their place in this step.
     for i in old..g.keys.len() { g.first[i] = r.rows[a + g.first[i].to_u64()] }
-    widen<K>(mut g, cells)
+    widen<K>(mut g, cells, [])
     for c in 0..cells.len() {
         if cells[c].fold is .Rows {
             fold(.Rows, m.ids.view_of()[0..b - a], [], [], mut g.cells[c].view_of_mut())

@@ -17,14 +17,17 @@ def main():
     command = [sys.executable, "-m", "pytest", str(TESTS), "-q", "--no-header", *rest]
     shards = [subprocess.Popen([*command, f"--shard={i}/{args.j}"], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
               for i in range(args.j)]
-    totals, missing, worst = Counter(), Counter(), 0
+    totals, missing, crashed, worst = Counter(), Counter(), [], 0
     for shard in shards:
         output = shard.communicate()[0]
         progress, _, details = output.partition("= FAILURES =")
         if shard.returncode not in (0, 5):  # 5: this shard had nothing to do
             worst = 1
             print(details or output)
-        totals.update({what: int(n) for n, what in re.findall(r"(\d+) (passed|failed|skipped|errors?)\b", output.splitlines()[-1])})
+        counts = re.findall(r"(\d+) (passed|failed|skipped|errors?)\b", output.splitlines()[-1] if output.strip() else "")
+        totals.update({what: int(n) for n, what in counts})
+        if shard.returncode not in (0, 1, 5) or shard.returncode == 1 and not counts:
+            crashed.append(f"a part of the suite CRASHED (exit {shard.returncode}), and its tests don't count above")
         _, _, summary = output.partition("= not implemented in platelet =")
         missing.update({feature: int(n) for n, feature in re.findall(r"^ *(\d+)  (.+)$", summary, re.M)})
     if missing:
@@ -32,6 +35,7 @@ def main():
         for feature, count in missing.most_common():
             print(f"{count:6}  {feature}")
     print(", ".join(f"{n} {what}" for what, n in totals.items()))
+    print("\n".join(f"FAILED: {c}" for c in crashed), end="\n" if crashed else "")
     sys.exit(worst)
 
 

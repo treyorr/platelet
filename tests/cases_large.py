@@ -85,6 +85,16 @@ for name, keep in FILTERS.items():
     large(f"filter/{name}", lambda pl, t, keep=keep: t.filter(keep(pl.col)).select("id", "f", "g", "text_few"), LAYOUTS)
 large("filter/skips by statistics", lambda pl, t: t.filter(pl.col("sorted") == 200_000).group_by("sorted").agg(pl.col("id").min()), LAYOUTS)
 large("group_by two keys", lambda pl, t: t.group_by("few", "text_many").agg(pl.col("v").sum()))
+large("group_by three keys", lambda pl, t: t.group_by("few", "text_few", pl.col("f") % 7).agg(pl.col("v").sum(), pl.col("id").min().alias("first")))
+# Few combinations at first, and then more and more.
+large("group_by growing keys", lambda pl, t: t.group_by((pl.col("id") // 4000).alias("a"), (pl.col("id") // 90_000).alias("b"), "few").agg(
+    pl.col("v").sum(), pl.col("id").min().alias("first")))
+large("group_by keys that turn out many", lambda pl, t: t.group_by(
+    pl.when(pl.col("id") % 262_144 < 100_000).then(pl.col("few")).otherwise(pl.col("many")).alias("a"), "text_few").agg(pl.col("v").sum(), pl.col("x").sum()), approx={"x": 1e-11})
+# Sums of small numbers become sums of large ones on the way, and some don't fit 64 bits until the end.
+large("sums that grow", lambda pl, t: t.group_by((pl.col("id") % 50).alias("few")).agg(
+    pl.when(pl.col("id") % 100_000 < 50_000).then(pl.col("id") % 5 - 2).when(pl.col("id") < 400_000).then(pl.lit(2**58)).otherwise(pl.lit(-(2**58))).sum().alias("s"),
+    pl.col("f").sum()))
 large("scan/every column", lambda pl, t: t, LAYOUTS)
 large("scan/last rows", lambda pl, t: t.tail(1000), LAYOUTS)
 

@@ -13,7 +13,7 @@ struct Flow {
     prog: Program
     tests: Vec<u64>
     numbers: Vec<Numbering>          // groups that windows asked for
-    made: Vec<Val>                   // what aggregates and windows came to
+    made: Vec<Val>                   // what aggregates and windows came to in this step
     done: std.SecureMap<str, u64>    // which one, by `node_key`
     outside: Option<Columns>         // columns that only aggregates can use here
 }
@@ -164,9 +164,13 @@ fn Flow.restart(mut f: Flow) needs { base.Caller } {
     f.prog = Program.new()
     f.tests = []
     f.numbers = []
+    f.forget()
+    f.all_lanes()
+}
+/// Forgets what aggregates and windows came to. Every step has its own: the same words mean something else once rows or columns have changed.
+fn Flow.forget(mut f: Flow) needs { base.Caller } {
     f.done = std.SecureMap.with_key<str, u64>(base.Caller.seed().key())
     f.made = []
-    f.all_lanes()
 }
 
 /// Forgets parts that no column is in.

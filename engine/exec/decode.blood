@@ -56,7 +56,8 @@ fn take_text(b: [u8], mut p: u64) -> str fails { base.Error } {
 /// Decodes a whole plan.
 fn take_plan(b: [u8]) -> Vec<Node> fails { base.Error } {
     let p: u64 = 0
-    let nodes = take_nodes(b, mut p, 0)?
+    let n = take_u32(b, mut p)?
+    let nodes = take_nodes(b, mut p, n, 0)?
     if p != b.len() || nodes.len() == 0 { fail garbled() }
     nodes
 }
@@ -64,35 +65,49 @@ fn take_plan(b: [u8]) -> Vec<Node> fails { base.Error } {
 /// Decodes a single node.
 fn take_one(b: [u8]) -> Node fails { base.Error } {
     let p: u64 = 0
-    let node = take_node(b, mut p, 0)?
+    let nodes = take_nodes(b, mut p, 1, 0)?
     if p != b.len() { fail garbled() }
-    node
+    nodes.pop() catch { NotFound { .. } => fail garbled() }
 }
 
-fn take_nodes(b: [u8], mut p: u64, depth: u64) -> Vec<Node> fails { base.Error } {
+/// Every level of a nested expression costs one frame of this function, so whatever needs room stands elsewhere.
+fn take_nodes(b: [u8], mut p: u64, count: u64, depth: u64) -> Vec<Node> fails { base.Error } {
+    if depth > MAX_DEPTH { fail too_deep() }
     let out: Vec<Node> = []
-    for _ in 0..take_u32(b, mut p)? { out.push(take_node(b, mut p, depth)?) }
+    for _ in 0..count {
+        let tag = take_byte(b, mut p)?
+        if tag == 3 || tag == 4 {
+            // A call's name or a plan's schema, and then what stands inside.
+            let head = take_head(b, mut p)?
+            let n = take_u32(b, mut p)?
+            let inner = take_nodes(b, mut p, n, depth + 1)?
+            push_outer(b, mut p, tag == 4, head, move inner, mut out)?
+        } else { push_leaf(b, mut p, tag, mut out)? }
+    }
     out
 }
-
-fn take_node(b: [u8], mut p: u64, depth: u64) -> Node fails { base.Error } {
-    if depth > MAX_DEPTH { fail base.unsupported("an expression can't be nested more than $MAX_DEPTH deep") }
-    match take_byte(b, mut p)? {
+@inline(never)
+fn too_deep() -> base.Error { base.unsupported("an expression can't be nested more than $MAX_DEPTH deep") }
+@inline(never)
+fn take_head(b: [u8], mut p: u64) -> Vec<u8> fails { base.Error } { take_bytes(b, mut p)?.to_vec() }
+@inline(never)
+fn push_leaf(b: [u8], mut p: u64, tag: u8, mut out: Vec<Node>) fails { base.Error } {
+    out.push(match tag {
         1 => .Column(take_text(b, mut p)?),
         2 => .Value(take_literal(b, mut p)?),
-        3 => {
-            let name = take_text(b, mut p)?
-            let args = take_nodes(b, mut p, depth + 1)?
-            let options: Vec<base.Literal> = []
-            for _ in 0..take_u32(b, mut p)? { options.push(take_literal(b, mut p)?) }
-            .Call { name: move name, args: move args, options: move options }
-        },
-        4 => {
-            let schema = take_bytes(b, mut p)?.to_vec()
-            .Plan { schema: move schema, nodes: take_nodes(b, mut p, depth + 1)? }
-        },
         _ => fail garbled(),
+    })
+}
+@inline(never)
+fn push_outer(b: [u8], mut p: u64, plan: bool, head: Vec<u8>, move inner: Vec<Node>, mut out: Vec<Node>) fails { base.Error } {
+    if plan {
+        out.push(.Plan { schema: head.clone(), nodes: move inner })
+        return
     }
+    let name = std.text.from_utf8_slice(head) catch { std.Malformed { .. } => fail garbled() }
+    let options: Vec<base.Literal> = []
+    for _ in 0..take_u32(b, mut p)? { options.push(take_literal(b, mut p)?) }
+    out.push(.Call { name: move name, args: move inner, options: move options })
 }
 
 fn take_literal(b: [u8], mut p: u64) -> base.Literal fails { base.Error } {

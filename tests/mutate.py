@@ -50,7 +50,13 @@ MUTATIONS = [
     Mutation("unit_from", "every unit of a large row group starts at the same row",
              "u = Unit { group: g, from: e, rows: groups[g] - e }", "u = Unit { group: g, from: u.from, rows: groups[g] - e }"),
     Mutation("known_stale", "groups found through one dictionary are reused for the next",
-             "if k.known_dict != key.dict || k.known.len() < dict.len() {", "if k.known.len() < dict.len() {"),
+             "if known.dict != l.dict || known.ids.len() < dict.len() {", "if known.ids.len() < dict.len() {"),
+    Mutation("old_digits", "codes of several keys keep their digits when there is more room for one",
+             "code += left % k.digits[c].cap * unit", "code += left % caps[c] * unit"),
+    Mutation("late_pack", "groups that were found by code are lost when keys have to be packed",
+             "build_index<K>(mut ix, g, slots)", "reset_index(mut ix, slots)"),
+    Mutation("stay_narrow", "integer sums stay in 64 bits when large values come",
+             "bits < 1u64 << 32", "true"),
     Mutation("no_carry", "128-bit sums lose the carry",
              "acc[g * 2 + 1] += hi + carry", "acc[g * 2 + 1] += hi"),
     Mutation("heap_place", "a long string's view forgets where its bytes are",
@@ -65,6 +71,10 @@ MUTATIONS = [
     Mutation("sort_long", "long texts that begin the same keep the order they had",
              "if to - from <= FEW || c > CHUNKS { return compare_all(p, stacks, starts, mut s, from, to) }",
              "if c > CHUNKS { return }"),
+    Mutation("carried_nulls", "columns that move along with a sort lose their nulls",
+             "if flags[s.rows[i].to_u64()] == 0 { col.set_null(i) }", ""),
+    Mutation("squeeze", "a bitmap loses zeros where most bits are set",
+             "if few { out } else { ~out & low_bits(k) }", "if few { out } else { low_bits(k) }"),
     Mutation("unique_units", "every unit keeps the first row of its own groups",
              ".First => t >= old,", ".First => true,"),
     Mutation("alone_units", "a row counts as alone if it is so in its unit",
@@ -77,6 +87,10 @@ MUTATIONS = [
              "k -= 1 valid[k] = 0", "k -= 1"),
     Mutation("half_quantile", "a quantile between two values is the lower one",
              "if x == y || part == 0.0 { x } else { part * (y - x) + x }", "x"),
+    Mutation("same_words", "an aggregate that a step before had too keeps its value",
+             "f.forget() match name {", "match name {"),
+    Mutation("same_rows", "windows after a sort use the groups that rows were in before",
+             "f.rel.pick(mut st, move rows) f.numbers = []", "f.rel.pick(mut st, move rows)"),
     Mutation("same_keys", "windows with other keys reuse the first numbers",
              "if f.numbers[i].keys == ops { return i }", "return i"),
 ]
@@ -129,6 +143,9 @@ def suite(copy: Path, *options) -> tuple[list[str], str]:
         run = subprocess.run(command, cwd=ROOT, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
     except subprocess.TimeoutExpired:
         return [], "hangs"
+    finally:
+        for part in ("engine", "build"):  # over 500 MB
+            shutil.rmtree(copy / part, ignore_errors=True)
     (copy / "suite.log").write_text(run.stdout)
     failed = [line.split(" ", 1)[1].split("] - ")[0].strip() for line in run.stdout.splitlines() if line.startswith(("FAILED ", "ERROR "))]
     failed = [f + "]" if "[" in f and not f.endswith("]") else f.split(" - ")[0] for f in failed]

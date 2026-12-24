@@ -181,28 +181,45 @@ fn Plan.words(p: Plan, s: Stack, ids: [u32], from: u64, mut out: [u64]) {
 const RANGE: u64 = 32768
 const MAX_RANGES: u64 = 1024
 
-/// The numbers of all rows, in order. Rows with equal keys stay as they were.
-pub fn order(by: [By], stacks: [Stack]) -> Vec<u32> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
-    let done = sorted(by, stacks, [], 1)?
+/// Rows in order: their numbers, and those of their columns that were carried along.
+pub struct Order { pub rows: Vec<u32>, pub blocks: Vec<base.Block> }
+
+/// Sorts all rows. Those with equal keys stay as they were. The lanes behind the keys are `carried`, which are the types of these columns, not
+/// text: fetching the rows of a large table one by one reads all over memory, and moving their values with the keys doesn't.
+pub fn order(by: [By], stacks: [Stack], carried: [base.Type]) -> Order needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let done = ranges(by, stacks, [], 1, carried)?
     let n: u64 = 0
     for s in stacks { n += s.rows }
-    let out: Vec<u32> = Vec.with_capacity(n)
-    for d in done { base.append<u32>(mut out, d) }
+    let out = Order { rows: Vec.with_capacity(n), blocks: [] }
+    for d in move done {
+        let Range { rows, block } = move d
+        base.append<u32>(mut out.rows, rows)
+        if carried.len() > 0 { out.blocks.push(move block) }
+    }
     out
 }
 
 /// The same in ranges that follow each other, and by the group first that each row has in `ids`, if there is more than one. Rows
 /// that are equal are in one range.
 fn sorted(by: [By], stacks: [Stack], ids: [u32], groups: u64) -> Vec<Vec<u32>> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let out: Vec<Vec<u32>> = []
+    for d in move ranges(by, stacks, ids, groups, [])? {
+        let Range { rows, .. } = move d
+        out.push(move rows)
+    }
+    out
+}
+struct Range { rows: Vec<u32>, block: base.Block }
+fn ranges(by: [By], stacks: [Stack], ids: [u32], groups: u64, carried: [base.Type]) -> Vec<Range> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
     let starts = starts_of(stacks)
     let total = starts[stacks.len()]
     if total >= NONE.to_u64() { fail base.unsupported("platelet can't sort more than 4,294,967,294 rows yet") }
     let p = plan(by, stacks, groups)
     let cuts = splitters(p, stacks, ids, starts)
     let units = base.Queue.of(stacks.len())
-    let parts = base.in_order(std.tasks.run_workers(units.width()) { _ => split_worker(p, stacks, ids, starts, cuts, units) })?
+    let parts = base.in_order(std.tasks.run_workers(units.width()) { _ => split_worker(p, stacks, ids, starts, cuts, carried.len(), units) })?
     let ranges = base.Queue.of(cuts.len() + 1)
-    base.in_order(std.tasks.run_workers(ranges.width()) { _ => range_worker(p, stacks, parts, starts, ranges) })?
+    base.in_order(std.tasks.run_workers(ranges.width()) { _ => range_worker(p, stacks, parts, starts, carried, ranges) })?
 }
 fn starts_of(stacks: [Stack]) -> Vec<u64> {
     let starts: Vec<u64> = [0]
@@ -236,9 +253,9 @@ fn splitters(p: Plan, stacks: [Stack], ids: [u32], starts: [u64]) -> Vec<u64> {
     out
 }
 
-/// The rows of a unit and their words by range, in order within each, and where the ranges end.
-struct Split { rows: Vec<u32>, words: Vec<u64>, ends: Vec<u32> }
-fn split_worker(p: Plan, stacks: [Stack], ids: [u32], starts_at: [u64], cuts: [u64], q: base.Queue) -> base.Lot<Split> needs { base.Caller } {
+/// The rows of a unit, their words and what they carry by range, in order within each, and where the ranges end.
+struct Split { rows: Vec<u32>, words: Vec<u64>, cols: Vec<Vec<u64>>, valid: Vec<Vec<u8>>, ends: Vec<u32> }
+fn split_worker(p: Plan, stacks: [Stack], ids: [u32], starts_at: [u64], cuts: [u64], carried: u64, q: base.Queue) -> base.Lot<Split> needs { base.Caller } {
     let out = base.Lot.new<Split>()
     // A complete tree of cuts, so that every row takes the same steps down.
     let deep: u64 = 0
@@ -252,11 +269,20 @@ fn split_worker(p: Plan, stacks: [Stack], ids: [u32], starts_at: [u64], cuts: [u
         base.grow(mut words, n, 0)
         base.grow(mut to, n, 0)
         p.words(stacks[u], ids_of(ids, starts_at, u), 0, mut words.slice_mut(0, n))
-        let s = Split { rows: Vec.filled(n, 0), words: Vec.filled(n, 0), ends: [] }
+        let s = Split { rows: Vec.filled(n, 0), words: Vec.filled(n, 0), cols: [], valid: [], ends: [] }
         descend(words.view_of()[0..n], tree, deep, cuts.len(), mut to.slice_mut(0, n))
         let counts: Vec<u32> = Vec.filled(cuts.len() + 1, 0)
         for r in to.view_of()[0..n] { counts[r.to_u64()] = counts[r.to_u64()].wrapping_add(1) }
         s.ends = starts(mut counts)
+        for c in 0..(if n > 0 { carried } else { 0 }) {
+            let h = stacks[u].keys[p.by.len() + c]
+            let col: Vec<u64> = Vec.filled(n, 0)
+            scatter_by(to.view_of()[0..n], h.words, counts, mut col.view_of_mut())
+            s.cols.push(move col)
+            let flags: Vec<u8> = Vec.filled(h.valid.len(), 0)
+            if h.valid.len() > 0 { scatter_by(to.view_of()[0..n], h.valid, counts, mut flags.view_of_mut()) }
+            s.valid.push(move flags)
+        }
         place_rows(to.view_of()[0..n], words.view_of()[0..n], starts_at[u].to_u32(), mut counts.view_of_mut(), mut s.rows.view_of_mut(), mut s.words.view_of_mut())
         out.put(q, u, .Ok(move s))
     }
@@ -292,26 +318,53 @@ fn place_rows(to: [u16], words: [u64], first: u32, mut next: [u32], mut rows: [u
     }
 }
 
-/// Buffers of one worker.
-struct Sorter { keys: Vec<u64>, rows: Vec<u32>, keys2: Vec<u64>, rows2: Vec<u32> }
+/// Buffers of one worker. `rows` count within the range, and `all` says which of all rows these are.
+struct Sorter { keys: Vec<u64>, rows: Vec<u32>, keys2: Vec<u64>, rows2: Vec<u32>, all: Vec<u32> }
 
-fn range_worker(p: Plan, stacks: [Stack], parts: [Split], starts: [u64], q: base.Queue) -> base.Lot<Vec<u32>> needs { base.Caller } {
-    let out = base.Lot.new<Vec<u32>>()
-    let s = Sorter { keys: [], rows: [], keys2: [], rows2: [] }
+fn range_worker(p: Plan, stacks: [Stack], parts: [Split], starts: [u64], carried: [base.Type], q: base.Queue) -> base.Lot<Range> needs { base.Caller } {
+    let out = base.Lot.new<Range>()
+    let s = Sorter { keys: [], rows: [], keys2: [], rows2: [], all: [] }
+    let values: Vec<u64> = []
+    let flags: Vec<u8> = []
+    let moved: Vec<u64> = []
     while q.take() is .Some(r) {
         s.keys.clear()
-        s.rows.clear()
+        s.all.clear()
         for x in parts {
             let (a, b) = range(x.ends, r)
             base.append<u64>(mut s.keys, x.words.view_of()[a..b])
-            base.append<u32>(mut s.rows, x.rows.view_of()[a..b])
+            base.append<u32>(mut s.all, x.rows.view_of()[a..b])
         }
         let n = s.keys.len()
+        s.rows = [i.to_u32() for i in 0..n]
         base.grow(mut s.keys2, n, 0)
         base.grow(mut s.rows2, n, 0)
         radix(mut s, 0, n)
         if !p.whole { each_run(p, stacks, starts, mut s, 0, n, 0, 0) }
-        out.put(q, r, .Ok(s.rows.clone()))
+        let done = Range { rows: Vec.filled(n, 0), block: base.Block { rows: n, cols: [] } }
+        base.gather<u32>(s.all, s.rows, mut done.rows.view_of_mut())
+        let places: Vec<u32> = if carried.len() > 0 { [i.to_u32() for i in 0..n] } else { [] }
+        for c in 0..carried.len() {
+            values.clear()
+            flags.clear()
+            for x in parts {
+                let (a, b) = range(x.ends, r)
+                if a == b { continue }
+                let before = values.len()
+                base.append<u64>(mut values, x.cols[c].view_of()[a..b])
+                if x.valid[c].len() > 0 {
+                    flags.resize_u8(before, 1)
+                    base.append<u8>(mut flags, x.valid[c].view_of()[a..b])
+                } else if flags.len() > 0 { flags.resize_u8(values.len(), 1) }
+            }
+            base.grow(mut moved, n, 0)
+            base.gather<u64>(values, s.rows, mut moved.slice_mut(0, n))
+            let col = base.Column.sized(carried[c], n)
+            col.put(moved.view_of()[0..n], places)
+            if flags.len() > 0 { for i in 0..n { if flags[s.rows[i].to_u64()] == 0 { col.set_null(i) } } }
+            done.block.cols.push(move col)
+        }
+        out.put(q, r, .Ok(move done))
     }
     out
 }
@@ -413,7 +466,7 @@ fn refine(p: Plan, stacks: [Stack], starts: [u64], mut s: Sorter, from: u64, to:
     let longest: u64 = 0
     let shortest = std.u64.MAX
     for i in from..to {
-        let (u, r) = home(starts, s.rows[i].to_u64())
+        let (u, r) = home(starts, s.all[s.rows[i].to_u64()].to_u64())
         let there = stacks[u].keys[k].valid.len() == 0 || stacks[u].keys[k].valid[r] != 0
         let x: u64 = 0
         if c == 0 { x = if there == by.last { 0 } else { 1 } }
@@ -446,13 +499,13 @@ fn refine(p: Plan, stacks: [Stack], starts: [u64], mut s: Sorter, from: u64, to:
 
 fn compare_all(p: Plan, stacks: [Stack], starts: [u64], mut s: Sorter, from: u64, to: u64) {
     if to - from < 2 { return }
-    let run: Vec<(u32, u32)> = []
+    let run: Vec<(u32, u32, u32)> = []
     for i in from..to {
-        let (u, r) = home(starts, s.rows[i].to_u64())
-        run.push((u.to_u32(), r.to_u32()))
+        let (u, r) = home(starts, s.all[s.rows[i].to_u64()].to_u64())
+        run.push((u.to_u32(), r.to_u32(), s.rows[i]))
     }
-    run.sort_by { a, b => compare_rows(p.by, stacks, a, b) }
-    for i in 0..run.len() { s.rows[from + i] = (starts[run[i].0.to_u64()] + run[i].1.to_u64()).to_u32() }
+    run.sort_by { a, b => compare_rows(p.by, stacks, (a.0, a.1), (b.0, b.1)) }
+    for i in 0..run.len() { s.rows[from + i] = run[i].2 }
 }
 /// The unit and the row in it.
 @inline

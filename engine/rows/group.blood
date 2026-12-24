@@ -46,8 +46,9 @@ fn part_bits(input: u64) -> u64 {
     bits
 }
 
-/// The selected rows of a unit after its table was given up: in file order while the unit runs, and
-/// ordered by partition afterwards.
+/// Selected rows of a unit after its table was given up: first in file order, and then ordered by partition, so many at a time that both
+/// copies fit the cache.
+const RUN: u64 = 65536
 struct Rest<K> {
     keys: Vec<K>
     heap: Vec<u8>
@@ -62,9 +63,9 @@ struct Part<K> {
     groups: Groups<K>
     order: Vec<u32>         // group ids by partition
     ends: Vec<u32>          // where each partition ends in `order`
-    rest: Rest<K>
-    rest_ends: Vec<u32>     // and in `rest`; empty when there is none
+    runs: Vec<Run<K>>       // the rows that aren't in a group yet
 }
+struct Run<K> { rows: Rest<K>, ends: Vec<u32> }   // where each partition ends in `rows`
 
 fn Rest.new<K: std.Copy>(sources: u64) -> Rest<K> {
     Rest<K> { keys: [], heap: [], key_valid: [], rows: [], values: [[] for _ in 0..sources], valid: [[] for _ in 0..sources] }
@@ -77,8 +78,10 @@ pub struct GroupWorker<K> {
     index: Index
     ids: Vec<u32>
     // the unit
+    narrow: Vec<bool>            // cells that sum integers, all of them small so far
     groups: Groups<K>
     rest: Rest<K>
+    runs: Vec<Run<K>>
     spilling: bool
     hits: u64
 }
@@ -86,16 +89,17 @@ pub struct GroupWorker<K> {
 impl<K: Key + std.Copy + std.Storable> base.Sink<GroupWorker<K>, Part<K>> for Group<K> {
     fn start(s: Group<K>) -> GroupWorker<K> {
         GroupWorker<K> {
-            keyed: Keyed.new(s.types.len()), loaded: [base.Register.new() for _ in s.values], index: Index { slots: [] }, ids: Vec.filled(base.BATCH, 0)
-            groups: Groups.new<K>(0, s.seed), rest: Rest.new<K>(s.values.len()), spilling: false, hits: 0
+            keyed: Keyed.new(s.types.len(), s.seed), loaded: [base.Register.new() for _ in s.values], index: Index { slots: [] }, ids: Vec.filled(base.BATCH, 0), narrow: []
+            groups: Groups.new<K>(0, s.seed), rest: Rest.new<K>(s.values.len()), runs: [], spilling: false, hits: 0
         }
     }
     fn open(s: Group<K>, mut w: GroupWorker<K>) {
         w.groups = Groups.new<K>(s.cells.len(), s.seed)
         reset_index(mut w.index, 0)
-        w.keyed.known_dict = 0
+        w.keyed.open()
         w.spilling = false
         w.hits = 0
+        w.narrow = [s.types.len() > 0 && (c.fold is .SumI || c.fold is .SumU) for c in s.cells]
     }
     fn take(s: Group<K>, mut w: GroupWorker<K>, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } {
         let keys = s.types.len()
@@ -104,8 +108,11 @@ impl<K: Key + std.Copy + std.Storable> base.Sink<GroupWorker<K>, Part<K>> for Gr
             w.hits += n
             return all_rows<K>(s, lanes, n, mut w)?
         }
-        w.keyed.load(lanes, n, !w.spilling)
-        if w.spilling { spill<K>(s, lanes, n, mut w)? }
+        w.keyed.load(lanes, n, w.spilling)
+        if w.spilling {
+            if w.rest.rows.len() + n > RUN { end_run<K>(s, mut w) }
+            spill<K>(s, lanes, n, mut w)?
+        }
         else {
             aggregate<K>(s, lanes, n, mut w)?
             w.spilling = !s.texts && mostly_distinct(w.hits + n, w.groups.keys.len(), expected)
@@ -113,21 +120,21 @@ impl<K: Key + std.Copy + std.Storable> base.Sink<GroupWorker<K>, Part<K>> for Gr
         w.hits += n
     }
     fn close(s: Group<K>, mut w: GroupWorker<K>) -> Part<K> fails { base.Error } {
+        for c in 0..s.cells.len() { if w.narrow[c] { w.groups.cells[c] = wide(w.groups.cells[c]) } }
         let groups = std.mem.replace(mut w.groups, Groups.new<K>(0, s.seed))
         let (order, ends) = partition_groups(groups, s.part_bits)
-        let (rest, rest_ends) = scatter(w.rest, s.part_bits, s.seed)
-        clear_rest(mut w.rest)
-        Part<K> { rows: w.hits, groups: move groups, order: move order, ends: move ends, rest: move rest, rest_ends: move rest_ends }
+        end_run<K>(s, mut w)
+        Part<K> { rows: w.hits, groups: move groups, order: move order, ends: move ends, runs: std.mem.take(mut w.runs) }
     }
 }
 
-/// Whether to give up on a unit's table after `n` rows made `groups` groups. Drawing n keys from d
-/// equally likely ones repeats about n * n / 2d of them, which estimates d from few rows. A table
-/// isn't worth having when d is more than half the rows that the unit will select.
+/// Whether to give up on a unit's table after `n` rows made `groups` groups. Drawing n keys from d equally likely ones repeats about
+/// n * n / 2d of them, which estimates d from few rows; once most of them repeat, nearly all groups are there. A table with more groups than
+/// an eighth of the rows that the unit will select outgrows the cache, and takes longer to combine with the others than the rows do.
 fn mostly_distinct(n: u64, groups: u64, expected: u64) -> bool {
-    if n < 4096 { return false }
-    let repeats = (n - std.num.min(groups, n)).to_f64()
-    expected > n * 2 && n.to_f64() * n.to_f64() > repeats * expected.to_f64()
+    if n < 4096 || expected <= n * 2 { return false }
+    if groups * 2 < n { return groups * 8 > expected }
+    n.to_f64() * n.to_f64() * 4.0 > (n - std.num.min(groups, n)).to_f64() * expected.to_f64()
 }
 
 /// Adds the loaded batch to the only group.
@@ -151,7 +158,7 @@ fn only_group<K: Key + std.Copy>(mut g: Groups<K>, cells: [Cell]) {
     if g.keys.len() > 0 { return }
     g.keys.push(Key.blank<K>())
     g.first.push(0)
-    widen<K>(mut g, cells)
+    widen<K>(mut g, cells, [])
 }
 
 /// Adds the loaded batch to the unit's table.
@@ -159,9 +166,19 @@ fn aggregate<K: Key + std.Copy>(s: Group<K>, lanes: [base.Lane], n: u64, mut w: 
     let row = w.hits
     let keys = s.types.len()
     Keyed.assign<K>(mut w.keyed, lanes, n, row, mut w.groups, mut w.index, mut w.ids.slice_mut(0, n))
-    widen<K>(mut w.groups, s.cells)
+    for c in 0..s.cells.len() {
+        if w.narrow[c] && !small(w.loaded[s.cells[c].source].words.view_of()[0..n]) {
+            w.groups.cells[c] = wide(w.groups.cells[c])
+            w.narrow[c] = false
+        }
+    }
+    widen<K>(mut w.groups, s.cells, w.narrow)
     for c in 0..s.cells.len() {
         let x = s.cells[c].source
+        if w.narrow[c] {
+            fold_rows<AddN>(w.ids.view_of()[0..n], w.loaded[x].words.view_of()[0..n], w.loaded[x].flags(), mut w.groups.cells[c].view_of_mut())
+            continue
+        }
         if s.cells[c].fold is .Rows { fold(.Rows, w.ids.view_of()[0..n], [], [], mut w.groups.cells[c].view_of_mut()) }
         else if s.cells[c].fold.texts() {
             fold_text(s.cells[c].fold, w.ids.view_of()[0..n], w.loaded[x].views.view_of()[0..n], lanes[keys + x].heap, w.loaded[x].flags(), mut w.groups.cells[c].view_of_mut(), mut w.groups.heap)
@@ -203,6 +220,12 @@ fn append_flags(mut to: Vec<u8>, before: u64, bits: [u64], n: u64) {
     if bits.len() != 0 { for i in 0..n { to[before + i] = ((bits[i >> 6] >> (i & 63)) & 1).to_u8() } }
 }
 
+fn end_run<K: Key + std.Copy>(s: Group<K>, mut w: GroupWorker<K>) {
+    if w.rest.rows.len() == 0 { return }
+    let (rows, ends) = scatter(w.rest, s.part_bits, s.seed)
+    w.runs.push(Run<K> { rows: move rows, ends: move ends })
+    clear_rest(mut w.rest)
+}
 fn clear_rest<K: std.Copy>(mut r: Rest<K>) {
     r.keys.clear()
     r.heap.clear()
@@ -218,7 +241,7 @@ pub fn finish<K: Key + std.Copy>(s: Group<K>, move parts: Vec<Part<K>>) -> Vec<b
     let spilled = false
     for p in parts {
         groups += p.groups.keys.len()
-        spilled = spilled || p.rest_ends.len() > 0
+        spilled = spilled || p.runs.len() > 0
     }
     if groups == 0 && !spilled && s.types.len() > 0 { return [] }
     if !spilled && groups <= SERIAL_GROUPS {

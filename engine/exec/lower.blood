@@ -287,11 +287,38 @@ fn needs(v: Val, ok: bool, shown: str, what: str) fails { base.Error } { if !ok 
 
 /// Turns a node into a value. The flow has the columns, and what aggregates and windows came to.
 fn lower(mut f: Flow, n: Node) -> Val fails { base.Error } {
-    match n {
+    let vals: Vec<Val> = []
+    lower_to(mut f, n, mut vals)?
+    vals.pop() catch { NotFound { .. } => fail garbled() }
+}
+/// Every level of a nested expression costs one frame of this function, so whatever needs room stands elsewhere.
+fn lower_to(mut f: Flow, n: Node, mut out: Vec<Val>) fails { base.Error } {
+    if n is .Call { args, .. } {
+        if !is_wide_call(n)? {
+            let vals: Vec<Val> = []
+            for a in args { lower_to(mut f, a, mut vals)? }
+            return lower_outer(mut f.prog, n, vals, mut out)?
+        }
+    }
+    lower_leaf(f, n, mut out)?
+}
+@inline(never)
+fn is_wide_call(n: Node) -> bool fails { base.Error } {
+    let .Call { name, args, options } = n else { return false }
+    is_wide(called(name, args, options)?.role)
+}
+@inline(never)
+fn lower_outer(mut p: Program, n: Node, vals: Vec<Val>, mut out: Vec<Val>) fails { base.Error } {
+    let .Call { name, args, options } = n else { fail garbled() }
+    out.push(lower_call(mut p, called(name, args, options)?, vals, options)?)
+}
+@inline(never)
+fn lower_leaf(f: Flow, n: Node, mut out: Vec<Val>) fails { base.Error } {
+    out.push(match n {
         .Column(name) => {
             if f.outside is .Some(cols) {
-                let i = find_field(cols, name)?
-                fail base.mismatch("column \"$name\" has many values in a group, and platelet has no lists\n  aggregate it, such as pl.col(\"$name\").sum(), or pl.col(\"$name\").first()${if cols.fields[i].ty is .Other { "" } else { "" }}")
+                let _ = find_field(cols, name)?
+                fail base.mismatch("column \"$name\" has many values in a group, and platelet has no lists\n  aggregate it, such as pl.col(\"$name\").sum(), or pl.col(\"$name\").first()")
             }
             let i = find_field(f.cols, name)?
             if f.cols.fields[i].ty is .Other { fail base.unsupported("column \"$name\" has type ${f.cols.fields[i].note}, which platelet can't read yet") }
@@ -299,22 +326,11 @@ fn lower(mut f: Flow, n: Node) -> Val fails { base.Error } {
         },
         .Value(l) => literal_value(l),
         .Call { name, args, options } => {
-            let g = called(name, args, options)?
-            if is_wide(g.role) {
-                if f.done.get_cloned_str(node_key(n)) is .Some(i) { return f.made[i].clone() }
-                fail base.unsupported("${g.shown}() can't stand here yet")
-            }
-            // A stack this deep is spent on plans that nest: keep the frame of this function small.
-            let vals = lower_all(mut f, args)?
-            lower_call(mut f.prog, g, vals, options)?
+            let .Some(i) = f.done.get_cloned_str(node_key(n)) else { fail base.unsupported("${called(name, args, options)?.shown}() can't stand here yet") }
+            f.made[i].clone()
         },
         .Plan { .. } => fail garbled(),
-    }
-}
-fn lower_all(mut f: Flow, args: [Node]) -> Vec<Val> fails { base.Error } {
-    let vals: Vec<Val> = []
-    for a in args { vals.push(lower(mut f, a)?) }
-    vals
+    })
 }
 fn is_wide(r: Role) -> bool { r is .Rows || r is .Reduce(_) || r is .Over || r is .Shift || r is .CumSum || r is .Rank }
 

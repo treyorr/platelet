@@ -3,7 +3,7 @@
 namespace exec
 
 /// An operation as a column of this type. The type may be wider than the operation's own, which is the same in flight.
-@derive(Copy, Eq)
+@derive(Copy, Eq, Hash)
 struct Emit { op: u64, ty: base.Type }
 
 /// What a pipeline does between its source and its sink.

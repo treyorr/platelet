@@ -89,14 +89,16 @@ fn evaluate(nodes: [Node], mut st: Store, want: Wanted) -> Flow needs { std.sys.
 fn dry_run(nodes: [Node], given: [Given]) -> Vec<Found> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let none = Store.new(true, given, [])
     let f = start(nodes[0], mut none)?
-    let out: Vec<Found> = [Found { fields: f.cols.fields.clone(), single: false, held: false }]
+    let out: Vec<Found> = [Found { fields: f.cols.fields.clone(), single: false, held: false, cut: false }]
     for i in 1..nodes.len() {
         none.held = false
         let single = apply(mut f, mut none, nodes[i], Wanted.new(true), Found.none())?
-        out.push(Found { fields: f.cols.fields.clone(), single, held: none.held })
+        out.push(Found { fields: f.cols.fields.clone(), single, held: none.held, cut: i + 1 < nodes.len() && cuts(nodes[i + 1]) })
     }
     out
 }
+
+fn cuts(step: Node) -> bool { if step is .Call { name, .. } { name == "slice" || name == "tail" || name == "filter" } else { false } }
 
 /// Another frame that a step refers to, with the columns of it that are wanted.
 fn other(n: Node, mut st: Store, want: Wanted) -> Flow needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
