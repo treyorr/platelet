@@ -1,0 +1,645 @@
+/// The type rules: turns the nodes of a plan into operations, or says what is wrong with them.
+namespace exec
+
+/// What a node came to: an operation, or a Python value that hasn't got a type yet. `about` and `plain` are for messages:
+/// the leftmost column in it, and whether it is just that.
+struct Val { op: u64, ty: base.Type, note: str, lit: Option<base.Literal>, about: str, plain: bool }
+
+fn literal_value(l: base.Literal) -> Val { Val { op: 0, ty: .Other, note: "", lit: .Some(l.clone()), about: "", plain: false } }
+
+/// The type that a value has where nothing suggests another.
+fn own_type(l: base.Literal) -> (base.Type, str) fails { base.Error } {
+    match l {
+        .Bool(_) => (.Boolean, ""),
+        .Int(_) => (.Int64, ""),
+        .Huge(x) => {
+            let _ = std.num.parse_u64(x) catch { _ => fail base.mismatch("the value $x doesn't fit any type that platelet has") }
+            (.UInt64, "")
+        },
+        .Float(_) => (.Float64, ""),
+        .Text(_) => (.String, ""),
+        .Date(_) => (.Date, ""),
+        .Datetime { zone, .. } => (.Datetime, zone.clone()),
+        .Duration(_) => (.Duration, ""),
+        .Null => fail base.unsupported("a None by itself has no type\n  give it one: pl.lit(None).cast(pl.Int64)"),
+        .Bytes(_) => fail base.unsupported("platelet has no literals of type bytes yet"),
+        .Other(t) => fail base.unsupported("platelet has no literals of type $t yet"),
+    }
+}
+fn shown_literal(l: base.Literal) -> str {
+    match l {
+        .Null => "None",
+        .Bool(x) => if x { "True" } else { "False" },
+        .Int(x) => "$x",
+        .Huge(x) => x.clone(),
+        .Float(x) => {
+            let t = ""
+            scalar.write_value(.Float64, false, x.to_bits(), mut t)
+            t
+        },
+        .Text(x) => "\"$x\"",
+        .Date(x) => {
+            let t = ""
+            scalar.write_value(.Date, false, x.to_u64(), mut t)
+            t
+        },
+        .Datetime { us, .. } => {
+            let t = ""
+            scalar.write_value(.Datetime, false, us.to_u64(), mut t)
+            t
+        },
+        .Duration(x) => "$x microseconds",
+        .Bytes(_) => "bytes",
+        .Other(t) => t.clone(),
+    }
+}
+/// A value as messages write it: `Int64 column "units"` or `String "7"`.
+fn Val.shown(v: Val) -> str {
+    if v.lit is .Some(l) {
+        let ty = try { own_type(l)?.0.name() } catch { base.Error { .. } => "" }
+        return if ty.len() > 0 { "$ty ${shown_literal(l)}" } else { shown_literal(l) }
+    }
+    let ty = (base.Field { name: "", ty: v.ty, note: v.note.clone() }).shown()
+    if v.plain { "$ty column \"${v.about}\"" } else if v.about.len() > 0 { "$ty expression of column \"${v.about}\"" } else { "$ty value" }
+}
+
+/// A literal as a constant of a type, or nothing if the type has no such value.
+fn fit(mut p: Program, l: base.Literal, ty: base.Type, note: str) -> Option<Val> {
+    let float = ty.kind() is .Float
+    let text = ""
+    let word: Option<u64> = match l {
+        .Null => .Some(0),
+        .Bool(x) => if ty is .Boolean { .Some(if x { 1 } else { 0 }) } else { .None },
+        .Int(x) => fit_int(x, ty),
+        .Huge(x) => match ty {
+            .UInt64 => try { .Some(std.num.parse_u64(x)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None },
+            .Float64 => try { .Some(std.num.parse_f64(x)?.to_bits()) } catch { std.Malformed { .. } => .None },
+            _ => .None,
+        },
+        .Float(x) => if ty is .Float64 { .Some(x.to_bits()) } else if ty is .Float32 { .Some(x.to_f32().to_f64().to_bits()) } else { .None },
+        .Text(x) => if ty is .String {
+            text = x.clone()
+            .Some(0)
+        } else { .None },
+        .Date(x) => if ty is .Date { .Some(x.to_u64()) } else if ty is .Datetime && note == "" { .Some((x * scalar.DAY).to_u64()) } else { .None },
+        .Datetime { us, zone } => if ty is .Datetime && (zone == "") == (note == "") { .Some(us.to_u64()) } else { .None },
+        .Duration(x) => if ty is .Duration { .Some(x.to_u64()) } else { .None },
+        _ => .None,
+    }
+    let .Some(w) = word else { return .None }
+    let null = l is .Null
+    let _ = float
+    .Some(constant(mut p, w, text, null, ty, note))
+}
+fn fit_int(x: i64, ty: base.Type) -> Option<u64> {
+    if ty.kind() is .Float { return .Some((if ty is .Float32 { x.to_f32().to_f64() } else { x.to_f64() }).to_bits()) }
+    if ty is .Boolean || ty is .Date || ty is .Datetime || ty is .Duration || ty.kind() is .Text { return .None }
+    let (low, high) = scalar.limits(ty)
+    if ty.kind() is .UInt { return if x < 0 || x.to_u64() > high { .None } else { .Some(x.to_u64()) } }
+    if x < low.to_i64() || x > high.to_i64() { .None } else { .Some(x.to_u64()) }
+}
+fn constant(mut p: Program, word: u64, text: str, null: bool, ty: base.Type, note: str) -> Val {
+    let key = "constant ${ty.name()} $word $null $text"
+    let op = p.add(key, Op { act: .Constant { word, text: text.clone(), null }, ty, seen: ty, note: note.clone(), about: "", shown: "" })
+    Val { op, ty, note: note.clone(), lit: .None, about: "", plain: false }
+}
+
+/// `fit`, or the error that says that it doesn't.
+fn must_fit(mut p: Program, l: base.Literal, like: Val) -> Val fails { base.Error } {
+    if fit(mut p, l, like.ty, like.note) is .Some(v) { return v }
+    let sort = own_type(l)?.0
+    if is_number(sort) && is_number(like.ty) { fail base.mismatch("the value ${shown_literal(l)} doesn't fit ${like.shown()}\n  cast the column to a wider type first") }
+    fail base.mismatch("cannot combine ${like.shown()} with ${literal_value(l).shown()}\n  use a value of type ${like.ty.name()}, or cast the column")
+}
+/// A value with a type of its own.
+fn typed(mut p: Program, v: Val) -> Val fails { base.Error } {
+    let .Some(l) = v.lit else { return v.clone() }
+    let (ty, note) = own_type(l)?
+    must_fit(mut p, l, Val { op: 0, ty, note, lit: .None, about: "", plain: false })?
+}
+
+fn is_number(t: base.Type) -> bool { !(t is .Boolean || t is .String || t is .Date || t is .Datetime || t is .Duration || t is .Other) }
+fn is_int(t: base.Type) -> bool { is_number(t) && !(t.kind() is .Float) }
+
+/// The smallest type that holds the numbers of both.
+fn wider(a: base.Type, b: base.Type) -> Option<base.Type> {
+    if a == b { return .Some(a) }
+    if !is_number(a) || !is_number(b) { return .None }
+    let (af, bf) = (a.kind() is .Float, b.kind() is .Float)
+    if af && bf { return .Some(.Float64) }
+    if af || bf {
+        let (float, int) = if af { (a, b) } else { (b, a) }
+        return .Some(if float is .Float32 && int.width() <= 2 { .Float32 } else { .Float64 })
+    }
+    if (a.kind() is .Int) == (b.kind() is .Int) { return .Some(if a.width() > b.width() { a } else { b }) }
+    let (signed, plain) = if a.kind() is .Int { (a, b) } else { (b, a) }
+    match std.num.max(signed.width(), plain.width() * 2) {
+        2 => .Some(.Int16),
+        4 => .Some(.Int32),
+        8 => .Some(.Int64),
+        _ => .None,
+    }
+}
+
+/// Adds a function of values that have types. `key` tells it from others with the same arguments.
+fn kernel(mut p: Program, key: str, shown: str, move f: scalar.Function, args: [Val], ty: base.Type, note: str) -> Val {
+    let ops: Vec<u64> = [a.op for a in args]
+    let list: Vec<str> = ["$o" for o in ops]
+    let about = ""
+    for a in args { if about.len() == 0 { about = a.about.clone() } }
+    let seen = if args.len() > 0 { args[0].ty } else { ty }
+    for a in args { if wider(seen, a.ty) is .Some(w) { seen = w } }
+    let op = p.add("$key(${std.text.join(list, " ")}) ${ty.name()} ${seen.name()}", Op { act: .Apply { f: move f, args: move ops }, ty, seen, note: note.clone(), about: about.clone(), shown: shown.clone() })
+    Val { op, ty, note: note.clone(), lit: .None, about, plain: false }
+}
+
+/// A number as one of a type that holds it.
+fn widen(mut p: Program, v: Val, to: base.Type) -> Val {
+    if v.ty == to { return v.clone() }
+    // In flight, only integers and floats differ.
+    if v.ty.kind() is .Float || !(to.kind() is .Float) { return Val { ty: to, ..v.clone() } }
+    convert(mut p, v, to, "", true)
+}
+fn convert(mut p: Program, v: Val, to: base.Type, note: str, strict: bool) -> Val {
+    let from = v.ty
+    Val { plain: false, ..kernel(mut p, "cast $strict ${v.note} $note", "cast", .Convert { from, to, strict, zoned: v.note != "" }, [v.clone()], to, note) }
+}
+
+/// Gives values that end up in one column one type.
+fn unify(mut p: Program, vals: [Val], shown: str) -> Vec<Val> fails { base.Error } {
+    let like: Option<Val> = .None
+    for v in vals { if v.lit is .None { like = .Some(if like is .Some(x) { both(x, v, shown)? } else { v.clone() }) } }
+    for v in vals {
+        let .Some(l) = v.lit else { continue }
+        if l is .Null { continue }
+        let (ty, note) = own_type(l)?
+        let mine = Val { ty, note, lit: .None, ..v.clone() }
+        if like is .Some(x) {
+            if ty is .Float64 && is_int(x.ty) { like = .Some(Val { ty, ..x.clone() }) }
+            else if fit(mut p, l, x.ty, x.note) is .None {
+                if is_number(ty) && is_number(x.ty) { let _ = must_fit(mut p, l, x)? }
+                fail no_mix(x, v, shown)
+            }
+        } else { like = .Some(mine) }
+    }
+    let .Some(one) = like else { fail base.unsupported("$shown needs a value besides None, which has no type by itself") }
+    let out: Vec<Val> = []
+    for v in vals { out.push(if v.lit is .Some(l) { must_fit(mut p, l, one)? } else { widen(mut p, v, one.ty) }) }
+    out
+}
+fn both(a: Val, b: Val, shown: str) -> Val fails { base.Error } {
+    if a.ty == b.ty && a.note == b.note { return a.clone() }
+    let .Some(ty) = wider(a.ty, b.ty) else { fail no_mix(a, b, shown) }
+    if a.note != b.note { fail no_mix(a, b, shown) }
+    Val { ty, ..a.clone() }
+}
+fn no_mix(a: Val, b: Val, shown: str) -> base.Error { base.mismatch("$shown cannot mix ${a.shown()} with ${b.shown()}${wide_note(a, b)}\n  cast one side: ${cast_hint(a, b)}") }
+/// Why two integers don't go together.
+fn wide_note(a: Val, b: Val) -> str { if is_int(a.ty) && is_int(b.ty) { ": no integer type holds both" } else { "" } }
+fn cast_hint(a: Val, b: Val) -> str {
+    let to = if is_int(a.ty) && is_int(b.ty) { "Int64" } else if b.lit is .Some(l) { try { own_type(l)?.0.name() } catch { base.Error { .. } => "String" } } else { b.ty.name() }
+    let v = if a.ty is .UInt64 || !(b.ty is .UInt64 && is_int(a.ty)) { a } else { b }
+    if v.plain { "pl.col(\"${v.about}\").cast(pl.$to)" } else { ".cast(pl.$to)" }
+}
+
+/// `+ - * / // %`.
+fn math(mut p: Program, r: Role, shown: str, x: Val, y: Val) -> Val fails { base.Error } {
+    let a = x.clone()
+    let b = y.clone()
+    if a.lit is .None || b.lit is .None {
+        if a.lit is .Some(l) { a = beside(mut p, l, b)? }
+        if b.lit is .Some(l) { b = beside(mut p, l, a)? }
+    } else {
+        a = typed(mut p, a)?
+        b = typed(mut p, b)?
+    }
+    let refuse = base.mismatch("cannot compute ${x.shown()} $shown ${y.shown()}${wide_note(a, b)}${math_hint(a, b)}")
+    let f: scalar.Function = match r { .Add => .Add, .Subtract => .Subtract, .Multiply => .Multiply, .Divide => .Divide, .FloorDivide => .FloorDivide, _ => .Modulo }
+    if a.ty is .String && b.ty is .String && r is .Add { return kernel(mut p, "concat", shown, .Concat, [a, b], .String, "") }
+    if is_number(a.ty) && is_number(b.ty) {
+        let .Some(ty) = wider(a.ty, b.ty) else { fail refuse }
+        if r is .Divide && is_int(ty) { ty = .Float64 }
+        return kernel(mut p, shown, shown, move f, [widen(mut p, a, ty), widen(mut p, b, ty)], ty, "")
+    }
+    let (at, bt) = (time_of(a.ty), time_of(b.ty))
+    if !at && !bt { fail refuse }
+    let (ad, bd) = (a.ty is .Duration, b.ty is .Duration)
+    if at && bt && !ad && !bd {
+        if !(r is .Subtract) || (a.note == "") != (b.note == "") { fail refuse }
+        return kernel(mut p, shown, shown, .Subtract, [moment(mut p, a), moment(mut p, b)], .Duration, "")
+    }
+    if at && bt && (r is .Add || (r is .Subtract && bd)) {
+        let when = if ad { b } else { a }
+        let sum = kernel(mut p, shown, shown, move f, [moment(mut p, a), moment(mut p, b)], if ad && bd { .Duration } else { .Datetime }, when.note)
+        return if when.ty is .Date { kernel(mut p, "days", shown, .Days, [sum], .Date, "") } else { sum }
+    }
+    if ad && bd && r is .Divide { return kernel(mut p, shown, shown, .Divide, [convert(mut p, a, .Float64, "", true), convert(mut p, b, .Float64, "", true)], .Float64, "") }
+    if (ad && is_number(b.ty) && (r is .Multiply || r is .Divide)) || (bd && is_number(a.ty) && r is .Multiply) {
+        let (span, by) = if ad { (a, b) } else { (b, a) }
+        if is_int(by.ty) && !(by.ty is .UInt64) { return kernel(mut p, shown, shown, if r is .Divide { .FloorDivide } else { .Multiply }, [span, Val { ty: .Duration, ..by }], .Duration, "") }
+        by = widen(mut p, by, .Float64)
+        if r is .Divide { by = kernel(mut p, shown, shown, .Divide, [constant(mut p, (1.0f64).to_bits(), "", false, .Float64, ""), by], .Float64, "") }
+        return kernel(mut p, "scale", shown, .ScaleBy, [span, by], .Duration, "")
+    }
+    fail refuse
+}
+fn time_of(t: base.Type) -> bool { t is .Date || t is .Datetime || t is .Duration }
+/// A Date as the Datetime at which it begins.
+fn moment(mut p: Program, v: Val) -> Val { if v.ty is .Date { convert(mut p, v, .Datetime, "", true) } else { v.clone() } }
+fn math_hint(a: Val, b: Val) -> str {
+    if a.ty is .Boolean || b.ty is .Boolean { return "\n  to count with a Boolean, cast it: .cast(pl.Int64)" }
+    if (a.ty is .String) != (b.ty is .String) {
+        let (text, other) = if a.ty is .String { (a.clone(), b.clone()) } else { (b.clone(), a.clone()) }
+        return if text.plain { "\n  cast one side: pl.col(\"${text.about}\").cast(pl.${other.ty.name()})" } else { "\n  cast one side" }
+    }
+    ""
+}
+/// A literal beside a value that has a type.
+fn beside(mut p: Program, l: base.Literal, v: Val) -> Val fails { base.Error } {
+    if l is .Null {
+        if fit(mut p, l, v.ty, v.note) is .Some(c) { return c }
+    }
+    let ty = own_type(l)?.0
+    if is_number(ty) && is_number(v.ty) && !(ty is .Float64 && is_int(v.ty)) { return must_fit(mut p, l, v)? }
+    typed(mut p, literal_value(l))?
+}
+
+fn compare(mut p: Program, op: base.Compare, shown: str, x: Val, y: Val) -> Val fails { base.Error } {
+    let a = x.clone()
+    let b = y.clone()
+    for (v, other) in [(x.clone(), y.clone()), (y.clone(), x.clone())] {
+        if v.lit is .Some(l) {
+            if l is .Null {
+                fail base.mismatch("comparing ${other.shown()} with None is null for every row\n  to find nulls: ${if other.plain { "pl.col(\"${other.about}\")" } else { "" }}.is_null()")
+            }
+        }
+    }
+    if a.lit is .Some(l) { a = if b.lit is .None { beside_compared(mut p, l, b, y, x, shown)? } else { typed(mut p, a)? } }
+    if b.lit is .Some(l) { b = beside_compared(mut p, l, a, x, y, shown)? }
+    let same = (a.ty == b.ty && (a.note == "") == (b.note == "")) || (is_number(a.ty) && is_number(b.ty))
+    if !same { fail no_compare(x, y) }
+    if a.ty != b.ty && is_int(a.ty) && is_int(b.ty) && wider(a.ty, b.ty) is .None { fail no_compare(x, y) }
+    let key = shown
+    kernel(mut p, key, shown, .Compare(op), [a, b], .Boolean, "")
+}
+fn beside_compared(mut p: Program, l: base.Literal, v: Val, x: Val, y: Val, shown: str) -> Val fails { base.Error } {
+    let (ty, _) = own_type(l)?
+    if is_number(ty) && is_number(v.ty) {
+        if ty is .Float64 && is_int(v.ty) { return typed(mut p, literal_value(l))? }
+        // An integer that no float equals is compared as an integer.
+        if l is .Int(i) { if v.ty.kind() is .Float && (i.to_f64().to_i64() != i || i == std.i64.MAX) { return typed(mut p, literal_value(l))? } }
+        return must_fit(mut p, l, v)?
+    }
+    if fit(mut p, l, v.ty, v.note) is .Some(c) { return c }
+    fail no_compare(x, y)
+}
+fn no_compare(a: Val, b: Val) -> base.Error { base.mismatch("cannot compare ${a.shown()} with ${b.shown()}${wide_note(a, b)}\n  cast one side: ${cast_hint(a, b)}") }
+
+fn needs(v: Val, ok: bool, shown: str, what: str) fails { base.Error } { if !ok { fail base.mismatch("$shown needs $what, not ${v.shown()}") } }
+
+/// Turns a node into a value. The flow has the columns, and what aggregates and windows came to.
+fn lower(mut f: Flow, n: Node) -> Val fails { base.Error } {
+    match n {
+        .Column(name) => {
+            if f.outside is .Some(cols) {
+                let i = find_field(cols, name)?
+                fail base.mismatch("column \"$name\" has many values in a group, and platelet has no lists\n  aggregate it, such as pl.col(\"$name\").sum(), or pl.col(\"$name\").first()${if cols.fields[i].ty is .Other { "" } else { "" }}")
+            }
+            let i = find_field(f.cols, name)?
+            if f.cols.fields[i].ty is .Other { fail base.unsupported("column \"$name\" has type ${f.cols.fields[i].note}, which platelet can't read yet") }
+            Val { op: f.ops[i], ty: f.cols.fields[i].ty, note: f.cols.fields[i].note.clone(), lit: .None, about: name.clone(), plain: true }
+        },
+        .Value(l) => literal_value(l),
+        .Call { name, args, options } => {
+            let g = called(name, args, options)?
+            if is_wide(g.role) {
+                if f.done.get_cloned_str(node_key(n)) is .Some(i) { return f.made[i].clone() }
+                fail base.unsupported("${g.shown}() can't stand here yet")
+            }
+            // A stack this deep is spent on plans that nest: keep the frame of this function small.
+            let vals = lower_all(mut f, args)?
+            lower_call(mut f.prog, g, vals, options)?
+        },
+        .Plan { .. } => fail garbled(),
+    }
+}
+fn lower_all(mut f: Flow, args: [Node]) -> Vec<Val> fails { base.Error } {
+    let vals: Vec<Val> = []
+    for a in args { vals.push(lower(mut f, a)?) }
+    vals
+}
+fn is_wide(r: Role) -> bool { r is .Rows || r is .Reduce(_) || r is .Over || r is .Shift || r is .CumSum || r is .Rank }
+
+fn lower_call(mut p: Program, g: Function, vals: Vec<Val>, options: [base.Literal]) -> Val fails { base.Error } {
+    let shown = g.shown
+    match g.role {
+        .Alias => vals[0].clone(),
+        .Cast => cast(mut p, vals[0], options)?,
+        .Add | .Subtract | .Multiply | .Divide | .FloorDivide | .Modulo => math(mut p, g.role, shown, vals[0], vals[1])?,
+        .Compare(op) => compare(mut p, op, shown, vals[0], vals[1])?,
+        .Between => {
+            let .Text(closed) = options[0] else { fail garbled() }
+            if closed != "both" && closed != "left" && closed != "right" && closed != "none" { fail base.Error { class: "ValueError", text: "closed is \"both\", \"left\", \"right\" or \"none\", not \"$closed\"" } }
+            let low = if closed == "both" || closed == "left" { compare(mut p, .Ge, ">=", vals[0], vals[1])? } else { compare(mut p, .Gt, ">", vals[0], vals[1])? }
+            let high = if closed == "both" || closed == "right" { compare(mut p, .Le, "<=", vals[0], vals[2])? } else { compare(mut p, .Lt, "<", vals[0], vals[2])? }
+            kernel(mut p, "&", "is_between", .And, [low, high], .Boolean, "")
+        },
+        .And | .Or => {
+            let and = g.role is .And
+            let both = pair_up(mut p, vals, shown)?
+            let (a, b) = (both[0].clone(), both[1].clone())
+            if a.ty is .Boolean && b.ty is .Boolean { return kernel(mut p, shown, shown, if and { .And } else { .Or }, [a, b], .Boolean, "") }
+            let ty: Option<base.Type> = if is_int(a.ty) && is_int(b.ty) { wider(a.ty, b.ty) } else { .None }
+            let .Some(t) = ty else { fail base.mismatch("cannot compute ${vals[0].shown()} $shown ${vals[1].shown()}${wide_note(a, b)}\n  $shown combines two Booleans, or the bits of two integers") }
+            kernel(mut p, "bits $shown", shown, if and { .BitAnd } else { .BitOr }, [a, b], t, "")
+        },
+        .Not => {
+            let v = typed(mut p, vals[0])?
+            needs(vals[0], v.ty is .Boolean || is_int(v.ty), shown, "a Boolean or an integer")?
+            if v.ty is .Boolean { negated(mut p, v) } else { kernel(mut p, "bits ~", shown, .BitNot, [v.clone()], v.ty, "") }
+        },
+        .IsNull | .IsNotNull => {
+            if vals[0].lit is .Some(l) { if l is .Null { return constant(mut p, if g.role is .IsNull { 1 } else { 0 }, "", false, .Boolean, "") } }
+            let v = typed(mut p, vals[0])?
+            let null = kernel(mut p, "is_null", shown, .IsNull, [v.clone()], .Boolean, "")
+            if g.role is .IsNull { null } else { negated(mut p, null) }
+        },
+        .IsIn => is_in(mut p, vals[0], options)?,
+        .FillNull => {
+            let both = unify(mut p, vals, shown)?
+            let null = kernel(mut p, "is_null", shown, .IsNull, [typed(mut p, vals[0])?], .Boolean, "")
+            choose(mut p, shown, [null, both[1].clone(), both[0].clone()])
+        },
+        .FillNan => {
+            let x = typed(mut p, vals[0])?
+            needs(vals[0], is_number(x.ty), shown, "a number")?
+            if !(x.ty.kind() is .Float) { return x }
+            let y = if vals[1].lit is .Some(l) { must_fit(mut p, l, x)? } else { vals[1].clone() }
+            let both = unify(mut p, [x.clone(), y], shown)?
+            let nan = kernel(mut p, "is_nan", shown, .IsNan, [x], .Boolean, "")
+            choose(mut p, shown, [nan, both[1].clone(), both[0].clone()])
+        },
+        .Coalesce => {
+            let all = unify(mut p, vals, shown)?
+            let args: Vec<Val> = []
+            for i in 0..all.len() - 1 {
+                let null = kernel(mut p, "is_null", shown, .IsNull, [all[i].clone()], .Boolean, "")
+                args.push(negated(mut p, null))
+                args.push(all[i].clone())
+            }
+            args.push(all[all.len() - 1].clone())
+            choose(mut p, shown, args)
+        },
+        .When => {
+            let values: Vec<Val> = [vals[i].clone() for i in 0..vals.len() if i % 2 == 1 || i + 1 == vals.len()]
+            let all = unify(mut p, values, shown)?
+            let args: Vec<Val> = []
+            for i in 0..all.len() - 1 {
+                let c = typed(mut p, if vals[i * 2].lit is .Some(l) { if l is .Null { constant(mut p, 0, "", true, .Boolean, "") } else { vals[i * 2].clone() } } else { vals[i * 2].clone() })?
+                needs(vals[i * 2], c.ty is .Boolean, shown, "a Boolean condition")?
+                args.push(c)
+                args.push(all[i].clone())
+            }
+            args.push(all[all.len() - 1].clone())
+            choose(mut p, shown, args)
+        },
+        _ => lower_one(mut p, g, vals, options)?,
+    }
+}
+fn negated(mut p: Program, v: Val) -> Val { kernel(mut p, "~", "~", .Not, [v.clone()], .Boolean, "") }
+fn choose(mut p: Program, shown: str, args: [Val]) -> Val {
+    let last = args[args.len() - 1].clone()
+    if args.len() == 1 { return last }
+    kernel(mut p, "when", shown, .When, args, last.ty, last.note)
+}
+/// Gives a literal the type of the other side, if it can have it.
+fn pair_up(mut p: Program, vals: [Val], shown: str) -> Vec<Val> fails { base.Error } {
+    let out: Vec<Val> = []
+    for i in 0..2u64 {
+        if vals[i].lit is .Some(l) {
+            if vals[1 - i].lit is .None {
+                if fit(mut p, l, vals[1 - i].ty, vals[1 - i].note) is .Some(c) {
+                    out.push(c)
+                    continue
+                }
+            }
+        }
+        out.push(typed(mut p, vals[i])?)
+    }
+    out
+}
+
+/// Functions of one value.
+fn lower_one(mut p: Program, g: Function, vals: Vec<Val>, options: [base.Literal]) -> Val fails { base.Error } {
+    let shown = g.shown
+    let v = typed(mut p, vals[0])?
+    let text = v.ty is .String
+    let float = v.ty.kind() is .Float
+    match g.role {
+        .Negate => {
+            needs(vals[0], v.ty is .Duration || (is_number(v.ty) && !(v.ty.kind() is .UInt)), shown, "a signed number")?
+            kernel(mut p, "neg", shown, .Negate, [v.clone()], v.ty, "")
+        },
+        .Abs => {
+            needs(vals[0], v.ty is .Duration || is_number(v.ty), shown, "a number")?
+            if v.ty.kind() is .UInt { v } else { kernel(mut p, "abs", shown, .Abs, [v.clone()], v.ty, "") }
+        },
+        .Round => {
+            needs(vals[0], is_number(v.ty), shown, "a number")?
+            let .Int(d) = options[0] else { fail garbled() }
+            if float { kernel(mut p, "round $d", shown, .Round(d.to_u64()), [v.clone()], v.ty, "") } else { v }
+        },
+        .Clip => {
+            needs(vals[0], is_number(v.ty) || time_of(v.ty), shown, "a number or a time")?
+            let args: Vec<Val> = []
+            for (i, op, sign) in [(1u64, base.Compare.Lt, "<"), (2u64, base.Compare.Gt, ">")] {
+                let bound = vals[i].clone()
+                if bound.lit is .Some(l) {
+                    if l is .Null { continue }
+                    bound = must_fit(mut p, l, v)?
+                }
+                let joined = both(v, bound, shown)?
+                if joined.ty != v.ty { fail no_mix(v, bound, shown) }
+                let past = compare(mut p, op, sign, v, bound)?
+                // NaN stays.
+                if float && i == 2 {
+                    let nan = kernel(mut p, "is_nan", shown, .IsNan, [v.clone()], .Boolean, "")
+                    past = kernel(mut p, "&", "&", .And, [past, negated(mut p, nan)], .Boolean, "")
+                }
+                args.push(past)
+                args.push(Val { ty: v.ty, ..bound })
+            }
+            args.push(v)
+            choose(mut p, shown, args)
+        },
+        .IsNan => {
+            needs(vals[0], is_number(v.ty), shown, "a number")?
+            if float { kernel(mut p, "is_nan", shown, .IsNan, [v.clone()], .Boolean, "") }
+            else {
+                let null = kernel(mut p, "is_null", shown, .IsNull, [v.clone()], .Boolean, "")
+                choose(mut p, shown, [null, constant(mut p, 0, "", true, .Boolean, ""), constant(mut p, 0, "", false, .Boolean, "")])
+            }
+        },
+        .Part(part) => {
+            needs(vals[0], v.ty is .Datetime || (v.ty is .Date && !(part is .Hour)), shown, if part is .Hour { "a Datetime" } else { "a Date or Datetime" })?
+            in_utc(v, shown)?
+            kernel(mut p, shown, shown, .Part(part), [v.clone()], if part is .Year { .Int32 } else { .Int8 }, "")
+        },
+        .Truncate => {
+            needs(vals[0], v.ty is .Datetime || v.ty is .Date, shown, "a Date or Datetime")?
+            in_utc(v, shown)?
+            let .Text(every) = options[0] else { fail garbled() }
+            kernel(mut p, "truncate $every", shown, .Truncate(scalar.Every.of(every)?), [v.clone()], v.ty, v.note)
+        },
+        _ => {
+            needs(vals[0], text, shown, "a String")?
+            lower_text(mut p, g, v, options)?
+        },
+    }
+}
+/// Only UTC is known; other time zones need a table of their clocks.
+fn in_utc(v: Val, shown: str) fails { base.Error } {
+    if v.note != "" && v.note != "UTC" { fail base.unsupported("$shown can't handle time zones other than UTC yet, and ${v.shown()} has one") }
+}
+
+fn lower_text(mut p: Program, g: Function, v: Val, options: [base.Literal]) -> Val fails { base.Error } {
+    let shown = g.shown
+    let t = if options.len() > 0 { if options[0] is .Text(t) { t.clone() } else { "" } } else { "" }
+    let literal = if options.len() > 0 { if options[options.len() - 1] is .Bool(b) { b } else { false } } else { false }
+    match g.role {
+        .Contains => kernel(mut p, "contains $literal $t", shown, .Contains(scalar.Pattern.of(t, literal, "")?), [v.clone()], .Boolean, ""),
+        .StartsWith => kernel(mut p, "starts $t", shown, .StartsWith(std.bytes.of_str(t)), [v.clone()], .Boolean, ""),
+        .EndsWith => kernel(mut p, "ends $t", shown, .EndsWith(std.bytes.of_str(t)), [v.clone()], .Boolean, ""),
+        .Replace | .ReplaceAll => {
+            let .Text(with) = options[1] else { fail garbled() }
+            let all = g.role is .ReplaceAll
+            kernel(mut p, "replace $all $literal ${t.len()} $t $with", shown, .Replace { find: scalar.Pattern.of(t, literal, if literal { "" } else { with })?, with: with.clone(), all }, [v.clone()], .String, "")
+        },
+        .Slice => {
+            let .Int(from) = options[0] else { fail garbled() }
+            let len = if options[1] is .Int(n) { n.to_u64() } else { std.u64.MAX }
+            kernel(mut p, "slice $from $len", shown, .Slice { from, len }, [v.clone()], .String, "")
+        },
+        .Lower => kernel(mut p, "lower", shown, .Lower, [v.clone()], .String, ""),
+        .Upper => kernel(mut p, "upper", shown, .Upper, [v.clone()], .String, ""),
+        .LenChars => kernel(mut p, "len_chars", shown, .LenChars, [v.clone()], .Int64, ""),
+        .Strip => {
+            let set: Option<Vec<u32>> = .None
+            if options[0] is .Text(cs) {
+                let chars: Vec<u32> = []
+                for c in cs.chars() {
+                    let code: u32 = c
+                    chars.push(code)
+                }
+                set = .Some(move chars)
+            }
+            kernel(mut p, "strip ${set is .None} $t", shown, .Strip(move set), [v.clone()], .String, "")
+        },
+        .ToDate => {
+            let format: Option<Vec<u8>> = .None
+            if options[0] is .Text(x) { format = .Some(scalar.date_format(x)?) }
+            kernel(mut p, "to_date ${format is .None} $t", shown, .ToDate(move format), [v.clone()], .Date, "")
+        },
+        _ => fail garbled(),
+    }
+}
+
+fn is_in(mut p: Program, x: Val, options: [base.Literal]) -> Val fails { base.Error } {
+    let v = typed(mut p, x)?
+    let words: Vec<u64> = []
+    let texts: Vec<str> = []
+    let key = "is_in"
+    for l in options {
+        if l is .Null { continue }
+        let (ty, _) = own_type(l)?
+        if (is_number(ty) != is_number(v.ty)) || (!is_number(ty) && fit(mut p, l, v.ty, v.note) is .None) {
+            fail base.mismatch("is_in cannot look for ${literal_value(l).shown()} in ${v.shown()}\n  use values of type ${v.ty.name()}")
+        }
+        let c = must_fit(mut p, l, v)?
+        key.push(" ${c.op}")
+        if p.ops[c.op].act is .Constant { word, text, .. } { if v.ty is .String { texts.push(text.clone()) } else { words.push(if v.ty.kind() is .Float { base.canonical(word) } else { word }) } }
+    }
+    words.sort()
+    let set = if v.ty is .String { scalar.Set.of_text(texts) } else { scalar.Set { words: move words, views: [], heap: [] } }
+    kernel(mut p, key, "is_in", .IsIn(move set), [v.clone()], .Boolean, "")
+}
+
+fn type_named(name: str) -> base.Type fails { base.Error } {
+    for t in base.TYPES { if t.name() == name { return t } }
+    fail garbled()
+}
+fn cast(mut p: Program, x: Val, options: [base.Literal]) -> Val fails { base.Error } {
+    let .Text(name) = options[0] else { fail garbled() }
+    let .Bool(strict) = options[1] else { fail garbled() }
+    let .Text(zone) = options[2] else { fail garbled() }
+    let to = type_named(name)?
+    if x.lit is .Some(l) { if l is .Null { return constant(mut p, 0, "", true, to, zone) } }
+    let v = typed(mut p, x)?
+    if v.ty == to {
+        // Another time zone is another name for the same moment.
+        if v.note == zone { return v }
+        return Val { note: zone.clone(), plain: false, ..v }
+    }
+    if !scalar.can_convert(v.ty, to) { fail base.mismatch("cannot cast ${v.shown()} to ${to.name()}${if v.ty is .String && (to is .Date || to is .Datetime) { "\n  to read dates: .str.to_date()" } else { "" }}") }
+    if v.ty is .Datetime { in_utc(v, "a cast to ${to.name()}")? }
+    if time_of(v.ty) && !(to is .String) && !time_of(to) {
+        // Days and microseconds are whole numbers.
+        return convert(mut p, v, to, "", strict)
+    }
+    convert(mut p, v, to, zone, strict)
+}
+
+/// The outermost alias, or what stands leftmost.
+fn name_of(e: Node) -> str fails { base.Error } {
+    match e {
+        .Column(name) => name.clone(),
+        .Value(_) => "literal",
+        .Call { name, args, options } => {
+            if name == "alias" {
+                if options.len() != 1 { fail garbled() }
+                let .Text(to) = options[0] else { fail garbled() }
+                return to.clone()
+            }
+            if args.len() == 0 { return name.clone() }
+            // A `when` is named after its first value.
+            if name == "when" && args.len() > 1 { name_of(args[1])? } else { name_of(args[0])? }
+        },
+        .Plan { .. } => fail garbled(),
+    }
+}
+
+/// A node as text, the same only for nodes that are.
+fn node_key(n: Node) -> str {
+    let out = ""
+    write_key(n, mut out)
+    out
+}
+fn write_key(n: Node, mut out: str) {
+    match n {
+        .Column(name) => out.push("c${name.len()}:$name"),
+        .Value(l) => write_literal(l, mut out),
+        .Call { name, args, options } => {
+            out.push("$name${args.len()}(")
+            for a in args { write_key(a, mut out) }
+            out.push(")")
+            for o in options { write_literal(o, mut out) }
+            out.push(";")
+        },
+        .Plan { .. } => out.push("plan"),
+    }
+}
+fn write_literal(l: base.Literal, mut out: str) {
+    match l {
+        .Null => out.push("n"),
+        .Bool(x) => out.push("b$x"),
+        .Int(x) => out.push("i$x,"),
+        .Huge(x) => out.push("h$x,"),
+        .Float(x) => out.push("f${x.to_bits()},"),
+        .Text(x) => out.push("t${x.len()}:$x"),
+        .Date(x) => out.push("d$x,"),
+        .Datetime { us, zone } => out.push("m$us,$zone,"),
+        .Duration(x) => out.push("s$x,"),
+        .Bytes(x) => out.push("y${x.len()},"),
+        .Other(x) => out.push("o$x,"),
+    }
+}

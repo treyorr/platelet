@@ -1,4 +1,4 @@
-/// Units, and the source that scans tables in memory. Every source has the functions of this one; see CONTRACT.md.
+/// Units, and the source that scans memory. Every source has the functions of this one; see CONTRACT.md.
 namespace base
 
 /// The most rows in a unit, whose edges depend only on the input.
@@ -40,65 +40,253 @@ pub fn even_edges(rows: u64) -> Vec<u64> {
     out
 }
 
-fn even_units(rows: [u64]) -> Vec<Unit> {
-    let edges: Vec<Vec<u64>> = [even_edges(n) for n in rows]
-    cut(rows, edges)
+/// Columns that lie in memory beside each other, as blocks one after another: `width` columns of the first block, then those of the
+/// next. If `picked`, row `i` is row `picks[i]` of them, or null if that is `NOWHERE`.
+@derive(Copy)
+pub struct Shelf {
+    width: u64
+    cols: [ColumnView]
+    starts: [u64]
+    near: [u32]
+    picked: bool
+    picks: [u32]
 }
+/// Where the blocks of a shelf are: the first row of each, and the end, and for every `1 << NEAR` rows the block of the first.
+pub struct Layout { starts: Vec<u64>, near: Vec<u32> }
+pub const NOWHERE: u32 = 4294967295
+const NEAR: u64 = 14
 
-pub struct TableScan { width: u64, rows: [u64], cols: [ColumnView], columns: Vec<u64>, units: Vec<Unit> }
+pub fn Layout.of(rows: [u64]) -> Layout {
+    let starts: Vec<u64> = [0]
+    let near: Vec<u32> = []
+    let at: u64 = 0
+    for b in 0..rows.len() {
+        at += rows[b]
+        starts.push(at)
+        while (near.len() << NEAR) < at { near.push(b.to_u32()) }
+    }
+    Layout { starts: move starts, near: move near }
+}
+/// Without `picked`, `picks` is empty.
+pub fn Shelf.of(l: Layout, width: u64, cols: [ColumnView], picked: bool, picks: [u32]) -> Shelf from { l, cols, picks } { Shelf { width, cols, starts: l.starts, near: l.near, picked, picks } }
+/// How many blocks there are.
+fn Shelf.blocks(s: Shelf) -> u64 { s.starts.len() - 1 }
+/// The block that has row `i`, which exists.
+@inline(always)
+fn Shelf.block(s: Shelf, i: u64) -> u64 {
+    let b = s.near[i >> NEAR].to_u64()
+    while s.starts[b + 1] <= i { b += 1 }
+    b
+}
+priv fn Shelf.column(s: Shelf, block: u64, i: u64) -> ColumnView from { s } { s.cols[block * s.width + i] }
+
+/// Where a column of a scan is: which shelf, and which column of it.
+@derive(Copy, Eq)
+pub struct Spot { pub shelf: u64, pub column: u64 }
+
+pub struct TableScan { shelves: [Shelf], spots: Vec<Spot>, total: u64 }
 /// Where one worker is in the scan.
 pub struct TableCursor {
-    block: u64
-    at: u64               // the batch's first row in the block
-    rows: u64             // rows of the batch
-    left: u64             // rows of the unit after the batch
-    parts: Vec<Register>   // null flags and Booleans of the columns loaded
+    at: u64                 // the batch's first row
+    rows: u64               // rows of the batch
+    left: u64               // rows of the unit after the batch
+    blocks: Vec<u64>        // per shelf that isn't picked from: the block that the batch is in
+    from: Vec<Register>     // per shelf that is: where each row is, as `locate` says
+    ready: Vec<bool>        // whether that is about this batch
+    parts: Vec<Register>    // per column: what lanes point to
 }
 
-/// Scans `columns` of a table, which lanes are then numbered by.
-pub fn TableScan.new(t: TableView, columns: [u64]) -> TableScan from { t } { TableScan { units: even_units(t.rows), columns: columns.to_vec(), width: t.width, rows: t.rows, cols: t.cols } }
-pub fn TableScan.units(s: TableScan) -> u64 { s.units.len() }
-pub fn TableScan.rows(s: TableScan, unit: u64) -> u64 { s.units[unit].rows }
-pub fn TableScan.cursor(s: TableScan) -> TableCursor { TableCursor { block: 0, at: 0, rows: 0, left: 0, parts: [Register.new() for _ in s.columns] } }
+/// Scans the first `rows` rows of all shelves side by side.
+pub fn TableScan.of(shelves: [Shelf], move spots: Vec<Spot>, rows: u64) -> TableScan from { shelves } { TableScan { shelves, spots: move spots, total: rows } }
+pub fn TableScan.units(s: TableScan) -> u64 { (s.total + UNIT - 1) / UNIT }
+pub fn TableScan.rows(s: TableScan, unit: u64) -> u64 { std.num.min(UNIT, s.total - unit * UNIT) }
+pub fn TableScan.cursor(s: TableScan) -> TableCursor {
+    TableCursor { at: 0, rows: 0, left: 0, blocks: [0u64 for _ in s.shelves], from: [Register.new() for _ in s.shelves], ready: [false for _ in s.shelves], parts: [Register.new() for _ in s.spots] }
+}
 
 pub fn TableCursor.open(mut c: TableCursor, s: TableScan, unit: u64) {
-    let u = s.units[unit]
-    c.block = u.group
-    c.at = u.from
+    c.at = unit * UNIT
     c.rows = 0
-    c.left = u.rows
+    c.left = s.rows(unit)
+    for i in 0..s.shelves.len() { if !s.shelves[i].picked { c.blocks[i] = s.shelves[i].block(c.at) } }
 }
 
 pub fn TableCursor.next(mut c: TableCursor, s: TableScan) -> u64 {
     c.at += c.rows
     c.rows = 0
     if c.left == 0 { return 0 }
-    while c.at == s.rows[c.block] {
-        c.block += 1
-        c.at = 0
+    let n = std.num.min(BATCH, c.left)
+    for i in 0..s.shelves.len() {
+        c.ready[i] = false
+        if s.shelves[i].picked { continue }
+        while s.shelves[i].starts[c.blocks[i] + 1] <= c.at { c.blocks[i] += 1 }
+        n = std.num.min(n, s.shelves[i].starts[c.blocks[i] + 1] - c.at)
     }
-    c.rows = std.num.min(std.num.min(BATCH, c.left), s.rows[c.block] - c.at)
-    c.left -= c.rows
-    c.rows
+    c.rows = n
+    c.left -= n
+    n
 }
 
 pub fn TableCursor.load(mut c: TableCursor, s: TableScan, i: u64) {
-    let v = s.cols[c.block * s.width + s.columns[i]]
+    let at = s.spots[i]
+    if s.shelves[at.shelf].picked {
+        if !c.ready[at.shelf] {
+            locate(s.shelves[at.shelf], s.shelves[at.shelf].picks[c.at..c.at + c.rows], mut c.from[at.shelf])
+            c.ready[at.shelf] = true
+        }
+        return fetch(s.shelves[at.shelf], at.column, c.from[at.shelf], mut c.parts[i])
+    }
+    let b = c.blocks[at.shelf]
+    let v = s.shelves[at.shelf].column(b, at.column)
+    let from = v.shift + c.at - s.shelves[at.shelf].starts[b]
     c.parts[i].rows = c.rows
     c.parts[i].nulls = false
     if v.valid.len() > 0 {
         grow(mut c.parts[i].valid, words(BATCH), 0)
-        c.parts[i].nulls = read_bits(v.valid, v.shift + c.at, c.rows, mut c.parts[i].valid.view_of_mut()) < c.rows
+        c.parts[i].nulls = read_bits(v.valid, from, c.rows, mut c.parts[i].valid.view_of_mut()) < c.rows
     }
     if v.ty is .Boolean {
         grow(mut c.parts[i].words, words(BATCH), 0)
-        let _ = read_bits(v.data, v.shift + c.at, c.rows, mut c.parts[i].words.view_of_mut())
+        let _ = read_bits(v.data, from, c.rows, mut c.parts[i].words.view_of_mut())
     }
 }
 
 pub fn TableCursor.lane(c: TableCursor, s: TableScan, i: u64) -> Lane from { c, s } {
-    let v = s.cols[c.block * s.width + s.columns[i]]
+    let at = s.spots[i]
+    let b = if s.shelves[at.shelf].picked { 0 } else { c.blocks[at.shelf] }
+    if s.shelves[at.shelf].picked { return fetched(s.shelves[at.shelf], at.column, c.parts[i]) }
+    let v = s.shelves[at.shelf].column(b, at.column)
     if v.ty is .Boolean { return c.parts[i].bits() }
     let width = v.ty.width()
-    c.parts[i].plain(v.ty, width, v.data[c.at * width..(c.at + c.rows) * width], v.heap)
+    let from = c.at - s.shelves[at.shelf].starts[b]
+    c.parts[i].plain(v.ty, width, v.data[from * width..(from + c.rows) * width], v.heap)
+}
+
+/// Finds the rows `picks` of a shelf. `words` get the block of each in the high half and its place there in the low one.
+/// Rows that are nowhere aren't valid, and have a place that exists if there is any.
+pub fn locate(s: Shelf, picks: [u32], mut r: Register) {
+    let n = picks.len()
+    r.rows = n
+    r.nulls = false
+    grow(mut r.words, n, 0)
+    let none = false
+    for p in picks { none = none || p == NOWHERE }
+    if none {
+        grow(mut r.valid, words(n) + 1, 0)
+        for w in 0..words(n) { r.valid[w] = 0 }
+        for i in 0..n { if picks[i] != NOWHERE { r.valid[i >> 6] |= 1u64 << (i & 63) } }
+        r.nulls = true
+    }
+    let single = s.blocks() <= 1
+    for i in 0..n {
+        let p = picks[i].to_u64()
+        if picks[i] == NOWHERE { r.words[i] = if single { 0 } else { s.block(0) << 32 } }
+        else if single { r.words[i] = p }
+        else {
+            let b = s.block(p)
+            r.words[i] = (b << 32) | (p - s.starts[b])
+        }
+    }
+}
+
+/// Values of one width in several blocks, read at the places of `locate`.
+@derive(Copy) priv struct Far8 { cols: [ColumnView], width: u64, column: u64 }
+@derive(Copy) priv struct FarS4 { cols: [ColumnView], width: u64, column: u64 }
+@derive(Copy) priv struct FarS2 { cols: [ColumnView], width: u64, column: u64 }
+@derive(Copy) priv struct FarS1 { cols: [ColumnView], width: u64, column: u64 }
+@derive(Copy) priv struct FarP4 { cols: [ColumnView], width: u64, column: u64 }
+@derive(Copy) priv struct FarP2 { cols: [ColumnView], width: u64, column: u64 }
+@derive(Copy) priv struct FarP1 { cols: [ColumnView], width: u64, column: u64 }
+@derive(Copy) priv struct FarF4 { cols: [ColumnView], width: u64, column: u64 }
+@derive(Copy) priv struct Far16 { cols: [ColumnView], width: u64, column: u64 }
+impl Rows<u64> for Far8 { @inline(always) fn at(r: Far8, i: u64) -> u64 { Rows.at<Bytes8>(Bytes8 { b: r.cols[(i >> 32) * r.width + r.column].data }, i & 0xffffffff) } }
+impl Rows<u64> for FarS4 { @inline(always) fn at(r: FarS4, i: u64) -> u64 { Rows.at<Signed4>(Signed4 { b: r.cols[(i >> 32) * r.width + r.column].data }, i & 0xffffffff) } }
+impl Rows<u64> for FarS2 { @inline(always) fn at(r: FarS2, i: u64) -> u64 { Rows.at<Signed2>(Signed2 { b: r.cols[(i >> 32) * r.width + r.column].data }, i & 0xffffffff) } }
+impl Rows<u64> for FarS1 { @inline(always) fn at(r: FarS1, i: u64) -> u64 { Rows.at<Signed1>(Signed1 { b: r.cols[(i >> 32) * r.width + r.column].data }, i & 0xffffffff) } }
+impl Rows<u64> for FarP4 { @inline(always) fn at(r: FarP4, i: u64) -> u64 { Rows.at<Plain4>(Plain4 { b: r.cols[(i >> 32) * r.width + r.column].data }, i & 0xffffffff) } }
+impl Rows<u64> for FarP2 { @inline(always) fn at(r: FarP2, i: u64) -> u64 { Rows.at<Plain2>(Plain2 { b: r.cols[(i >> 32) * r.width + r.column].data }, i & 0xffffffff) } }
+impl Rows<u64> for FarP1 { @inline(always) fn at(r: FarP1, i: u64) -> u64 { Rows.at<Plain1>(Plain1 { b: r.cols[(i >> 32) * r.width + r.column].data }, i & 0xffffffff) } }
+impl Rows<u64> for FarF4 { @inline(always) fn at(r: FarF4, i: u64) -> u64 { Rows.at<Float4>(Float4 { b: r.cols[(i >> 32) * r.width + r.column].data }, i & 0xffffffff) } }
+impl Rows<View> for Far16 { @inline(always) fn at(r: Far16, i: u64) -> View { Rows.at<Bytes16>(Bytes16 { b: r.cols[(i >> 32) * r.width + r.column].data }, i & 0xffffffff) } }
+
+@inline(never)
+priv fn read_at<T: std.Copy, R: Rows<T> + std.Copy>(src: R, at: [u64], mut out: [T]) requires at.len == out.len { for i in 0..at.len() { out[i] = Rows.at<R>(src, at[i]) } }
+
+priv fn fetch_words<R: Rows<u64> + std.Copy, F: Rows<u64> + std.Copy>(near: R, far: F, single: bool, at: [u64], mut out: [u64]) { if single { read_at<u64, R>(near, at, mut out) } else { read_at<u64, F>(far, at, mut out) } }
+
+/// Gathers a column of a shelf at the places that `locate` found, for `fetched`.
+pub fn fetch(s: Shelf, column: u64, from: Register, mut r: Register) {
+    let n = from.rows
+    r.rows = n
+    r.nulls = from.nulls
+    grow(mut r.valid, words(n) + 1, 0)
+    if from.nulls { for w in 0..words(n) { r.valid[w] = from.valid[w] } }
+    let ty = s.cols[column].ty
+    let blocks = s.blocks()
+    // A frame without rows has places for no one.
+    if s.starts[blocks] == 0 {
+        if ty.kind() is .Text { grow(mut r.views, n, NO_VIEW) } else { grow(mut r.words, n, 0) }
+        for i in 0..n { if ty.kind() is .Text { r.views[i] = NO_VIEW } else { r.words[i] = 0 } }
+        return
+    }
+    let some = false
+    for b in 0..blocks { some = some || s.column(b, column).valid.len() > 0 }
+    if some {
+        let all = true
+        for w in 0..words(n) {
+            let m: u64 = 0
+            for k in w * 64..std.num.min(w * 64 + 64, n) {
+                let v = s.column(from.words[k] >> 32, column)
+                let at = v.shift + (from.words[k] & 0xffffffff)
+                if v.valid.len() == 0 || (v.valid[at >> 3] >> (at & 7).to_u8()) & 1 == 1 { m |= 1u64 << (k & 63) }
+            }
+            r.valid[w] = m & (if from.nulls { from.valid[w] } else { std.u64.MAX })
+            all = all && r.valid[w] == low_bits(n - w * 64)
+        }
+        r.nulls = !all
+    }
+    if ty is .Boolean {
+        grow(mut r.words, words(n) + 1, 0)
+        for w in 0..words(n) {
+            let m: u64 = 0
+            for k in w * 64..std.num.min(w * 64 + 64, n) {
+                let v = s.column(from.words[k] >> 32, column)
+                let at = v.shift + (from.words[k] & 0xffffffff)
+                if (v.data[at >> 3] >> (at & 7).to_u8()) & 1 == 1 { m |= 1u64 << (k & 63) }
+            }
+            r.words[w] = m
+        }
+        return
+    }
+    if ty.kind() is .Text {
+        grow(mut r.views, n, NO_VIEW)
+        if blocks == 1 { read_at<View, Bytes16>(Bytes16 { b: s.cols[column].data }, from.words.view_of()[0..n], mut r.views.slice_mut(0, n)) }
+        else { read_at<View, Far16>(Far16 { cols: s.cols, width: s.width, column }, from.words.view_of()[0..n], mut r.views.slice_mut(0, n)) }
+        r.heap.clear()
+        for i in 0..n {
+            if r.nulls && !has(r.valid, i) { r.views[i] = NO_VIEW }
+            else if blocks > 1 { r.views[i] = View.keep(r.views[i], s.column(from.words[i] >> 32, column).heap, mut r.heap) }
+        }
+        return
+    }
+    grow(mut r.words, n, 0)
+    let (b, cols, width, one) = (s.cols[column].data, s.cols, s.width, blocks == 1)
+    let at = from.words.view_of()[0..n]
+    match ty {
+        .Float32 => fetch_words<Float4, FarF4>(Float4 { b }, FarF4 { cols, width, column }, one, at, mut r.words.slice_mut(0, n)),
+        .Int32 | .Date => fetch_words<Signed4, FarS4>(Signed4 { b }, FarS4 { cols, width, column }, one, at, mut r.words.slice_mut(0, n)),
+        .Int16 => fetch_words<Signed2, FarS2>(Signed2 { b }, FarS2 { cols, width, column }, one, at, mut r.words.slice_mut(0, n)),
+        .Int8 => fetch_words<Signed1, FarS1>(Signed1 { b }, FarS1 { cols, width, column }, one, at, mut r.words.slice_mut(0, n)),
+        .UInt32 => fetch_words<Plain4, FarP4>(Plain4 { b }, FarP4 { cols, width, column }, one, at, mut r.words.slice_mut(0, n)),
+        .UInt16 => fetch_words<Plain2, FarP2>(Plain2 { b }, FarP2 { cols, width, column }, one, at, mut r.words.slice_mut(0, n)),
+        .UInt8 => fetch_words<Plain1, FarP1>(Plain1 { b }, FarP1 { cols, width, column }, one, at, mut r.words.slice_mut(0, n)),
+        _ => fetch_words<Bytes8, Far8>(Bytes8 { b }, Far8 { cols, width, column }, one, at, mut r.words.slice_mut(0, n)),
+    }
+}
+/// The lane of what `fetch` left in `r`.
+pub fn fetched(s: Shelf, column: u64, r: Register) -> Lane from { s, r } {
+    let ty = s.cols[column].ty
+    if ty is .Boolean { return r.bits() }
+    let l = r.lane(ty)
+    if ty.kind() is .Text && s.blocks() == 1 { Lane { heap: s.cols[column].heap, ..l } } else { l }
 }

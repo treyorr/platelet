@@ -176,6 +176,22 @@ pub fn compact_bits(bits: [u64], n: u64, sel: [u64], mut out: [u64]) -> u64 {
     set
 }
 
+/// Selects among the rows that `sel` selects: the k-th of them stays if bit k of `hits` is set.
+@inline(never)
+@overflow(wrap)
+pub fn narrow(mut sel: [u64], hits: [u64]) {
+    let k: u64 = 0
+    for w in mut sel {
+        let x = w
+        while x != 0 {
+            let bit = x & (0 - x)
+            if (hits[k >> 6] >> (k & 63)) & 1 == 0 { w ^= bit }
+            k += 1
+            x ^= bit
+        }
+    }
+}
+
 /// Replaces each code by its dictionary entry. Codes were checked against the dictionary before.
 @inline(never)
 pub fn gather<T: std.Copy>(dict: [T], codes: [u32], mut out: [T]) requires codes.len == out.len {

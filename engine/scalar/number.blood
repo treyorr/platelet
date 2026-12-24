@@ -1,0 +1,251 @@
+/// Arithmetic. Integers are computed in 64 bits, so for narrower types an overflow is a range check on the exact result.
+namespace scalar
+
+/// One value for all rows.
+@derive(Copy) struct Same { x: u64 }
+impl base.Rows<u64> for Same { @inline(always) fn at(r: Same, i: u64) -> u64 { r.x } }
+
+/// `over` has its top bit set if `r` isn't the true result in 64 bits.
+trait Two { fn of(x: u64, y: u64) -> u64; fn over(x: u64, y: u64, r: u64) -> u64; }
+@derive(Copy) struct AddI {}
+@derive(Copy) struct SubI {}
+@derive(Copy) struct MulI {}
+@derive(Copy) struct AddU {}
+@derive(Copy) struct SubU {}
+@derive(Copy) struct MulU {}
+@derive(Copy) struct AddF {}
+@derive(Copy) struct SubF {}
+@derive(Copy) struct MulF {}
+@derive(Copy) struct DivF {}
+@derive(Copy) struct FloorF {}
+@derive(Copy) struct ModF {}
+@derive(Copy) struct FloorS {}
+@derive(Copy) struct ModS {}
+@inline(always) fn f(x: u64) -> f64 { std.f64.from_bits(x) }
+@inline(always) fn single(x: f64) -> f64 { x.to_f32().to_f64() }
+const TOP: u64 = 1u64 << 63
+impl Two for AddI {
+    @inline(always) fn of(x: u64, y: u64) -> u64 { x.wrapping_add(y) }
+    @inline(always) fn over(x: u64, y: u64, r: u64) -> u64 { (x ^ r) & (y ^ r) }
+}
+impl Two for SubI {
+    @inline(always) fn of(x: u64, y: u64) -> u64 { x.wrapping_sub(y) }
+    @inline(always) fn over(x: u64, y: u64, r: u64) -> u64 { (x ^ y) & (x ^ r) }
+}
+impl Two for MulI {
+    @inline(always) fn of(x: u64, y: u64) -> u64 { x.wrapping_mul(y) }
+    @inline(always)
+    fn over(x: u64, y: u64, r: u64) -> u64 {
+        let high = x.mul_hi(y).wrapping_sub(y & sign(x)).wrapping_sub(x & sign(y))
+        if high == sign(r) { 0 } else { TOP }
+    }
+}
+impl Two for AddU {
+    @inline(always) fn of(x: u64, y: u64) -> u64 { x.wrapping_add(y) }
+    @inline(always) fn over(x: u64, y: u64, r: u64) -> u64 { if r < x { TOP } else { 0 } }
+}
+impl Two for SubU {
+    @inline(always) fn of(x: u64, y: u64) -> u64 { x.wrapping_sub(y) }
+    @inline(always) fn over(x: u64, y: u64, r: u64) -> u64 { if x < y { TOP } else { 0 } }
+}
+impl Two for MulU {
+    @inline(always) fn of(x: u64, y: u64) -> u64 { x.wrapping_mul(y) }
+    @inline(always) fn over(x: u64, y: u64, r: u64) -> u64 { if x.mul_hi(y) == 0 { 0 } else { TOP } }
+}
+impl Two for AddF {
+    @inline(always) fn of(x: u64, y: u64) -> u64 { (f(x) + f(y)).to_bits() }
+    @inline(always) fn over(x: u64, y: u64, r: u64) -> u64 { 0 }
+}
+impl Two for SubF {
+    @inline(always) fn of(x: u64, y: u64) -> u64 { (f(x) - f(y)).to_bits() }
+    @inline(always) fn over(x: u64, y: u64, r: u64) -> u64 { 0 }
+}
+impl Two for MulF {
+    @inline(always) fn of(x: u64, y: u64) -> u64 { (f(x) * f(y)).to_bits() }
+    @inline(always) fn over(x: u64, y: u64, r: u64) -> u64 { 0 }
+}
+impl Two for DivF {
+    @inline(always) fn of(x: u64, y: u64) -> u64 { (f(x) / f(y)).to_bits() }
+    @inline(always) fn over(x: u64, y: u64, r: u64) -> u64 { 0 }
+}
+impl Two for FloorF {
+    @inline(always) fn of(x: u64, y: u64) -> u64 { (f(x) / f(y)).floor().to_bits() }
+    @inline(always) fn over(x: u64, y: u64, r: u64) -> u64 { 0 }
+}
+impl Two for ModF {
+    @inline(always) fn of(x: u64, y: u64) -> u64 { (f(x) - (f(x) / f(y)).floor() * f(y)).to_bits() }
+    @inline(always) fn over(x: u64, y: u64, r: u64) -> u64 { 0 }
+}
+// Float32 rounds after every operation.
+impl Two for FloorS {
+    @inline(always) fn of(x: u64, y: u64) -> u64 { single(f(x) / f(y)).floor().to_bits() }
+    @inline(always) fn over(x: u64, y: u64, r: u64) -> u64 { 0 }
+}
+impl Two for ModS {
+    @inline(always) fn of(x: u64, y: u64) -> u64 { single(f(x) - single(single(f(x) / f(y)).floor() * f(y))).to_bits() }
+    @inline(always) fn over(x: u64, y: u64, r: u64) -> u64 { 0 }
+}
+/// All bits set for a negative number.
+@inline(always)
+fn sign(x: u64) -> u64 { (x.to_i64() >> 63).to_u64() }
+
+/// Answers whether any row overflowed, null ones included.
+@inline(never)
+fn two<F: Two, A: base.Rows<u64> + std.Copy, B: base.Rows<u64> + std.Copy>(a: A, b: B, mut out: [u64]) -> bool {
+    let over: u64 = 0
+    for i in 0..out.len() {
+        let x = base.Rows.at<A>(a, i)
+        let y = base.Rows.at<B>(b, i)
+        let r = Two.of<F>(x, y)
+        out[i] = r
+        over |= Two.over<F>(x, y, r)
+    }
+    over >= TOP
+}
+fn pair<F: Two>(a: Arg, b: Arg, n: u64, mut out: [u64], mut bad: Bad) {
+    let over = if b.same && n > 0 { two<F, base.Words, Same>(base.Words { xs: a.words }, Same { x: b.words[0] }, mut out) }
+        else if a.same && n > 0 { two<F, Same, base.Words>(Same { x: a.words[0] }, base.Words { xs: b.words }, mut out) }
+        else { two<F, base.Words, base.Words>(base.Words { xs: a.words }, base.Words { xs: b.words }, mut out) }
+    if !over { return }
+    bad.start(n)
+    for i in 0..n { if Two.over<F>(a.words[i], b.words[i], out[i]) >= TOP { bad.mark(i) } }
+}
+
+/// The least and the greatest value of an integer type, in flight.
+pub fn limits(ty: base.Type) -> (u64, u64) {
+    match ty {
+        .Int8 => (std.i64.to_u64(-128), 127),
+        .Int16 => (std.i64.to_u64(-32768), 32767),
+        .Int32 | .Date => (std.i64.to_u64(-2147483648), 2147483647),
+        .UInt8 => (0, 255),
+        .UInt16 => (0, 65535),
+        .UInt32 => (0, 4294967295),
+        .UInt64 => (0, std.u64.MAX),
+        _ => (std.i64.MIN.to_u64(), std.i64.MAX.to_u64()),
+    }
+}
+
+/// Marks results that a narrower type can't hold.
+fn check_range(ty: base.Type, xs: [u64], n: u64, mut bad: Bad) {
+    if ty.width() == 8 || ty.kind() is .Float { return }
+    // Both ends move to where one unsigned comparison tells, for either sign.
+    let (low, high) = limits(ty)
+    let span = high.wrapping_sub(low)
+    let far = false
+    for x in xs[0..n] { far = far || x.wrapping_sub(low) > span }
+    if !far { return }
+    bad.start(n)
+    for i in 0..n { if xs[i].wrapping_sub(low) > span { bad.mark(i) } }
+}
+
+@inline(never)
+fn to_single(mut xs: [u64]) { for i in 0..xs.len() { xs[i] = single(f(xs[i])).to_bits() } }
+
+fn arithmetic(g: Function, ty: base.Type, a: Arg, b: Arg, n: u64, mut out: base.Register, mut bad: Bad) {
+    base.grow(mut out.words, n + 1, 0)
+    if ty.kind() is .Float {
+        let small = ty is .Float32
+        match g {
+            .Add => pair<AddF>(a, b, n, mut out.words.slice_mut(0, n), mut bad),
+            .Subtract => pair<SubF>(a, b, n, mut out.words.slice_mut(0, n), mut bad),
+            .Multiply => pair<MulF>(a, b, n, mut out.words.slice_mut(0, n), mut bad),
+            .Divide => pair<DivF>(a, b, n, mut out.words.slice_mut(0, n), mut bad),
+            .FloorDivide => if small { pair<FloorS>(a, b, n, mut out.words.slice_mut(0, n), mut bad) } else { pair<FloorF>(a, b, n, mut out.words.slice_mut(0, n), mut bad) },
+            _ => if small { pair<ModS>(a, b, n, mut out.words.slice_mut(0, n), mut bad) } else { pair<ModF>(a, b, n, mut out.words.slice_mut(0, n), mut bad) },
+        }
+        if small { to_single(mut out.words.slice_mut(0, n)) }
+        return
+    }
+    let signed = ty.kind() is .Int
+    match g {
+        .Add => if signed { pair<AddI>(a, b, n, mut out.words.slice_mut(0, n), mut bad) } else { pair<AddU>(a, b, n, mut out.words.slice_mut(0, n), mut bad) },
+        .Subtract => if signed { pair<SubI>(a, b, n, mut out.words.slice_mut(0, n), mut bad) } else { pair<SubU>(a, b, n, mut out.words.slice_mut(0, n), mut bad) },
+        .Multiply => if signed { pair<MulI>(a, b, n, mut out.words.slice_mut(0, n), mut bad) } else { pair<MulU>(a, b, n, mut out.words.slice_mut(0, n), mut bad) },
+        _ => divide(g is .Modulo, signed, a.words, b.words, n, mut out, mut bad),
+    }
+    check_range(ty, out.words, n, mut bad)
+}
+
+/// Integer `//` and `%`, rounding down. Dividing by zero gives null.
+fn divide(rest: bool, signed: bool, a: [u64], b: [u64], n: u64, mut out: base.Register, mut bad: Bad) {
+    for i in 0..n {
+        let x = a[i]
+        let y = b[i]
+        if y == 0 {
+            out.words[i] = 0
+            make_null(mut out, i, n)
+        } else if !signed { out.words[i] = if rest { x % y } else { x / y } }
+        else if y == std.u64.MAX {
+            // By -1, where the smallest number has no quotient.
+            out.words[i] = if rest { 0 } else { x.wrapping_neg() }
+            if !rest && x == TOP {
+                bad.start(n)
+                bad.mark(i)
+            }
+        } else { out.words[i] = (if rest { x.to_i64().rem_floor(y.to_i64()) } else { x.to_i64().div_floor(y.to_i64()) }).to_u64() }
+    }
+}
+
+fn alone(g: Function, ty: base.Type, a: Arg, n: u64, mut out: base.Register, mut bad: Bad) {
+    base.grow(mut out.words, n + 1, 0)
+    if ty.kind() is .Float {
+        match g {
+            .Negate => for i in 0..n { out.words[i] = a.words[i] ^ TOP },
+            .Abs => for i in 0..n { out.words[i] = a.words[i] & ~TOP },
+            .Round(d) => round(a.words, d, ty is .Float32, n, mut out.words.view_of_mut()),
+            _ => (),
+        }
+        return
+    }
+    let over = false
+    for i in 0..n {
+        let x = a.words[i]
+        out.words[i] = if g is .Negate { x.wrapping_neg() } else { (x ^ sign(x)).wrapping_sub(sign(x)) }
+        over = over || x == TOP
+    }
+    if over && ty.kind() is .Int {
+        bad.start(n)
+        for i in 0..n { if a.words[i] == TOP { bad.mark(i) } }
+    }
+    check_range(ty, out.words, n, mut bad)
+}
+
+/// Halves go to the even neighbour. More decimals than a float has change nothing.
+fn round(xs: [u64], decimals: u64, small: bool, n: u64, mut out: [u64]) {
+    if decimals == 0 {
+        for i in 0..n { out[i] = f(xs[i]).round_ties_even().to_bits() }
+        return
+    }
+    let by: f64 = 1.0
+    for _ in 0..std.num.min(decimals, 400u64) { by = by * 10.0 }
+    for i in 0..n {
+        let x = f(xs[i])
+        let scaled = if small { single(x * by) } else { x * by }
+        let r = scaled.round_ties_even() / by
+        out[i] = (if !scaled.is_finite() || !r.is_finite() { x } else if small { single(r) } else { r }).to_bits()
+    }
+}
+
+fn scale(a: [u64], b: [u64], n: u64, mut out: base.Register, mut bad: Bad) {
+    base.grow(mut out.words, n + 1, 0)
+    for i in 0..n {
+        let r = a[i].to_i64().to_f64() * f(b[i])
+        let fits = r > -9223372036854775808.0 && r < 9223372036854775808.0
+        out.words[i] = if fits { r.to_i64().to_u64() } else { 0 }
+        if !fits {
+            bad.start(n)
+            bad.mark(i)
+        }
+    }
+}
+
+fn bitwise(g: Function, ty: base.Type, args: [Arg], n: u64, mut out: base.Register) {
+    base.grow(mut out.words, n + 1, 0)
+    let (_, high) = limits(ty)
+    let xs = args[0].words
+    match g {
+        .BitAnd => for i in 0..n { out.words[i] = xs[i] & args[1].words[i] },
+        .BitOr => for i in 0..n { out.words[i] = xs[i] | args[1].words[i] },
+        _ => for i in 0..n { out.words[i] = if ty.kind() is .UInt { ~xs[i] & high } else { ~xs[i] } },
+    }
+}

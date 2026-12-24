@@ -146,7 +146,7 @@ fn merge_groups<K: Key + std.Copy>(x: Part<K>, from: [u32], cells: [Cell], mut m
         ids.push(if o == x.groups.null { find_null<K>(row, mut g) } else { find<K>(x.groups.keys[i], x.groups.heap, row, mut g, mut m.index.slots.view_of_mut()) })
     }
     widen<K>(mut g, cells)
-    for c in 0..cells.len() { merge(cells[c].fold, ids, from, x.groups.cells[c], mut g.cells[c].view_of_mut()) }
+    for c in 0..cells.len() { merge(cells[c].fold, ids, from, x.groups.cells[c], x.groups.heap, mut g.cells[c].view_of_mut(), mut g.heap) }
 }
 
 fn merge_rows<K: Key + std.Copy>(r: Rest<K>, a: u64, b: u64, cells: [Cell], mut m: Merger, mut g: Groups<K>) {
@@ -156,6 +156,10 @@ fn merge_rows<K: Key + std.Copy>(r: Rest<K>, a: u64, b: u64, cells: [Cell], mut 
     for i in old..g.keys.len() { g.first[i] = r.rows[a + g.first[i].to_u64()] }
     widen<K>(mut g, cells)
     for c in 0..cells.len() {
+        if cells[c].fold is .Rows {
+            fold(.Rows, m.ids.view_of()[0..b - a], [], [], mut g.cells[c].view_of_mut())
+            continue
+        }
         let s = cells[c].source
         let xs = if r.values[s].len() == 0 { r.values[s].view_of() } else { r.values[s].view_of()[a..b] }
         fold(cells[c].fold, m.ids.view_of()[0..b - a], xs, bits_of(r.valid[s], a, b), mut g.cells[c].view_of_mut())
@@ -219,14 +223,14 @@ fn fill_block<K: Key + std.Copy>(q: Group<K>, tables: [Table<K>], unit_rows: [u6
             done += b - a
         }
         for o in 0..q.outs.len() {
-            if q.outs[o].made is .Key {
-                put_keys<K>(q.outs[o].name, tables, u, places, from, mut out.cols[o])?
+            if q.outs[o].ty.kind() is .Text {
+                put_texts<K>(q.outs[o], q.types.len(), tables, u, places, from, mut out.cols[o])?
                 continue
             }
             done = 0
             for t in tables {
                 let (a, b) = range(t.ends, u)
-                put_column(q.outs[o], t.groups, a, b, places.view_of()[done..done + b - a], mut out.cols[o])?
+                put_column(q.outs[o], q.types.len(), t.groups, a, b, places.view_of()[done..done + b - a], mut out.cols[o])?
                 done += b - a
             }
         }
@@ -247,37 +251,61 @@ fn place_all(rows: [u32], bits: [u64], before: [u32], mut out: [u32]) requires r
     }
 }
 
-/// Writes the keys first seen in unit `u` to rows `places`, which are all rows from `first` on. Their text goes to the
-/// heap in the order of the rows, so that not even the layout of a result depends on the seed.
-fn put_keys<K: Key + std.Copy>(name: str, tables: [Table<K>], u: u64, places: [u32], first: u64, mut c: base.Column) fails { base.Error } {
-    let text: Vec<u32> = []
-    if Key.long<K>(Key.blank<K>()) is .Some(_) {
-        text = Vec.filled(places.len(), 0)
-        let done: u64 = 0
-        for t in tables {
-            let (a, b) = range(t.ends, u)
-            for i in a..b {
-                if Key.long<K>(t.groups.keys[i]) is .Some(n) { text[places[done].to_u64() - first] = n.to_u32() }
-                done += 1
-            }
-        }
-        let end = c.heap.len()
-        for x in mut text {
-            let n = x.to_u64()
-            x = end.to_u32()
-            end += n
-            if end > base.MAX_HEAP { fail base.unsupported("the text in column \"$name\" takes more than 2 GiB in one block, which platelet can't handle yet") }
-        }
-        c.heap.resize_u8(end, 0)
+/// The text of groups `a..b` for an output, as views into the table's heap.
+fn texts<K: Key + std.Copy>(made: Made, keys: u64, g: Groups<K>, a: u64, b: u64) -> (Vec<base.View>, Vec<bool>) {
+    let views: Vec<base.View> = []
+    let valid: Vec<bool> = []
+    match made {
+        .Key(k) => if keys > 1 {
+            let words: Vec<u64> = []
+            unpack(Key.views<K>(g.keys.view_of()[a..b]), g.heap, k, .String, mut words, mut views, mut valid)
+        } else {
+            views = Key.views<K>(g.keys.view_of()[a..b])
+            valid = [i != g.null.to_u64() for i in a..b]
+        },
+        .One(c) => for i in a..b {
+            views.push(base.View { a: g.cells[c][i * 3], b: g.cells[c][i * 3 + 1] })
+            valid.push(g.cells[c][i * 3 + 2] == 2)
+        },
+        _ => (),
     }
+    (views, valid)
+}
+
+/// Writes the text of the groups first seen in unit `u` to rows `places`, which are all rows from `first` on. The bytes go to the
+/// heap in the order of the rows, so that not even the layout of a result depends on the seed.
+fn put_texts<K: Key + std.Copy>(o: Out, keys: u64, tables: [Table<K>], u: u64, places: [u32], first: u64, mut c: base.Column) fails { base.Error } {
+    let to: Vec<u32> = Vec.filled(places.len(), 0)
+    let lists: Vec<(Vec<base.View>, Vec<bool>)> = []
     let done: u64 = 0
     for t in tables {
         let (a, b) = range(t.ends, u)
-        let at = places[done..done + b - a]
-        Key.put<K>(t.groups.keys.view_of()[a..b], t.groups.heap, at, first, text, mut c)
-        let z = t.groups.null.to_u64()
-        if z >= a && z < b { c.set_null(at[z - a].to_u64()) }
+        let (views, valid) = texts<K>(o.made, keys, t.groups, a, b)
+        for i in 0..views.len() { if valid[i] && views[i].len() > base.INLINE { to[places[done + i].to_u64() - first] = views[i].len().to_u32() } }
         done += b - a
+        lists.push((move views, move valid))
+    }
+    let end = c.heap.len()
+    for x in mut to {
+        let n = x.to_u64()
+        x = end.to_u32()
+        end += n
+        if end > base.MAX_HEAP { fail base.unsupported("the text in column \"${o.name}\" takes more than 2 GiB in one block, which platelet can't handle yet") }
+    }
+    c.heap.resize_u8(end, 0)
+    done = 0
+    for t in 0..tables.len() {
+        for i in 0..lists[t].0.len() {
+            let row = places[done + i].to_u64()
+            let v = lists[t].0[i]
+            if v.len() > base.INLINE && lists[t].1[i] {
+                let at = to[row - first].to_u64()
+                c.heap.copy_from_slice(at, tables[t].groups.heap, v.at(), v.len())
+                v = v.moved(at)
+            }
+            if lists[t].1[i] { c.put_view(row, v) } else { c.set_null(row) }
+        }
+        done += lists[t].0.len()
     }
 }
 
@@ -288,44 +316,88 @@ fn fill_all<K: Key + std.Copy>(q: Group<K>, tables: [Table<K>]) -> base.Block fa
     let out = base.Block { rows: n, cols: [base.Column.sized(o.ty, n) for o in q.outs] }
     let at: Vec<u32> = [i.to_u32() for i in 0..n]
     for o in 0..q.outs.len() {
-        if q.outs[o].made is .Key { put_keys<K>(q.outs[o].name, tables, 0, at, 0, mut out.cols[o])? } else { put_column(q.outs[o], g, 0, n, at, mut out.cols[o])? }
+        if q.outs[o].ty.kind() is .Text { put_texts<K>(q.outs[o], q.types.len(), tables, 0, at, 0, mut out.cols[o])? } else { put_column(q.outs[o], q.types.len(), g, 0, n, at, mut out.cols[o])? }
     }
     out
 }
 
-/// Finishes the aggregates of groups `a..b` and writes them to rows `at` of a column.
-fn put_column<K: Key + std.Copy>(o: Out, g: Groups<K>, a: u64, b: u64, at: [u32], mut c: base.Column) fails { base.Error } {
-    let name = o.name
+/// Finishes groups `a..b` for an output that isn't text, and writes them to rows `at` of its column.
+fn put_column<K: Key + std.Copy>(o: Out, keys: u64, g: Groups<K>, a: u64, b: u64, at: [u32], mut c: base.Column) fails { base.Error } {
+    let xs: Vec<u64> = []
+    let gone: Vec<u32> = []        // rows that are null
     match o.made {
-        .Key => (),   // `put_keys`
-        .Cell(x) => c.put(g.cells[x].view_of()[a..b], at),
-        // Sums and means are 64 bits wide whatever they are of.
+        .Key(k) => if keys > 1 {
+            let views: Vec<base.View> = []
+            let valid: Vec<bool> = []
+            unpack(Key.views<K>(g.keys.view_of()[a..b]), g.heap, k, o.ty, mut xs, mut views, mut valid)
+            for i in 0..valid.len() { if !valid[i] { gone.push(at[i]) } }
+        } else {
+            xs = Key.words<K>(g.keys.view_of()[a..b])
+            let z = g.null.to_u64()
+            if z >= a && z < b { gone.push(at[z - a]) }
+        },
+        .Cell(x) => {
+            c.put(g.cells[x].view_of()[a..b], at)
+            return
+        },
         .Sum(x) => for i in a..b {
-            let lo = g.cells[x][i * 2]
-            if g.cells[x][i * 2 + 1] != sign(lo) { fail base.Error { class: "OverflowError", text: "the sum in column \"$name\" doesn't fit Int64" } }
-            c.put_word(at[i - a].to_u64(), lo)
+            let (lo, hi) = (g.cells[x][i * 2], g.cells[x][i * 2 + 1])
+            if hi != (if o.ty.kind() is .UInt { 0 } else { sign(lo) }) { fail base.Error { class: "OverflowError", text: "the sum in column \"${o.name}\" doesn't fit ${o.ty.name()}" } }
+            xs.push(lo)
         },
         .Seen { cell, count } => {
             c.put(g.cells[cell].view_of()[a..b], at)
-            blank(g.cells[count].view_of()[a..b], at, mut c)
+            for i in a..b { if g.cells[count][i] == 0 { c.set_null(at[i - a].to_u64()) } }
+            return
         },
-        .MeanF { cell, count } => for i in a..b {
-            let to = at[i - a].to_u64()
+        .MeanF { cell, count } | .MeanI { cell, count } | .MeanT { cell, count } => for i in a..b {
             let n = g.cells[count][i]
-            if n == 0 { c.set_null(to) } else { c.put_word(to, (std.f64.from_bits(g.cells[cell][i]) / n.to_f64()).to_bits()) }
+            if n == 0 { gone.push(at[i - a]) }
+            xs.push(if n == 0 { 0 } else if o.made is .MeanF { .. } { (std.f64.from_bits(g.cells[cell][i]) / n.to_f64()).to_bits() }
+                else if o.made is .MeanI { .. } { (wide_to_f64(g.cells[cell][i * 2], g.cells[cell][i * 2 + 1]) / n.to_f64()).to_bits() }
+                else { floor_wide(g.cells[cell][i * 2], g.cells[cell][i * 2 + 1], n) })
         },
-        .MeanI { cell, count } => for i in a..b {
-            let to = at[i - a].to_u64()
-            let n = g.cells[count][i]
-            if n == 0 { c.set_null(to) } else { c.put_word(to, (wide_to_f64(g.cells[cell][i * 2], g.cells[cell][i * 2 + 1]) / n.to_f64()).to_bits()) }
+        .One(x) => for i in a..b {
+            xs.push(g.cells[x][i * 2])
+            if g.cells[x][i * 2 + 1] != 2 {
+                xs[i - a] = 0
+                gone.push(at[i - a])
+            }
+        },
+        .Spread { cell, ddof, root } => for i in a..b {
+            let n = std.f64.from_bits(g.cells[cell][i * 3])
+            let v = std.f64.from_bits(g.cells[cell][i * 3 + 2]) / (n - ddof.to_f64())
+            if n <= ddof.to_f64() {
+                gone.push(at[i - a])
+                xs.push(0)
+            } else { xs.push((if root { v.sqrt() } else { v }).to_bits()) }
         },
     }
+    c.put(xs, at)
+    for r in gone { c.set_null(r.to_u64()) }
 }
-
-/// Makes the groups null that saw no value.
-fn blank(counts: [u64], at: [u32], mut c: base.Column) { for i in 0..counts.len() { if counts[i] == 0 { c.set_null(at[i].to_u64()) } } }
 
 fn wide_to_f64(lo: u64, hi: u64) -> f64 {
     if hi == sign(lo) { return lo.to_i64().to_f64() }
     hi.to_i64().to_f64() * 18446744073709551616.0 + lo.to_f64()
+}
+/// A 128-bit sum of 64-bit integers divided by how many they were, rounded down.
+@overflow(wrap)
+fn floor_wide(lo: u64, hi: u64, n: u64) -> u64 {
+    if hi == sign(lo) && n < 1u64 << 63 { return lo.to_i64().div_floor(n.to_i64()).to_u64() }
+    // Divides bit by bit. A negative number becomes positive by adding a multiple of `n`: 2^63 times, which comes off again.
+    let top = hi + (n >> 1) + (if n & 1 == 1 && lo >= 1u64 << 63 { 1 } else { 0 })
+    let low = lo + ((n & 1) << 63)
+    let rest: u64 = 0
+    let q: u64 = 0
+    for i in 0..128u64 {
+        let bit = if i < 64 { (top >> (63 - i)) & 1 } else { (low >> (127 - i)) & 1 }
+        rest = (rest << 1) | bit
+        q <<= 1
+        if rest >= n {
+            rest -= n
+            q |= 1
+        }
+    }
+    q - (1u64 << 63)
 }

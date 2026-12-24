@@ -6,15 +6,17 @@ fn keeps(how: Test, flip: bool, word: u64, xs: [u64]) -> u64 {
     r.words = xs.to_vec()
     let out: Vec<u64> = [0]
     let v = Verdicts { dict: 0, table: [] }
-    test_leaf(r.lane(.Int64), Leaf { column: 0, how, flip, word, view: base.NO_VIEW, heap: [] }, mut v, mut out.view_of_mut())
+    let scratch = base.Register.new()
+    test_leaf(r.lane(.Int64), Leaf { lane: 0, how, flip, word, view: base.NO_VIEW, heap: [] }, mut v, mut scratch, mut out.view_of_mut())
     out[0]
 }
 
 fn int_filter(op: base.Compare, x: f64, xs: [i64]) -> u64 fails { base.Error } {
-    let l = provide { base.Alone(1) } {
-        let q = Query.new()
-        leaf_of(mut q, Columns.of([base.Field.of("a", .Int64)]), "a", op, .Float(x), true)?
-    }
+    let p = provide { base.Alone(1) } { Program.new() }
+    let a = p.lane(0, base.Field.of("a", .Int64))
+    let v = compare(mut p, op, "?", Val { op: a, ty: .Int64, note: "", lit: .None, about: "a", plain: true }, literal_value(.Float(x)))?
+    let (f, _) = Filter.of(p, [v.op], [0])
+    let l = f.leaves[0].clone()
     let ws: Vec<u64> = [v.to_u64() for v in xs]
     keeps(l.how, l.flip, l.word, ws)
 }
@@ -58,24 +60,28 @@ fn group_step(key: str) -> std.bytes.Bytes {
     b.push_u64_le(1)
     b
 }
-fn check_failure(schema: Schema, step: [u8]) -> str { try { let _ = provide { base.Alone(1) } { check(schema.encode(), step)? }; "" } catch { e => "${e.class}: ${e.text}" } }
+fn check_failure(schema: Schema, step: [u8]) -> str needs { std.tasks.Tasks } { try { let _ = provide { base.Alone(1), std.sys.MemFs } { check(schema.encode(), step)? }; "" } catch { e => "${e.class}: ${e.text}" } }
 
 test "a plan step reports its mistakes" {
-    let schema = Schema { grouped: false, fields: [base.Field.of("price", .Int64)] }
-    let step = group_step("prcie")
-    assert check_failure(schema, step) == "ColumnNotFoundError: no column \"prcie\"\n  did you mean \"price\"?\n  columns: price"
-    assert check_failure(schema, group_step("price")) == ""
-    for n in 0..step.len() { assert check_failure(schema, step.view_of()[0..n]).starts_with("EngineError") }
+    provide { std.tasks.PoolTasks } {
+        let schema = Schema { grouped: false, fields: [base.Field.of("price", .Int64)] }
+        let step = group_step("prcie")
+        assert check_failure(schema, step) == "ColumnNotFoundError: no column \"prcie\"\n  did you mean \"price\"?\n  columns: price"
+        assert check_failure(schema, group_step("price")) == ""
+        for n in 0..step.len() { assert check_failure(schema, step.view_of()[0..n]).starts_with("EngineError") }
+    }
 }
 
 test "nesting has a limit" {
-    let b = std.bytes.Bytes.new()
-    for _ in 0..100000 {
-        b.push_byte(3)
-        put_text(mut b, "or")
-        b.push_u32_le(2)
+    provide { std.tasks.PoolTasks } {
+        let b = std.bytes.Bytes.new()
+        for _ in 0..100000 {
+            b.push_byte(3)
+            put_text(mut b, "or")
+            b.push_u32_le(2)
+        }
+        assert check_failure(Schema { grouped: false, fields: [] }, b).starts_with("UnsupportedError")
     }
-    assert check_failure(Schema { grouped: false, fields: [] }, b).starts_with("UnsupportedError")
 }
 
 test "a schema survives the trip" {

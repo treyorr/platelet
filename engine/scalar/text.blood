@@ -1,0 +1,332 @@
+/// Functions of text. Positions and lengths count Unicode code points.
+namespace scalar
+
+/// What to look for.
+pub enum Pattern { Plain(Vec<u8>), Regex(regex.Matcher) }
+
+/// A pattern as the user wrote it: a regular expression, or plain text if `literal`. With a regular expression, what
+/// replaces a match is a template too, in which `$1` is a group. `with` is that template, or empty.
+pub fn Pattern.of(text: str, literal: bool, with: str) -> Pattern fails { base.Error } {
+    let special = with.contains("$")
+    for c in std.bytes.of_str(text) { special = special || std.bytes.of_str("\\.+*?()|[]{}^$").contains(c) }
+    if literal || !special { return .Plain(std.bytes.of_str(text)) }
+    let m = regex.Matcher.compile(text, regex.CompileOptions { budget: .Runtime }) catch {
+        regex.Refused { from, to, why } => {
+            let part = if from < to && to <= text.len() && text.is_char_boundary(from) && text.is_char_boundary(to) { " at \"${text[from..to].clone()}\"" } else { "" }
+            fail base.Error { class: "ValueError", text: "\"$text\" isn't a regular expression$part: $why\n  pass literal=True to look for exactly this text" }
+        }
+    }
+    .Regex(m)
+}
+
+/// Makes room for `spill`.
+fn short() -> Vec<u8> { Vec.zeroed_u8(16) }
+/// Puts the bytes of text that lies in its view into `small`, for `text_of`.
+@inline(always)
+fn spill(v: base.View, mut small: Vec<u8>) {
+    std.bytes.store_u64_le(mut small.items, 0, (v.a >> 32) | (v.b << 32))
+    std.bytes.store_u32_le(mut small.items, 8, (v.b >> 32).to_u32())
+}
+@inline(always)
+fn text_of(v: base.View, heap: [u8], small: Vec<u8>) -> [u8] from { heap, small } { if v.len() <= base.INLINE { small.view_of()[0..v.len()] } else { heap[v.at()..v.at() + v.len()] } }
+
+/// Makes what was written to the heap from `from` on the text of row `i`.
+fn seal(mut out: base.Register, i: u64, from: u64) {
+    let len = out.heap.len() - from
+    out.heap.resize_u8(from + len + base.SLACK, 0)
+    out.views[i] = base.view_at(out.heap, from, len)
+    out.heap.truncate(if len > base.INLINE { from + len } else { from })
+}
+/// Views can't point beyond this.
+fn check_heap(out: base.Register) fails { base.Error } { if out.heap.len() > base.MAX_HEAP { fail base.unsupported("more than 2 GiB of text in ${out.rows} rows isn't supported yet") } }
+
+fn find(p: Vec<u8>, t: [u8], from: u64) -> Option<regex.Span> {
+    if p.len() > t.len() - from { return .None }
+    if p.len() == 0 { return .Some(regex.Span { lo: from, hi: from }) }
+    let at = std.bytes.find(t, from, t.len(), p)
+    if at == t.len() { .None } else { .Some(regex.Span { lo: at, hi: at + p.len() }) }
+}
+
+fn of_text(g: Function, args: [Arg], n: u64, mut out: base.Register, mut bad: Bad) fails { base.Error } {
+    let a = args[0]
+    let small = short()
+    match g {
+        .Contains(_) | .StartsWith(_) | .EndsWith(_) => return test_text(g, a, n, mut out),
+        .LenChars => {
+            base.grow(mut out.words, n + 1, 0)
+            for i in 0..n {
+                out.words[i] = 0
+                if !base.has(a.valid, i) { continue }
+                spill(a.views[i], mut small)
+                out.words[i] = count_chars(text_of(a.views[i], a.heap, small))
+            }
+            return
+        },
+        .ToDate(format) => {
+            base.grow(mut out.words, n + 1, 0)
+            for i in 0..n {
+                out.words[i] = 0
+                if !base.has(a.valid, i) { continue }
+                spill(a.views[i], mut small)
+                let t = text_of(a.views[i], a.heap, small)
+                let day = if format is .Some(p) { read_date(p, t) } else { guess_date(t) }
+                if day is .Some(d) { out.words[i] = d.to_u64() } else { miss(mut bad, i, n) }
+            }
+            check_range(.Date, out.words, n, mut bad)
+            return
+        },
+        _ => (),
+    }
+    base.grow(mut out.views, n + 1, base.NO_VIEW)
+    out.heap.clear()
+    let spans = std.buf.new<regex.Span>()
+    let other = short()
+    for i in 0..n {
+        out.views[i] = base.NO_VIEW
+        if !base.has(out.flags(), i) { continue }
+        spill(a.views[i], mut small)
+        let t = text_of(a.views[i], a.heap, small)
+        let at = out.heap.len()
+        match g {
+            .Concat => {
+                out.heap.push_bytes(t)
+                spill(args[1].views[i], mut other)
+                out.heap.push_bytes(text_of(args[1].views[i], args[1].heap, other))
+            },
+            .Replace { find: p, with, all } => replace(p, with, all, t, mut spans, mut out.heap),
+            .Slice { from, len } => {
+                let (lo, hi) = cut_chars(t, from, len)
+                out.heap.push_bytes(t[lo..hi])
+            },
+            .Strip(set) => {
+                let (lo, hi) = strip(t, set)
+                out.heap.push_bytes(t[lo..hi])
+            },
+            _ => change_case(t, g is .Upper, mut out.heap),
+        }
+        seal(mut out, i, at)
+        if out.heap.len() > base.MAX_HEAP { check_heap(out)? }
+    }
+}
+
+fn test_text(g: Function, a: Arg, n: u64, mut out: base.Register) {
+    base.grow(mut out.words, base.words(n) + 1, 0)
+    for w in 0..base.words(n) { out.words[w] = 0 }
+    let small = short()
+    for i in 0..n {
+        if !base.has(a.valid, i) { continue }
+        spill(a.views[i], mut small)
+        let t = text_of(a.views[i], a.heap, small)
+        let hit = match g {
+            .Contains(p) => match p {
+                .Plain(x) => find(x, t, 0) is .Some(_),
+                .Regex(m) => regex.is_match_bytes(m, t),
+            },
+            .StartsWith(x) => std.bytes.starts_with(t, x),
+            .EndsWith(x) => std.bytes.ends_with(t, x),
+            _ => false,
+        }
+        if hit { out.words[i >> 6] |= 1u64 << (i & 63) }
+    }
+}
+
+@inline(always)
+fn starts_char(b: u8) -> bool { (b & 0xc0) != 0x80 }
+fn count_chars(t: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in t { n = n.wrapping_add(if starts_char(b) { 1 } else { 0 }) }
+    n
+}
+/// The byte where character `k` starts, or the end.
+fn char_at(t: [u8], k: u64) -> u64 {
+    let left = k
+    for i in 0..t.len() {
+        if !starts_char(t[i]) { continue }
+        if left == 0 { return i }
+        left -= 1
+    }
+    t.len()
+}
+/// The bytes of `len` characters from character `from`, or that many from the end if negative.
+fn cut_chars(t: [u8], from: i64, len: u64) -> (u64, u64) {
+    let n = count_chars(t)
+    let lo: u64 = 0
+    let hi: u64 = 0
+    if from >= 0 {
+        lo = from.to_u64()
+        hi = if len > n { n } else { lo.wrapping_add(len) }
+        if hi < lo { hi = n }
+    } else {
+        // Characters before the first count, but there are none.
+        let back = from.to_u64().wrapping_neg()
+        lo = if back > n { 0 } else { n - back }
+        let lost = if back > n { back - n } else { 0 }
+        hi = if len <= lost { 0 } else if len - lost > n { n } else { lo + (len - lost) }
+    }
+    if lo >= n || hi <= lo { return (0, 0) }
+    if n == t.len() { return (lo, std.num.min(hi, n)) }
+    let start = char_at(t, lo)
+    (start, start + char_at(t[start..t.len()], hi - lo))
+}
+
+/// White space as Unicode has it, or the characters of `set`.
+fn strips(c: u32, set: Option<Vec<u32>>) -> bool {
+    if set is .Some(s) { return s.contains(c) }
+    (c >= 9 && c <= 13) || c == 32 || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000
+}
+/// The character that starts at `i` and its length. A byte that isn't valid UTF-8 counts as one.
+fn read_char(t: [u8], i: u64) -> (u32, u64) {
+    let b = t[i].to_u32()
+    if b < 0x80 { return (b, 1) }
+    let len: u64 = if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else if b >= 0xc0 { 2 } else { 1 }
+    if len == 1 || i + len > t.len() { return (0xfffd, 1) }
+    let c = b & (0x7fu32 >> len.to_u32())
+    for k in 1..len {
+        if starts_char(t[i + k]) { return (0xfffd, 1) }
+        c = (c << 6) | (t[i + k] & 0x3f).to_u32()
+    }
+    (c, len)
+}
+fn strip(t: [u8], set: Option<Vec<u32>>) -> (u64, u64) {
+    let lo: u64 = 0
+    while lo < t.len() {
+        let (c, len) = read_char(t, lo)
+        if !strips(c, set) { break }
+        lo += len
+    }
+    let hi = t.len()
+    while hi > lo {
+        let at = hi - 1
+        while at > lo && !starts_char(t[at]) { at -= 1 }
+        let (c, _) = read_char(t, at)
+        if !strips(c, set) { break }
+        hi = at
+    }
+    (lo, hi)
+}
+
+fn replace(p: Pattern, with: str, all: bool, t: [u8], mut spans: buf<regex.Span>, mut out: Vec<u8>) {
+    match p {
+        .Plain(x) => {
+            let from: u64 = 0
+            let done = false
+            while !done {
+                let hit = find(x, t, from)
+                let .Some(s) = hit else { break }
+                out.push_bytes(t[from..s.lo])
+                out.push_str(with)
+                from = s.hi
+                done = !all
+                if x.len() == 0 {
+                    // An empty pattern matches before every character and at the end.
+                    if from == t.len() { return }
+                    let (_, len) = read_char(t, from)
+                    if !done { out.push_bytes(t[from..from + len]) }
+                    if !done { from += len }
+                }
+            }
+            out.push_bytes(t[from..t.len()])
+        },
+        .Regex(m) => {
+            let groups = regex.template_needs_captures(with)
+            std.buf.clear(mut spans)
+            if all { regex.Matcher.find_all_bytes_into(m, t, mut spans) } else if regex.find_bytes(m, t) is .Some(s) { std.buf.push(mut spans, s) }
+            if std.buf.len(spans) == 0 { return out.push_bytes(t) }
+            let hay = if groups { std.text.from_utf8_lossy(t) } else { "" }
+            let from: u64 = 0
+            for s in std.buf.view_of(spans) {
+                out.push_bytes(t[from..s.lo])
+                if !groups { out.push_bytes(regex.expand_template(with, t, regex.Captures.span(s.lo, s.hi)).view_of()) }
+                else if regex.Matcher.captures_at(m, hay, s.lo) is .Some(c) { out.push_bytes(regex.expand_template(with, t, c).view_of()) }
+                from = s.hi
+            }
+            out.push_bytes(t[from..t.len()])
+        },
+    }
+}
+
+/// Characters whose upper case is several, each with up to three of them.
+const LONGER: [[u32; 4]; 102] = [
+    [0xdf, 0x53, 0x53, 0], [0x149, 0x2bc, 0x4e, 0], [0x1f0, 0x4a, 0x30c, 0], [0x390, 0x399, 0x308, 0x301], [0x3b0, 0x3a5, 0x308, 0x301], [0x587, 0x535, 0x552, 0],
+    [0x1e96, 0x48, 0x331, 0], [0x1e97, 0x54, 0x308, 0], [0x1e98, 0x57, 0x30a, 0], [0x1e99, 0x59, 0x30a, 0], [0x1e9a, 0x41, 0x2be, 0], [0x1f50, 0x3a5, 0x313, 0],
+    [0x1f52, 0x3a5, 0x313, 0x300], [0x1f54, 0x3a5, 0x313, 0x301], [0x1f56, 0x3a5, 0x313, 0x342], [0x1f80, 0x1f08, 0x399, 0], [0x1f81, 0x1f09, 0x399, 0], [0x1f82, 0x1f0a, 0x399, 0],
+    [0x1f83, 0x1f0b, 0x399, 0], [0x1f84, 0x1f0c, 0x399, 0], [0x1f85, 0x1f0d, 0x399, 0], [0x1f86, 0x1f0e, 0x399, 0], [0x1f87, 0x1f0f, 0x399, 0], [0x1f88, 0x1f08, 0x399, 0],
+    [0x1f89, 0x1f09, 0x399, 0], [0x1f8a, 0x1f0a, 0x399, 0], [0x1f8b, 0x1f0b, 0x399, 0], [0x1f8c, 0x1f0c, 0x399, 0], [0x1f8d, 0x1f0d, 0x399, 0], [0x1f8e, 0x1f0e, 0x399, 0],
+    [0x1f8f, 0x1f0f, 0x399, 0], [0x1f90, 0x1f28, 0x399, 0], [0x1f91, 0x1f29, 0x399, 0], [0x1f92, 0x1f2a, 0x399, 0], [0x1f93, 0x1f2b, 0x399, 0], [0x1f94, 0x1f2c, 0x399, 0],
+    [0x1f95, 0x1f2d, 0x399, 0], [0x1f96, 0x1f2e, 0x399, 0], [0x1f97, 0x1f2f, 0x399, 0], [0x1f98, 0x1f28, 0x399, 0], [0x1f99, 0x1f29, 0x399, 0], [0x1f9a, 0x1f2a, 0x399, 0],
+    [0x1f9b, 0x1f2b, 0x399, 0], [0x1f9c, 0x1f2c, 0x399, 0], [0x1f9d, 0x1f2d, 0x399, 0], [0x1f9e, 0x1f2e, 0x399, 0], [0x1f9f, 0x1f2f, 0x399, 0], [0x1fa0, 0x1f68, 0x399, 0],
+    [0x1fa1, 0x1f69, 0x399, 0], [0x1fa2, 0x1f6a, 0x399, 0], [0x1fa3, 0x1f6b, 0x399, 0], [0x1fa4, 0x1f6c, 0x399, 0], [0x1fa5, 0x1f6d, 0x399, 0], [0x1fa6, 0x1f6e, 0x399, 0],
+    [0x1fa7, 0x1f6f, 0x399, 0], [0x1fa8, 0x1f68, 0x399, 0], [0x1fa9, 0x1f69, 0x399, 0], [0x1faa, 0x1f6a, 0x399, 0], [0x1fab, 0x1f6b, 0x399, 0], [0x1fac, 0x1f6c, 0x399, 0],
+    [0x1fad, 0x1f6d, 0x399, 0], [0x1fae, 0x1f6e, 0x399, 0], [0x1faf, 0x1f6f, 0x399, 0], [0x1fb2, 0x1fba, 0x399, 0], [0x1fb3, 0x391, 0x399, 0], [0x1fb4, 0x386, 0x399, 0],
+    [0x1fb6, 0x391, 0x342, 0], [0x1fb7, 0x391, 0x342, 0x399], [0x1fbc, 0x391, 0x399, 0], [0x1fc2, 0x1fca, 0x399, 0], [0x1fc3, 0x397, 0x399, 0], [0x1fc4, 0x389, 0x399, 0],
+    [0x1fc6, 0x397, 0x342, 0], [0x1fc7, 0x397, 0x342, 0x399], [0x1fcc, 0x397, 0x399, 0], [0x1fd2, 0x399, 0x308, 0x300], [0x1fd3, 0x399, 0x308, 0x301], [0x1fd6, 0x399, 0x342, 0],
+    [0x1fd7, 0x399, 0x308, 0x342], [0x1fe2, 0x3a5, 0x308, 0x300], [0x1fe3, 0x3a5, 0x308, 0x301], [0x1fe4, 0x3a1, 0x313, 0], [0x1fe6, 0x3a5, 0x342, 0], [0x1fe7, 0x3a5, 0x308, 0x342],
+    [0x1ff2, 0x1ffa, 0x399, 0], [0x1ff3, 0x3a9, 0x399, 0], [0x1ff4, 0x38f, 0x399, 0], [0x1ff6, 0x3a9, 0x342, 0], [0x1ff7, 0x3a9, 0x342, 0x399], [0x1ffc, 0x3a9, 0x399, 0],
+    [0xfb00, 0x46, 0x46, 0], [0xfb01, 0x46, 0x49, 0], [0xfb02, 0x46, 0x4c, 0], [0xfb03, 0x46, 0x46, 0x49], [0xfb04, 0x46, 0x46, 0x4c], [0xfb05, 0x53, 0x54, 0],
+    [0xfb06, 0x53, 0x54, 0], [0xfb13, 0x544, 0x546, 0], [0xfb14, 0x544, 0x535, 0], [0xfb15, 0x544, 0x53b, 0], [0xfb16, 0x54e, 0x546, 0], [0xfb17, 0x544, 0x53d, 0],
+]
+
+fn change_case(t: [u8], up: bool, mut out: Vec<u8>) {
+    let plain = std.bytes.find_non_ascii(t, 0, t.len())
+    for b in t[0..plain] { out.push(if up { std.text.ascii_upper(b) } else { std.text.ascii_lower(b) }) }
+    if plain == t.len() { return }
+    let i = plain
+    // Blood's tables map one character to one. The few that need more are done here.
+    let run = plain
+    while i < t.len() {
+        let (c, len) = read_char(t, i)
+        let odd = if up { longer(c) is .Some(_) } else { c == 0x130 || c == 0x3a3 }
+        if odd {
+            map_run(t[run..i], up, mut out)
+            if up { if longer(c) is .Some(k) { for x in LONGER[k][1..4] { if x != 0 { out.push_str(std.text.from_scalar(x)) } } } }
+            else if c == 0x130 { out.push_str("i\u{307}") }
+            else { out.push_str(if ends_word(t, i, len) { "ς" } else { "σ" }) }
+            run = i + len
+        }
+        i += len
+    }
+    map_run(t[run..t.len()], up, mut out)
+}
+fn map_run(t: [u8], up: bool, mut out: Vec<u8>) {
+    if t.len() == 0 { return }
+    let s = std.text.from_utf8_slice(t) catch { std.Malformed { .. } => { return out.push_bytes(t) } }
+    out.push_str(if up { std.text.upper(s) } else { std.text.lower(s) })
+}
+fn longer(c: u32) -> Option<u64> {
+    if c < 0xdf || (c > 0x587 && c < 0x1e96) || (c > 0x1ffc && c < 0xfb00) || c > 0xfb17 { return .None }
+    for i in 0..LONGER.len() { if LONGER[i][0] == c { return .Some(i) } }
+    .None
+}
+/// Whether the sigma at `i` is the last letter of a word that has others.
+fn ends_word(t: [u8], i: u64, len: u64) -> bool {
+    let before = false
+    let k = i
+    while k > 0 {
+        k -= 1
+        if !starts_char(t[k]) { continue }
+        let (c, _) = read_char(t, k)
+        if passes(c) { continue }
+        before = cased(c)
+        break
+    }
+    if !before { return false }
+    k = i + len
+    while k < t.len() {
+        let (c, n) = read_char(t, k)
+        k += n
+        if passes(c) { continue }
+        return !cased(c)
+    }
+    true
+}
+fn cased(c: u32) -> bool {
+    let s = std.text.from_scalar(c)
+    std.text.lower(s) != s || std.text.upper(s) != s || longer(c) is .Some(_)
+}
+/// Marks and punctuation that don't end a word.
+fn passes(c: u32) -> bool {
+    match c {
+        0x27 | 0x2e | 0x3a | 0x5e | 0x60 | 0xa8 | 0xad | 0xaf | 0xb4 | 0xb7 | 0xb8 | 0x387 | 0x2018 | 0x2019 | 0x2024 | 0x2027 => true,
+        _ => (c >= 0x2b0 && c < 0x370) || (c >= 0x1ab0 && c < 0x1b00) || (c >= 0x1dc0 && c < 0x1e00) || (c >= 0x200b && c <= 0x200f) || (c >= 0x20d0 && c < 0x2100) || (c >= 0xfe00 && c < 0xfe10) || (c >= 0xfe20 && c < 0xfe30),
+    }
+}

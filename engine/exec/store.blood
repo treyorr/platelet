@@ -1,0 +1,126 @@
+/// Rows in memory: the tables that a query is given and makes on its way, and views of them that move no values.
+namespace exec
+
+/// `given` are the columns of all frames from outside. `picks` are lists of rows, as `base.Shelf` takes them. A store for plans that are only
+/// checked stays empty.
+struct Store { dry: bool, given: [base.ColumnView], tables: Vec<base.Table>, picks: Vec<Vec<u32>> }
+
+fn Store.new(dry: bool, given: [base.ColumnView]) -> Store from { given } { Store { dry, given, tables: [], picks: [[]] } }
+
+const GIVEN: u64 = 18446744073709551615
+
+/// A column of a block, from one of its rows on: column `at % width` of block `at / width` of a table, or number `at` of `given`.
+@derive(Copy, Eq)
+struct Piece { owner: u64, at: u64, from: u64 }
+/// Columns that lie beside each other: `width` pieces for each block, one block after another. If there is a list of picks, the
+/// part has the rows that it names.
+struct Part { width: u64, rows: Vec<u64>, pieces: Vec<Piece>, picked: Option<u64> }
+/// Rows whose columns come from several parts, which are all as long.
+struct Rel { rows: u64, parts: Vec<Part>, cols: Vec<base.Spot> }
+
+fn Rel.none() -> Rel { Rel { rows: 0, parts: [], cols: [] } }
+
+fn piece_view(st: Store, p: Piece, rows: u64) -> base.ColumnView from { st } {
+    let v = if p.owner == GIVEN { st.given[p.at] } else { column_view(st.tables[p.owner], p.at) }
+    let w = v.ty.width()
+    base.ColumnView { rows, shift: v.shift + p.from, data: if v.ty is .Boolean { v.data } else { v.data[p.from * w..(p.from + rows) * w] }, ..v }
+}
+fn column_view(t: base.Table, at: u64) -> base.ColumnView from { t } { block_column(t.blocks[at / t.fields.len()], at % t.fields.len()) }
+fn block_column(b: base.Block, i: u64) -> base.ColumnView from { b } { b.cols[i].view() }
+
+/// The rows that a part picks. The first list of a store is empty, for parts that don't.
+fn picks_of(st: Store, p: Part) -> [u32] from { st } { st.picks[if p.picked is .Some(i) { i } else { 0 }].view_of() }
+
+/// Keeps a table, and answers all of it.
+fn Store.add(mut st: Store, move t: base.Table) -> Part {
+    // Columns must have a type even where there are no rows.
+    if t.blocks.len() == 0 { t.blocks.push(base.Block { rows: 0, cols: [base.Column.new(f.ty) for f in t.fields] }) }
+    let width = t.fields.len()
+    let owner = st.tables.len()
+    let p = Part { width, rows: [b.rows for b in t.blocks], pieces: [Piece { owner, at: i, from: 0 } for i in 0..width * t.blocks.len()], picked: .None }
+    st.tables.push(move t)
+    p
+}
+fn Part.count(p: Part) -> u64 {
+    let n: u64 = 0
+    for r in p.rows { n += r }
+    n
+}
+fn Rel.of(move p: Part) -> Rel { Rel { rows: p.count(), cols: [base.Spot { shelf: 0, column: i } for i in 0..p.width], parts: [move p] } }
+
+/// Rows `from..from + n`, which exist.
+fn Rel.slice(mut r: Rel, mut st: Store, from: u64, n: u64) {
+    if n == r.rows { return }
+    let known: Vec<(u64, u64)> = []      // lists that were cut already
+    for p in mut r.parts {
+        if p.picked is .Some(i) {
+            let done: Option<u64> = .None
+            for k in known { if k.0 == i { done = .Some(k.1) } }
+            if done is .None {
+                let list = st.picks[i].view_of()[from..from + n].to_vec()
+                st.picks.push(move list)
+                known.push((i, st.picks.len() - 1))
+                done = .Some(st.picks.len() - 1)
+            }
+            p.picked = done
+            continue
+        }
+        let rows: Vec<u64> = []
+        let pieces: Vec<Piece> = []
+        let at: u64 = 0
+        for b in 0..p.rows.len() {
+            let a = std.num.max(at, from)
+            let z = std.num.min(at + p.rows[b], from + n)
+            // One block stays, for the types.
+            if a < z || (rows.len() == 0 && b + 1 == p.rows.len()) {
+                let skip = if a < z { a - at } else { 0 }
+                rows.push(if a < z { z - a } else { 0 })
+                for c in 0..p.width { pieces.push(Piece { from: p.pieces[b * p.width + c].from + skip, ..p.pieces[b * p.width + c] }) }
+            }
+            at += p.rows[b]
+        }
+        p.rows = move rows
+        p.pieces = move pieces
+    }
+    r.rows = n
+}
+
+/// The rows that a list names, in its order.
+fn Rel.pick(mut r: Rel, mut st: Store, move list: Vec<u32>) {
+    r.rows = list.len()
+    let known: Vec<(u64, u64)> = []
+    let fresh: Option<u64> = .None
+    for p in mut r.parts {
+        if p.picked is .Some(i) {
+            let done: Option<u64> = .None
+            for k in known { if k.0 == i { done = .Some(k.1) } }
+            if done is .None {
+                let through: Vec<u32> = [if x == base.NOWHERE { x } else { st.picks[i][x.to_u64()] } for x in list]
+                st.picks.push(move through)
+                known.push((i, st.picks.len() - 1))
+                done = .Some(st.picks.len() - 1)
+            }
+            p.picked = done
+        } else {
+            if fresh is .None {
+                st.picks.push(list.clone())
+                fresh = .Some(st.picks.len() - 1)
+            }
+            p.picked = fresh
+        }
+    }
+}
+
+/// A value of one row, for constants: a word, a text, and whether it is null.
+fn value_at(c: base.ColumnView, row: u64) -> (u64, str, bool) {
+    let picks: Vec<u32> = [row.to_u32()]
+    let layout = base.Layout.of([c.rows])
+    let cols: Vec<base.ColumnView> = [c]
+    let shelf = base.Shelf.of(layout, 1, cols, true, picks)
+    let at = base.Register.new()
+    let r = base.Register.new()
+    base.locate(shelf, picks, mut at)
+    base.fetch(shelf, 0, at, mut r)
+    if r.nulls { return (0, "", true) }
+    if c.ty.kind() is .Text { (0, r.views[0].text(base.fetched(shelf, 0, r).heap), false) } else { (r.words[0], "", false) }
+}

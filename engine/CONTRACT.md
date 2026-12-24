@@ -39,7 +39,7 @@ const BATCH = 16384   const ROOM = BATCH + 64           ROOM: what a buffer need
 struct Lane { ty, rows, kept, sel: [u64], valid: [u64], held: Held, width, bytes: [u8], words: [u64], views: [View], heap: [u8], codes: [u32], dict: u64 }
 enum Held { Plain Words Views Bits Codes }              one column of a batch, not decoded yet
 Lane.load(mut r: Register)                              the rows that count, dense and widened, with null flags
-Lane.load_nulls(mut r)   Lane.load_codes(mut r)         only the null flags; only the codes
+Lane.load_nulls(mut r)   .load_codes(mut r)   .load_bits(mut r)                 only the null flags; the codes; a Boolean as a bitmap
 struct Register { rows, words, views, codes, heap, valid, nulls: bool }          buffers in flight, reused
 Register.new() -> Register   .flags() -> [u64]          flags: empty when nothing is null
 Register.lane(ty) -> Lane                               the values in words or views
@@ -53,6 +53,7 @@ read_bits(src: [u8], from, n, mut out: [u64]) -> u64    bitmap at rest to one th
 append_bits(mut to: Vec<u8>, at, bits: [u64], n)        and back
 compact<T, R: Rows<T>>(src: R, n, sel: [u64], mut out: [T]) -> u64               the selected rows; out has 64 to spare
 compact_bits(bits, n, sel, mut out) -> u64              the selected bits; answers how many are set
+narrow(mut sel, hits)                                   keeps those of the selected rows whose bit in hits, which has one for each, is set
 gather<T>(dict: [T], codes: [u32], mut out: [T])        dictionary lookup
 append<T>(mut v: Vec<T>, xs: [T])   grow<T>(mut v: Vec<T>, n, zero: T)           grow loses the contents
 trait Rows<T> { at(r, i) -> T }                         Words Codes Views Bytes8 Bytes16 Signed4 Signed2 Signed1 Plain4 Plain2 Plain1 Float4
@@ -60,7 +61,8 @@ trait Rows<T> { at(r, i) -> T }                         Words Codes Views Bytes8
 struct View { a: u64, b: u64 }   const NO_VIEW INLINE MAX_HEAP SLACK             text, as Arrow's Utf8View
 view_at(b: [u8], off, len) -> View                      12 bytes must be readable from off on
 view_of_text(s: str) -> (View, Vec<u8>)
-View.len() .at() .hash(heap, seed: Seed) .same(xh, y, yh) .less(xh, y, yh) .keep(from, mut to) -> View   .text(heap) -> str
+View.len() .at() .hash(heap, seed: Seed) .same(xh, y, yh) .less(xh, y, yh) .keep(from, mut to) -> View   .moved(at) -> View   .text(heap) -> str
+canonical(x: u64) -> u64                                the bits of a float, the same for all floats that are equal
 
 const UNIT = 262144   struct Unit { group, from, rows }
 cut(groups: [u64], edges: [Vec<u64>]) -> Vec<Unit>      rows of each group, and where to cut those above UNIT
@@ -89,8 +91,14 @@ Cursor.open(mut c, s: Scan, unit)
 Cursor.next(mut c, s) -> u64 needs F !                  rows of the next batch, at most BATCH; 0 at the end of the unit
 Cursor.load(mut c, s, i) needs F !                      makes lane i ready, once per batch; columns not loaded are passed over
 Cursor.lane(c, s, i) -> Lane from { c, s }              all rows of the batch
-TableScan.new(t: TableView, columns: [u64]) -> TableScan from { t }             in place of open and project
+TableScan.of(shelves: [Shelf], spots: Vec<Spot>, rows) -> TableScan from { shelves }                in place of open and project
+Shelf.of(l: Layout, width, cols: [ColumnView], picked: bool, picks: [u32]) -> Shelf from { l, cols, picks }
+Layout.of(rows: [u64]) -> Layout                        where blocks of so many rows begin
+struct Spot { shelf, column }                           one for each lane
 ```
+
+A shelf is a table in memory, block by block. If it is `picked`, row i is its row `picks[i]`, or null for `NOWHERE`. A scan reads
+shelves side by side, so the columns of a sorted frame, or of both sides of a join, are gathered only when a step needs them.
 
 ### A sink
 
@@ -122,33 +130,59 @@ Scan   Cursor                                           the source; not there ye
 ## rows
 
 ```
-enum Fold { Rows Count SumI SumF MinI MaxI MinF MaxF }  struct Cell { fold: Fold, source: u64 }   source: a lane
-enum Made { Key Cell(u64) Sum(u64) Seen{cell, count} MeanI{cell, count} MeanF{cell, count} }      how an output is made of cells
+enum Fold { Rows Count SumI .. LastS Moments }          what is kept of a group   struct Cell { fold: Fold, source: u64 }   source: a lane
+enum Made { .. }                                        how an output is made of keys and cells: rows/group.blood
 struct Out { name: str, ty: Type, made: Made }
-trait Key                                               u64 and View
-Group.new<K: Key>(key: str, lanes: u64, cells: [Cell], move outs: Vec<Out>, input: u64) -> Group<K> needs C
-Group<K> implements Sink<GroupWorker<K>, Part<K>>       lane 0 is the key
+trait Key                                               u64 for one key that isn't text, else View. Several keys are packed into one text
+Group.new<K: Key>(move types: Vec<Type>, lanes, cells: [Cell], move outs: Vec<Out>, input) -> Group<K> needs C       types: of the keys
+Group<K> implements Sink<GroupWorker<K>, Part<K>>       the first lanes are the keys; without any, all rows are one group
 finish<K>(s: Group<K>, move parts: Vec<Part<K>>) -> Vec<Block> needs T, C !         groups in first-seen order
+
+struct By { ty: Type, down: bool, last: bool }          last: nulls go last
+struct Pile { by: Vec<By> }                             implements Sink<PileWorker, Stack>: the keys of a sort, one lane each
+order(by: [By], move stacks: Vec<Stack>) -> Vec<u32> needs T, C !                the rows in order, for a shelf to pick
 ```
 
 ## scalar
 
-Nothing yet. A kernel takes slices or lanes in flight and null flags, and leaves values and null flags in a `Register`.
-Rows where it failed go to a bitmap, and `exec` decides whether they count.
+```
+struct Arg { ty, words: [u64], views: [View], heap: [u8], valid: [u64], same: bool }                   n rows in flight; same: all are equal
+enum Function { Add .. Truncate(Every) }                what to compute, with what doesn't change from row to row
+run(f: Function, ty: Type, args: [Arg], n, mut out: Register, mut bad: Bad) !    the result has type ty
+struct Bad { any: bool, bits: Vec<u64> }                the rows where a function has no result. Bad.new() .clear(n) .join(rows, n)
+choose_bad(args: [Arg], of: [[u64]], n, mut bad)        for When: which of its arguments' bad rows count
+can_convert(from: Type, to: Type) -> bool   limits(ty: Type) -> (u64, u64)       which casts there are; the least and greatest integer
+write_value(ty, zoned: bool, x: u64, mut t: str)        a value as a cast to String writes it
+Pattern.of(text, literal: bool, with: str) -> Pattern ! Set.of_text(texts: [str]) -> Set   Every.of(text) -> Every !   date_format(text) -> Vec<u8> !
+```
+
+A function checks no types: `exec` does, and converts the arguments first. Rows where it fails aren't errors yet, because the row may
+be filtered out later in the batch, or `when` may choose another branch.
 
 ## exec
 
 ```
 scan(source: [u8]) -> Schema needs F, C !                  the schema of a file; source is one node
-check(schema: [u8], step: [u8]) -> Vec<u8> needs C !            the schema after a step
+check(schema: [u8], step: [u8]) -> Vec<u8> needs F, T, C !      the schema after a step; reads no file and starts no worker
 frames(plan: [u8]) -> Vec<u64> !                        the handles in a plan
-explain(plan: [u8]) -> str needs C !                    how it would run
+explain(plan: [u8], given: [Given]) -> str needs F, T, C !      how it would run; reads nothing either
 collect(plan: [u8], given: [Given], cols: [ColumnView]) -> Table needs F, T, C !
 struct Given { handle, fields: Vec<Field>, rows: Vec<u64>, at }                  a frame; its columns are cols[at..]
 struct Schema { grouped: bool, fields: Vec<Field> }     .encode() -> Vec<u8>   Schema.decode(b: [u8]) -> Schema !
 ```
 
-The bytes of plans and schemas: `exec/decode.blood`. The names of functions: `exec/functions.blood`.
+The bytes of plans and schemas: `exec/decode.blood`. The names of functions: `exec/functions.blood`. From the inside out:
+
+```
+Store    the tables a query holds and the lists of rows picked from them
+Rel      rows made of parts of those tables, side by side
+Program  expressions over the columns of an input, each operation once
+Flow     a source, a program, the tests its rows must pass, and what each column of the frame is made of
+settle   runs a flow and leaves one that reads what came out
+resolve  replaces the parts of an expression that need all rows (aggregates, windows) by columns
+apply    one step of a plan, on a flow
+Stage    the operations one run needs, in order   Machine   one worker's buffers for them   Filter   tests that need no buffers
+```
 
 ## _engine, for Python
 

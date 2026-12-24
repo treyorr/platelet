@@ -235,6 +235,9 @@ column("str unicode/replace literal", lambda pl, c: c("a").str.replace("a.b", "$
 column("str/to_date", lambda pl, c: c("a").str.to_date("%Y-%m-%d"), tables={"a": ["2024-02-29", "1969-12-31", None]})
 column("str/to_date format", lambda pl, c: c("a").str.to_date("%d/%m/%Y"), tables={"a": ["29/02/2024", None]})
 column("str/to_date inferred", lambda pl, c: c("a").str.to_date(), tables={"a": ["2024-02-29", "1969-12-31", None]})
+column("str/to_date inferred, day first", lambda pl, c: c("a").str.to_date(), tables={"a": ["29/2/2024", "1/12/1969", None]})
+column("str/to_date inferred, mixed", lambda pl, c: c("a").str.to_date(), tables={"a": ["2024-02-29", "31.12.1969", None]},
+       polars_raises=("InvalidOperationError",), diverges="date-inference", expect=exactly(z=[dt.date(2024, 2, 29), dt.date(1969, 12, 31), None]))
 
 for part in ["year", "month", "day", "weekday"]:
     column(f"dt/{part} of date", lambda pl, c, p=part: getattr(c("d").dt, p)())

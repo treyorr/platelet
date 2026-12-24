@@ -1,0 +1,39 @@
+/// What a pipeline computes for each row: operations in a list, arguments before what needs them, each of them once.
+namespace exec
+
+enum Act {
+    Lane(u64)                                       // a column of the source
+    Constant { word: u64, text: str, null: bool }
+    Apply { f: scalar.Function, args: Vec<u64> }
+}
+/// `seen` is the type that integers among the arguments are taken for, whatever their own is: widening changes no value
+/// in flight. `about` is the leftmost column in it, `plain` that it is nothing but that column, and `shown` is the function,
+/// all for messages.
+struct Op { act: Act, ty: base.Type, seen: base.Type, note: str, about: str, shown: str }
+struct Program { ops: Vec<Op>, known: std.SecureMap<str, u64> }
+
+fn Program.new() -> Program needs { base.Caller } { Program { ops: [], known: std.SecureMap.with_key<str, u64>(base.Caller.seed().key()) } }
+
+/// `key` is the same only for operations that are.
+fn Program.add(mut p: Program, key: str, move op: Op) -> u64 {
+    if p.known.get_cloned_str(key) is .Some(i) { return i }
+    let i = p.ops.len()
+    p.known.insert(key.clone(), i)
+    p.ops.push(move op)
+    i
+}
+
+fn Program.lane(mut p: Program, i: u64, f: base.Field) -> u64 { p.add("lane $i", Op { act: .Lane(i), ty: f.ty, seen: f.ty, note: f.note.clone(), about: f.name.clone(), shown: "" }) }
+
+/// Every operation that these need, themselves included.
+fn Program.reach(p: Program, from: [u64]) -> Vec<bool> {
+    let used: Vec<bool> = [false for _ in p.ops]
+    for i in from { used[i] = true }
+    let i = p.ops.len()
+    while i > 0 {
+        i -= 1
+        if !used[i] { continue }
+        if p.ops[i].act is .Apply { args, .. } { for a in args { used[a] = true } }
+    }
+    used
+}

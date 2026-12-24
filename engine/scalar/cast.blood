@@ -1,0 +1,297 @@
+/// From type to type. A value that the new type can't hold is a bad row.
+namespace scalar
+
+/// Microseconds.
+pub const DAY: i64 = 86400000000
+
+/// Whether there is a way from one type to another.
+pub fn can_convert(from: base.Type, to: base.Type) -> bool {
+    if from is .Other || to is .Other { return from == to }
+    if from == to { return true }
+    let time = to is .Date || to is .Datetime || to is .Duration
+    match from {
+        .String => !time && !(to is .Boolean),
+        .Date => !(to is .Boolean) && !(to is .Duration),
+        .Datetime => !(to is .Boolean) && !(to is .Duration),
+        .Duration => !(to is .Boolean) && !(to is .String) && !(to is .Date) && !(to is .Datetime),
+        _ => true,
+    }
+}
+
+fn convert(from: base.Type, to: base.Type, zoned: bool, a: Arg, n: u64, mut out: base.Register, mut bad: Bad) fails { base.Error } {
+    if from is .String {
+        base.grow(mut out.words, n + 1, 0)
+        return parse_numbers(to, a, n, mut out.words.view_of_mut(), mut bad)
+    }
+    if to is .String { return write_all(from, zoned, a, n, mut out)? }
+    if to is .Boolean {
+        base.grow(mut out.words, base.words(n) + 1, 0)
+        let float = from.kind() is .Float
+        for w in 0..base.words(n) {
+            let m: u64 = 0
+            for k in 0..std.num.min(n - w * 64, 64u64) {
+                let x = a.words[w * 64 + k]
+                m |= (if x != 0 && !(float && x == TOP) { 1u64 } else { 0u64 }) << k
+            }
+            out.words[w] = m
+        }
+        return
+    }
+    base.grow(mut out.words, n + 1, 0)
+    if from is .Boolean {
+        let one = if to.kind() is .Float { 1.0f64.to_bits() } else { 1 }
+        for i in 0..n { out.words[i] = if base.has(a.words, i) { one } else { 0 } }
+        return
+    }
+    if from is .Date && to is .Datetime {
+        for i in 0..n {
+            let r = a.words[i].to_i64().wrapping_mul(DAY)
+            out.words[i] = r.to_u64()
+            if r / DAY != a.words[i].to_i64() { miss(mut bad, i, n) }
+        }
+        return
+    }
+    if from is .Datetime && to is .Date {
+        for i in 0..n { out.words[i] = a.words[i].to_i64().div_floor(DAY).to_u64() }
+        return
+    }
+    if from.kind() is .Float { return from_float(from, to, a.words, n, mut out.words.view_of_mut(), mut bad) }
+    let signed = from.kind() is .Int
+    match to {
+        .Float64 => for i in 0..n { out.words[i] = (if signed { a.words[i].to_i64().to_f64() } else { a.words[i].to_f64() }).to_bits() },
+        .Float32 => for i in 0..n { out.words[i] = (if signed { a.words[i].to_i64().to_f32() } else { a.words[i].to_f32() }).to_f64().to_bits() },
+        _ => {
+            for i in 0..n { out.words[i] = a.words[i] }
+            // A sign that only one side has makes the values above 2^63 not fit.
+            if signed != (to.kind() is .Int) { for i in 0..n { if a.words[i] >= TOP { miss(mut bad, i, n) } } }
+            check_range(to, out.words, n, mut bad)
+        },
+    }
+}
+
+fn miss(mut bad: Bad, i: u64, n: u64) {
+    bad.start(n)
+    bad.mark(i)
+}
+
+/// Truncates towards zero.
+fn from_float(from: base.Type, to: base.Type, xs: [u64], n: u64, mut out: [u64], mut bad: Bad) {
+    if to.kind() is .Float {
+        for i in 0..n { out[i] = if to is .Float32 && from is .Float64 { single(f(xs[i])).to_bits() } else { xs[i] } }
+        return
+    }
+    let (low, high) = limits(to)
+    let signed = to.kind() is .Int
+    // One above the greatest value is a power of two, and so exact.
+    let top = if signed { high.to_i64().to_f64() } else { high.to_f64() }
+    let above = if to.width() == 8 { top } else { top + 1.0 }
+    let least = if signed { low.to_i64().to_f64() } else { 0.0 }
+    for i in 0..n {
+        let x = f(xs[i]).trunc()
+        if x >= least && x < above { out[i] = if signed { x.to_i64().to_u64() } else { x.to_u64() } }
+        else {
+            out[i] = 0
+            miss(mut bad, i, n)
+        }
+    }
+}
+
+fn parse_numbers(to: base.Type, a: Arg, n: u64, mut out: [u64], mut bad: Bad) {
+    let small: Vec<u8> = Vec.zeroed_u8(16)
+    let clean: Vec<u8> = []
+    for i in 0..n {
+        out[i] = 0
+        if !base.has(a.valid, i) { continue }
+        spill(a.views[i], mut small)
+        let x = parse_number(to, text_of(a.views[i], a.heap, small), mut clean)
+        if x is .Some(v) { out[i] = v } else { miss(mut bad, i, n) }
+    }
+    check_range(to, out, n, mut bad)
+}
+/// Reads a number in full. A `None` is no number, or none that 64 bits hold.
+fn parse_number(to: base.Type, t: [u8], mut clean: Vec<u8>) -> Option<u64> {
+    if t.len() == 0 { return .None }
+    let minus = t[0] == '-'
+    let from: u64 = if minus || t[0] == '+' { 1 } else { 0 }
+    if to.kind() is .Float { return parse_float(to is .Float32, minus, t[from..t.len()], mut clean) }
+    if from == t.len() { return .None }
+    let x: u64 = 0
+    for c in t[from..t.len()] {
+        if c < '0' || c > '9' { return .None }
+        if x > 1844674407370955161 { return .None }
+        x = x * 10
+        let d = (c - '0').to_u64()
+        if x > std.u64.MAX - d { return .None }
+        x += d
+    }
+    if to.kind() is .UInt { return if minus && x != 0 { .None } else { .Some(x) } }
+    if minus { return if x > TOP { .None } else { .Some(x.wrapping_neg()) } }
+    if x >= TOP { .None } else { .Some(x) }
+}
+fn parse_float(small: bool, minus: bool, t: [u8], mut clean: Vec<u8>) -> Option<u64> {
+    let sign: u64 = if minus { TOP } else { 0 }
+    if same_word(t, "nan") { return .Some(0x7ff8000000000000) }
+    if same_word(t, "inf") || same_word(t, "infinity") { return .Some(0x7ff0000000000000 | sign) }
+    // digits, a point, digits, an exponent; at least one digit.
+    let digits: u64 = 0
+    let i: u64 = 0
+    while i < t.len() && t[i] >= '0' && t[i] <= '9' { i += 1 }
+    digits = i
+    let point = i < t.len() && t[i] == '.'
+    let end = i
+    if point {
+        i += 1
+        let from = i
+        while i < t.len() && t[i] >= '0' && t[i] <= '9' { i += 1 }
+        digits += i - from
+        end = if i == from { from - 1 } else { i }
+    }
+    if digits == 0 { return .None }
+    clean.clear()
+    if t[0] == '.' { clean.push('0') }
+    clean.push_bytes(t[0..end])
+    if i < t.len() {
+        if t[i] != 'e' && t[i] != 'E' { return .None }
+        i += 1
+        let down = i < t.len() && t[i] == '-'
+        if i < t.len() && (t[i] == '-' || t[i] == '+') { i += 1 }
+        if i == t.len() { return .None }
+        let from = i
+        while i < t.len() && t[i] >= '0' && t[i] <= '9' { i += 1 }
+        if i < t.len() { return .None }
+        clean.push('e')
+        if down { clean.push('-') }
+        // An exponent this long is out of range however many digits come before it.
+        while from + 1 < i && t[from] == '0' { from += 1 }
+        if i - from > 9 { clean.push_str("999999999") } else { clean.push_bytes(t[from..i]) }
+    }
+    if small {
+        let x = std.num.parse_f32_bytes(clean) catch { std.Malformed { .. } => { return .None } }
+        return .Some(x.to_f64().to_bits() | sign)
+    }
+    let x = std.num.parse_f64_bytes(clean) catch { std.Malformed { .. } => { return .None } }
+    .Some(x.to_bits() | sign)
+}
+/// `word` is in lower case.
+fn same_word(t: [u8], word: str) -> bool {
+    if t.len() != word.len() { return false }
+    for i in 0..t.len() { if std.text.ascii_lower(t[i]) != word.byte(i) { return false } }
+    true
+}
+
+fn write_all(from: base.Type, zoned: bool, a: Arg, n: u64, mut out: base.Register) fails { base.Error } {
+    base.grow(mut out.views, n + 1, base.NO_VIEW)
+    out.heap.clear()
+    let t = ""
+    for i in 0..n {
+        out.views[i] = base.NO_VIEW
+        if !base.has(a.valid, i) { continue }
+        t.clear()
+        if from is .Boolean { t.push(if base.has(a.words, i) { "true" } else { "false" }) }
+        else { write_value(from, zoned, a.words[i], mut t) }
+        let at = out.heap.len()
+        out.heap.push_str(t)
+        seal(mut out, i, at)
+    }
+    check_heap(out)?
+}
+/// The text of one number or time in flight, as a cast to String writes it.
+pub fn write_value(ty: base.Type, zoned: bool, x: u64, mut t: str) {
+    match ty {
+        .Boolean => t.push(if x != 0 { "true" } else { "false" }),
+        .Float32 | .Float64 => write_float(f(x), ty is .Float32, mut t),
+        .Date => write_date(x.to_i64(), mut t),
+        .Datetime => {
+            let us = x.to_i64()
+            write_date(us.div_floor(DAY), mut t)
+            let rest = us.rem_floor(DAY).to_u64()
+            t.push(" ")
+            pad(rest / 3600000000, 2, mut t)
+            t.push(":")
+            pad(rest / 60000000 % 60, 2, mut t)
+            t.push(":")
+            pad(rest / 1000000 % 60, 2, mut t)
+            t.push(".")
+            pad(rest % 1000000, 6, mut t)
+            if zoned { t.push("+00:00") }
+        },
+        _ => if ty.kind() is .UInt { std.text.push_u64(mut t, x) } else { std.text.push_i64(mut t, x.to_i64()) },
+    }
+}
+fn pad(x: u64, width: u64, mut t: str) {
+    let digits = ""
+    std.text.push_u64(mut digits, x)
+    for _ in digits.len()..width { t.push("0") }
+    t.push(digits)
+}
+fn write_date(days: i64, mut t: str) {
+    let (y, m, d) = civil(days)
+    if y < 0 { t.push("-") } else if y > 9999 { t.push("+") }
+    pad(y.abs().to_u64(), 4, mut t)
+    t.push("-")
+    pad(m.to_u64(), 2, mut t)
+    t.push("-")
+    pad(d.to_u64(), 2, mut t)
+}
+
+/// The shortest digits that read back as the same number, with an exponent only when it is large.
+fn write_float(x: f64, small: bool, mut t: str) {
+    if x != x { return t.push("NaN") }
+    if x.to_bits() >= TOP { t.push("-") }
+    let y = x.abs()
+    if !y.is_finite() { return t.push("inf") }
+    if y == 0.0 { return t.push("0.0") }
+    let raw = ""
+    if small { std.text.push_f32_shortest(mut raw, y.to_f32()) } else { std.text.push_f64_shortest(mut raw, y) }
+    // Digits without the point, and the exponent of the first one.
+    let digits: Vec<u8> = []
+    let first: i64 = 0
+    let point = false
+    let started = false
+    let i: u64 = 0
+    while i < raw.len() && raw.byte(i) != 'e' {
+        let c = raw.byte(i)
+        i += 1
+        if c == '.' {
+            point = true
+            continue
+        }
+        if started {
+            digits.push(c)
+            if !point { first += 1 }
+        } else if c != '0' {
+            started = true
+            digits.push(c)
+            if point { first -= 1 }
+        } else if point { first -= 1 }
+    }
+    if i < raw.len() {
+        let down = raw.byte(i + 1) == '-'
+        let e: i64 = 0
+        for k in i + 1..raw.len() { if raw.byte(k) >= '0' && raw.byte(k) <= '9' { e = e * 10 + (raw.byte(k) - '0').to_i64() } }
+        first += if down { -e } else { e }
+    }
+    while digits.len() > 1 && digits[digits.len() - 1] == '0' { digits.truncate(digits.len() - 1) }
+    let n = digits.len().to_i64()
+    let (low, high): (i64, i64) = if small { (-6, 13) } else { (-5, 16) }
+    if first < low || first >= high {
+        push_digits(mut t, digits, 0, 1)
+        if n > 1 {
+            t.push(".")
+            push_digits(mut t, digits, 1, digits.len())
+        }
+        t.push(if first > 0 { "e+" } else { "e" })
+        std.text.push_i64(mut t, first)
+    } else if first < 0 {
+        t.push("0.")
+        for _ in 0..(-first - 1).to_u64() { t.push("0") }
+        push_digits(mut t, digits, 0, digits.len())
+    } else {
+        let whole = std.num.min(first + 1, n).to_u64()
+        push_digits(mut t, digits, 0, whole)
+        for _ in 0..(first + 1 - whole.to_i64()).to_u64() { t.push("0") }
+        t.push(".")
+        if whole < digits.len() { push_digits(mut t, digits, whole, digits.len()) } else { t.push("0") }
+    }
+}
+fn push_digits(mut t: str, digits: Vec<u8>, from: u64, to: u64) { for i in from..to { std.text.push_byte(mut t, digits[i] & 127) } }

@@ -9,28 +9,36 @@ const MAX_PART_BITS: u64 = 10
 /// Up to this many partial groups, one thread combines them faster than several can.
 const SERIAL_GROUPS: u64 = 65536
 
-/// How an output column is made from the cells of a group.
+/// How an output column is made from a group's key and cells.
 @derive(Copy)
 pub enum Made {
-    Key
+    Key(u64)                               // one of the columns of the key
     Cell(u64)                              // the state as it is
     Sum(u64)                               // a 128-bit sum that has to fit 64 bits
     Seen { cell: u64, count: u64 }         // null when nothing was seen
     MeanI { cell: u64, count: u64 }
     MeanF { cell: u64, count: u64 }
+    MeanT { cell: u64, count: u64 }        // rounded down to a whole number
+    One(u64)                               // of `First`, `Last` and the folds of text
+    Spread { cell: u64, ddof: u64, root: bool }
 }
 pub struct Out { pub name: str, pub ty: base.Type, pub made: Made }
 
-/// Groups by lane 0. The other lanes hold what the cells aggregate, which lane 0 may be as well.
-pub struct Group<K> { seed: base.Seed, key: str, blank: K, cells: Vec<Cell>, outs: Vec<Out>, values: Vec<bool>, part_bits: u64 }
+/// Groups by the first lanes, as many as there are `types`. The lanes behind them hold what the cells aggregate. Keys are `u64`
+/// for one key that isn't text, and otherwise views. Without keys there is one group, which exists even without rows.
+pub struct Group<K> { seed: base.Seed, types: Vec<base.Type>, blank: K, cells: Vec<Cell>, outs: Vec<Out>, values: Vec<bool>, texts: bool, part_bits: u64 }
 
-/// `key` names the key for errors. `input` is about how many rows there are before any filter.
-pub fn Group.new<K: Key + std.Copy>(key: str, lanes: u64, cells: [Cell], move outs: Vec<Out>, input: u64) -> Group<K> needs { base.Caller } {
+/// `lanes` counts those behind the keys. `input` is about how many rows there are before any filter.
+pub fn Group.new<K: Key + std.Copy>(move types: Vec<base.Type>, lanes: u64, cells: [Cell], move outs: Vec<Out>, input: u64) -> Group<K> needs { base.Caller } {
     let values: Vec<bool> = Vec.filled(lanes, false)
-    for c in cells { if !(c.fold is .Rows) && !(c.fold is .Count) { values[c.source] = true } }
+    let texts = false
+    for c in cells {
+        if !(c.fold is .Rows) && !(c.fold is .Count) { values[c.source] = true }
+        texts = texts || c.fold.texts()
+    }
     let bits: u64 = 0
-    while bits < MAX_PART_BITS && (input >> (bits + 1)) >= PART_ROWS { bits += 1 }
-    Group<K> { seed: base.Caller.seed(), key: key.clone(), blank: Key.blank<K>(), cells: cells.to_vec(), outs: move outs, values: move values, part_bits: bits }
+    while types.len() > 0 && bits < MAX_PART_BITS && (input >> (bits + 1)) >= PART_ROWS { bits += 1 }
+    Group<K> { seed: base.Caller.seed(), types: move types, blank: Key.blank<K>(), cells: cells.to_vec(), outs: move outs, values: move values, texts, part_bits: bits }
 }
 
 /// The selected rows of a unit after its table was given up: in file order while the unit runs, and
@@ -59,7 +67,8 @@ fn Rest.new<K: std.Copy>(sources: u64) -> Rest<K> {
 
 /// What one worker reuses from unit to unit.
 pub struct GroupWorker<K> {
-    loaded: Vec<base.Register>   // per lane
+    keyed: Vec<base.Register>    // per key, and one more for several keys packed
+    loaded: Vec<base.Register>   // per lane behind the keys
     index: Index
     known: Vec<u32>         // dictionary code -> group
     known_dict: u64         // the dictionary that `known` is about
@@ -74,7 +83,7 @@ pub struct GroupWorker<K> {
 impl<K: Key + std.Copy + std.Storable> base.Sink<GroupWorker<K>, Part<K>> for Group<K> {
     fn start(s: Group<K>) -> GroupWorker<K> {
         GroupWorker<K> {
-            loaded: [base.Register.new() for _ in s.values], index: Index { slots: [] }, known: [], known_dict: 0, ids: Vec.filled(base.BATCH, 0)
+            keyed: [base.Register.new() for _ in 0..s.types.len() + 1], loaded: [base.Register.new() for _ in s.values], index: Index { slots: [] }, known: [], known_dict: 0, ids: Vec.filled(base.BATCH, 0)
             groups: Groups.new<K>(0, s.seed), rest: Rest.new<K>(s.values.len()), spilling: false, hits: 0
         }
     }
@@ -86,17 +95,28 @@ impl<K: Key + std.Copy + std.Storable> base.Sink<GroupWorker<K>, Part<K>> for Gr
         w.hits = 0
     }
     fn take(s: Group<K>, mut w: GroupWorker<K>, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } {
-        let coded = lanes[0].held is .Codes
-        if s.values[0] || !coded || w.spilling { lanes[0].load(mut w.loaded[0]) }
-        else {
-            lanes[0].load_nulls(mut w.loaded[0])
-            lanes[0].load_codes(mut w.loaded[0])
+        let keys = s.types.len()
+        for i in 0..s.values.len() { if s.values[i] { lanes[keys + i].load(mut w.loaded[i]) } else { lanes[keys + i].load_nulls(mut w.loaded[i]) } }
+        if keys == 0 {
+            w.hits += n
+            return all_rows<K>(s, lanes, n, mut w)?
         }
-        for i in 1..lanes.len() { if s.values[i] { lanes[i].load(mut w.loaded[i]) } else { lanes[i].load_nulls(mut w.loaded[i]) } }
-        if w.spilling { spill<K>(s, lanes[0].heap, n, mut w)? }
+        if keys > 1 {
+            for i in 0..keys { lanes[i].load(mut w.keyed[i]) }
+            let to = std.mem.replace(mut w.keyed[keys], base.Register.new())
+            pack(lanes[0..keys], w.keyed, n, mut to)
+            w.keyed[keys] = move to
+        } else if lanes[0].held is .Codes && !w.spilling && !(lanes[0].ty.kind() is .Float) {
+            lanes[0].load_nulls(mut w.keyed[0])
+            lanes[0].load_codes(mut w.keyed[0])
+        } else {
+            lanes[0].load(mut w.keyed[0])
+            if lanes[0].ty.kind() is .Float { for i in 0..n { w.keyed[0].words[i] = base.canonical(w.keyed[0].words[i]) } }
+        }
+        if w.spilling { spill<K>(s, lanes, n, mut w)? }
         else {
-            aggregate<K>(s, lanes[0], n, mut w)?
-            w.spilling = mostly_distinct(w.hits + n, w.groups.keys.len(), expected)
+            aggregate<K>(s, lanes, n, mut w)?
+            w.spilling = !s.texts && mostly_distinct(w.hits + n, w.groups.keys.len(), expected)
         }
         w.hits += n
     }
@@ -118,36 +138,72 @@ fn mostly_distinct(n: u64, groups: u64, expected: u64) -> bool {
     expected > n * 2 && n.to_f64() * n.to_f64() > repeats * expected.to_f64()
 }
 
+/// Adds the loaded batch to the only group.
+fn all_rows<K: Key + std.Copy>(s: Group<K>, lanes: [base.Lane], n: u64, mut w: GroupWorker<K>) fails { base.Error } {
+    only_group<K>(mut w.groups, s.cells)
+    for c in 0..s.cells.len() {
+        let x = s.cells[c].source
+        if s.cells[c].fold is .Rows { fold_one(.Rows, n, [], [], mut w.groups.cells[c].view_of_mut()) }
+        else if s.cells[c].fold.texts() {
+            let ids: Vec<u32> = Vec.filled(n, 0)
+            fold_text(s.cells[c].fold, ids, w.loaded[x].views.view_of()[0..n], lanes[x].heap, w.loaded[x].flags(), mut w.groups.cells[c].view_of_mut(), mut w.groups.heap)
+        } else {
+            let xs = if s.values[x] { w.loaded[x].words.view_of()[0..n] } else { w.loaded[x].words.view_of()[0..0] }
+            fold_one(s.cells[c].fold, n, xs, w.loaded[x].flags(), mut w.groups.cells[c].view_of_mut())
+        }
+    }
+    check_heap(w.groups.heap.len())?
+}
+/// Makes the group of a query without keys, once.
+fn only_group<K: Key + std.Copy>(mut g: Groups<K>, cells: [Cell]) {
+    if g.keys.len() > 0 { return }
+    g.keys.push(Key.blank<K>())
+    g.first.push(0)
+    widen<K>(mut g, cells)
+}
+
 /// Adds the loaded batch to the unit's table.
-fn aggregate<K: Key + std.Copy>(s: Group<K>, key: base.Lane, n: u64, mut w: GroupWorker<K>) fails { base.Error } {
+fn aggregate<K: Key + std.Copy>(s: Group<K>, lanes: [base.Lane], n: u64, mut w: GroupWorker<K>) fails { base.Error } {
     let row = w.hits
-    if key.held is .Codes {
+    let keys = s.types.len()
+    let key = lanes[0]
+    if keys > 1 { assign<K>(Key.loaded<K>(w.keyed[keys]), w.keyed[keys].heap, [], row, mut w.groups, mut w.index, mut w.ids.slice_mut(0, n)) }
+    else if key.held is .Codes && !(key.ty.kind() is .Float) {
         let dict = Key.dict<K>(key)
         if w.known_dict != key.dict || w.known.len() < dict.len() {
             w.known = Vec.filled(dict.len(), NONE)
             w.known_dict = key.dict
         }
-        assign_codes<K>(w.loaded[0].codes.view_of()[0..n], dict, key.heap, w.loaded[0].flags(), row, mut w.known, mut w.groups, mut w.index, mut w.ids.slice_mut(0, n))
-    } else { assign<K>(Key.loaded<K>(w.loaded[0]), key.heap, w.loaded[0].flags(), row, mut w.groups, mut w.index, mut w.ids.slice_mut(0, n)) }
-    check_heap(s, w.groups.heap.len())?
+        assign_codes<K>(w.keyed[0].codes.view_of()[0..n], dict, key.heap, w.keyed[0].flags(), row, mut w.known, mut w.groups, mut w.index, mut w.ids.slice_mut(0, n))
+    } else { assign<K>(Key.loaded<K>(w.keyed[0]), key.heap, w.keyed[0].flags(), row, mut w.groups, mut w.index, mut w.ids.slice_mut(0, n)) }
     widen<K>(mut w.groups, s.cells)
     for c in 0..s.cells.len() {
         let x = s.cells[c].source
-        let xs = if s.values[x] { w.loaded[x].words.view_of()[0..n] } else { w.loaded[x].words.view_of()[0..0] }
-        fold(s.cells[c].fold, w.ids.view_of()[0..n], xs, w.loaded[x].flags(), mut w.groups.cells[c].view_of_mut())
+        if s.cells[c].fold is .Rows { fold(.Rows, w.ids.view_of()[0..n], [], [], mut w.groups.cells[c].view_of_mut()) }
+        else if s.cells[c].fold.texts() {
+            fold_text(s.cells[c].fold, w.ids.view_of()[0..n], w.loaded[x].views.view_of()[0..n], lanes[keys + x].heap, w.loaded[x].flags(), mut w.groups.cells[c].view_of_mut(), mut w.groups.heap)
+        } else {
+            let xs = if s.values[x] { w.loaded[x].words.view_of()[0..n] } else { w.loaded[x].words.view_of()[0..0] }
+            fold(s.cells[c].fold, w.ids.view_of()[0..n], xs, w.loaded[x].flags(), mut w.groups.cells[c].view_of_mut())
+        }
     }
+    check_heap(w.groups.heap.len())?
 }
 
-fn check_heap<K: std.Copy>(s: Group<K>, len: u64) fails { base.Error } {
-    if len > base.MAX_HEAP { fail base.unsupported("the keys in column \"${s.key}\" take more than 2 GiB in one part of the input, which platelet can't handle yet") }
+fn check_heap(len: u64) fails { base.Error } {
+    if len > base.MAX_HEAP { fail base.unsupported("the text of the keys and results of a group_by takes more than 2 GiB in one part of the input, which platelet can't handle yet") }
 }
 
 /// Keeps the loaded batch as rows.
-fn spill<K: Key + std.Copy>(s: Group<K>, heap: [u8], n: u64, mut w: GroupWorker<K>) fails { base.Error } {
+fn spill<K: Key + std.Copy>(s: Group<K>, lanes: [base.Lane], n: u64, mut w: GroupWorker<K>) fails { base.Error } {
     let before = w.rest.rows.len()
-    Key.store<K>(Key.loaded<K>(w.loaded[0]), heap, mut w.rest.keys, mut w.rest.heap)
-    check_heap(s, w.rest.heap.len())?
-    append_flags(mut w.rest.key_valid, before, w.loaded[0].flags(), n)
+    let keys = s.types.len()
+    if keys > 1 { Key.store<K>(Key.loaded<K>(w.keyed[keys]), w.keyed[keys].heap, mut w.rest.keys, mut w.rest.heap) }
+    else {
+        Key.store<K>(Key.loaded<K>(w.keyed[0]), lanes[0].heap, mut w.rest.keys, mut w.rest.heap)
+        append_flags(mut w.rest.key_valid, before, w.keyed[0].flags(), n)
+    }
+    check_heap(w.rest.heap.len())?
     for i in 0..n { w.ids[i] = (w.hits + i).to_u32() }
     base.append<u32>(mut w.rest.rows, w.ids.view_of()[0..n])
     for i in 0..s.values.len() {
@@ -181,9 +237,13 @@ pub fn finish<K: Key + std.Copy>(s: Group<K>, move parts: Vec<Part<K>>) -> Vec<b
         groups += p.groups.keys.len()
         spilled = spilled || p.rest_ends.len() > 0
     }
-    if groups == 0 && !spilled { return [] }
+    if groups == 0 && !spilled && s.types.len() > 0 { return [] }
     if !spilled && groups <= SERIAL_GROUPS {
         let t = merge_all<K>(parts, s.cells, s.seed)
+        if s.types.len() == 0 {
+            only_group<K>(mut t.groups, s.cells)
+            t.ends = [1]
+        }
         return [fill_all<K>(s, [move t])?]
     }
     let split = base.Queue.of(1u64 << s.part_bits)

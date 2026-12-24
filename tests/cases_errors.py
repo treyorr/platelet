@@ -182,5 +182,7 @@ for name, target, values, says in [
 ]:
     error(f"cast/{name}", lambda pl, f, t=target: f.t.select(pl.col("a").cast(getattr(pl, t))), "CastError", '"a"', says,
           at="collect", polars="InvalidOperationError", tables={"t": {"a": values}})
+error("cast/text to date, two-digit year", lambda pl, f: f.t.select(pl.col("a").str.to_date()), "CastError", '"a"', '"24-02-29"',
+      at="collect", tables={"t": {"a": ["24-02-29"]}}, diverges="date-inference")
 error("cast/text to date", lambda pl, f: f.t.select(pl.col("a").str.to_date("%Y-%m-%d")), "CastError", '"a"', '"x"',
       at="collect", polars="InvalidOperationError", tables={"t": {"a": ["2024-01-01", "x"]}})

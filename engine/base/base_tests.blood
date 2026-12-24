@@ -48,7 +48,8 @@ test "selection kernels agree with a plain loop" {
 }
 
 fn units_of(groups: [u64]) -> Vec<(u64, u64, u64)> {
-    [(u.group, u.from, u.rows) for u in even_units(groups)]
+    let edges: Vec<Vec<u64>> = [even_edges(n) for n in groups]
+    [(u.group, u.from, u.rows) for u in cut(groups, edges)]
 }
 
 test "units cut large row groups and join small ones" {
@@ -88,11 +89,14 @@ fn made(ty: Type, n: u64, nulls: bool) -> Column {
     if nulls { for i in 0..n { if i % 7 == 0 { c.set_null(i) } } }
     c
 }
+const NONE: [u32; 0] = []
 fn one_block(c: ColumnView) -> TableView from { c } { TableView { width: 1, rows: [c.rows], cols: [c] } }
 
 /// Every row of a scan of one column, as text.
 fn listed(t: TableView, ty: Type) -> Vec<str> {
-    let s = TableScan.new(t, [0])
+    let layout = Layout.of(t.rows)
+    let shelves = [Shelf.of(layout, 1, t.cols, false, NONE)]
+    let s = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], shelves[0].starts[t.rows.len()])
     let c = s.cursor()
     let r = Register.new()
     let out: Vec<str> = []
@@ -130,7 +134,10 @@ test "a view may start anywhere in a bitmap" {
 test "columns are passed along with and without a filter" {
     for ty in ALL { for nulls in [false, true] {
         let c = made(ty, 300, nulls)
-        let scan = TableScan.new(one_block(c.view()), [0])
+        let t = one_block(c.view())
+        let layout = Layout.of(t.rows)
+        let shelves = [Shelf.of(layout, 1, t.cols, false, NONE)]
+        let scan = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], 300)
         let w = scan.cursor()
         w.open(scan, 0)
         assert w.next(scan) == 300
@@ -171,7 +178,10 @@ test "workers share a scan of borrowed memory" {
     for i in 0..n { std.bytes.store_u32_le(mut bytes.items, i * 4, i.to_u32()) }
     let v = ColumnView { ty: .UInt32, rows: n, data: bytes, heap: [], valid: [], shift: 0 }
     provide { std.tasks.PoolTasks, Alone(1) } {
-        let s = TableScan.new(one_block(v), [0])
+        let t = one_block(v)
+        let layout = Layout.of(t.rows)
+        let shelves = [Shelf.of(layout, 1, t.cols, false, NONE)]
+        let s = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], n)
         let q = Queue.of(s.units())
         let parts = in_order(std.tasks.run_workers(q.width()) { _ => sum_worker(s, q) })?
         assert parts.len() == 4
@@ -204,4 +214,28 @@ test "a seed changes every hash" {
         assert x.b % 2 == 1 && x != y
         assert View.hash(short, none, x) != View.hash(short, none, y) && View.hash(long, heap, x) != View.hash(long, heap, y)
     }
+}
+
+test "rows are picked from several blocks" {
+    for ty in ALL { for nulls in [false, true] {
+        let (a, b) = (made(ty, 100, nulls), made(ty, 1, nulls))
+        for one in [true, false] {
+            let t = if one { one_block(a.view()) } else { TableView { width: 1, rows: [100, 0, 1], cols: [a.view(), b.view(), b.view()] } }
+            let picks: Vec<u32> = [99, 0, NOWHERE, 1, 7, 99, if one { 50 } else { 100 }]
+            let layout = Layout.of(t.rows)
+            let shelves = [Shelf.of(layout, 1, t.cols, true, picks)]
+            let s = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], picks.len())
+            let c = s.cursor()
+            let r = Register.new()
+            c.open(s, 0)
+            assert c.next(s) == 7
+            c.load(s, 0)
+            let l = c.lane(s, 0)
+            l.load(mut r)
+            let all = wanted(ty, 0, 100, nulls)
+            let want: Vec<str> = [if p == NOWHERE { "null" } else if p == 100 { all[0].clone() } else { all[p.to_u64()].clone() } for p in picks]
+            let got: Vec<str> = [if !has(r.flags(), i) { "null" } else if ty is .String { r.views[i].text(l.heap) } else { "${r.words[i]}" } for i in 0..7u64]
+            assert got == want
+        }
+    } }
 }

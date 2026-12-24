@@ -28,9 +28,9 @@ static Bytes view(PyObject *o) {
 
 static PyTypeObject *FrameType;
 
-/* Raises platelet._errors.<class>. */
+/* Raises platelet._errors.<class>, or Python's own ValueError. */
 static void raise(const char *class, PyObject *text) {
-    PyObject *errors = text ? PyImport_ImportModule("platelet._errors") : NULL;
+    PyObject *errors = text ? PyImport_ImportModule(strcmp(class, "ValueError") ? "platelet._errors" : "builtins") : NULL;
     PyObject *type = errors ? PyObject_GetAttrString(errors, class) : NULL;
     if (type) PyErr_SetObject(type, text);
     Py_XDECREF(type);

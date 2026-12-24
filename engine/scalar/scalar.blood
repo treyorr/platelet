@@ -1,2 +1,167 @@
-/// Nothing here yet. Kernels take slices or lanes in flight and leave their result in a `base.Register`.
+/// Functions from values to values, a batch at a time.
 namespace scalar
+
+/// An argument in flight, `n` rows of it. A Boolean is a bitmap in `words`, everything else a word or a view a row. `valid` is
+/// empty when nothing is null. `same` says that all rows are equal.
+@derive(Copy)
+pub struct Arg { pub ty: base.Type, pub words: [u64], pub views: [base.View], pub heap: [u8], pub valid: [u64], pub same: bool }
+
+/// What to compute. Arguments of one function have one type, which `exec` sees to, unless it says otherwise here.
+pub enum Function {
+    Add, Subtract, Multiply, Divide, FloorDivide, Modulo
+    Negate, Abs
+    Round(u64)                             // to so many decimals
+    Compare(base.Compare)                  // a signed integer may meet a float
+    And, Or, Not                           // of Booleans
+    BitAnd, BitOr, BitNot
+    IsNull, IsNan
+    When                                   // condition, value, .., otherwise
+    Convert { from: base.Type, to: base.Type, strict: bool, zoned: bool }  // zoned: a Datetime in UTC, which its text says
+    Days                                   // microseconds to days, rounded down
+    ScaleBy                                // a Duration times a float
+    IsIn(Set)
+    Concat
+    Contains(Pattern)
+    StartsWith(Vec<u8>), EndsWith(Vec<u8>)
+    Replace { find: Pattern, with: str, all: bool }
+    Slice { from: i64, len: u64 }
+    Lower, Upper
+    Strip(Option<Vec<u32>>)                // these characters, or whitespace
+    LenChars
+    ToDate(Option<Vec<u8>>)                // a format, or whatever is usual
+    Part(Part)
+    Truncate(Every)
+}
+
+/// The rows for which a function has no result, such as an integer overflow. `bits` counts only if `any` is set.
+pub struct Bad { pub any: bool, pub bits: Vec<u64> }
+pub fn Bad.new() -> Bad { Bad { any: false, bits: [] } }
+/// Starts over with no bad rows among `n`.
+pub fn Bad.clear(mut b: Bad, n: u64) {
+    b.any = false
+    base.grow(mut b.bits, base.words(n) + 1, 0)
+}
+fn Bad.start(mut b: Bad, n: u64) {
+    if b.any { return }
+    b.any = true
+    for w in 0..base.words(n) { b.bits[w] = 0 }
+}
+@inline
+fn Bad.mark(mut b: Bad, i: u64) { b.bits[i >> 6] |= 1u64 << (i & 63) }
+/// Adds the bad rows of an argument, if there are any in the list.
+pub fn Bad.join(mut b: Bad, rows: [u64], n: u64) {
+    if rows.len() == 0 { return }
+    b.start(n)
+    for w in 0..base.words(n) { b.bits[w] |= rows[w] }
+}
+/// Rows that are null can't be bad.
+fn Bad.spare(mut b: Bad, valid: [u64], n: u64) {
+    if !b.any || valid.len() == 0 { return }
+    let left: u64 = 0
+    for w in 0..base.words(n) {
+        b.bits[w] &= valid[w]
+        left |= b.bits[w]
+    }
+    b.any = left != 0
+}
+
+/// Applies `f` to `n` rows of `args`. The result has type `ty`. `bad` comes cleared.
+pub fn run(f: Function, ty: base.Type, args: [Arg], n: u64, mut out: base.Register, mut bad: Bad) fails { base.Error } {
+    out.rows = n
+    out.nulls = false
+    match f {
+        .Add | .Subtract | .Multiply | .Divide | .FloorDivide | .Modulo => {
+            both_valid(args[0], args[1], n, mut out)
+            arithmetic(f, ty, args[0], args[1], n, mut out, mut bad)
+        },
+        .Negate | .Abs | .Round(_) => {
+            same_valid(args[0], n, mut out)
+            alone(f, ty, args[0], n, mut out, mut bad)
+        },
+        .Compare(op) => {
+            both_valid(args[0], args[1], n, mut out)
+            compare(op, args[0], args[1], n, mut out)
+        },
+        .And | .Or => kleene(f is .And, args[0], args[1], n, mut out),
+        .Not => {
+            same_valid(args[0], n, mut out)
+            base.grow(mut out.words, base.words(n) + 1, 0)
+            for w in 0..base.words(n) { out.words[w] = ~args[0].words[w] & base.low_bits(n - w * 64) }
+        },
+        .BitAnd | .BitOr | .BitNot => {
+            if f is .BitNot { same_valid(args[0], n, mut out) } else { both_valid(args[0], args[1], n, mut out) }
+            bitwise(f, ty, args, n, mut out)
+        },
+        .IsNull => {
+            base.grow(mut out.words, base.words(n) + 1, 0)
+            for w in 0..base.words(n) { out.words[w] = if args[0].valid.len() == 0 { 0 } else { ~args[0].valid[w] & base.low_bits(n - w * 64) } }
+        },
+        .IsNan => {
+            same_valid(args[0], n, mut out)
+            base.grow(mut out.words, base.words(n) + 1, 0)
+            is_nan(args[0].words, n, mut out.words.view_of_mut())
+        },
+        .When => choose(args, ty, n, mut out),
+        .Convert { from, to, strict, zoned } => {
+            same_valid(args[0], n, mut out)
+            convert(from, to, zoned, args[0], n, mut out, mut bad)?
+            if !strict && bad.any {
+                bad.spare(out.flags(), n)
+                drop_bad(n, mut out, mut bad)
+            }
+        },
+        .Days => {
+            same_valid(args[0], n, mut out)
+            base.grow(mut out.words, n + 1, 0)
+            for i in 0..n { out.words[i] = args[0].words[i].to_i64().div_floor(DAY).to_u64() }
+        },
+        .ScaleBy => {
+            both_valid(args[0], args[1], n, mut out)
+            scale(args[0].words, args[1].words, n, mut out, mut bad)
+        },
+        .IsIn(set) => {
+            same_valid(args[0], n, mut out)
+            is_in(set, args[0], n, mut out)
+        },
+        _ => {
+            if f is .Concat { both_valid(args[0], args[1], n, mut out) } else { same_valid(args[0], n, mut out) }
+            if f is .Part(_) || f is .Truncate(_) { of_time(f, args[0], n, mut out) } else { of_text(f, args, n, mut out, mut bad)? }
+        },
+    }
+    if bad.any { bad.spare(out.flags(), n) }
+}
+
+/// Makes bad rows null instead.
+fn drop_bad(n: u64, mut out: base.Register, mut bad: Bad) {
+    if !bad.any { return }
+    if !out.nulls {
+        base.grow(mut out.valid, base.words(n) + 1, 0)
+        for w in 0..base.words(n) { out.valid[w] = base.low_bits(n - w * 64) }
+        out.nulls = true
+    }
+    for w in 0..base.words(n) { out.valid[w] &= ~bad.bits[w] }
+    bad.any = false
+}
+
+/// The result is null where the argument is.
+fn same_valid(a: Arg, n: u64, mut out: base.Register) {
+    if a.valid.len() == 0 { return }
+    out.nulls = true
+    base.grow(mut out.valid, base.words(n) + 1, 0)
+    for w in 0..base.words(n) { out.valid[w] = a.valid[w] }
+}
+/// The result is null where either argument is.
+fn both_valid(a: Arg, b: Arg, n: u64, mut out: base.Register) {
+    if a.valid.len() == 0 { return same_valid(b, n, mut out) }
+    same_valid(a, n, mut out)
+    if b.valid.len() != 0 { for w in 0..base.words(n) { out.valid[w] &= b.valid[w] } }
+}
+/// Makes a row of the result null.
+fn make_null(mut out: base.Register, i: u64, n: u64) {
+    if !out.nulls {
+        base.grow(mut out.valid, base.words(n) + 1, 0)
+        for w in 0..base.words(n) { out.valid[w] = base.low_bits(n - w * 64) }
+        out.nulls = true
+    }
+    out.valid[i >> 6] &= ~(1u64 << (i & 63))
+}

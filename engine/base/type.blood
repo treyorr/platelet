@@ -32,6 +32,10 @@ pub fn Type.kind(t: Type) -> Kind {
     }
 }
 
+/// One word for all floats that are equal: one zero, one NaN.
+@inline(always)
+pub fn canonical(x: u64) -> u64 { if x == 1u64 << 63 { 0 } else if std.f64.from_bits(x) != std.f64.from_bits(x) { 0x7ff8000000000000 } else { x } }
+
 /// A column's name and type. `note` is the time zone of a `Datetime`, empty when it has none, and what an
 /// `Other` column really is.
 pub struct Field { pub name: str, pub ty: Type, pub note: str }

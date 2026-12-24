@@ -101,5 +101,8 @@ pub fn View.keep(v: View, from: [u8], mut to: Vec<u8>) -> View {
     if v.len() <= INLINE { return v }
     let at = to.len()
     to.push_bytes(from[v.at()..v.at() + v.len()])
-    View { a: v.a, b: at << 32 }
+    v.moved(at)
 }
+/// The view of a long text whose bytes now start at `at`.
+@inline(always)
+pub fn View.moved(v: View, at: u64) -> View { View { a: v.a, b: at << 32 } }

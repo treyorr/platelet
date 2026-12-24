@@ -1,0 +1,260 @@
+/// Calendar arithmetic. Dates count days since 1970, times microseconds, both in the proleptic Gregorian calendar.
+namespace scalar
+
+@derive(Copy, Eq)
+pub enum Part { Year, Month, Day, Hour, Weekday }
+
+/// A period to round down to: so many months, or so many microseconds counted from `base` on.
+@derive(Copy)
+pub struct Every { months: i64, us: i64, base: i64 }
+
+/// Year, month and day of a day.
+@inline(always)
+@overflow(wrap)
+fn civil(day: i64) -> (i64, i64, i64) {
+    // Eras of 400 years that begin on the first of March.
+    let z = day + 719468
+    let era = z.div_floor(146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    (yoe + era * 400 + (if m <= 2 { 1 } else { 0 }), m, doy - (153 * mp + 2) / 5 + 1)
+}
+@inline(always)
+@overflow(wrap)
+fn day_of(year: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { year - 1 } else { year }
+    let era = y.div_floor(400)
+    let yoe = y - era * 400
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+fn month_days(y: i64, m: i64) -> i64 {
+    match m {
+        2 => if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+fn of_time(g: Function, a: Arg, n: u64, mut out: base.Register) {
+    base.grow(mut out.words, n + 1, 0)
+    let dates = a.ty is .Date
+    match g {
+        .Part(p) => for i in 0..n {
+            let x = a.words[i].to_i64()
+            let day = if dates { x } else { x.div_floor(DAY) }
+            out.words[i] = (match p {
+                .Hour => x.rem_floor(DAY) / 3600000000,
+                .Weekday => (day + 3).rem_floor(7) + 1,
+                .Year => civil(day).0,
+                .Month => civil(day).1,
+                .Day => civil(day).2,
+            }).to_u64()
+        },
+        .Truncate(e) => for i in 0..n { out.words[i] = (if dates { floor_time(e, a.words[i].to_i64().wrapping_mul(DAY)).div_floor(DAY) } else { floor_time(e, a.words[i].to_i64()) }).to_u64() },
+        _ => (),
+    }
+}
+@inline
+@overflow(wrap)
+fn floor_time(e: Every, us: i64) -> i64 {
+    if e.months == 0 { return us - (us - e.base).rem_floor(e.us) }
+    let (y, m, _) = civil(us.div_floor(DAY))
+    let k = y * 12 + m - 1
+    let to = k - k.rem_floor(e.months)
+    day_of(to.div_floor(12), to.rem_floor(12) + 1, 1) * DAY
+}
+
+/// Reads a period such as `15m`, `1h30m` or `1mo`.
+pub fn Every.of(text: str) -> Every fails { base.Error } {
+    let b = std.bytes.of_str(text)
+    let months: i64 = 0
+    let us: i64 = 0
+    let weeks = false
+    let days = false
+    let i: u64 = 0
+    while i < b.len() {
+        let from = i
+        let count: i64 = 0
+        while i < b.len() && b[i] >= '0' && b[i] <= '9' && i - from < 12 {
+            count = count * 10 + (b[i] - '0').to_i64()
+            i += 1
+        }
+        let unit = i
+        while i < b.len() && b[i] >= 'a' && b[i] <= 'z' { i += 1 }
+        if unit == from || i == unit { fail no_period(text) }
+        let name = text[unit..i].clone()
+        let size: i64 = match name {
+            "us" => 1,
+            "ms" => 1000,
+            "s" => 1000000,
+            "m" => 60000000,
+            "h" => 3600000000,
+            "d" => DAY,
+            "w" => DAY * 7,
+            "mo" => 1,
+            "q" => 3,
+            "y" => 12,
+            _ => fail no_period(text),
+        }
+        weeks = weeks || name == "w"
+        days = days || (name != "w" && name != "mo" && name != "q" && name != "y")
+        if count > std.i64.MAX / size / 100 { fail base.unsupported("\"$text\" is too long a period") }
+        if name == "mo" || name == "q" || name == "y" { months += count * size } else { us += count * size }
+    }
+    if months + us == 0 { fail no_period(text) }
+    if (months > 0 && us > 0) || (weeks && days) { fail base.Error { class: "ValueError", text: "\"$text\" mixes units that can't be mixed: months, weeks, and days or less" } }
+    // Weeks begin on Monday, and the first one in 1970 was the fifth of January.
+    Every { months, us, base: if weeks { DAY * 4 } else { 0 } }
+}
+fn no_period(text: str) -> base.Error { base.Error { class: "ValueError", text: "\"$text\" isn't a period\n  write a number and a unit: us, ms, s, m, h, d, w, mo, q or y, such as \"15m\" or \"1mo\"" } }
+
+const MONTHS: [str; 12] = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
+const WEEKDAYS: [str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+
+/// Turns a format into what `read_date` follows, or refuses it. Each byte is a letter after `%`, as chrono has it, or a
+/// zero and a byte that must be there.
+pub fn date_format(format: str) -> Vec<u8> fails { base.Error } {
+    let b = std.bytes.of_str(format)
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '%' {
+            out.push(0)
+            out.push(b[i])
+            i += 1
+            continue
+        }
+        i += 1
+        if i < b.len() && (b[i] == '-' || b[i] == '_' || b[i] == '0') { i += 1 }
+        let c = if i < b.len() { b[i] } else { 0 }
+        i += 1
+        match c {
+            'Y' | 'm' | 'd' | 'y' | 'j' | 'H' | 'M' | 'S' | 'b' | 'a' => out.push(c),
+            'B' | 'h' => out.push('b'),
+            'A' => out.push('a'),
+            'e' => out.push('d'),
+            'F' => out.push_bytes([89u8, 0, 45, 109, 0, 45, 100]),
+            'D' => out.push_bytes([109u8, 0, 47, 100, 0, 47, 121]),
+            'T' => out.push_bytes([72u8, 0, 58, 77, 0, 58, 83]),
+            'R' => out.push_bytes([72u8, 0, 58, 77]),
+            '%' => out.push_bytes([0u8, 37]),
+            _ => fail base.unsupported("to_date can't read the format \"$format\" yet\n  it knows %Y %y %m %b %B %d %e %j %a %A %H %M %S %F %D %T %R and %%"),
+        }
+    }
+    let year = out_has(out, 'Y') || out_has(out, 'y')
+    if !year { fail base.Error { class: "ValueError", text: "the format \"$format\" has no year\n  it needs %Y or %y" } }
+    out
+}
+fn out_has(items: Vec<u8>, c: u8) -> bool {
+    let i: u64 = 0
+    while i < items.len() {
+        if items[i] == c { return true }
+        i += if items[i] == 0 { 2 } else { 1 }
+    }
+    false
+}
+
+/// Up to `most` digits from `i` on, and where they end.
+fn digits(t: [u8], i: u64, most: u64) -> Option<(i64, u64)> {
+    let x: i64 = 0
+    let k = i
+    while k < t.len() && k - i < most && t[k] >= '0' && t[k] <= '9' {
+        x = x * 10 + (t[k] - '0').to_i64()
+        k += 1
+    }
+    if k == i { .None } else { .Some((x, k)) }
+}
+/// Which of the names stands at `i`, in full or its first three letters, and where it ends.
+fn a_name(t: [u8], i: u64, names: [str]) -> Option<(i64, u64)> {
+    for n in 0..names.len() {
+        let len = names[n].len()
+        for want in [len, 3u64] {
+            if i + want <= t.len() {
+                let same = true
+                for k in 0..want { same = same && std.text.ascii_lower(t[i + k]) == names[n].byte(k) }
+                if same { return .Some((n.to_i64() + 1, i + want)) }
+            }
+        }
+    }
+    .None
+}
+
+fn read_date(items: Vec<u8>, t: [u8]) -> Option<i64> {
+    let (year, month, day, in_year, weekday): (i64, i64, i64, i64, i64) = (0, 1, 1, 0, 0)
+    let i: u64 = 0
+    let p: u64 = 0
+    while p < items.len() {
+        let c = items[p]
+        p += 1
+        if c == 0 {
+            let want = items[p]
+            p += 1
+            if std.text.is_ascii_space(want) {
+                while i < t.len() && std.text.is_ascii_space(t[i]) { i += 1 }
+                continue
+            }
+            if i >= t.len() || t[i] != want { return .None }
+            i += 1
+            continue
+        }
+        if c == 'b' || c == 'a' {
+            let found = if c == 'b' { a_name(t, i, MONTHS) } else { a_name(t, i, WEEKDAYS) }
+            let .Some((x, end)) = found else { return .None }
+            if c == 'b' { month = x } else { weekday = x }
+            i = end
+            continue
+        }
+        while i < t.len() && std.text.is_ascii_space(t[i]) { i += 1 }
+        let minus = c == 'Y' && i < t.len() && t[i] == '-'
+        let plus = c == 'Y' && i < t.len() && t[i] == '+'
+        if minus || plus { i += 1 }
+        let found = digits(t, i, if c == 'Y' { if minus || plus { 6 } else { 4 } } else if c == 'j' { 3 } else { 2 })
+        let .Some((x, end)) = found else { return .None }
+        i = end
+        match c {
+            'Y' => { year = if minus { -x } else { x } },
+            'y' => { year = if x < 70 { 2000 + x } else { 1900 + x } },
+            'm' => { month = x },
+            'd' => { day = x },
+            'j' => {
+                in_year = x
+                if x == 0 { return .None }
+            },
+            'H' => if x > 23 { return .None },
+            'M' => if x > 59 { return .None },
+            _ => if x > 60 { return .None },
+        }
+    }
+    if i != t.len() || month < 1 || month > 12 || day < 1 || day > month_days(year, month) { return .None }
+    let out = day_of(year, month, day)
+    if in_year > 0 {
+        if in_year > 365 + (month_days(year, 2) - 28) { return .None }
+        out = day_of(year, 1, 1) + in_year - 1
+    }
+    if weekday > 0 && (out + 3).rem_floor(7) + 1 != weekday { return .None }
+    .Some(out)
+}
+
+/// Year, month, day or day, month, year, with `-`, `/` or `.` between them. A year has four digits.
+fn guess_date(t: [u8]) -> Option<i64> {
+    let start: u64 = 0
+    while start < t.len() && std.text.is_ascii_space(t[start]) { start += 1 }
+    let one = digits(t, start, 5)
+    let .Some((a, i)) = one else { return .None }
+    if i >= t.len() || (t[i] != '-' && t[i] != '/' && t[i] != '.') { return .None }
+    let two = digits(t, i + 1, 3)
+    let .Some((m, k)) = two else { return .None }
+    if k >= t.len() || t[k] != t[i] { return .None }
+    let three = digits(t, k + 1, 5)
+    let .Some((b, end)) = three else { return .None }
+    let first = i - start == 4 && end - k - 1 <= 2
+    let last = i - start <= 2 && end - k - 1 == 4
+    if end != t.len() || !(first || last) { return .None }
+    let (y, d) = if first { (a, b) } else { (b, a) }
+    if m < 1 || m > 12 || d < 1 || d > month_days(y, m) { return .None }
+    .Some(day_of(y, m, d))
+}

@@ -133,6 +133,23 @@ priv fn widen(l: Lane, mut out: [u64]) {
     }
 }
 
+/// Like `load`, for Booleans, which become a bitmap in `words`.
+pub fn Lane.load_bits(l: Lane, mut r: Register) {
+    l.load_nulls(mut r)
+    let nw = words(l.kept)
+    if l.held is .Bits {
+        grow(mut r.words, nw + 1, 0)
+        let _ = compact_bits(l.words, l.rows, l.sel, mut r.words.view_of_mut())
+        return
+    }
+    l.load(mut r)
+    for w in 0..nw {
+        let bits: u64 = 0
+        for k in 0..std.num.min(l.kept - w * 64, 64u64) { bits |= (r.words[w * 64 + k] & 1) << k }
+        r.words[w] = bits
+    }
+}
+
 /// Only the null flags of the rows that count, and their number.
 pub fn Lane.load_nulls(l: Lane, mut r: Register) {
     r.rows = l.kept

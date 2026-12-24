@@ -1,0 +1,281 @@
+/// Comparison, logic and choice. Bitmaps come out with zeros past the last row.
+namespace scalar
+
+trait Test { fn hit(x: u64, y: u64) -> bool; }
+@derive(Copy) struct Same2 {}
+@derive(Copy) struct LessI {}
+@derive(Copy) struct LessU {}
+@derive(Copy) struct SameF {}
+@derive(Copy) struct LessF {}
+@derive(Copy) struct SameIF {}
+@derive(Copy) struct LessIF {}
+@derive(Copy) struct LessFI {}
+impl Test for Same2 { @inline(always) fn hit(x: u64, y: u64) -> bool { x == y } }
+impl Test for LessI { @inline(always) fn hit(x: u64, y: u64) -> bool { x.to_i64() < y.to_i64() } }
+impl Test for LessU { @inline(always) fn hit(x: u64, y: u64) -> bool { x < y } }
+// NaN equals itself and is above everything else.
+impl Test for SameF { @inline(always) fn hit(x: u64, y: u64) -> bool { f(x) == f(y) || (f(x) != f(x) && f(y) != f(y)) } }
+impl Test for LessF { @inline(always) fn hit(x: u64, y: u64) -> bool { f(x) < f(y) || (f(y) != f(y) && f(x) == f(x)) } }
+// An integer with a float, without rounding the integer.
+impl Test for SameIF { @inline(always) fn hit(x: u64, y: u64) -> bool { order(x.to_i64(), f(y)) == 0 } }
+impl Test for LessIF { @inline(always) fn hit(x: u64, y: u64) -> bool { order(x.to_i64(), f(y)) < 0 } }
+impl Test for LessFI { @inline(always) fn hit(x: u64, y: u64) -> bool { order(y.to_i64(), f(x)) > 0 } }
+
+@derive(Copy) struct SameUF {}
+@derive(Copy) struct LessUF {}
+@derive(Copy) struct LessFU {}
+impl Test for SameUF { @inline(always) fn hit(x: u64, y: u64) -> bool { order_wide(x, f(y)) == 0 } }
+impl Test for LessUF { @inline(always) fn hit(x: u64, y: u64) -> bool { order_wide(x, f(y)) < 0 } }
+impl Test for LessFU { @inline(always) fn hit(x: u64, y: u64) -> bool { order_wide(y, f(x)) > 0 } }
+fn order_wide(x: u64, y: f64) -> i64 {
+    if x < TOP || y != y || y < 9223372036854775808.0 { return if x < TOP { order(x.to_i64(), y) } else if y != y { -1 } else { 1 } }
+    // Both are at least 2^63, where every float is whole.
+    order((x - TOP).to_i64(), y - 9223372036854775808.0)
+}
+
+/// Whether an integer is below a float, equal or above: -1, 0 or 1.
+fn order(x: i64, y: f64) -> i64 {
+    if y != y || y >= 9223372036854775808.0 { return -1 }
+    if y < -9223372036854775808.0 { return 1 }
+    let whole = y.floor()
+    let w = whole.to_i64()
+    if x < w || (x == w && whole < y) { -1 } else if x == w { 0 } else { 1 }
+}
+
+@inline(never)
+@overflow(wrap)
+fn test_two<T: Test, A: base.Rows<u64> + std.Copy, B: base.Rows<u64> + std.Copy>(a: A, b: B, n: u64, flip: bool, mut out: [u64]) {
+    let turn: u64 = if flip { std.u64.MAX } else { 0 }
+    for w in 0..n / 64 {
+        let m: u64 = 0
+        for k in 0..64 { m |= (if Test.hit<T>(base.Rows.at<A>(a, w * 64 + k), base.Rows.at<B>(b, w * 64 + k)) { 1u64 } else { 0u64 }) << k }
+        out[w] = m ^ turn
+    }
+    if n % 64 != 0 {
+        let m: u64 = 0
+        for k in n / 64 * 64..n { if Test.hit<T>(base.Rows.at<A>(a, k), base.Rows.at<B>(b, k)) { m |= 1u64 << (k & 63) } }
+        out[n / 64] = (m ^ turn) & base.low_bits(n % 64)
+    }
+}
+fn test_pair<T: Test>(a: Arg, b: Arg, n: u64, flip: bool, mut out: [u64]) {
+    if b.same && n > 0 { test_two<T, base.Words, Same>(base.Words { xs: a.words }, Same { x: b.words[0] }, n, flip, mut out) }
+    else { test_two<T, base.Words, base.Words>(base.Words { xs: a.words }, base.Words { xs: b.words }, n, flip, mut out) }
+}
+
+fn compare(op: base.Compare, x: Arg, y: Arg, n: u64, mut out: base.Register) {
+    base.grow(mut out.words, base.words(n) + 1, 0)
+    // Every comparison is == or < with the sides swapped, the answer flipped, or both.
+    let swap = op is .Gt || op is .Le
+    let flip = op is .Ne || op is .Le || op is .Ge
+    let equal = op is .Eq || op is .Ne
+    let a = if swap { y } else { x }
+    let b = if swap { x } else { y }
+    if a.ty is .Boolean {
+        for w in 0..base.words(n) {
+            let m = if equal { ~(a.words[w] ^ b.words[w]) } else { ~a.words[w] & b.words[w] }
+            out.words[w] = (if flip { ~m } else { m }) & base.low_bits(n - w * 64)
+        }
+        return
+    }
+    if a.ty.kind() is .Text { return compare_text(a, b, equal, flip, n, mut out) }
+    let af = a.ty.kind() is .Float
+    let bf = b.ty.kind() is .Float
+    if af && bf { if equal { test_pair<SameF>(a, b, n, flip, mut out.words.view_of_mut()) } else { test_pair<LessF>(a, b, n, flip, mut out.words.view_of_mut()) } }
+    else if af && b.ty is .UInt64 { if equal { test_pair<SameUF>(b, a, n, flip, mut out.words.view_of_mut()) } else { test_pair<LessFU>(a, b, n, flip, mut out.words.view_of_mut()) } }
+    else if bf && a.ty is .UInt64 { if equal { test_pair<SameUF>(a, b, n, flip, mut out.words.view_of_mut()) } else { test_pair<LessUF>(a, b, n, flip, mut out.words.view_of_mut()) } }
+    else if af { if equal { test_pair<SameIF>(b, a, n, flip, mut out.words.view_of_mut()) } else { test_pair<LessFI>(a, b, n, flip, mut out.words.view_of_mut()) } }
+    else if bf { if equal { test_pair<SameIF>(a, b, n, flip, mut out.words.view_of_mut()) } else { test_pair<LessIF>(a, b, n, flip, mut out.words.view_of_mut()) } }
+    else if equal { test_pair<Same2>(a, b, n, flip, mut out.words.view_of_mut()) }
+    else if a.ty.kind() is .UInt { test_pair<LessU>(a, b, n, flip, mut out.words.view_of_mut()) }
+    else { test_pair<LessI>(a, b, n, flip, mut out.words.view_of_mut()) }
+}
+
+fn compare_text(a: Arg, b: Arg, equal: bool, flip: bool, n: u64, mut out: base.Register) {
+    for w in 0..base.words(n) { out.words[w] = 0 }
+    for i in 0..n {
+        if !base.has(out.flags(), i) { continue }
+        let hit = if equal { base.View.same(a.views[i], a.heap, b.views[i], b.heap) } else { base.View.less(a.views[i], a.heap, b.views[i], b.heap) }
+        if hit != flip { out.words[i >> 6] |= 1u64 << (i & 63) }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+fn is_nan(xs: [u64], n: u64, mut out: [u64]) {
+    for w in 0..base.words(n) {
+        let m: u64 = 0
+        for k in 0..std.num.min(n - w * 64, 64u64) { m |= (if f(xs[w * 64 + k]) != f(xs[w * 64 + k]) { 1u64 } else { 0u64 }) << k }
+        out[w] = m
+    }
+}
+
+/// `&` and `|`: null means unknown, so `False & null` is False and `True | null` is True.
+fn kleene(and: bool, a: Arg, b: Arg, n: u64, mut out: base.Register) {
+    base.grow(mut out.words, base.words(n) + 1, 0)
+    if a.valid.len() == 0 && b.valid.len() == 0 {
+        for w in 0..base.words(n) { out.words[w] = if and { a.words[w] & b.words[w] } else { a.words[w] | b.words[w] } }
+        return
+    }
+    out.nulls = true
+    base.grow(mut out.valid, base.words(n) + 1, 0)
+    for w in 0..base.words(n) {
+        let all = base.low_bits(n - w * 64)
+        let va = if a.valid.len() == 0 { all } else { a.valid[w] }
+        let vb = if b.valid.len() == 0 { all } else { b.valid[w] }
+        let (ta, tb) = (a.words[w] & va, b.words[w] & vb)
+        let (fa, fb) = (~a.words[w] & va, ~b.words[w] & vb)
+        let yes = if and { ta & tb } else { ta | tb }
+        let no = if and { fa | fb } else { fa & fb }
+        out.words[w] = yes
+        out.valid[w] = yes | no
+    }
+}
+
+/// The rows for which a condition holds; null doesn't.
+@inline(always)
+fn holds(c: Arg, w: u64) -> u64 { if c.valid.len() == 0 { c.words[w] } else { c.words[w] & c.valid[w] } }
+
+/// `when`: the value of the first condition that holds, or the last argument.
+fn choose(args: [Arg], ty: base.Type, n: u64, mut out: base.Register) {
+    let last = args[args.len() - 1]
+    let nw = base.words(n)
+    let nulls = false
+    for i in 0..args.len() { nulls = nulls || ((i % 2 == 1 || i + 1 == args.len()) && args[i].valid.len() != 0) }
+    // From the last branch to the first, so that an earlier one wins.
+    if nulls {
+        out.nulls = true
+        base.grow(mut out.valid, nw + 1, 0)
+        for w in 0..nw { out.valid[w] = if last.valid.len() == 0 { base.low_bits(n - w * 64) } else { last.valid[w] } }
+        for b in 0..args.len() / 2 {
+            let i = (args.len() / 2 - 1 - b) * 2
+            for w in 0..nw {
+                let c = holds(args[i], w)
+                let v = if args[i + 1].valid.len() == 0 { std.u64.MAX } else { args[i + 1].valid[w] }
+                out.valid[w] = (c & v) | (~c & out.valid[w])
+            }
+        }
+    }
+    if ty is .Boolean {
+        base.grow(mut out.words, nw + 1, 0)
+        for w in 0..nw { out.words[w] = last.words[w] }
+        for b in 0..args.len() / 2 {
+            let i = (args.len() / 2 - 1 - b) * 2
+            for w in 0..nw {
+                let c = holds(args[i], w)
+                out.words[w] = (c & args[i + 1].words[w]) | (~c & out.words[w])
+            }
+        }
+        return
+    }
+    if ty.kind() is .Text { return choose_text(args, n, mut out) }
+    base.grow(mut out.words, n + 64, 0)
+    for i in 0..n { out.words[i] = last.words[i] }
+    for b in 0..args.len() / 2 {
+        let i = (args.len() / 2 - 1 - b) * 2
+        for w in 0..nw { pick_word(holds(args[i], w), args[i + 1].words[w * 64..std.num.min(w * 64 + 64, n)], mut out.words.slice_mut(w * 64, std.num.min(w * 64 + 64, n))) }
+    }
+}
+@inline
+@overflow(wrap)
+fn pick_word(c: u64, xs: [u64], mut out: [u64]) requires xs.len == out.len && xs.len <= 64 {
+    if c == 0 { return }
+    for k in 0..xs.len() {
+        let m = 0u64 - ((c >> k) & 1)
+        out[k] = (xs[k] & m) | (out[k] & ~m)
+    }
+}
+fn choose_text(args: [Arg], n: u64, mut out: base.Register) {
+    base.grow(mut out.views, n + 1, base.NO_VIEW)
+    out.heap.clear()
+    for i in 0..n {
+        let from = args.len() - 1
+        for b in 0..args.len() / 2 {
+            if (holds(args[b * 2], i >> 6) >> (i & 63)) & 1 == 1 {
+                from = b * 2 + 1
+                break
+            }
+        }
+        out.views[i] = if base.has(args[from].valid, i) { base.View.keep(args[from].views[i], args[from].heap, mut out.heap) } else { base.NO_VIEW }
+    }
+}
+
+/// Which rows of a `when` are bad: those that chose a bad value or had to look at a bad condition. `of` are the bad rows of
+/// each argument, empty when there are none.
+pub fn choose_bad(args: [Arg], of: [[u64]], n: u64, mut bad: Bad) {
+    let some = false
+    for b in of { some = some || b.len() != 0 }
+    if !some { return }
+    bad.start(n)
+    let any: u64 = 0
+    for w in 0..base.words(n) {
+        let left = std.u64.MAX
+        let m: u64 = 0
+        for b in 0..args.len() / 2 {
+            if of[b * 2].len() != 0 { m |= left & of[b * 2][w] }
+            let c = holds(args[b * 2], w)
+            if of[b * 2 + 1].len() != 0 { m |= left & c & of[b * 2 + 1][w] }
+            left &= ~c
+        }
+        if of[args.len() - 1].len() != 0 { m |= left & of[args.len() - 1][w] }
+        bad.bits[w] = m
+        any |= m
+    }
+    bad.any = any != 0
+}
+
+/// The values of `is_in`: words in order, or texts in order. A float's word stands for all floats equal to it.
+pub struct Set { pub words: Vec<u64>, pub views: Vec<base.View>, pub heap: Vec<u8> }
+
+/// Texts in order, once each, for `Set`.
+pub fn Set.of_text(texts: [str]) -> Set {
+    let sorted: Vec<str> = texts.to_vec()
+    sorted.sort()
+    let out = Set { words: [], views: [], heap: [] }
+    for i in 0..sorted.len() {
+        if i > 0 && sorted[i] == sorted[i - 1] { continue }
+        let (v, heap) = base.view_of_text(sorted[i])
+        out.views.push(base.View.keep(v, heap, mut out.heap))
+    }
+    out
+}
+
+fn is_in(s: Set, a: Arg, n: u64, mut out: base.Register) {
+    base.grow(mut out.words, base.words(n) + 1, 0)
+    for w in 0..base.words(n) { out.words[w] = 0 }
+    if a.ty.kind() is .Text {
+        for i in 0..n {
+            if !base.has(a.valid, i) { continue }
+            let lo: u64 = 0
+            let hi = s.views.len()
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if base.View.less(s.views[mid], s.heap, a.views[i], a.heap) { lo = mid + 1 } else { hi = mid }
+            }
+            if lo < s.views.len() && base.View.same(s.views[lo], s.heap, a.views[i], a.heap) { out.words[i >> 6] |= 1u64 << (i & 63) }
+        }
+        return
+    }
+    if a.ty is .Boolean {
+        for w in 0..base.words(n) { for v in s.words { out.words[w] |= (if v != 0 { a.words[w] } else { ~a.words[w] }) & base.low_bits(n - w * 64) } }
+        return
+    }
+    let float = a.ty.kind() is .Float
+    for i in 0..n {
+        let x = if float { base.canonical(a.words[i]) } else { a.words[i] }
+        if found(s.words, x) { out.words[i >> 6] |= 1u64 << (i & 63) }
+    }
+}
+fn found(xs: [u64], x: u64) -> bool {
+    if xs.len() <= 16 {
+        let hit = false
+        for y in xs { hit = hit || x == y }
+        return hit
+    }
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid] < x { lo = mid + 1 } else { hi = mid }
+    }
+    lo < xs.len() && xs[lo] == x
+}

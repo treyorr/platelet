@@ -1,49 +1,126 @@
 /// The one table of functions that a plan can name.
 namespace exec
 
-/// What a function is, which decides its type rule and its kernel: `leaf_of` for `Compare`, `postfix` for `Both` and
-/// `Either`, `reduce` for `Reduce`.
+/// What a function is. `lower.blood` has the type rule of each and says which kernels compute it; those that need more than
+/// one row are in `wide.blood`.
 @derive(Copy, Eq)
 enum Role {
-    Alias
-    Compare(base.Compare)
-    Both
-    Either
-    Rows
-    Reduce(Reduce)
+    Alias, Cast
+    Add, Subtract, Multiply, Divide, FloorDivide, Modulo
+    Negate, Abs, Round, Clip
+    Compare(base.Compare), Between, IsIn
+    And, Or, Not
+    IsNull, IsNotNull, IsNan, FillNull, FillNan, Coalesce, When
+    Contains, StartsWith, EndsWith, Replace, ReplaceAll, Slice, Lower, Upper, Strip, LenChars, ToDate
+    Part(scalar.Part), Truncate
+    Rows, Reduce(Reduce)
+    Over, Shift, CumSum, Rank
 }
 @derive(Copy, Eq)
-enum Reduce { Sum, Count, Mean, Min, Max }
+enum Reduce { Sum, Count, Len, Mean, Min, Max, First, Last, Var, Std, Median, Quantile, Unique }
 
-/// `shown` is how errors write it.
-struct Function { role: Role, args: u64, shown: str }
+/// `args` is how many arguments it takes, or at least takes if there can be `more`. `shown` is how errors write it.
+struct Function { role: Role, args: u64, more: bool, options: u64, shown: str }
 
 fn function(name: str) -> Function fails { base.Error } {
-    let (role, args, shown): (Role, u64, str) = match name {
-        "alias" => (.Alias, 1, "alias"),
-        "eq" => (.Compare(.Eq), 2, "=="),
-        "ne" => (.Compare(.Ne), 2, "!="),
-        "lt" => (.Compare(.Lt), 2, "<"),
-        "le" => (.Compare(.Le), 2, "<="),
-        "gt" => (.Compare(.Gt), 2, ">"),
-        "ge" => (.Compare(.Ge), 2, ">="),
-        "and" => (.Both, 2, "&"),
-        "or" => (.Either, 2, "|"),
-        "len" => (.Rows, 0, "len"),
-        "sum" => (.Reduce(.Sum), 1, "sum"),
-        "count" => (.Reduce(.Count), 1, "count"),
-        "mean" => (.Reduce(.Mean), 1, "mean"),
-        "min" => (.Reduce(.Min), 1, "min"),
-        "max" => (.Reduce(.Max), 1, "max"),
+    let (role, args, options, shown): (Role, u64, u64, str) = match name {
+        "alias" => (.Alias, 1, 1, "alias"),
+        "cast" => (.Cast, 1, 3, "cast"),
+        "add" => (.Add, 2, 0, "+"),
+        "sub" => (.Subtract, 2, 0, "-"),
+        "mul" => (.Multiply, 2, 0, "*"),
+        "truediv" => (.Divide, 2, 0, "/"),
+        "floordiv" => (.FloorDivide, 2, 0, "//"),
+        "mod" => (.Modulo, 2, 0, "%"),
+        "neg" => (.Negate, 1, 0, "-"),
+        "abs" => (.Abs, 1, 0, "abs"),
+        "round" => (.Round, 1, 1, "round"),
+        "clip" => (.Clip, 3, 0, "clip"),
+        "eq" => (.Compare(.Eq), 2, 0, "=="),
+        "ne" => (.Compare(.Ne), 2, 0, "!="),
+        "lt" => (.Compare(.Lt), 2, 0, "<"),
+        "le" => (.Compare(.Le), 2, 0, "<="),
+        "gt" => (.Compare(.Gt), 2, 0, ">"),
+        "ge" => (.Compare(.Ge), 2, 0, ">="),
+        "is_between" => (.Between, 3, 1, "is_between"),
+        "is_in" => (.IsIn, 1, 0, "is_in"),
+        "and" => (.And, 2, 0, "&"),
+        "or" => (.Or, 2, 0, "|"),
+        "not" => (.Not, 1, 0, "~"),
+        "is_null" => (.IsNull, 1, 0, "is_null"),
+        "is_not_null" => (.IsNotNull, 1, 0, "is_not_null"),
+        "is_nan" => (.IsNan, 1, 0, "is_nan"),
+        "fill_null" => (.FillNull, 2, 0, "fill_null"),
+        "fill_nan" => (.FillNan, 2, 0, "fill_nan"),
+        "coalesce" => (.Coalesce, 1, 0, "coalesce"),
+        "when" => (.When, 3, 0, "when"),
+        "str.contains" => (.Contains, 1, 2, "str.contains"),
+        "str.starts_with" => (.StartsWith, 1, 1, "str.starts_with"),
+        "str.ends_with" => (.EndsWith, 1, 1, "str.ends_with"),
+        "str.replace" => (.Replace, 1, 3, "str.replace"),
+        "str.replace_all" => (.ReplaceAll, 1, 3, "str.replace_all"),
+        "str.slice" => (.Slice, 1, 2, "str.slice"),
+        "str.to_lowercase" => (.Lower, 1, 0, "str.to_lowercase"),
+        "str.to_uppercase" => (.Upper, 1, 0, "str.to_uppercase"),
+        "str.strip_chars" => (.Strip, 1, 1, "str.strip_chars"),
+        "str.len_chars" => (.LenChars, 1, 0, "str.len_chars"),
+        "str.to_date" => (.ToDate, 1, 1, "str.to_date"),
+        "dt.year" => (.Part(.Year), 1, 0, "dt.year"),
+        "dt.month" => (.Part(.Month), 1, 0, "dt.month"),
+        "dt.day" => (.Part(.Day), 1, 0, "dt.day"),
+        "dt.hour" => (.Part(.Hour), 1, 0, "dt.hour"),
+        "dt.weekday" => (.Part(.Weekday), 1, 0, "dt.weekday"),
+        "dt.truncate" => (.Truncate, 1, 1, "dt.truncate"),
+        "len" => (.Rows, 0, 0, "len"),
+        "sum" => (.Reduce(.Sum), 1, 0, "sum"),
+        "count" => (.Reduce(.Count), 1, 0, "count"),
+        "mean" => (.Reduce(.Mean), 1, 0, "mean"),
+        "min" => (.Reduce(.Min), 1, 0, "min"),
+        "max" => (.Reduce(.Max), 1, 0, "max"),
+        "first" => (.Reduce(.First), 1, 0, "first"),
+        "last" => (.Reduce(.Last), 1, 0, "last"),
+        "var" => (.Reduce(.Var), 1, 1, "var"),
+        "std" => (.Reduce(.Std), 1, 1, "std"),
+        "median" => (.Reduce(.Median), 1, 0, "median"),
+        "quantile" => (.Reduce(.Quantile), 1, 1, "quantile"),
+        "n_unique" => (.Reduce(.Unique), 1, 0, "n_unique"),
+        "over" => (.Over, 2, 0, "over"),
+        "shift" => (.Shift, 2, 1, "shift"),
+        "cum_sum" => (.CumSum, 1, 0, "cum_sum"),
+        "rank" => (.Rank, 1, 2, "rank"),
         _ => fail base.unsupported("platelet can't compute \"$name\" yet"),
     }
-    Function { role, args, shown }
+    let more = role is .Coalesce || role is .When || role is .Over
+    Function { role, args, more, options, shown }
 }
 
-/// Looks up a call and checks how many arguments it has.
-fn called(name: str, args: [Node]) -> Function fails { base.Error } {
+/// Looks up a call and checks how many arguments and options it has.
+fn called(name: str, args: [Node], options: [base.Literal]) -> Function fails { base.Error } {
     let f = function(name)?
-    if name == "len" && args.len() == 1 { fail base.unsupported("platelet can't compute the len of an expression yet") }
-    if args.len() != f.args { fail garbled() }
+    if f.role is .Rows && args.len() == 1 { return Function { role: .Reduce(.Len), args: 1, more: false, options: 0, shown: "len" } }
+    if args.len() < f.args || (args.len() > f.args && !f.more) { fail garbled() }
+    if options.len() != f.options && !(f.role is .IsIn) { fail garbled() }
+    if f.role is .When && args.len() % 2 == 0 { fail garbled() }
     f
+}
+
+/// What an aggregate of a column of this type is, or nothing if there is no such thing.
+fn reduced(r: Reduce, ty: base.Type) -> Option<base.Type> {
+    let number = ty.width() > 0 && !(ty is .Date || ty is .Datetime || ty is .Duration || ty is .String)
+    match r {
+        .Count | .Len | .Unique => .Some(.Int64),
+        .Min | .Max | .First | .Last => .Some(ty),
+        .Sum => match ty {
+            .String | .Date | .Datetime | .Other => .None,
+            .Float32 | .Float64 | .Duration => .Some(ty),
+            _ => .Some(if ty.kind() is .UInt { .UInt64 } else { .Int64 }),
+        },
+        .Mean | .Median | .Quantile => match ty {
+            .String | .Other => .None,
+            .Float32 | .Datetime | .Duration => .Some(ty),
+            .Date => .Some(.Datetime),
+            _ => .Some(.Float64),
+        },
+        .Var | .Std => if ty is .Float32 { .Some(.Float32) } else if number || ty is .Boolean { .Some(.Float64) } else { .None },
+    }
 }

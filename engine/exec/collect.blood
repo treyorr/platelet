@@ -1,4 +1,4 @@
-/// The entry points besides `check`: a source's schema, and a plan's result.
+/// The entry points: a source's schema, a step's, and a plan's result.
 namespace exec
 
 /// A frame that a plan refers to by its handle: the rows of each block, and where its columns begin in the list that
@@ -15,32 +15,26 @@ fn list_frames(nodes: [Node], mut out: Vec<u64>) {
     for n in nodes {
         if n is .Plan { nodes: inner, .. } { list_frames(inner, mut out) }
         if n is .Call { name, args, options } {
-            if name == "frame" && options.len() == 1 { if options[0] is .Int(h) { out.push(h.to_u64()) } }
+            if name == "frame" && options.len() == 1 { if options[0] is .Int(h) { if !out.contains(h.to_u64()) { out.push(h.to_u64()) } } }
             list_frames(args, mut out)
         }
     }
 }
 
-/// What a source node names.
-enum Source { Parquet { path: Vec<u8>, schema: Vec<u8> }, Frame(u64) }
-fn source_of(n: Node) -> Source fails { base.Error } {
+/// The path and the schema that a file source names.
+fn file_of(n: Node) -> (Kind, Vec<u8>, Vec<u8>) fails { base.Error } {
     let .Call { name, options, .. } = n else { fail garbled() }
+    if name != "scan_parquet" { fail base.unsupported("platelet has no source \"$name\" yet") }
     if options.len() == 0 { fail garbled() }
-    match name {
-        "scan_parquet" => {
-            let .Bytes(path) = options[0] else { fail garbled() }
-            let schema: Vec<u8> = []
-            if options.len() > 1 { if options[1] is .Bytes(s) { schema = s.clone() } }
-            .Parquet { path: path.clone(), schema }
-        },
-        "frame" => if options[0] is .Int(h) { .Frame(h.to_u64()) } else { fail garbled() },
-        _ => fail base.unsupported("platelet has no source \"$name\" yet"),
-    }
+    let .Bytes(path) = options[0] else { fail garbled() }
+    let schema: Vec<u8> = []
+    if options.len() > 1 { if options[1] is .Bytes(s) { schema = s.clone() } }
+    (.Parquet, path.clone(), schema)
 }
 
 /// The schema of a file. `source` is one node.
 pub fn scan(source: [u8]) -> Schema needs { std.sys.Fs, base.Caller } fails { base.Error } {
-    let .Parquet { path, .. } = source_of(take_one(source)?)? else { fail garbled() }
+    let (_, path, _) = file_of(take_one(source)?)?
     let file = parquet.Scan.open(path)?
     let fields = file.fields()
     file.close()
@@ -48,56 +42,114 @@ pub fn scan(source: [u8]) -> Schema needs { std.sys.Fs, base.Caller } fails { ba
     Schema { grouped: false, fields }
 }
 
-/// Runs a plan. `given` are the frames it refers to, and `cols` the columns of all of them.
-pub fn collect(plan: [u8], given: [Given], cols: [base.ColumnView]) -> base.Table needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    let nodes = take_plan(plan)?
-    let steps = nodes.view_of()[1..]
-    match source_of(nodes[0])? {
-        .Parquet { path, schema } => {
-            let file = parquet.Scan.open(path)?
-            let done = try {
-                let found = Schema { grouped: false, fields: file.fields() }
-                if found.encode() != schema {
-                    fail base.Error { class: "ParseError", text: "${parquet.show_path(path)} changed after it was scanned: its columns are different now\n  scan it again" }
-                }
-                let (q, fields) = compile(steps, found.fields)?
-                file.project(q.columns, q.filter.bounds)?
-                let none = base.TableView { width: 0, rows: [], cols: [] }
-                let s = Input { kind: .Parquet, parquet: move file, table: base.TableScan.new(none, []) }
-                let blocks = try execute(q, s)
-                let Input { parquet: back, .. } = move s
-                file = move back
-                base.Table { fields: move fields, blocks: (move blocks)? }
-            }
-            file.close()
-            (move done)?
-        },
-        .Frame(h) => {
-            for g in given {
-                if g.handle != h { continue }
-                let (q, fields) = compile(steps, g.fields)?
-                let width = g.fields.len()
-                let table = base.TableView { width, rows: g.rows.clone(), cols: cols[g.at..g.at + width * g.rows.len()].to_vec() }
-                let s = Input { kind: .Table, parquet: parquet.Scan.none(), table: base.TableScan.new(table, q.columns) }
-                return base.Table { fields: move fields, blocks: execute(q, s)? }
-            }
-            fail base.broken("a plan refers to a frame that is gone")
-        },
-    }
+/// Checks one step against the columns before it. Answers the columns after it.
+pub fn check(schema: [u8], step: [u8]) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let Schema { fields, .. } = Schema.decode(schema)?
+    let f = Flow.new(.Nothing, Columns.of(move fields), Rel.none())
+    let st = Store.new(true, [])
+    let _ = apply(mut f, mut st, take_one(step)?, Wanted.new(true), Found { fields: [], single: false })?
+    (Schema { grouped: false, fields: f.cols.fields.clone() }).encode()
 }
 
-fn execute(q: Query, s: Input) -> Vec<base.Block> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    if !q.grouped { 
-        let out: Vec<base.Block> = []
-        for blocks in move run<base.KeepWorker, Vec<base.Block>, base.Keep>(q, s, base.Keep { types: q.types.clone() })? { Vec.append_move(mut out, move blocks) }
-        return out
-    }
-    let n: u64 = 0
-    for u in 0..s.units() { n += s.rows(u) }
-    if q.outs[0].ty is .String { grouped<base.View>(q, s, n)? } else { grouped<u64>(q, s, n)? }
+/// Runs a plan. `given` are the frames it refers to, and `cols` the columns of all of them.
+pub fn collect(plan: [u8], given: [Given], cols: [base.ColumnView]) -> base.Table needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let st = Store.new(false, cols)
+    let nodes = take_plan(plan)?
+    let f = evaluate(nodes, given, mut st, Wanted.new(true))?
+    finish(f, mut st)?
 }
-fn grouped<K: rows.Key + std.Copy + std.Storable>(q: Query, s: Input, n: u64) -> Vec<base.Block> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    let g = rows.Group.new<K>(q.outs[0].name, q.lanes.len(), q.cells, q.outs.clone(), n)
-    let parts = run<rows.GroupWorker<K>, rows.Part<K>, rows.Group<K>>(q, s, g)?
-    rows.finish<K>(g, move parts)?
+
+/// The rows of a source, before any step.
+fn start(n: Node, given: [Given], mut st: Store) -> Flow needs { base.Caller } fails { base.Error } {
+    if n is .Call { name, options, .. } {
+        if name == "frame" {
+            if options.len() != 1 { fail garbled() }
+            let .Int(h) = options[0] else { fail garbled() }
+            for g in given { if g.handle == h.to_u64() { return from_given(g, mut st) } }
+            fail base.broken("a plan refers to a frame that is gone")
+        }
+    }
+    let (kind, path, schema) = file_of(n)?
+    let Schema { fields, .. } = Schema.decode(schema)?
+    let f = Flow.new(if st.dry { .Nothing } else { kind }, Columns.of(move fields), Rel.none())
+    f.path = move path
+    f.schema = move schema
+    f
+}
+fn from_given(g: Given, mut st: Store) -> Flow needs { base.Caller } {
+    let width = g.fields.len()
+    let p = if g.rows.len() == 0 && !st.dry { st.add(base.Table { fields: g.fields.clone(), blocks: [] }) }
+        else { Part { width, rows: g.rows.clone(), pieces: [Piece { owner: GIVEN, at: g.at + i, from: 0 } for i in 0..width * g.rows.len()], picked: .None } }
+    Flow.new(if st.dry { .Nothing } else { .Table }, Columns.of(g.fields.clone()), Rel.of(move p))
+}
+
+/// Takes a plan to its last step. It is checked first, then the columns that each step needs are found from the end, and
+/// only then does it run.
+fn evaluate(nodes: [Node], given: [Given], mut st: Store, want: Wanted) -> Flow needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let found = dry_run(nodes, given)?
+    let wants = needs_of(nodes[1..], found, want)?
+    let f = start(nodes[0], given, mut st)?
+    for i in 1..nodes.len() {
+        prune(mut f, wants[i - 1])
+        let _ = apply(mut f, mut st, nodes[i], wants[i], found[i])?
+    }
+    prune(mut f, want)
+    f
+}
+
+/// The columns of the source and after each step.
+fn dry_run(nodes: [Node], given: [Given]) -> Vec<Found> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let none = Store.new(true, [])
+    let f = start(nodes[0], given, mut none)?
+    let out: Vec<Found> = [Found { fields: f.cols.fields.clone(), single: false }]
+    for i in 1..nodes.len() {
+        let single = apply(mut f, mut none, nodes[i], Wanted.new(true), Found { fields: [], single: false })?
+        out.push(Found { fields: f.cols.fields.clone(), single })
+    }
+    out
+}
+
+fn prune(mut f: Flow, want: Wanted) { for i in 0..f.ops.len() { if !want.has(f.cols.fields[i].name) { f.ops[i] = DEAD } } }
+
+/// What each step needs from the one before it. The last entry is what is wanted in the end.
+fn needs_of(steps: [Node], found: [Found], want: Wanted) -> Vec<Wanted> needs { base.Caller } fails { base.Error } {
+    let now = Wanted.new(false)
+    for f in found[steps.len()].fields { if want.has(f.name) { now.add(f.name) } }
+    let out: Vec<Wanted> = [now.clone()]
+    for k in 0..steps.len() {
+        let i = steps.len() - 1 - k
+        now = needs_before(steps[i], now, found[i].fields)?
+        out.push(now.clone())
+    }
+    out.reverse()
+    out
+}
+fn needs_before(step: Node, after: Wanted, fields: [base.Field]) -> Wanted needs { base.Caller } fails { base.Error } {
+    let .Call { name, args, options } = step else { fail garbled() }
+    let w = Wanted.new(false)
+    match name {
+        "select" | "with_columns" => {
+            let made = Wanted.new(false)
+            for a in args {
+                let n = name_of(a)?
+                if after.has(n) { w.reads(a) }
+                made.add(n)
+            }
+            if name == "with_columns" { for f in fields { if after.has(f.name) && !made.has(f.name) { w.add(f.name) } } }
+        },
+        "rename" => for f in fields {
+            let to = f.name.clone()
+            for i in 0..options.len() / 2 { if options[i * 2] is .Text(old) { if options[i * 2 + 1] is .Text(new) { if old == f.name { to = new.clone() } } } }
+            if after.has(to) { w.add(f.name) }
+        },
+        "group_by" => {
+            let .Int(keys) = options[0] else { fail garbled() }
+            for i in 0..args.len() { if i < keys.to_u64() || after.has(name_of(args[i])?) { w.reads(args[i]) } }
+        },
+        _ => {
+            for f in fields { if after.has(f.name) { w.add(f.name) } }
+            if name != "drop" { for a in args { w.reads(a) } }
+        },
+    }
+    w
 }

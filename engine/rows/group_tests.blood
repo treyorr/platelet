@@ -62,3 +62,45 @@ test "a table is given up only when its keys are mostly distinct" {
     assert !mostly_distinct(120000, 120000, 131072)  // nearly done anyway
 }
 
+
+test "a wide sum divides to the whole number below" {
+    let less = (-1i64).to_u64()
+    assert floor_wide(7, 0, 2) == 3 && floor_wide((-7i64).to_u64(), less, 2).to_i64() == -4
+    // 2^64 / 4, -2^64 / 4, and one less than that.
+    assert floor_wide(0, 1, 4) == 1u64 << 62
+    assert floor_wide(0, less, 4).to_i64() == -(1i64 << 62)
+    assert floor_wide(less, (-2i64).to_u64(), 4).to_i64() == -(1i64 << 62) - 1
+    assert floor_wide(0, 1, 5) == 3689348814741910323
+    assert floor_wide(0, less, 5).to_i64() == -3689348814741910324
+}
+
+test "packed keys come apart again" {
+    let r: Vec<base.Register> = [base.Register.new() for _ in 0..4u64]
+    let ints: Vec<u64> = [0, (-1i64).to_u64(), std.i64.MIN.to_u64(), std.i64.MAX.to_u64(), 300]
+    let long = "a text that is longer than any view holds"
+    let huge = ""
+    for _ in 0..30u64 { huge.push("0123456789") }
+    let heap: Vec<u8> = []
+    r[0].words = ints.clone()
+    r[1].words = ints.clone()
+    for t in ["", "short", long, huge, "twelve bytes"] {
+        let (v, h) = base.view_of_text(t)
+        r[2].views.push(base.View.keep(v, h, mut heap))
+    }
+    r[3].words = [0, 1, 1, 0, 1]
+    for x in mut r { x.rows = 5 }
+    r[2].nulls = true
+    r[2].valid = [0b11110]
+    heap.resize_u8(heap.len() + base.SLACK, 0)
+    let none = base.Register.new()
+    let lanes: Vec<base.Lane> = [r[0].lane(.Int64), r[1].lane(.UInt64), base.Lane { heap, ..r[2].lane(.String) }, r[3].lane(.Boolean)]
+    pack(lanes, r, 5, mut none)
+    for c in 0..4u64 {
+        let words: Vec<u64> = []
+        let views: Vec<base.View> = []
+        let valid: Vec<bool> = []
+        unpack(none.views.view_of()[0..5], none.heap, c, lanes[c].ty, mut words, mut views, mut valid)
+        assert valid == [c != 2, true, true, true, true]
+        if c == 2 { for i in 1..5u64 { assert views[i].text(none.heap) == r[2].views[i].text(heap) } } else { assert words == r[c].words }
+    }
+}

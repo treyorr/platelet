@@ -1,165 +1,137 @@
-/// Filters: comparisons of a column with a literal, combined with `&` and `|`. Each comparison is
-/// reduced to one of a few tests plus a flip, so that NaN and mixed types cost nothing per row.
-/// Null compares as null, and a filter without `~` keeps a row exactly when it holds with null
-/// taken as false.
+/// Filters: comparisons of a column with a constant, combined with `&` and `|`, which look at a lane before anything is
+/// decoded or moved. Each comparison is reduced to one of a few tests plus a flip, so that NaN and mixed types cost nothing per
+/// row. Null counts as false, which is the same without `~` in between. Other conditions run on the machine.
 namespace exec
 
 @derive(Copy, Eq)
 enum Test {
     Always                 // every value that isn't null
+    Null, True
     LtI, LeI, EqI
     LtF, LeF, EqF, NumF    // NumF: not NaN
     LtS, LeS, EqS
 }
 
-struct Leaf { column: u64, how: Test, flip: bool, word: u64, view: base.View, heap: Vec<u8> }
+struct Leaf { lane: u64, how: Test, flip: bool, word: u64, view: base.View, heap: Vec<u8> }
 
 @derive(Copy)
-enum Op { Leaf(u64), Both, Either }
+enum Join { Leaf(u64), Both, Either }
 
 /// Conjuncts in the order written, each in postfix form over `leaves`. `bounds` are those that a source can use.
-struct Filter { leaves: Vec<Leaf>, all: Vec<Vec<Op>>, bounds: Vec<base.Bound> }
+struct Filter { leaves: Vec<Leaf>, all: Vec<Vec<Join>>, bounds: Vec<base.Bound> }
 
-/// Adds one predicate.
-fn add_filter(mut q: Query, cols: Columns, e: Node) fails { base.Error } {
-    if e is .Call { name, args, .. } {
-        let role = called(name, args)?.role
-        if role is .Both {
-            add_filter(mut q, cols, args[0])?
-            add_filter(mut q, cols, args[1])?
-            return
+/// Takes the tests that can be done here. Answers the others too.
+fn Filter.of(prog: Program, tests: [u64], place: [u64]) -> (Filter, Vec<u64>) {
+    let f = Filter { leaves: [], all: [], bounds: [] }
+    let slow: Vec<u64> = []
+    for t in tests {
+        let ops: Vec<Join> = []
+        let had = f.leaves.len()
+        if postfix(prog, t, place, mut f, mut ops) {
+            if ops.len() == 1 { add_bound(prog, t, place, mut f) }
+            f.all.push(move ops)
+        } else {
+            f.leaves.truncate(had)
+            slow.push(t)
         }
-        if role is .Compare(_) {
-            let ops: Vec<Op> = []
-            postfix(mut q, cols, e, true, mut ops)?
-            q.filter.all.push(move ops)
-            return
+    }
+    (f, slow)
+}
+
+fn postfix(prog: Program, i: u64, place: [u64], mut f: Filter, mut out: Vec<Join>) -> bool {
+    if prog.ops[i].act is .Apply { f: what, args } {
+        if what is .And || what is .Or {
+            if !postfix(prog, args[0], place, mut f, mut out) || !postfix(prog, args[1], place, mut f, mut out) { return false }
+            out.push(if what is .And { .Both } else { .Either })
+            return true
         }
     }
-    let ops: Vec<Op> = []
-    postfix(mut q, cols, e, false, mut ops)?
-    q.filter.all.push(move ops)
+    let .Some(l) = leaf_of(prog, i, place) else { return false }
+    out.push(.Leaf(f.leaves.len()))
+    f.leaves.push(l)
+    true
 }
 
-/// `must` says that every row kept satisfies `e`.
-fn postfix(mut q: Query, cols: Columns, e: Node, must: bool, mut ops: Vec<Op>) fails { base.Error } {
-    match e {
-        .Call { name, args, .. } => {
-            let f = called(name, args)?
-            match f.role {
-                .Alias => postfix(mut q, cols, args[0], must, mut ops)?,
-                .Both | .Either => {
-                    postfix(mut q, cols, args[0], false, mut ops)?
-                    postfix(mut q, cols, args[1], false, mut ops)?
-                    ops.push(if f.role is .Both { .Both } else { .Either })
-                },
-                .Compare(op) => {
-                    let leaf = compare(mut q, cols, op, f.shown, args, must)?
-                    ops.push(.Leaf(q.filter.leaves.len()))
-                    q.filter.leaves.push(move leaf)
-                },
-                .Rows | .Reduce(_) => fail base.unsupported("a filter can't hold an aggregate yet"),
-            }
-        },
-        .Column(name) => {
-            let f = cols.fields[find_field(cols, name)?]
-            if f.ty is .Boolean { fail base.unsupported("column \"$name\" has type Boolean, which a filter can't take by itself yet") }
-            fail base.mismatch("a filter needs a Boolean, and column \"$name\" is ${f.shown()}\n  compare it with something: pl.col(\"$name\") > 0")
-        },
-        .Value(_) => fail base.mismatch("a filter needs a comparison, not a plain value"),
-        .Plan { .. } => fail garbled(),
+/// The lane that an operation is, if it is one.
+fn lane_of(prog: Program, i: u64, place: [u64]) -> Option<u64> { if prog.ops[i].act is .Lane(x) { .Some(place[x]) } else { .None } }
+
+fn leaf_of(prog: Program, i: u64, place: [u64]) -> Option<Leaf> {
+    let out = Leaf { lane: 0, how: .True, flip: false, word: 0, view: base.NO_VIEW, heap: [] }
+    if lane_of(prog, i, place) is .Some(l) {
+        out.lane = l
+        return .Some(out)
     }
-}
-
-/// The node under any aliases.
-fn strip(e: Node) -> Node {
-    if e is .Call { name, args, .. } { if name == "alias" && args.len() == 1 { return strip(args[0]) } }
-    e.clone()
-}
-
-fn compare(mut q: Query, cols: Columns, op: base.Compare, shown: str, args: [Node], must: bool) -> Leaf fails { base.Error } {
-    let a = strip(args[0])
-    let b = strip(args[1])
-    if a is .Column(x) {
-        if b is .Column(y) {
-            let i = cols.fields[find_readable(cols, x)?].clone()
-            let j = cols.fields[find_readable(cols, y)?].clone()
-            if i.ty != j.ty && (i.ty is .String || j.ty is .String) {
-                fail base.mismatch("cannot compare ${i.shown()} column \"$x\" with ${j.shown()} column \"$y\"")
-            }
-            fail base.unsupported("comparing two columns isn't supported yet: \"$x\" $shown \"$y\"")
-        }
-        if b is .Value(v) { return leaf_of(mut q, cols, x, op, v, must)? }
+    let .Apply { f, args } = prog.ops[i].act else { return .None }
+    if f is .Not {
+        let .Some(l) = leaf_of(prog, args[0], place) else { return .None }
+        // Null is unknown to every test but this one.
+        if l.how is .Null { l.how = .Always } else { l.flip = !l.flip }
+        return .Some(l)
     }
-    if b is .Column(y) {
-        let turned: base.Compare = match op { .Lt => .Gt, .Le => .Ge, .Gt => .Lt, .Ge => .Le, _ => op }
-        if a is .Value(v) { return leaf_of(mut q, cols, y, turned, v, must)? }
+    if f is .IsNull {
+        let .Some(l) = lane_of(prog, args[0], place) else { return .None }
+        out.lane = l
+        out.how = .Null
+        return .Some(out)
     }
-    fail base.unsupported("a comparison needs a column on one side and a value on the other")
+    let .Compare(op) = f else { return .None }
+    if lane_of(prog, args[0], place) is .Some(l) { return with_constant(prog, args[0], op, args[1], l) }
+    let turned: base.Compare = match op { .Lt => .Gt, .Le => .Ge, .Gt => .Lt, .Ge => .Le, _ => op }
+    if lane_of(prog, args[1], place) is .Some(l) { return with_constant(prog, args[1], turned, args[0], l) }
+    .None
 }
 
-fn leaf_of(mut q: Query, cols: Columns, name: str, op: base.Compare, lit: base.Literal, must: bool) -> Leaf fails { base.Error } {
-    let i = find_readable(cols, name)?
-    let f = cols.fields[i].clone()
+fn with_constant(prog: Program, column: u64, op: base.Compare, value: u64, lane: u64) -> Option<Leaf> {
+    let .Constant { word, text, null } = prog.ops[value].act else { return .None }
+    let ty = prog.ops[column].ty
+    if null || ty is .Boolean || ty is .UInt64 { return .None }
     // == != < <= > >=: a base test, and whether it is negated.
     let flip = op is .Ne || op is .Gt || op is .Ge
     let kind: u64 = match op { .Eq | .Ne => 2, .Lt | .Ge => 0, _ => 1 }
-    let out = Leaf { column: 0, how: .Always, flip, word: 0, view: base.NO_VIEW, heap: [] }
+    let out = Leaf { lane, how: .Always, flip, word, view: base.NO_VIEW, heap: [] }
     let ints: [Test; 3] = [.LtI, .LeI, .EqI]
     let floats: [Test; 3] = [.LtF, .LeF, .EqF]
     let texts: [Test; 3] = [.LtS, .LeS, .EqS]
-    match lit {
-        .Int(x) => {
-            if f.ty is .String { fail refuse(f, "Int64", "$x", "pl.Int64") }
-            if f.ty is .Float64 {
-                let v = x.to_f64()
-                if v.to_i64() != x || x == std.i64.MAX { fail base.mismatch("the value $x doesn't fit Float64 column \"$name\" exactly") }
-                out.how = floats[kind]
-                out.word = v.to_bits()
-            } else {
-                out.how = ints[kind]
-                out.word = x.to_u64()
+    let x = std.f64.from_bits(word)
+    if ty is .String {
+        out.how = texts[kind]
+        let (v, heap) = base.view_of_text(text)
+        out.view = v
+        out.heap = heap
+    } else if ty.kind() is .Float {
+        if !(prog.ops[value].ty.kind() is .Float) { return .None }
+        if x.is_nan() {
+            // Nothing is greater than NaN, and only NaN equals it.
+            if kind == 0 { out.how = .NumF }
+            if kind == 2 {
+                out.how = .NumF
+                out.flip = !flip
             }
-        },
-        .Float(x) => {
-            if f.ty is .String { fail refuse(f, "Float64", "$x", "pl.Float64") }
-            if f.ty is .Float64 {
-                if x.is_nan() {
-                    // Nothing is greater than NaN, and only NaN equals it.
-                    if kind == 0 { out.how = .NumF }
-                    if kind == 2 {
-                        out.how = .NumF
-                        out.flip = !flip
-                    }
-                } else {
-                    out.how = floats[kind]
-                    out.word = x.to_bits()
-                }
-            } else { int_with_float(mut out, kind, x) }
-        },
-        .Text(s) => {
-            if !(f.ty is .String) { fail refuse(f, "String", "\"$s\"", "pl.String") }
-            out.how = texts[kind]
-            let (v, heap) = base.view_of_text(s)
-            out.view = v
-            out.heap = heap
-        },
-        .Bool(x) => fail refuse(f, "Boolean", if x { "True" } else { "False" }, "pl.Boolean"),
-        .Null => fail base.mismatch("comparing column \"$name\" with None is null for every row\n  to find nulls: pl.col(\"$name\").is_null()"),
-        .Huge(x) => fail base.mismatch("the value $x doesn't fit ${f.shown()} column \"$name\""),
-        .Other(t) => fail base.unsupported("platelet has no literals of type $t yet"),
-        .Bytes(_) => fail base.unsupported("platelet has no literals of type bytes yet"),
-        .Date(_) => fail base.unsupported("platelet has no literals of type date yet"),
-        .Datetime { .. } => fail base.unsupported("platelet has no literals of type datetime yet"),
-        .Duration(_) => fail base.unsupported("platelet has no literals of type timedelta yet"),
-    }
-    out.column = column(mut q, i)
-    if must { q.filter.bounds.push(base.Bound { column: out.column, op, value: lit.clone() }) }
-    out
+        } else { out.how = floats[kind] }
+    } else if prog.ops[value].ty.kind() is .Float { int_with_float(mut out, kind, x) }
+    else { out.how = ints[kind] }
+    .Some(out)
 }
 
-fn refuse(f: base.Field, ty: str, shown: str, cast: str) -> base.Error {
-    base.mismatch("cannot compare ${f.shown()} column \"${f.name}\" with $ty $shown\n  use a value of type ${f.shown()}")
+/// Tells the source about a comparison that every row has to satisfy.
+fn add_bound(prog: Program, i: u64, place: [u64], mut f: Filter) {
+    let .Apply { f: what, args } = prog.ops[i].act else { return }
+    let .Compare(op) = what else { return }
+    let turned: base.Compare = match op { .Lt => .Gt, .Le => .Ge, .Gt => .Lt, .Ge => .Le, _ => op }
+    let straight = prog.ops[args[0]].act is .Lane(_)
+    let (column, value) = if straight { (args[0], args[1]) } else { (args[1], args[0]) }
+    let .Some(lane) = lane_of(prog, column, place) else { return }
+    let .Constant { word, text, .. } = prog.ops[value].act else { return }
+    let ty = prog.ops[value].ty
+    let lit: base.Literal = match ty {
+        .String => .Text(text.clone()),
+        .Date => .Date(word.to_i64()),
+        .Datetime => .Datetime { us: word.to_i64(), zone: prog.ops[value].note.clone() },
+        .Duration => .Duration(word.to_i64()),
+        .Boolean => .Bool(word != 0),
+        _ => if ty.kind() is .Float { .Float(std.f64.from_bits(word)) } else if ty.kind() is .UInt && word > std.i64.MAX.to_u64() { .Huge("$word") } else { .Int(word.to_i64()) },
+    }
+    f.bounds.push(base.Bound { column: lane, op: if straight { op } else { turned }, value: move lit })
 }
 
 /// Compares integers with a float exactly, by moving the float to the integer that decides.
@@ -246,13 +218,25 @@ fn test_text<R: base.Rows<base.View> + std.Copy>(xs: R, n: u64, heap: [u8], vali
 struct Verdicts { dict: u64, table: Vec<u8> }
 
 /// Evaluates one leaf over all rows of a lane. `out` holds the batch's words.
-fn test_leaf(x: base.Lane, l: Leaf, mut known: Verdicts, mut out: [u64]) {
+fn test_leaf(x: base.Lane, l: Leaf, mut known: Verdicts, mut scratch: base.Register, mut out: [u64]) {
     let n = x.rows
     let text = x.ty is .String
+    if l.how is .Null {
+        for w in 0..base.words(n) { out[w] = if x.valid.len() == 0 { 0 } else { ~x.valid[w] & base.low_bits(n - w * 64) } }
+        return
+    }
     if l.how is .Always { for w in 0..base.words(n) { out[w] = std.u64.MAX } }
-    else {
+    else if l.how is .True {
+        x.load_bits(mut scratch)
+        for w in 0..base.words(n) { out[w] = scratch.words[w] }
+    } else {
         match x.held {
-            .Plain => if text { test_text<base.Bytes16>(base.Bytes16 { b: x.bytes }, n, x.heap, x.valid, l, mut out) } else { test_words<base.Bytes8>(base.Bytes8 { b: x.bytes }, n, l, mut out) },
+            .Plain => if text { test_text<base.Bytes16>(base.Bytes16 { b: x.bytes }, n, x.heap, x.valid, l, mut out) }
+                else if x.width == 8 { test_words<base.Bytes8>(base.Bytes8 { b: x.bytes }, n, l, mut out) }
+                else {
+                    x.load(mut scratch)
+                    test_words<base.Words>(base.Words { xs: scratch.words }, n, l, mut out)
+                },
             .Codes => {
                 if known.dict != x.dict { judge(x, l, mut known) }
                 test_codes(x.codes, known.table, mut out)

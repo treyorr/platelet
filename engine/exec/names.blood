@@ -31,15 +31,7 @@ fn find_field(cols: Columns, name: str) -> u64 fails { base.Error } {
     fail base.Error { class: "ColumnNotFoundError", text }
 }
 
-/// Finds a column that is about to be read.
-fn find_readable(cols: Columns, name: str) -> u64 fails { base.Error } {
-    let i = find_field(cols, name)?
-    let fields = cols.fields.view_of()
-    if !(fields[i].ty is .Int64 || fields[i].ty is .Float64 || fields[i].ty is .String) { fail base.unsupported("column \"$name\" has type ${fields[i].shown()}, which platelet can't read yet") }
-    i
-}
-
-fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+fn small(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
 
 /// Edit distance in bytes, for suggestions. Long names aren't compared.
 fn distance(a: str, b: str) -> u64 {
@@ -51,7 +43,7 @@ fn distance(a: str, b: str) -> u64 {
         let diagonal = row[0]
         row[0] = i + 1
         for j in 0..y.len() {
-            let same = lower(x[i]) == lower(y[j])
+            let same = small(x[i]) == small(y[j])
             let best = std.num.min(diagonal + (if same { 0 } else { 1 }), std.num.min(row[j], row[j + 1]) + 1)
             diagonal = row[j + 1]
             row[j + 1] = best

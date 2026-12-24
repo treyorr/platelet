@@ -4,7 +4,7 @@ import datetime as dt
 
 import pyarrow as pa
 
-from frames import FEW_SHAPES, INF, NAN, SHAPES
+from frames import FEW_SHAPES, INF, NAN, SHAPES, shaped
 from files import from_parquet
 from harness import case, exactly, retyped
 
@@ -69,8 +69,24 @@ frame("unique/keep none", lambda pl, f: f.t.unique(["k", "s", "b"], keep="none")
 
 # --- Group by ------------------------------------------------------------------------------------
 
+
+def shows_the_first_zero(shape):
+    """Polars' result, with the zero among the keys that the column has first."""
+
+    def expect(table):
+        zero = next((x for x in shaped(shape)["t"]["f"].to_pylist() if x == 0), None)
+        return table.set_column(0, "f", pa.array([zero if x == 0 else x for x in table["f"].to_pylist()], table["f"].type))
+
+    return expect
+
+
 for key in ("k", "s", "b", "d", "f", "i32", "ts"):
-    frame(f"group_by/{key}", lambda pl, f, k=key: f.t.group_by(k).agg(pl.col("i").sum(), pl.col("id").first()), shapes=SHAPES)
+    query = lambda pl, f, k=key: f.t.group_by(k).agg(pl.col("i").sum(), pl.col("id").first())  # noqa: E731
+    if key == "f":
+        for shape in SHAPES:
+            frame("group_by/f", query, shapes=(shape,), ambiguous="negative-zero-among-keys", expect=shows_the_first_zero(shape))
+    else:
+        frame(f"group_by/{key}", query, shapes=SHAPES)
 frame("group_by/len", lambda pl, f: f.t.group_by("k").agg(pl.len()), **COUNT)
 frame("group_by/two keys", lambda pl, f: f.t.group_by("k", "s").agg(pl.col("i").sum()), shapes=SHAPES)
 frame("group_by/four keys", lambda pl, f: f.t.group_by("s", "u8", "b", "d").agg(pl.col("i").min()))

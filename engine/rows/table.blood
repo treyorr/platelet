@@ -15,10 +15,9 @@ pub trait Key {
     fn loaded(r: base.Register) -> [Self] from { r };
     /// Appends keys to a list with its own heap.
     fn store(ks: [Self], from: [u8], mut to: Vec<Self>, mut heap: Vec<u8>);
-    /// The bytes that a key takes in a heap, if keys of this type ever do.
-    fn long(k: Self) -> Option<u64>;
-    /// Writes keys to rows `at` of an output column, and their text to the heap: row `first + i` has it at `text[i]`.
-    fn put(ks: [Self], from: [u8], at: [u32], first: u64, text: [u32], mut c: base.Column);
+    /// Keys as the values that they are; one of the two is empty.
+    fn words(ks: [Self]) -> Vec<u64> from {};
+    fn views(ks: [Self]) -> Vec<base.View> from {};
 }
 impl Key for u64 {
     @inline(always)
@@ -31,9 +30,8 @@ impl Key for u64 {
     fn dict(l: base.Lane) -> [u64] { l.words }
     fn loaded(r: base.Register) -> [u64] { r.words.view_of()[0..r.rows] }
     fn store(ks: [u64], from: [u8], mut to: Vec<u64>, mut heap: Vec<u8>) { base.append<u64>(mut to, ks) }
-    @inline(always)
-    fn long(k: u64) -> Option<u64> { .None }
-    fn put(ks: [u64], from: [u8], at: [u32], first: u64, text: [u32], mut c: base.Column) { c.put(ks, at) }
+    fn words(ks: [u64]) -> Vec<u64> { ks.to_vec() }
+    fn views(ks: [u64]) -> Vec<base.View> { [] }
 }
 impl Key for base.View {
     @inline(always)
@@ -46,20 +44,8 @@ impl Key for base.View {
     fn dict(l: base.Lane) -> [base.View] { l.views }
     fn loaded(r: base.Register) -> [base.View] { r.views.view_of()[0..r.rows] }
     fn store(ks: [base.View], from: [u8], mut to: Vec<base.View>, mut heap: Vec<u8>) { for k in ks { to.push(base.View.keep(k, from, mut heap)) } }
-    @inline(always)
-    fn long(k: base.View) -> Option<u64> { .Some(if k.len() > base.INLINE { k.len() } else { 0 }) }
-    fn put(ks: [base.View], from: [u8], at: [u32], first: u64, text: [u32], mut c: base.Column) {
-        for i in 0..ks.len() {
-            let row = at[i].to_u64()
-            let v = ks[i]
-            if v.len() > base.INLINE {
-                let to = text[row - first].to_u64()
-                c.heap.copy_from_slice(to, from, v.at(), v.len())
-                v.b = to << 32
-            }
-            c.put_view(row, v)
-        }
-    }
+    fn words(ks: [base.View]) -> Vec<u64> { [] }
+    fn views(ks: [base.View]) -> Vec<base.View> { ks.to_vec() }
 }
 
 /// Whether bit `i` is set, for bitmaps that aren't empty.
@@ -165,20 +151,30 @@ fn assign_codes<K: Key + std.Copy>(codes: [u32], dict: [K], heap: [u8], valid: [
     }
 }
 
-/// One array of aggregate state. `source` is the number of a lane.
+/// One array of aggregate state. `source` is the number of a lane behind the keys. `Moments` are for the variance, and take floats.
+/// `First` and `Last` count nulls as values. The folds that end in S are for text.
 @derive(Copy, Eq)
-pub enum Fold { Rows, Count, SumI, SumF, MinI, MaxI, MinF, MaxF }
+pub enum Fold { Rows, Count, SumI, SumU, SumF, MinI, MaxI, MinU, MaxU, MinF, MaxF, First, Last, MinS, MaxS, FirstS, LastS, Moments }
 @derive(Copy, Eq)
 pub struct Cell { pub fold: Fold, pub source: u64 }
 
-/// Words of state per group: integer sums are 128 bits wide, so only the final value can overflow.
+/// Words of state per group: integer sums are 128 bits wide, so only the final value can overflow. A first or last value
+/// is followed by 0 if there is none, 1 if it is null and 2 if it isn't, and so is any text.
 @inline
-fn Fold.width(f: Fold) -> u64 { if f is .SumI { 2 } else { 1 } }
+fn Fold.width(f: Fold) -> u64 {
+    match f {
+        .SumI | .SumU | .First | .Last => 2,
+        .MinS | .MaxS | .FirstS | .LastS | .Moments => 3,
+        _ => 1,
+    }
+}
+fn Fold.texts(f: Fold) -> bool { f is .MinS || f is .MaxS || f is .FirstS || f is .LastS }
 
 fn Fold.start(f: Fold) -> u64 {
     match f {
         .MinI => std.i64.MAX.to_u64(),
         .MaxI => std.i64.MIN.to_u64(),
+        .MinU => std.u64.MAX,
         .MinF => std.f64.NAN.to_bits(),
         .MaxF => std.f64.NEG_INFINITY.to_bits(),
         _ => 0,
@@ -207,6 +203,8 @@ trait Step { fn step(acc: u64, x: u64) -> u64; }
 @derive(Copy) struct LeastF {}
 @derive(Copy) struct MostF {}
 @derive(Copy) struct AddN {}
+@derive(Copy) struct LeastU {}
+@derive(Copy) struct MostU {}
 impl Step for AddF { @inline(always) fn step(acc: u64, x: u64) -> u64 { (std.f64.from_bits(acc) + std.f64.from_bits(x)).to_bits() } }
 impl Step for LeastI { @inline(always) fn step(acc: u64, x: u64) -> u64 { if x.to_i64() < acc.to_i64() { x } else { acc } } }
 impl Step for MostI { @inline(always) fn step(acc: u64, x: u64) -> u64 { if x.to_i64() > acc.to_i64() { x } else { acc } } }
@@ -224,6 +222,8 @@ impl Step for MostF {
         if v == std.f64.from_bits(acc) { acc & x } else if v > std.f64.from_bits(acc) || v != v { x } else { acc }
     }
 }
+impl Step for LeastU { @inline(always) fn step(acc: u64, x: u64) -> u64 { if x < acc { x } else { acc } } }
+impl Step for MostU { @inline(always) fn step(acc: u64, x: u64) -> u64 { if x > acc { x } else { acc } } }
 impl Step for AddN { @inline(always) fn step(acc: u64, x: u64) -> u64 { acc.wrapping_add(x) } }
 
 @inline(never)
@@ -254,9 +254,9 @@ fn add_wide(mut acc: [u64], g: u64, lo: u64, hi: u64) {
 fn sign(x: u64) -> u64 { (x.to_i64() >> 63).to_u64() }
 
 @inline(never)
-fn sum_wide(ids: [u32], xs: [u64], valid: [u64], mut acc: [u64]) requires ids.len == xs.len {
+fn sum_wide(ids: [u32], xs: [u64], valid: [u64], signed: bool, mut acc: [u64]) requires ids.len == xs.len {
     for i in 0..ids.len() {
-        if valid.len() == 0 || set(valid, i) { add_wide(mut acc, ids[i].to_u64(), xs[i], sign(xs[i])) }
+        if valid.len() == 0 || set(valid, i) { add_wide(mut acc, ids[i].to_u64(), xs[i], if signed { sign(xs[i]) } else { 0 }) }
     }
 }
 
@@ -268,32 +268,142 @@ fn count_rows(ids: [u32], valid: [u64], mut acc: [u64]) {
     }
 }
 
-/// Adds rows to the state behind one cell.
+/// Adds rows to the state behind one cell, which isn't for text.
 fn fold(f: Fold, ids: [u32], xs: [u64], valid: [u64], mut acc: [u64]) {
     match f {
         .Rows => count_rows(ids, [], mut acc),
         .Count => count_rows(ids, valid, mut acc),
-        .SumI => sum_wide(ids, xs, valid, mut acc),
+        .SumI | .SumU => sum_wide(ids, xs, valid, f is .SumI, mut acc),
         .SumF => fold_rows<AddF>(ids, xs, valid, mut acc),
         .MinI => fold_rows<LeastI>(ids, xs, valid, mut acc),
         .MaxI => fold_rows<MostI>(ids, xs, valid, mut acc),
+        .MinU => fold_rows<LeastU>(ids, xs, valid, mut acc),
+        .MaxU => fold_rows<MostU>(ids, xs, valid, mut acc),
         .MinF => fold_rows<LeastF>(ids, xs, valid, mut acc),
         .MaxF => fold_rows<MostF>(ids, xs, valid, mut acc),
+        .Moments => for i in 0..ids.len() { if valid.len() == 0 || set(valid, i) { add_moments(mut acc, ids[i].to_u64() * 3, 1.0, std.f64.from_bits(xs[i]), 0.0) } },
+        _ => for i in 0..ids.len() {
+            let g = ids[i].to_u64() * 2
+            if f is .First && acc[g + 1] != 0 { continue }
+            acc[g] = xs[i]
+            acc[g + 1] = if valid.len() == 0 || set(valid, i) { 2 } else { 1 }
+        },
     }
 }
 
+/// Adds rows to a state of text, whose bytes go to `to`.
+fn fold_text(f: Fold, ids: [u32], xs: [base.View], heap: [u8], valid: [u64], mut acc: [u64], mut to: Vec<u8>) {
+    for i in 0..ids.len() { step_text(f, xs[i], heap, if valid.len() == 0 || set(valid, i) { 2 } else { 1 }, ids[i].to_u64() * 3, mut acc, mut to) }
+}
+/// `state` says whether `x` is there, as in the state itself.
+@inline
+fn step_text(f: Fold, x: base.View, heap: [u8], state: u64, at: u64, mut acc: [u64], mut to: Vec<u8>) {
+    if state == 0 || (f is .First && acc[at + 2] != 0) { return }
+    let old = base.View { a: acc[at], b: acc[at + 1] }
+    if f is .FirstS && acc[at + 2] != 0 { return }
+    if f is .MinS || f is .MaxS {
+        if state == 1 { return }
+        if acc[at + 2] == 2 && !(if f is .MinS { base.View.less(x, heap, old, to) } else { base.View.less(old, to, x, heap) }) { return }
+    }
+    let kept = if state == 2 { base.View.keep(x, heap, mut to) } else { base.NO_VIEW }
+    acc[at] = kept.a
+    acc[at + 1] = kept.b
+    acc[at + 2] = state
+}
+
+/// Joins a count, a mean and a sum of squared differences from it with those at `acc[at..]`.
+@inline(always)
+fn add_moments(mut acc: [u64], at: u64, n: f64, mean: f64, squares: f64) {
+    let have = std.f64.from_bits(acc[at])
+    let old = std.f64.from_bits(acc[at + 1])
+    let all = have + n
+    let apart = mean - old
+    acc[at] = all.to_bits()
+    acc[at + 1] = (old + apart * (n / all)).to_bits()
+    acc[at + 2] = (std.f64.from_bits(acc[at + 2]) + squares + apart * apart * (have * n / all)).to_bits()
+}
+
 /// Adds the state of the groups `from` of another table to this one's groups `ids`.
-fn merge(f: Fold, ids: [u32], from: [u32], other: [u64], mut acc: [u64]) requires ids.len == from.len {
-    if f is .SumI {
-        for i in 0..ids.len() {
+fn merge(f: Fold, ids: [u32], from: [u32], other: [u64], heap: [u8], mut acc: [u64], mut to: Vec<u8>) requires ids.len == from.len {
+    match f {
+        .SumI | .SumU => for i in 0..ids.len() {
             let o = from[i].to_u64()
             add_wide(mut acc, ids[i].to_u64(), other[o * 2], other[o * 2 + 1])
-        }
-        return
+        },
+        .First | .Last => for i in 0..ids.len() {
+            let (o, g) = (from[i].to_u64() * 2, ids[i].to_u64() * 2)
+            if other[o + 1] == 0 || (f is .First && acc[g + 1] != 0) { continue }
+            acc[g] = other[o]
+            acc[g + 1] = other[o + 1]
+        },
+        .MinS | .MaxS | .FirstS | .LastS => for i in 0..ids.len() {
+            let o = from[i].to_u64() * 3
+            step_text(f, base.View { a: other[o], b: other[o + 1] }, heap, other[o + 2], ids[i].to_u64() * 3, mut acc, mut to)
+        },
+        .Moments => for i in 0..ids.len() {
+            let o = from[i].to_u64() * 3
+            let n = std.f64.from_bits(other[o])
+            if n > 0.0 { add_moments(mut acc, ids[i].to_u64() * 3, n, std.f64.from_bits(other[o + 1]), std.f64.from_bits(other[o + 2])) }
+        },
+        _ => {
+            let xs: Vec<u64> = [other[o.to_u64()] for o in from]
+            if f is .Rows || f is .Count { fold_rows<AddN>(ids, xs, [], mut acc) } else { fold(f, ids, xs, [], mut acc) }
+        },
     }
-    let xs: Vec<u64> = [other[o.to_u64()] for o in from]
+}
+
+/// Adds rows that are all of group 0, in a way that the machine can do several at a time. What a float sum comes to depends on
+/// where batches end, which the input decides.
+fn fold_one(f: Fold, n: u64, xs: [u64], valid: [u64], mut acc: [u64]) {
+    let all = valid.len() == 0
     match f {
-        .Rows | .Count => fold_rows<AddN>(ids, xs, [], mut acc),
-        _ => fold(f, ids, xs, [], mut acc),
+        .Rows => acc[0] = acc[0].wrapping_add(n),
+        .Count => acc[0] = acc[0].wrapping_add(if all { n } else { base.count_bits(valid) }),
+        .SumI | .SumU => {
+            // Halves can't overflow in a batch.
+            let (low, high) = halves(xs, valid, f is .SumI)
+            add_wide(mut acc, 0, low, 0)
+            add_wide(mut acc, 0, high << 32, if f is .SumI { (high.to_i64() >> 32).to_u64() } else { high >> 32 })
+        },
+        .SumF => acc[0] = (std.f64.from_bits(acc[0]) + sum_lanes(xs, valid)).to_bits(),
+        .MinI if all => for x in xs { acc[0] = Step.step<LeastI>(acc[0], x) },
+        .MaxI if all => for x in xs { acc[0] = Step.step<MostI>(acc[0], x) },
+        _ => {
+            let ids: Vec<u32> = Vec.filled(n, 0)
+            fold(f, ids, xs, valid, mut acc)
+        },
     }
+}
+@inline(never)
+@overflow(wrap)
+fn halves(xs: [u64], valid: [u64], signed: bool) -> (u64, u64) {
+    let low: u64 = 0
+    let high: u64 = 0
+    for w in 0..base.words(xs.len()) {
+        let m = if valid.len() == 0 { std.u64.MAX } else { valid[w] }
+        let part = xs[w * 64..std.num.min(w * 64 + 64, xs.len())]
+        for k in 0..part.len() {
+            let x = part[k] & (0 - ((m >> k) & 1))
+            low += x & 0xffffffff
+            high += if signed { (x.to_i64() >> 32).to_u64() } else { x >> 32 }
+        }
+    }
+    (low, high)
+}
+@inline(never)
+@overflow(wrap)
+fn sum_lanes(xs: [u64], valid: [u64]) -> f64 {
+    let acc: [f64; 16] = [0.0; 16]
+    let whole = xs.len() / 16 * 16
+    if valid.len() == 0 { for i in 0..whole / 16 { for k in 0..16u64 { acc[k] = acc[k] + std.f64.from_bits(xs[i * 16 + k]) } } }
+    else {
+        for i in 0..whole / 16 {
+            let m = valid[i >> 2] >> ((i & 3) * 16)
+            for k in 0..16u64 { acc[k] = acc[k] + std.f64.from_bits(xs[i * 16 + k] & (0 - ((m >> k) & 1))) }
+        }
+    }
+    let total: f64 = 0.0
+    for i in whole..xs.len() { if valid.len() == 0 || set(valid, i) { total = total + std.f64.from_bits(xs[i]) } }
+    for k in 0..16u64 { total = total + acc[k] }
+    total
 }

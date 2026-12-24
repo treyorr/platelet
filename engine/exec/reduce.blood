@@ -1,0 +1,106 @@
+/// Aggregates: which state a group needs for them, and the stage that computes it.
+namespace exec
+
+/// What a group stage is asked for. Lanes and cells that several aggregates need are there once.
+struct Tally { keys: Vec<Val>, values: Vec<Emit>, cells: Vec<rows.Cell>, outs: Vec<rows.Out>, fields: Vec<base.Field> }
+fn Tally.new(keys: [Val]) -> Tally { Tally { keys: keys.to_vec(), values: [], cells: [], outs: [], fields: [] } }
+
+fn Tally.value(mut t: Tally, v: Val) -> u64 {
+    let e = Emit { op: v.op, ty: v.ty }
+    for i in 0..t.values.len() { if t.values[i] == e { return i } }
+    t.values.push(e)
+    t.values.len() - 1
+}
+fn Tally.cell(mut t: Tally, fold: rows.Fold, source: u64) -> u64 {
+    let c = rows.Cell { fold, source }
+    for i in 0..t.cells.len() { if t.cells[i] == c { return i } }
+    t.cells.push(c)
+    t.cells.len() - 1
+}
+fn Tally.out(mut t: Tally, about: str, ty: base.Type, note: str, made: rows.Made) {
+    t.outs.push(rows.Out { name: about.clone(), ty, made })
+    t.fields.push(base.Field { name: about.clone(), ty, note: note.clone() })
+}
+
+/// The keys themselves, as columns.
+fn Tally.show_keys(mut t: Tally) {
+    for i in 0..t.keys.len() {
+        let k = t.keys[i].clone()
+        // Floats that are equal share a group, which shows the first of them.
+        if k.ty.kind() is .Float {
+            let s = t.value(k)
+            let c = t.cell(.First, s)
+            t.out(k.about, k.ty, k.note, .One(c))
+        } else { t.out(k.about, k.ty, k.note, .Key(i)) }
+    }
+}
+
+/// Adds an aggregate that a group table can compute as rows come by.
+fn Tally.add(mut t: Tally, mut p: Program, r: Reduce, shown: str, v: Val, ddof: u64) fails { base.Error } {
+    let .Some(ty) = reduced(r, v.ty) else { fail no_reduce(shown, v) }
+    let kind = v.ty.kind()
+    let text = kind is .Text
+    let float = kind is .Float
+    let unsigned = kind is .UInt
+    let about = v.about
+    if r is .Len {
+        let c = t.cell(.Rows, 0)
+        return t.out(about, ty, "", .Cell(c))
+    }
+    // Averages of dates are times.
+    let x = if r is .Mean { moment(mut p, v) } else if r is .Var || r is .Std { widen(mut p, as_number(v), .Float64) } else { v.clone() }
+    let s = t.value(x)
+    let made: rows.Made = match r {
+        .Count => .Cell(t.cell(.Count, s)),
+        .Sum => if float { .Cell(t.cell(.SumF, s)) } else { .Sum(t.cell(if unsigned { .SumU } else { .SumI }, s)) },
+        .Mean => {
+            let count = t.cell(.Count, s)
+            if float { .MeanF { cell: t.cell(.SumF, s), count } }
+            else {
+                let cell = t.cell(if unsigned { .SumU } else { .SumI }, s)
+                if time_of(v.ty) { .MeanT { cell, count } } else { .MeanI { cell, count } }
+            }
+        },
+        .Min | .Max => {
+            let least = r is .Min
+            if text { .One(t.cell(if least { .MinS } else { .MaxS }, s)) }
+            else {
+                let fold: rows.Fold = if float { if least { .MinF } else { .MaxF } } else if unsigned { if least { .MinU } else { .MaxU } } else if least { .MinI } else { .MaxI }
+                let cell = t.cell(fold, s)
+                .Seen { cell, count: t.cell(.Count, s) }
+            }
+        },
+        .First => .One(t.cell(if text { .FirstS } else { .First }, s)),
+        .Last => .One(t.cell(if text { .LastS } else { .Last }, s)),
+        .Var | .Std => .Spread { cell: t.cell(.Moments, s), ddof, root: r is .Std },
+        _ => fail base.unsupported("$shown() isn't supported here yet"),
+    }
+    t.out(about, ty, if x.ty is .Datetime && ty is .Datetime { x.note } else { "" }, made)
+}
+/// A Boolean as the integer that it is in flight.
+fn as_number(v: Val) -> Val { if v.ty is .Boolean { Val { ty: .Int64, ..v.clone() } } else { v.clone() } }
+fn no_reduce(shown: str, v: Val) -> base.Error {
+    let what = match v.ty { .String => "a number", .Date | .Datetime => if shown == "sum" { "a number or a Duration" } else { "a number" }, _ => "a number" }
+    base.mismatch("cannot take the $shown of ${v.shown()}\n  it needs $what")
+}
+
+/// Whether the group table computes it as rows come by. The others need all values of a group at once.
+fn is_running(r: Reduce) -> bool { !(r is .Median || r is .Quantile || r is .Unique) }
+
+/// One row for each group of the rows that are left, in the order in which they first appear.
+fn group_stage(f: Flow, st: Store, t: Tally) -> base.Table needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let blocks = if t.keys.len() == 0 || (t.keys.len() == 1 && !(t.keys[0].ty.kind() is .Text)) { grouped<u64>(f, st, t)? } else { grouped<base.View>(f, st, t)? }
+    base.Table { fields: t.fields.clone(), blocks: move blocks }
+}
+fn grouped<K: rows.Key + std.Copy + std.Storable>(f: Flow, st: Store, t: Tally) -> Vec<base.Block> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let outs: Vec<Emit> = [Emit { op: k.op, ty: k.ty } for k in t.keys]
+    for v in t.values { outs.push(v) }
+    with_input<Vec<base.Block>>(f, st, outs) { g, s => try {
+        let sink = rows.Group.new<K>([k.ty for k in t.keys], t.values.len(), t.cells, t.outs.clone(), s.total())
+        let parts = run<rows.GroupWorker<K>, rows.Part<K>, rows.Group<K>>(g, s, sink, 0, s.units())?
+        rows.finish<K>(sink, move parts)?
+    } }?
+}
+
+/// A flow over a table that a stage made. Its columns are lanes, which nobody can name yet.
+fn Flow.over(st: Store, move part: Part) -> Flow needs { base.Caller } { Flow.new(if st.dry { .Nothing } else { .Table }, Columns.of([]), Rel.of(move part)) }

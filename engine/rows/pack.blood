@@ -1,0 +1,108 @@
+/// The values of several columns as one text, so that rows can be keys whatever and however many their columns are.
+///
+/// Each value is a byte and a body. The byte is 0 for null, and otherwise the number of bytes in the body plus one, or
+/// 255 for text of 254 bytes and more, which a length in four bytes precedes. Integers take as few bytes as they need,
+/// signed ones with the sign in the lowest bit. Floats that are equal are the same float.
+namespace rows
+
+/// Packs `n` rows of the loaded columns into views and heap of `out`, with no nulls.
+fn pack(lanes: [base.Lane], loaded: [base.Register], n: u64, mut out: base.Register) requires lanes.len <= loaded.len {
+    out.rows = n
+    out.nulls = false
+    base.grow(mut out.views, n + 1, base.NO_VIEW)
+    let room = lanes.len() * 32 + base.SLACK
+    let at: u64 = 0
+    for i in 0..n {
+        let from = at
+        if out.heap.len() < at + room { out.heap.resize_u8(std.num.max(at + room, out.heap.len() * 2), 0) }
+        for c in 0..lanes.len() {
+            if loaded[c].nulls && !set(loaded[c].valid, i) {
+                out.heap[at] = 0
+                at += 1
+                continue
+            }
+            match lanes[c].ty.kind() {
+                .Int => at = put_number(mut out.heap, at, zigzag(loaded[c].words[i])),
+                .UInt => at = put_number(mut out.heap, at, loaded[c].words[i]),
+                .Float => {
+                    out.heap[at] = 9
+                    std.bytes.store_u64_le(mut out.heap.items, at + 1, base.canonical(loaded[c].words[i]))
+                    at += 9
+                },
+                .Text => at = put_text(mut out.heap, at, loaded[c].views[i], lanes[c].heap, room),
+            }
+        }
+        out.views[i] = base.view_at(out.heap, from, at - from)
+        if at - from <= base.INLINE { at = from }
+    }
+}
+@inline(always)
+@overflow(wrap)
+fn zigzag(x: u64) -> u64 { (x << 1) ^ sign(x) }
+@inline(always)
+@overflow(wrap)
+fn put_number(mut to: Vec<u8>, at: u64, x: u64) -> u64 {
+    let n = (71 - x.leading_zeros()) >> 3
+    to[at] = (n + 1).to_u8()
+    std.bytes.store_u64_le(mut to.items, at + 1, x)
+    at + 1 + n
+}
+fn put_text(mut to: Vec<u8>, from: u64, v: base.View, heap: [u8], room: u64) -> u64 {
+    let at = from
+    let n = v.len()
+    if n < 254 {
+        to[at] = (n + 1).to_u8()
+        at += 1
+    } else {
+        to[at] = 255
+        std.bytes.store_u32_le(mut to.items, at + 1, n.to_u32())
+        at += 5
+    }
+    if to.len() < at + n + room { to.resize_u8(std.num.max(at + n + room, to.len() * 2), 0) }
+    if n <= base.INLINE {
+        std.bytes.store_u32_le(mut to.items, at, (v.a >> 32).to_u32())
+        std.bytes.store_u64_le(mut to.items, at + 4, v.b)
+    } else { to.items.copy_from_slice(at, heap, v.at(), n) }
+    at + n
+}
+
+/// Reads value `want` of a packed row, which starts at `b[from..]`: where its body is, or nothing for null.
+fn part_at(b: [u8], from: u64, want: u64) -> Option<(u64, u64)> {
+    let at = from
+    for _ in 0..want { at += 1 + body(b, at) }
+    let n = body(b, at)
+    if b[at] == 0 { .None } else if b[at] == 255 { .Some((at + 5, n - 4)) } else { .Some((at + 1, n)) }
+}
+/// What follows the byte at `at`.
+@inline
+fn body(b: [u8], at: u64) -> u64 { if b[at] == 0 { 0 } else if b[at] == 255 { 4 + std.bytes.load_u32_le(b, at + 1).to_u64() } else { b[at].to_u64() - 1 } }
+
+/// Value `want` of packed rows, in flight, one for each: words, or views into `heap` or their own.
+fn unpack(keys: [base.View], heap: [u8], want: u64, ty: base.Type, mut words: Vec<u64>, mut views: Vec<base.View>, mut valid: Vec<bool>) {
+    let small = Vec.zeroed_u8(base.INLINE + base.SLACK)
+    for k in keys {
+        let long = k.len() > base.INLINE
+        if !long {
+            std.bytes.store_u32_le(mut small.items, 0, (k.a >> 32).to_u32())
+            std.bytes.store_u64_le(mut small.items, 4, k.b)
+        }
+        let found = if long { part_at(heap, k.at(), want) } else { part_at(small, 0, want) }
+        let (at, n) = if found is .Some(p) { p } else { (0u64, 0u64) }
+        valid.push(found is .Some(_))
+        if ty.kind() is .Text {
+            views.push(if found is .None { base.NO_VIEW } else if !long { base.view_at(small, at, n) } else { view_in(heap, at, n) })
+            continue
+        }
+        let x: u64 = 0
+        for i in 0..n { x |= (if long { heap[at + i] } else { small[at + i] }).to_u64() << (i * 8) }
+        words.push(if ty.kind() is .Int { (x >> 1) ^ (x & 1).wrapping_neg() } else { x })
+    }
+}
+/// Like `base.view_at`, for bytes that may lie at the very end.
+fn view_in(b: [u8], at: u64, n: u64) -> base.View {
+    if at + base.INLINE <= b.len() { return base.view_at(b, at, n) }
+    let end = b[at..at + n].to_vec()
+    end.resize_u8(n + base.SLACK, 0)
+    let v = base.view_at(end, 0, n)
+    if n > base.INLINE { v.moved(at) } else { v }
+}

@@ -1,0 +1,224 @@
+/// A plan while it runs: where rows come from, what is still to be done with them, and the columns that they have after that.
+namespace exec
+
+/// `ops` says for each column which operation computes it, or `DEAD` if no later step wants it. `tests` are conditions
+/// for a row to exist. Both are operations of `prog`, whose lanes are the `width` columns of the source.
+struct Flow {
+    kind: Kind
+    path: Vec<u8>                    // of a file
+    schema: Vec<u8>                  // that a file must have
+    rel: Rel                         // rows in memory
+    width: u64
+    cols: Columns
+    ops: Vec<u64>
+    prog: Program
+    tests: Vec<u64>
+    made: Vec<Val>                   // what aggregates and windows came to
+    done: std.SecureMap<str, u64>    // which one, by `node_key`
+    outside: Option<Columns>         // columns that only aggregates can use here
+}
+const DEAD: u64 = 18446744073709551615
+const ALL: u64 = 18446744073709551615
+
+fn Flow.new(kind: Kind, move cols: Columns, move rel: Rel) -> Flow needs { base.Caller } {
+    let f = Flow {
+        kind, path: [], schema: [], rel: move rel, width: cols.fields.len(), cols: move cols, ops: [], prog: Program.new(), tests: [], made: []
+        done: std.SecureMap.with_key<str, u64>(base.Caller.seed().key()), outside: .None
+    }
+    f.all_lanes()
+    f
+}
+/// Makes every column that isn't dead a lane of the source, in order.
+fn Flow.all_lanes(mut f: Flow) {
+    if f.ops.len() == 0 { f.ops = Vec.filled(f.cols.fields.len(), 0) }
+    f.width = 0
+    for i in 0..f.ops.len() {
+        if f.ops[i] == DEAD { continue }
+        f.ops[i] = f.prog.lane(f.width, f.cols.fields[i])
+        f.width += 1
+    }
+}
+/// Another column of the source.
+fn Flow.add_lane(mut f: Flow, field: base.Field, about: str) -> Val {
+    let op = f.prog.lane(f.width, base.Field { name: about.clone(), ..field.clone() })
+    f.width += 1
+    Val { op, ty: field.ty, note: field.note.clone(), lit: .None, about: about.clone(), plain: false }
+}
+/// Remembers what a node came to, for `lower`.
+fn Flow.remember(mut f: Flow, key: str, move v: Val) {
+    f.done.insert(key.clone(), f.made.len())
+    f.made.push(move v)
+}
+fn Flow.live(f: Flow) -> Vec<u64> { [i for i in 0..f.ops.len() if f.ops[i] != DEAD] }
+/// Whether column `i` is one of the source as it is.
+fn Flow.bare(f: Flow, i: u64) -> bool { f.prog.ops[f.ops[i]].act is .Lane(_) && f.prog.ops[f.ops[i]].ty == f.cols.fields[i].ty }
+fn Flow.lane_at(f: Flow, op: u64) -> u64 { if f.prog.ops[op].act is .Lane(x) { x } else { DEAD } }
+/// Whether all rows are in memory, so that every column has all of them.
+fn Flow.settled(f: Flow) -> bool { f.kind is .Nothing || (f.kind is .Table && f.tests.len() == 0) }
+
+/// Opens the source and runs `work` on it.
+fn with_input<T>(f: Flow, st: Store, outs: [Emit], work: (Stage, Input) -> Result<T, base.Error>) -> T needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let g = Stage.of(f.prog, f.tests, outs)
+    if f.kind is .Parquet {
+        let file = parquet.Scan.open(f.path)?
+        let done = try {
+            if (Schema { grouped: false, fields: file.fields() }).encode() != f.schema {
+                fail base.Error { class: "ParseError", text: "${parquet.show_path(f.path)} changed after it was scanned: its columns are different now\n  scan it again" }
+            }
+            file.project(g.columns, g.filter.bounds)?
+            let s = Input { kind: .Parquet, parquet: move file, table: base.TableScan.of([], [], 0) }
+            let r = work(g, s)
+            let Input { parquet: back, .. } = move s
+            file = move back
+            (move r)?
+        }
+        file.close()
+        return (move done)?
+    }
+    let layouts: Vec<base.Layout> = [base.Layout.of(p.rows) for p in f.rel.parts]
+    let ends: Vec<u64> = [0]
+    let all: Vec<(Piece, u64)> = []
+    for p in f.rel.parts {
+        for i in 0..p.pieces.len() { all.push((p.pieces[i], p.rows[i / p.width])) }
+        ends.push(all.len())
+    }
+    let views: Vec<base.ColumnView> = [piece_view(st, x.0, x.1) for x in all]
+    let shelves: Vec<base.Shelf> = [base.Shelf.of(layouts[i], f.rel.parts[i].width, views.view_of()[ends[i]..ends[i + 1]], f.rel.parts[i].picked is .Some(_), picks_of(st, f.rel.parts[i])) for i in 0..layouts.len()]
+    let s = Input { kind: .Table, parquet: parquet.Scan.none(), table: base.TableScan.of(shelves, [f.rel.cols[c] for c in g.columns], f.rel.rows) }
+    work(g, s)?
+}
+
+/// Runs a flow and keeps these columns of the rows that are left, or of the first `limit`.
+fn keep(f: Flow, st: Store, outs: [Emit], fields: Vec<base.Field>, limit: u64) -> base.Table needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    for x in fields { if x.ty is .Other { fail base.unsupported("column \"${x.name}\" has type ${x.shown()}, which platelet can't read yet") } }
+    let blocks = with_input<Vec<base.Block>>(f, st, outs) { g, s => try {
+        let sink = base.Keep { types: [e.ty for e in outs] }
+        let out: Vec<base.Block> = []
+        let from: u64 = 0
+        // Without a condition every row counts, so it is known how many units it takes.
+        let step = if limit == ALL { s.units() } else if f.tests.len() == 0 { limit / base.UNIT + 1 } else { std.tasks.Tasks.width() }
+        let left = limit
+        while from < s.units() && left > 0 {
+            let to = std.num.min(s.units(), from + step)
+            for part in move run<base.KeepWorker, Vec<base.Block>, base.Keep>(g, s, sink, from, to)? {
+                for b in move part {
+                    left -= std.num.min(left, b.rows)
+                    if b.rows > 0 { out.push(move b) }
+                }
+            }
+            from = to
+            step *= 2
+        }
+        out
+    } }?
+    base.Table { fields: fields.clone(), blocks: move blocks }
+}
+
+fn Flow.emits(f: Flow, which: [u64]) -> Vec<Emit> { [Emit { op: f.ops[i], ty: f.cols.fields[i].ty } for i in which] }
+fn Flow.fields(f: Flow, which: [u64]) -> Vec<base.Field> { [f.cols.fields[i].clone() for i in which] }
+
+/// Runs what is left to do, so that every column that someone wants lies in memory, of all rows or the first `limit`.
+fn settle(mut f: Flow, mut st: Store, limit: u64) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let live = f.live()
+    if !st.dry {
+        if f.kind is .Table && f.tests.len() == 0 {
+            // Only what is computed needs a run.
+            let fresh: Vec<u64> = [i for i in live if !f.bare(i)]
+            let spots: Vec<base.Spot> = []
+            let k: u64 = 0
+            for i in live {
+                if f.bare(i) { spots.push(f.rel.cols[f.lane_at(f.ops[i])]) }
+                else {
+                    spots.push(base.Spot { shelf: f.rel.parts.len(), column: k })
+                    k += 1
+                }
+            }
+            if fresh.len() > 0 {
+                let t = keep(f, st, f.emits(fresh), f.fields(fresh), ALL)?
+                f.rel.parts.push(st.add(move t))
+            }
+            f.rel.cols = move spots
+            f.rel.tidy()
+        } else {
+            let t = keep(f, st, f.emits(live), f.fields(live), limit)?
+            let n: u64 = 0
+            for b in t.blocks { n += b.rows }
+            f.rel = Rel.of(st.add(move t))
+            // Rows without columns still count.
+            f.rel.rows = n
+        }
+        if f.rel.rows > limit { f.rel.slice(mut st, 0, limit) }
+        if f.rel.rows >= base.NOWHERE.to_u64() { fail base.unsupported("platelet can't hold more than 4,294,967,294 rows in memory at once") }
+        f.kind = .Table
+    }
+    f.prog = Program.new()
+    f.tests = []
+    f.done = std.SecureMap.with_key<str, u64>(base.Caller.seed().key())
+    f.made = []
+    f.all_lanes()
+}
+
+/// Forgets parts that no column is in.
+fn Rel.tidy(mut r: Rel) {
+    let to: Vec<u64> = Vec.filled(r.parts.len(), DEAD)
+    let n: u64 = 0
+    for c in mut r.cols {
+        if to[c.shelf] == DEAD {
+            to[c.shelf] = n
+            n += 1
+        }
+        c.shelf = to[c.shelf]
+    }
+    let parts: Vec<Option<Part>> = [.None for _ in 0..n]
+    let i: u64 = 0
+    for p in move std.mem.take(mut r.parts) {
+        if to[i] != DEAD { parts[to[i]] = .Some(move p) }
+        i += 1
+    }
+    for p in move parts { if move p is .Some(x) { r.parts.push(move x) } }
+}
+
+/// The result: a table with every column.
+fn finish(f: Flow, mut st: Store) -> base.Table needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let all: Vec<u64> = [i for i in 0..f.ops.len()]
+    if whole(f, st) is .Some(owner) {
+        // A table that the query made for itself, whose columns only change places.
+        let t = std.mem.replace(mut st.tables[owner], base.Table { fields: [], blocks: [] })
+        let from: Vec<u64> = [f.rel.cols[f.lane_at(f.ops[i])].column for i in all]
+        let blocks: Vec<base.Block> = []
+        for b in move t.blocks {
+            let base.Block { rows, cols } = move b
+            let left: Vec<Option<base.Column>> = []
+            for c in move cols { left.push(.Some(move c)) }
+            let out: Vec<base.Column> = []
+            for i in from { if std.mem.replace(mut left[f.rel.parts[0].pieces[i].at], .None) is .Some(c) { out.push(move c) } }
+            if rows > 0 { blocks.push(base.Block { rows, cols: move out }) }
+        }
+        return base.Table { fields: f.cols.fields.clone(), blocks: move blocks }
+    }
+    keep(f, st, f.emits(all), f.cols.fields, ALL)?
+}
+
+/// The table that the rows are, all of them and in its order, with no column used twice.
+fn whole(f: Flow, st: Store) -> Option<u64> {
+    if !(f.kind is .Table) || f.tests.len() > 0 || f.rel.parts.len() != 1 || f.ops.len() == 0 || f.rel.parts[0].picked is .Some(_) { return .None }
+    let owner = f.rel.parts[0].pieces[0].owner
+    if owner == GIVEN || st.tables[owner].blocks.len() != f.rel.parts[0].rows.len() { return .None }
+    let width = f.rel.parts[0].width
+    for b in 0..f.rel.parts[0].rows.len() {
+        if st.tables[owner].blocks[b].rows != f.rel.parts[0].rows[b] { return .None }
+        for c in 0..width {
+            let p = f.rel.parts[0].pieces[b * width + c]
+            if p.owner != owner || p.from != 0 || p.at != b * width + f.rel.parts[0].pieces[c].at { return .None }
+        }
+    }
+    if st.tables[owner].fields.len() != width { return .None }
+    let used: Vec<bool> = [false for _ in 0..width]
+    for i in 0..f.ops.len() {
+        if !f.bare(i) { return .None }
+        let c = f.rel.parts[0].pieces[f.rel.cols[f.lane_at(f.ops[i])].column].at
+        if used[c] { return .None }
+        used[c] = true
+    }
+    .Some(owner)
+}

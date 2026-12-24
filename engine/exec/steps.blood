@@ -1,0 +1,334 @@
+/// The steps of a plan. The same code checks a step and runs it: a flow that is only checked has columns but no rows.
+namespace exec
+
+/// The columns that later steps need from this one, or all of them.
+struct Wanted { all: bool, names: std.SecureMap<str, bool> }
+fn Wanted.new(all: bool) -> Wanted needs { base.Caller } { Wanted { all, names: std.SecureMap.with_key<str, bool>(base.Caller.seed().key()) } }
+fn Wanted.has(w: Wanted, name: str) -> bool { w.all || w.names.contains_str(name) }
+fn Wanted.add(mut w: Wanted, name: str) { if !w.names.contains_str(name) { w.names.insert(name.clone(), true) } }
+/// Every column that an expression reads.
+fn Wanted.reads(mut w: Wanted, n: Node) {
+    match n {
+        .Column(name) => w.add(name),
+        .Call { args, .. } => for a in args { w.reads(a) },
+        _ => (),
+    }
+}
+
+/// What checking a step found out, for running it: the columns after it, and whether it answers one row whatever comes in.
+struct Found { fields: Vec<base.Field>, single: bool }
+
+fn apply(mut f: Flow, mut st: Store, step: Node, want: Wanted, found: Found) -> bool needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let .Call { name, args, options } = step else { fail garbled() }
+    match name {
+        "filter" => filter(mut f, mut st, args)?,
+        "select" => return project(mut f, mut st, args, want, found, false)?,
+        "with_columns" => return project(mut f, mut st, args, want, found, true)?,
+        "drop" => drop_columns(mut f, args)?,
+        "rename" => rename(mut f, options)?,
+        "slice" => slice(mut f, mut st, options)?,
+        "tail" => {
+            if options.len() != 1 { fail garbled() }
+            let .Int(n) = options[0] else { fail garbled() }
+            cut_rows(mut f, mut st, 0 - n, .Some(n.to_u64()))?
+        },
+        "sort" => sort(mut f, mut st, args, options)?,
+        "group_by" => {
+            if options.len() != 1 { fail garbled() }
+            let .Int(keys) = options[0] else { fail garbled() }
+            if keys < 0 || keys.to_u64() > args.len() { fail garbled() }
+            group_by(mut f, mut st, args, keys.to_u64(), want, found)?
+        },
+        _ => fail base.unsupported("platelet has no step \"$name\" yet"),
+    }
+    false
+}
+
+fn filter(mut f: Flow, mut st: Store, args: [Node]) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let nodes: Vec<Node> = []
+    for a in args { nodes.push(spread(a, [])?) }
+    resolve(mut f, mut st, nodes, false)?
+    for n in nodes {
+        let v = lower(mut f, n)?
+        if v.lit is .Some(l) { if !(l is .Bool(_)) { fail base.mismatch("a filter needs a condition, not ${v.shown()}") } }
+        let c = typed(mut f.prog, v)?
+        if !(c.ty is .Boolean) {
+            let hint = if c.plain && is_number(c.ty) { "\n  compare it with something: pl.col(\"${c.about}\") > 0" } else { "\n  compare it with something" }
+            fail base.mismatch("a filter needs a Boolean, not ${c.shown()}$hint")
+        }
+        add_tests(mut f, c.op)
+    }
+}
+/// Every part of an `&` is a test of its own.
+fn add_tests(mut f: Flow, op: u64) {
+    if f.prog.ops[op].act is .Apply { f: what, args } {
+        if what is .And {
+            let (a, b) = (args[0], args[1])
+            add_tests(mut f, a)
+            add_tests(mut f, b)
+            return
+        }
+    }
+    if !f.tests.contains(op) { f.tests.push(op) }
+}
+
+/// The name under any alias, if there is nothing else.
+fn bare_name(n: Node) -> Option<str> {
+    match n {
+        .Column(name) => .Some(name.clone()),
+        .Call { name, args, .. } => if name == "alias" && args.len() == 1 { bare_name(args[0]) } else { .None },
+        _ => .None,
+    }
+}
+
+/// `select` and `with_columns`. Answers whether the result has one row whatever comes in.
+fn project(mut f: Flow, mut st: Store, args: [Node], want: Wanted, found: Found, more: bool) -> bool needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let names: Vec<str> = []
+    let seen = std.SecureMap.with_key<str, u64>(base.Caller.seed().key())
+    for a in args {
+        if bare_name(a) is .Some(c) {
+            let _ = find_field(f.cols, c) catch { e => fail base.Error { class: e.class.clone(), text: "${e.text}\n  if the text itself is meant: pl.lit(\"$c\")" } }
+        }
+        let name = name_of(a)?
+        if seen.contains_str(name) { fail twice(name) }
+        seen.insert(name.clone(), names.len())
+        names.push(move name)
+    }
+    // Which of them someone needs. The rest is only checked.
+    let nodes: Vec<Node> = []
+    let which: Vec<u64> = []
+    for i in 0..args.len() {
+        if !want.has(names[i]) { continue }
+        nodes.push(spread(args[i], [])?)
+        which.push(i)
+    }
+    let single = !more && args.len() > 0 && (if st.dry { is_single(args)? } else { found.single })
+    resolve(mut f, mut st, nodes, single)?
+    let vals: Vec<Option<Val>> = [.None for _ in args]
+    for k in 0..nodes.len() {
+        let v = lower(mut f, nodes[k])?
+        vals[which[k]] = .Some(typed(mut f.prog, v)?)
+    }
+    let fields: Vec<base.Field> = []
+    let ops: Vec<u64> = []
+    if more {
+        fields = f.cols.fields.clone()
+        ops = f.ops.clone()
+    }
+    for i in 0..args.len() {
+        let at = fields.len()
+        if more { if f.cols.at.get_cloned_str(names[i]) is .Some(x) { at = x } }
+        let place = if at == fields.len() && (!st.dry && !want.all) { place_of(found.fields, names[i]) } else { 0 }
+        let (field, op) = if vals[i] is .Some(v) { (base.Field { name: names[i].clone(), ty: v.ty, note: v.note.clone() }, v.op) } else { (found.fields[place].clone(), DEAD) }
+        if at < f.cols.fields.len() && more && at < fields.len() {
+            fields[at] = if op == DEAD { found.fields[at].clone() } else { move field }
+            ops[at] = op
+        } else {
+            fields.push(move field)
+            ops.push(op)
+        }
+    }
+    f.cols = Columns.of(move fields)
+    f.ops = move ops
+    if single {
+        // The rows that came in have all been looked at.
+        f.kind = if st.dry { .Nothing } else { .Table }
+        f.rel = Rel { rows: 1, parts: [], cols: [] }
+        f.tests = []
+        settle(mut f, mut st, ALL)?
+    } else if args.len() == 0 && !more {
+        f.kind = if st.dry { .Nothing } else { .Table }
+        f.rel = Rel.none()
+        f.tests = []
+    }
+    single
+}
+fn place_of(fields: [base.Field], name: str) -> u64 {
+    for i in 0..fields.len() { if fields[i].name == name { return i } }
+    0
+}
+fn twice(name: str) -> base.Error { base.Error { class: "DuplicateColumnError", text: "the result would have two columns named \"$name\"\n  rename one: .alias(\"other_name\")" } }
+
+/// Whether these only have constants and aggregates of all rows.
+fn is_single(args: [Node]) -> bool fails { base.Error } {
+    for a in args { if has_rows(a)? { return false } }
+    true
+}
+fn has_rows(n: Node) -> bool fails { base.Error } {
+    match n {
+        .Column(_) => true,
+        .Call { name, args, options } => {
+            let role = called(name, args, options)?.role
+            if role is .Rows || role is .Reduce(_) { return false }
+            if is_wide(role) { return true }
+            for a in args { if has_rows(a)? { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+fn drop_columns(mut f: Flow, args: [Node]) needs { base.Caller } fails { base.Error } {
+    let gone: Vec<bool> = [false for _ in f.ops]
+    for a in args {
+        let .Column(name) = a else { fail garbled() }
+        gone[find_field(f.cols, name)?] = true
+    }
+    let left: Vec<u64> = [i for i in 0..gone.len() if !gone[i]]
+    let fields: Vec<base.Field> = f.fields(left)
+    f.ops = [f.ops[i] for i in left]
+    f.cols = Columns.of(move fields)
+}
+
+fn rename(mut f: Flow, options: [base.Literal]) needs { base.Caller } fails { base.Error } {
+    let fields = f.cols.fields.clone()
+    if options.len() % 2 != 0 { fail garbled() }
+    for i in 0..options.len() / 2 {
+        let .Text(old) = options[i * 2] else { fail garbled() }
+        let .Text(new) = options[i * 2 + 1] else { fail garbled() }
+        fields[find_field(f.cols, old)?].name = new.clone()
+    }
+    check_unique(fields)?
+    f.cols = Columns.of(move fields)
+}
+fn check_unique(fields: [base.Field]) needs { base.Caller } fails { base.Error } {
+    let seen = std.SecureMap.with_key<str, bool>(base.Caller.seed().key())
+    for x in fields {
+        if seen.contains_str(x.name) { fail twice(x.name) }
+        seen.insert(x.name.clone(), true)
+    }
+}
+
+fn slice(mut f: Flow, mut st: Store, options: [base.Literal]) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if options.len() != 2 { fail garbled() }
+    let .Int(from) = options[0] else { fail garbled() }
+    let n: Option<u64> = if options[1] is .Int(n) { if n < 0 { fail garbled() } else { .Some(n.to_u64()) } } else { .None }
+    cut_rows(mut f, mut st, from, n)?
+}
+/// Keeps `n` rows from `from` on, which counts from the end if it is negative.
+fn cut_rows(mut f: Flow, mut st: Store, from: i64, n: Option<u64>) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if st.dry { return }
+    let limit = if from >= 0 { if n is .Some(k) { if k > ALL - from.to_u64() { ALL } else { from.to_u64() + k } } else { ALL } } else { ALL }
+    if !f.settled() { settle(mut f, mut st, limit)? }
+    let rows = f.rel.rows
+    let back = if from < 0 { (from + 1).abs().to_u64() + 1 } else { 0 }
+    let start = if from >= 0 { std.num.min(from.to_u64(), rows) } else { rows - std.num.min(back, rows) }
+    // A slice that begins before the first row ends as much earlier.
+    let short = if from < 0 && back > rows { back - rows } else { 0 }
+    let count = if n is .Some(k) { std.num.min(k - std.num.min(k, short), rows - start) } else { rows - start }
+    f.rel.slice(mut st, start, count)
+}
+
+fn sort(mut f: Flow, mut st: Store, args: [Node], options: [base.Literal]) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if options.len() != args.len() * 2 { fail garbled() }
+    let nodes: Vec<Node> = []
+    for a in args { nodes.push(spread(a, [])?) }
+    resolve(mut f, mut st, nodes, false)?
+    if !st.dry && !f.settled() {
+        settle(mut f, mut st, ALL)?
+        resolve(mut f, mut st, nodes, false)?
+    }
+    let by: Vec<rows.By> = []
+    let keys: Vec<Emit> = []
+    for i in 0..nodes.len() {
+        let v = lower(mut f, nodes[i])?
+        if !has_rows(nodes[i])? { fail base.mismatch("sort needs a key with a value for every row, not ${v.shown()}") }
+        let .Bool(down) = options[i] else { fail garbled() }
+        let .Bool(last) = options[args.len() + i] else { fail garbled() }
+        by.push(rows.By { ty: v.ty, down, last })
+        keys.push(Emit { op: v.op, ty: v.ty })
+    }
+    if st.dry || keys.len() == 0 { return }
+    let order = with_input<Vec<u32>>(f, st, keys) { g, s => try {
+        let sink = rows.Pile { by: by.clone() }
+        rows.order(by, run<rows.PileWorker, rows.Stack, rows.Pile>(g, s, sink, 0, s.units())?)?
+    } }?
+    f.rel.pick(mut st, move order)
+}
+
+/// One row for each group: the keys, then the aggregates.
+fn group_by(mut f: Flow, mut st: Store, args: [Node], keys: u64, want: Wanted, found: Found) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let names: Vec<str> = []
+    let seen = std.SecureMap.with_key<str, bool>(base.Caller.seed().key())
+    for a in args {
+        let name = name_of(a)?
+        if seen.contains_str(name) { fail twice(name) }
+        seen.insert(name.clone(), true)
+        names.push(move name)
+    }
+    let by: Vec<Node> = []
+    for a in args[0..keys] { by.push(spread(a, [])?) }
+    let of: Vec<Node> = []
+    let which: Vec<u64> = []
+    let calls: Vec<Node> = []
+    for i in keys..args.len() {
+        if !want.has(names[i]) { continue }
+        let n = in_groups(args[i], by, mut calls)?
+        of.push(move n)
+        which.push(i)
+    }
+    // What the aggregates and the keys are computed from may need several rows itself.
+    let first: Vec<Node> = by.clone()
+    for c in calls { if c is .Call { args: inner, .. } { for a in inner { first.push(a.clone()) } } }
+    resolve(mut f, mut st, first, false)?
+    let vals: Vec<Val> = []
+    for n in by {
+        let v = lower(mut f, n)?
+        vals.push(typed(mut f.prog, v)?)
+    }
+    let t = Tally.new(vals)
+    t.show_keys()
+    for c in calls { tally(mut f, mut t, c)? }
+    let made = if st.dry { base.Table { fields: t.fields.clone(), blocks: [] } } else { group_stage(f, st, t)? }
+    let part = st.add(move made)
+    let g = Flow.over(st, move part)
+    let fields: Vec<base.Field> = []
+    let ops: Vec<u64> = []
+    for i in 0..keys {
+        let v = g.add_lane(t.fields[i], t.fields[i].name)
+        fields.push(base.Field { name: names[i].clone(), ty: v.ty, note: v.note.clone() })
+        ops.push(v.op)
+    }
+    for i in 0..calls.len() {
+        let v = g.add_lane(t.fields[keys + i], t.fields[keys + i].name)
+        g.remember(node_key(calls[i]), move v)
+    }
+    g.outside = .Some(Columns.of(f.cols.fields.clone()))
+    let k: u64 = 0
+    for i in keys..args.len() {
+        if k < which.len() && which[k] == i {
+            let v = lower(mut g, of[k])?
+            let x = typed(mut g.prog, v)?
+            fields.push(base.Field { name: names[i].clone(), ty: x.ty, note: x.note.clone() })
+            ops.push(x.op)
+            k += 1
+        } else {
+            fields.push(found.fields[i].clone())
+            ops.push(DEAD)
+        }
+    }
+    g.outside = .None
+    g.cols = Columns.of(move fields)
+    g.ops = move ops
+    f = move g
+}
+
+/// Collects the aggregates of an expression in `agg`. Aggregates and windows inside them see the rows of one group.
+fn in_groups(n: Node, by: [Node], mut calls: Vec<Node>) -> Node fails { base.Error } {
+    let .Call { name, args, options } = n else { return n.clone() }
+    let role = called(name, args, options)?.role
+    if role is .Over { fail base.unsupported("over() inside agg() isn't supported yet") }
+    if is_wide(role) && !(role is .Rows || role is .Reduce(_)) { fail base.mismatch("$name() has many values in a group, and platelet has no lists\n  aggregate it, such as .sum(), or .first()") }
+    let inner: Vec<Node> = []
+    if is_wide(role) {
+        for a in args { inner.push(spread(a, by)?) }
+        let out: Node = .Call { name: name.clone(), args: move inner, options: options.clone() }
+        let key = node_key(out)
+        let there = false
+        for c in calls { there = there || node_key(c) == key }
+        if !there { calls.push(out.clone()) }
+        return out
+    }
+    for a in args { inner.push(in_groups(a, by, mut calls)?) }
+    .Call { name: name.clone(), args: move inner, options: options.clone() }
+}

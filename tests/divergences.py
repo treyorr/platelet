@@ -85,6 +85,11 @@ DIVERGENCES = {
         "they become microseconds, and raise CastError if that would lose something",
         "there is one Datetime type",
     ),
+    "date-inference": Divergence(
+        "without a format, to_date takes the one that fits the first value, and reads 24-02-29 as 24 February 2029",
+        "every value may begin with the year or the day, and the year has four digits",
+        "a guess that depends on the first row, or reads one date as another, is a silent wrong number",
+    ),
     "csv-big-integers": Divergence(
         "CSV integers beyond Int64 are read as Int128",
         "UInt64 if every value of the column fits, else String",
@@ -163,10 +168,10 @@ AMBIGUITIES = {
         "-0.0 sorts first",
     ),
     "negative-zero-among-keys": Ambiguity(
-        "group_by on several keys shows a -0.0 key as 0.0",
-        "it shows the first value seen, as both engines do for a single key and for unique()",
+        "group_by shows a zero key as 0.0 if there are several keys, and for one key as either zero: -0.0 at 20 rows where 0.0 came first",
+        "it shows the first value seen in short columns, and -0.0 at 1,023 rows where 0.0 came first",
         "the first value seen",
-        "one rule for any number of keys",
+        "one rule for any number of keys and rows",
     ),
     "unselected-cast-in-agg": Ambiguity(
         "a cast in agg can't fail on a value that when/then doesn't select, as both engines have it in select",

@@ -1,52 +1,47 @@
-/// Runs a pipeline: workers take units from a queue, filter them batch by batch, and feed a sink.
+/// Runs a pipeline: workers take units from a queue, filter them batch by batch, compute, and feed a sink.
 namespace exec
 
-/// The part of a worker that filters.
-struct Filtering {
-    verdicts: Vec<Verdicts>
-    sel: Vec<u64>
-    masks: Vec<u64>         // a stack of bitmaps, for filters with `|`
-}
-fn Filtering.new(f: Filter) -> Filtering {
-    let deep: u64 = 1
-    for ops in f.all { deep = std.num.max(deep, ops.len()) }
-    Filtering { verdicts: [Verdicts { dict: 0, table: [] } for _ in f.leaves], sel: Vec.filled(base.words(base.BATCH), 0), masks: Vec.filled(deep * base.words(base.BATCH), 0) }
-}
-
-/// Evaluates the filter over a batch of `n` rows into `w.sel`. Answers how many rows it keeps. Columns are loaded only
-/// while there are rows left.
-fn select(q: Query, s: Input, n: u64, mut c: Cursor, mut w: Filtering) -> u64 needs { std.sys.Fs } fails { base.Error } {
-    let nw = base.words(n)
-    for i in 0..nw { w.sel[i] = base.low_bits(n - i * 64) }
-    let m = n
-    for ops in q.filter.all {
-        if m == 0 { return 0 }
+/// Finds the rows of the batch that count. Columns are loaded only while there are rows left.
+fn select(g: Stage, s: Input, mut c: Cursor, mut m: Machine) needs { std.sys.Fs } fails { base.Error } {
+    let nw = base.words(m.rows)
+    for ops in g.filter.all {
+        if m.kept == 0 { return }
         let depth: u64 = 0
         for op in ops {
             if op is .Leaf(l) {
-                let column = q.filter.leaves[l].column
-                c.load(s, column)?
-                test_leaf(c.lane(s, column), q.filter.leaves[l], mut w.verdicts[l], mut w.masks.slice_mut(depth * nw, depth * nw + nw))
+                let lane = g.filter.leaves[l].lane
+                load(g, s, lane, mut c, mut m)?
+                test_leaf(c.lane(s, lane), g.filter.leaves[l], mut m.verdicts[l], mut m.scratch, mut m.masks.slice_mut(depth * nw, depth * nw + nw))
                 depth += 1
             } else {
                 depth -= 1
                 let below = (depth - 1) * nw
                 for i in 0..nw {
-                    let x = w.masks[below + i]
-                    let y = w.masks[depth * nw + i]
-                    w.masks[below + i] = if op is .Both { x & y } else { x | y }
+                    let x = m.masks[below + i]
+                    let y = m.masks[depth * nw + i]
+                    m.masks[below + i] = if op is .Both { x & y } else { x | y }
                 }
             }
         }
-        for i in 0..nw { w.sel[i] &= w.masks[i] }
-        m = base.count_bits(w.sel.view_of()[0..nw])
+        for i in 0..nw { m.sel[i] &= m.masks[i] }
+        m.kept = base.count_bits(m.sel.view_of()[0..nw])
     }
-    m
+    for t in 0..g.tests.len() {
+        if m.kept == 0 { return }
+        compute(g, s, g.needs[t], mut c, mut m)?
+        let i = g.tests[t]
+        no_bad(g, s, c, m, i)?
+        let hits: Vec<u64> = m.slots[i].r.words.view_of()[0..base.words(m.kept)].to_vec()
+        if m.slots[i].r.nulls { for w in 0..hits.len() { hits[w] &= m.slots[i].r.valid[w] } }
+        let kept = base.count_bits(hits)
+        if kept == m.kept { continue }
+        base.narrow(mut m.sel.slice_mut(0, nw), hits)
+        m.kept = kept
+        m.turn += 1
+    }
 }
 
-fn picked(c: Cursor, s: Input, i: u64, sel: [u64], kept: u64) -> base.Lane from { c, s, sel } { base.Lane { sel, kept, ..c.lane(s, i) } }
-
-fn run_unit<W, P, S: base.Sink<W, P>>(q: Query, s: Input, sink: S, unit: u64, mut c: Cursor, mut f: Filtering, mut w: W) -> P needs { std.sys.Fs, base.Caller } fails { base.Error } {
+fn run_unit<W, P, S: base.Sink<W, P>>(g: Stage, s: Input, sink: S, unit: u64, mut c: Cursor, mut m: Machine, mut w: W) -> P needs { std.sys.Fs, base.Caller } fails { base.Error } {
     let rows = s.rows(unit)
     let seen: u64 = 0
     let hits: u64 = 0
@@ -56,29 +51,33 @@ fn run_unit<W, P, S: base.Sink<W, P>>(q: Query, s: Input, sink: S, unit: u64, mu
         if base.Caller.stopped() { fail base.stopped() }
         let n = c.next(s)?
         if n == 0 { break }
-        let m = select(q, s, n, mut c, mut f)?
+        m.begin(n)
+        select(g, s, mut c, mut m)?
         seen += n
-        hits += m
-        if m == 0 { continue }
-        for i in q.lanes { c.load(s, i)? }
-        let sel = f.sel.view_of()[0..if m < n { base.words(n) } else { 0 }]
-        let lanes: Vec<base.Lane> = [picked(c, s, i, sel, m) for i in q.lanes]
-        base.Sink.take<S>(sink, mut w, lanes, m, (hits.to_f64() / seen.to_f64() * rows.to_f64()).to_u64())?
+        hits += m.kept
+        if m.kept == 0 { continue }
+        compute(g, s, g.rest, mut c, mut m)?
+        for e in g.outs {
+            if g.prog.ops[e.op].act is .Lane(x) { load(g, s, g.place[x], mut c, mut m)? }
+            else { no_bad(g, s, c, m, e.op)? }
+        }
+        let lanes: Vec<base.Lane> = [emitted(g, s, c, m, e) for e in g.outs]
+        base.Sink.take<S>(sink, mut w, lanes, m.kept, (hits.to_f64() / seen.to_f64() * rows.to_f64()).to_u64())?
     }
     base.Sink.close<S>(sink, mut w)?
 }
 
-fn worker<W, P, S: base.Sink<W, P>>(q: Query, s: Input, sink: S, units: base.Queue) -> base.Lot<P> needs { std.sys.Fs, base.Caller } {
+fn worker<W, P, S: base.Sink<W, P>>(g: Stage, s: Input, sink: S, first: u64, units: base.Queue) -> base.Lot<P> needs { std.sys.Fs, base.Caller } {
     let out = base.Lot.new<P>()
     let c = s.cursor()
-    let f = Filtering.new(q.filter)
+    let m = g.machine()
     let w = base.Sink.start<S>(sink)
-    while units.take() is .Some(i) { out.put(units, i, try run_unit<W, P, S>(q, s, sink, i, mut c, mut f, mut w)) }
+    while units.take() is .Some(i) { out.put(units, i, try run_unit<W, P, S>(g, s, sink, first + i, mut c, mut m, mut w)) }
     out
 }
 
-/// What the sink made of each unit, in order.
-fn run<W, P, S: base.Sink<W, P>>(q: Query, s: Input, sink: S) -> Vec<P> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    let units = base.Queue.of(s.units())
-    base.in_order(std.tasks.run_workers(units.width()) { _ => worker<W, P, S>(q, s, sink, units) })?
+/// What the sink made of units `from..to`, in order.
+fn run<W, P, S: base.Sink<W, P>>(g: Stage, s: Input, sink: S, from: u64, to: u64) -> Vec<P> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let units = base.Queue.of(to - from)
+    base.in_order(std.tasks.run_workers(units.width()) { _ => worker<W, P, S>(g, s, sink, from, units) })?
 }

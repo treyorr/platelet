@@ -185,10 +185,8 @@ bitmaps of the nulls and of the rows that count. Whoever takes it decides how mu
 dictionary, a group key stays a code, a sum widens, a frame moves the bytes.
 
 **Shared at rest, slices in flight.** A frame that Python can see is a `Shared<Frame>` in `ffi`: a list of places, and the
-owner of the memory they point to. Select, rename and slice of a collected frame are to copy nothing but places, which
-isn't built yet. Operators never touch
-`Shared`: a query borrows its sources as slices for as long as it runs, and works in buffers owned by its
-workers.
+owner of the memory they point to. Operators never touch `Shared`: a query borrows its sources as slices for as long as it runs,
+and works in buffers owned by its workers. The result owns its memory, so collecting a selection of a collected frame copies it.
 
 **Handles.** Python holds `u64` handles with a generation number, so a stale handle is refused rather than
 followed. The table has 65,535 slots, so we use one per frame and one per exported batch, never one per column.
@@ -200,12 +198,25 @@ only valid while something later still uses the buffer.
 
 **Plans.** Each Python method appends one step and asks the engine to check it against the input schema.
 The answer is the new schema or an error, so checking keeps no state and leaks no handles. `collect()`
-sends the whole plan. The optimizer pushes down projections, filters and limits, folds constants, shares
-repeated expressions, and drops order that nothing observes.
+sends the whole plan.
 
-**Stages.** A plan is cut where an operator needs all its rows: group-by, join build, sort, unique, windows. Each piece is a
-pipeline of a source (Parquet, CSV or a frame), steps that work batch by batch (filter, project, probe), and a sink
-(a frame, a group table, sort runs, a file).
+**Flows.** There is no tree that is rewritten until it is good. The steps are applied one after the other to a *flow*: a source, a
+program of expressions, the tests a row must pass, and which expression each column of the frame is. A filter adds a test, a
+projection changes which expressions the columns are, and nothing runs. So filters and projections are pushed into the scan by
+construction, repeated expressions are one operation, and constants fold as they are added. A step that needs all rows runs the
+flow so far as one pipeline: a source (Parquet, CSV or a frame), the program and tests batch by batch, and a sink (a frame, a group
+table, sort keys, a file). What comes out is a table in the query's store, and the flow goes on from there.
+
+An expression may need all rows in the middle, as in `x - x.mean()`. Such parts are computed first, become columns of the source,
+and the rest of the expression goes on as if they had always been there.
+
+**Checking runs the same code.** `check` applies the step to a flow without rows, so an expression that passes is one that can run,
+and the rules are written once. `collect()` too first applies the steps dry, then goes back over them to see which columns
+each needs, and then runs them without the others. `explain()` prints what the dry run did.
+
+**Rows are picked, not moved.** A sort leaves a list of row numbers, and so does a join for each side. The columns stay where they are
+and are gathered by whichever step reads them next, a batch at a time. A column that no one reads costs nothing, and a filter
+after a sort gathers only the columns it tests.
 
 A sink is a trait. A source can't be one, because Blood's traits are pure and a source reads files. So every source has
 the same few functions, and `exec` holds a tag and picks the source once per batch and column, which costs nothing
@@ -233,12 +244,15 @@ every 50 ms and lets Python run its signal handlers; when a worker there runs ou
 others are done. If a handler raises, the query unwinds like any failure, so nothing leaks. A single page is
 decompressed without asking. Queries on other threads can't be interrupted, as Python runs no handlers there.
 
-**Filters** produce bitmaps that combine with `&`. Columns are compacted once, after the last predicate.
+**Filters.** Comparisons of a column with a constant, and `&`, `|` and `~` of those, test the column where it lies: a dictionary
+once per entry, numbers at their own width. They go first and leave a bitmap. Other tests are computed for the rows left. Columns are
+compacted once, after the last test, and only then loaded.
 
-**Expressions** compile to a short program over batch registers. Repeated parts run once. An operation that can fail
+**Expressions** compile to a short program over batch registers. An operation that can fail
 reports the rows where it did, and they count only if the row is still selected and `when/then` chose that branch.
 
-**Group-by.** A unit aggregates into its own small table. If its keys turn out mostly distinct, judged by how often the
+**Group-by.** A single key that isn't text is a word, and a single text a view. Several keys are packed into one text of a few bytes
+per value, so there are two kinds of tables whatever the keys. A unit aggregates into its own small table. If its keys turn out mostly distinct, judged by how often the
 first rows repeat a key, the table is given up and the unit's remaining rows are partitioned by hash. Each partition is
 then merged into a table sized from its row count. The choice depends only on the data.
 
@@ -246,8 +260,13 @@ then merged into a table sized from its row count. The choice depends only on th
 the output position of a group the number of marks before it, and groups inside a partition are already in
 ascending order, so the output is filled in parallel, one chunk at a time.
 
+**Sort.** Every key becomes a number whose unsigned order is the order asked for, nulls and descending included, and as many as fit
+share a word. The rows are cut into ranges of about equal count by their first word, at values found in a sample taken at fixed places,
+and each range is radix-sorted by one worker. Rows that tie are ordered by the words after it, and last by position. Text gives
+its first eight bytes, and only ties look at the rest.
+
 **Join.** Small builds use one shared read-only table, large ones partition both sides. Output is assembled in
-probe order. **Sort** normalizes keys to `u64`, splits them into ranges of equal count, and radix-sorts each.
+probe order.
 
 **Out of core.** Scans, filters, projections and low-cardinality aggregates run in memory that doesn't grow with
 the input. High-cardinality group-by, join builds and sort hold their data, and `explain()` says so. We

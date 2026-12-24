@@ -46,7 +46,8 @@ pub fn scan(source: [u8], to: u64) -> i32 {
 
 @export("pl_check")
 pub fn check(schema: [u8], step: [u8], to: u64) -> i32 {
-    provide { C, Calling(0) } {
+    // Checking takes no files and no workers, but it is the same code that runs.
+    provide { C, Calling(0), std.sys.SystemFs, std.tasks.PoolTasks } {
         try {
             let s = exec.check(schema, step)?
             C.reply(to, s)
@@ -58,9 +59,13 @@ pub fn check(schema: [u8], step: [u8], to: u64) -> i32 {
 /// How a plan would run, as text.
 @export("pl_explain")
 pub fn explain(plan: [u8], to: u64) -> i32 {
-    provide { C, Calling(0) } {
+    provide { C, Calling(0), std.sys.SystemFs, std.tasks.PoolTasks } {
         try {
-            let s = exec.explain(plan)?
+            let handles = exec.frames(plan)?
+            let held = Vec.new_linear<Shared<Frame>>()
+            let (given, _) = hold(handles, mut held)
+            Vec.drain_with(move held) { move f => drop_frame(move f) }
+            let s = exec.explain(plan, given)?
             C.reply(to, std.bytes.of_str(s))
             OK
         } catch { e => refuse(to, e) }
@@ -107,6 +112,16 @@ fn park(move made: Result<Frame, base.Error>, to: u64) -> u64 needs { C } {
 fn run(plan: [u8]) -> Frame needs { C, base.Caller, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { base.Error } {
     let handles = exec.frames(plan)?
     let held = Vec.new_linear<Shared<Frame>>()
+    let (given, places) = hold(handles, mut held)
+    let cols: Vec<base.ColumnView> = [column_at(p) for p in places]
+    let made = try exec.collect(plan, given, cols)
+    // The views are only good for as long as someone holds the frames.
+    Vec.drain_with(move held) { move f => drop_frame(move f) }
+    Frame.of((move made)?)
+}
+
+/// The frames behind these handles, and the places of all their columns.
+fn hold(handles: [u64], mut held: Vec<Shared<Frame>>) -> (Vec<exec.Given>, Vec<Place>) needs { C } {
     let given: Vec<exec.Given> = []
     let places: Vec<Place> = []
     for h in handles {
@@ -119,11 +134,7 @@ fn run(plan: [u8]) -> Frame needs { C, base.Caller, std.Unsafe, std.sys.Fs, std.
             held.push_linear(move f)
         }
     }
-    let cols: Vec<base.ColumnView> = [column_at(p) for p in places]
-    let made = try exec.collect(plan, given, cols)
-    // The views are only good for as long as someone holds the frames.
-    Vec.drain_with(move held) { move f => drop_frame(move f) }
-    Frame.of((move made)?)
+    (given, places)
 }
 
 fn full() -> base.Error { base.Error { class: "EngineError", text: "too many frames and exported batches are alive (65,535 at most)" } }

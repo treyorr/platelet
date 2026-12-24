@@ -1,0 +1,216 @@
+/// Runs a program over batches. Each operation has a register, which is filled when something needs it and holds until other
+/// rows count.
+namespace exec
+
+/// An operation as a column of this type. The type may be wider than the operation's own, which is the same in flight.
+@derive(Copy, Eq)
+struct Emit { op: u64, ty: base.Type }
+
+/// What a pipeline does between its source and its sink.
+struct Stage {
+    prog: Program
+    columns: Vec<u64>           // of the source that are read; the scan's lanes
+    place: Vec<u64>             // by column of the source: its lane
+    filter: Filter
+    tests: Vec<u64>             // Booleans that have to hold as well
+    needs: Vec<Vec<u64>>        // by test: the operations to run for it, in order
+    outs: Vec<Emit>             // what the sink gets
+    rest: Vec<u64>              // the operations to run for that
+}
+
+fn Stage.of(prog: Program, tests: [u64], outs: [Emit]) -> Stage {
+    let roots: Vec<u64> = tests.to_vec()
+    for e in outs { roots.push(e.op) }
+    let used: Vec<bool> = prog.reach(roots)
+    let columns: Vec<u64> = []
+    let place: Vec<u64> = []
+    for i in 0..used.len() {
+        if !used[i] { continue }
+        if prog.ops[i].act is .Lane(x) {
+            while place.len() <= x { place.push(0) }
+            place[x] = columns.len()
+            columns.push(x)
+        }
+    }
+    let (filter, slow) = Filter.of(prog, tests, place)
+    let needs: Vec<Vec<u64>> = [steps(prog, [t]) for t in slow]
+    let made: Vec<u64> = [e.op for e in outs if !raw(prog, e)]
+    let rest = steps(prog, made)
+    Stage { prog: prog.clone(), columns: move columns, place: move place, filter: move filter, tests: move slow, needs: move needs, outs: outs.to_vec(), rest: move rest }
+}
+fn steps(prog: Program, roots: [u64]) -> Vec<u64> {
+    let used: Vec<bool> = prog.reach(roots)
+    [i for i in 0..used.len() if used[i]]
+}
+/// Whether the sink can have the source's lane as it is.
+fn raw(prog: Program, e: Emit) -> bool { prog.ops[e.op].act is .Lane(_) && prog.ops[e.op].ty.kind() == e.ty.kind() && (prog.ops[e.op].ty is .Boolean) == (e.ty is .Boolean) }
+
+struct Slot { r: base.Register, bad: scalar.Bad, turn: u64 }
+struct Machine {
+    slots: Vec<Slot>            // by operation
+    loaded: Vec<bool>           // by lane, for this batch
+    turn: u64                   // changes with the rows that count
+    rows: u64                   // of the batch
+    kept: u64                   // of those, how many count
+    sel: Vec<u64>               // which ones; all are if there are as many
+    masks: Vec<u64>
+    verdicts: Vec<Verdicts>
+    scratch: base.Register
+}
+fn Stage.machine(g: Stage) -> Machine {
+    let deep: u64 = 1
+    for ops in g.filter.all { deep = std.num.max(deep, ops.len()) }
+    Machine {
+        slots: [Slot { r: base.Register.new(), bad: scalar.Bad.new(), turn: 0 } for _ in g.prog.ops], loaded: [false for _ in g.columns], turn: 0, rows: 0, kept: 0
+        sel: Vec.filled(base.words(base.BATCH) + 1, 0), masks: Vec.filled(deep * base.words(base.BATCH), 0), verdicts: [Verdicts { dict: 0, table: [] } for _ in g.filter.leaves], scratch: base.Register.new()
+    }
+}
+fn Machine.begin(mut m: Machine, rows: u64) {
+    m.rows = rows
+    m.kept = rows
+    m.turn += 1
+    for l in mut m.loaded { l = false }
+    for i in 0..base.words(rows) { m.sel[i] = base.low_bits(rows - i * 64) }
+}
+
+/// The rows that count, as a lane has them.
+fn Machine.chosen(m: Machine) -> [u64] from { m } { m.sel.view_of()[0..if m.kept < m.rows { base.words(m.rows) } else { 0 }] }
+
+fn load(g: Stage, s: Input, lane: u64, mut c: Cursor, mut m: Machine) needs { std.sys.Fs } fails { base.Error } {
+    if m.loaded[lane] { return }
+    c.load(s, lane)?
+    m.loaded[lane] = true
+}
+
+/// Runs operations that haven't run for the rows that count now. What they need comes before them.
+fn compute(g: Stage, s: Input, ops: [u64], mut c: Cursor, mut m: Machine) needs { std.sys.Fs } fails { base.Error } {
+    for i in ops {
+        if m.slots[i].turn == m.turn { continue }
+        if g.prog.ops[i].act is .Lane(x) { load(g, s, g.place[x], mut c, mut m)? }
+        let r = std.mem.replace(mut m.slots[i].r, base.Register.new())
+        let bad = std.mem.replace(mut m.slots[i].bad, scalar.Bad.new())
+        let done = try fill(g, s, c, m, i, mut r, mut bad)
+        m.slots[i].r = move r
+        m.slots[i].bad = move bad
+        m.slots[i].turn = m.turn
+        (move done)?
+    }
+}
+
+fn fill(g: Stage, s: Input, c: Cursor, m: Machine, i: u64, mut r: base.Register, mut bad: scalar.Bad) fails { base.Error } {
+    let n = m.kept
+    bad.clear(n)
+    match g.prog.ops[i].act {
+        .Lane(x) => {
+            let l = base.Lane { sel: m.chosen(), kept: n, ..c.lane(s, g.place[x]) }
+            if l.ty is .Boolean { l.load_bits(mut r) } else { l.load(mut r) }
+        },
+        .Constant { word, text, null } => repeat(g.prog.ops[i].ty, word, text, null, n, mut r),
+        .Apply { f, args } => {
+            let list: Vec<scalar.Arg> = [argument(g, s, c, m, a, g.prog.ops[i].seen) for a in args]
+            scalar.run(f, g.prog.ops[i].ty, list, n, mut r, mut bad)?
+            let some = false
+            for a in args { some = some || m.slots[a].bad.any }
+            if !some { return }
+            if f is .When {
+                let of: Vec<[u64]> = [bad_rows(m, a) for a in args]
+                scalar.choose_bad(list, of, n, mut bad)
+            } else { for a in args { bad.join(bad_rows(m, a), n) } }
+        },
+    }
+}
+fn bad_rows(m: Machine, a: u64) -> [u64] from { m } { m.slots[a].bad.bits.view_of()[0..if m.slots[a].bad.any { base.words(m.kept) } else { 0 }] }
+
+/// `n` rows of one value. The buffers keep it from batch to batch, except for Booleans.
+fn repeat(ty: base.Type, word: u64, text: str, null: bool, n: u64, mut r: base.Register) {
+    r.rows = n
+    r.nulls = null
+    if null {
+        base.grow(mut r.valid, base.words(base.BATCH) + 1, 0)
+        for w in 0..base.words(n) { r.valid[w] = 0 }
+    }
+    if ty is .Boolean {
+        base.grow(mut r.words, base.words(base.BATCH) + 1, 0)
+        for w in 0..base.words(n) { r.words[w] = if word != 0 { base.low_bits(n - w * 64) } else { 0 } }
+    } else if ty.kind() is .Text {
+        if r.views.len() == 0 {
+            let (v, heap) = base.view_of_text(text)
+            r.views = Vec.filled(base.ROOM, v)
+            r.heap = move heap
+        }
+    } else if r.words.len() == 0 { r.words = Vec.filled(base.ROOM, word) }
+}
+
+/// The values of an operation that has run. Integers are taken for `seen`.
+fn argument(g: Stage, s: Input, c: Cursor, m: Machine, i: u64, seen: base.Type) -> scalar.Arg from { s, c, m } {
+    let own = g.prog.ops[i].ty
+    let ty = if is_int(own) && is_int(seen) { seen } else { own }
+    let text = own.kind() is .Text
+    let n = if own is .Boolean { base.words(m.kept) } else { m.kept }
+    let heap = if text && g.prog.ops[i].act is .Lane(_) { heap_of(g, s, c, i) } else { m.slots[i].r.heap.view_of() }
+    scalar.Arg {
+        ty, words: m.slots[i].r.words.view_of()[0..if text { 0 } else { n }], views: m.slots[i].r.views.view_of()[0..if text { n } else { 0 }], heap
+        valid: m.slots[i].r.flags(), same: g.prog.ops[i].act is .Constant { .. }
+    }
+}
+fn heap_of(g: Stage, s: Input, c: Cursor, i: u64) -> [u8] from { s, c } { c.lane(s, if g.prog.ops[i].act is .Lane(x) { g.place[x] } else { 0 }).heap }
+
+/// What the sink gets.
+fn emitted(g: Stage, s: Input, c: Cursor, m: Machine, e: Emit) -> base.Lane from { s, c, m } {
+    if raw(g.prog, e) {
+        let l = c.lane(s, if g.prog.ops[e.op].act is .Lane(x) { g.place[x] } else { 0 })
+        return base.Lane { sel: m.chosen(), kept: m.kept, ..l }
+    }
+    if e.ty is .Boolean { m.slots[e.op].r.bits() } else { m.slots[e.op].r.lane(e.ty) }
+}
+
+/// Fails if an operation has no result for a row that counts.
+fn no_bad(g: Stage, s: Input, c: Cursor, m: Machine, i: u64) fails { base.Error } {
+    if !m.slots[i].bad.any { return }
+    let row: u64 = 0
+    while (m.slots[i].bad.bits[row >> 6] >> (row & 63)) & 1 == 0 { row += 1 }
+    fail blame(g, s, c, m, i, row)
+}
+
+/// Finds the operation that failed at a row, and says why.
+fn blame(g: Stage, s: Input, c: Cursor, m: Machine, from: u64, row: u64) -> base.Error {
+    let i = from
+    loop {
+        let next = i
+        if g.prog.ops[i].act is .Apply { f, args } {
+            let when = f is .When
+            for k in 0..args.len() {
+                if next != i { continue }
+                if m.slots[args[k]].bad.any && base.has(m.slots[args[k]].bad.bits, row) { next = args[k] }
+                // Values behind the branch that was taken don't count.
+                if when && k % 2 == 1 && true_at(m, args[k - 1], row) { break }
+            }
+        }
+        if next == i { break }
+        i = next
+    }
+    let shown: Vec<str> = []
+    if g.prog.ops[i].act is .Apply { args, .. } { for a in args { shown.push(value_text(argument(g, s, c, m, a, g.prog.ops[a].ty), row)) } }
+    let about = if g.prog.ops[i].about.len() > 0 { " in column \"${g.prog.ops[i].about}\"" } else { "" }
+    let first = if shown.len() > 0 { shown[0].clone() } else { "" }
+    let ty = g.prog.ops[i].ty.name()
+    if g.prog.ops[i].act is .Apply { f, .. } {
+        if f is .Convert { from: own, .. } {
+            let hint = if own is .String { "cast(pl.$ty, strict=False) makes it null" } else { "cast it to a wider type, or use strict=False to make it null" }
+            return base.Error { class: "CastError", text: "cannot cast $first$about to $ty\n  $hint" }
+        }
+        if f is .ToDate(_) { return base.Error { class: "CastError", text: "cannot read $first$about as a date\n  the format is the argument of to_date, such as \"%Y-%m-%d\"" } }
+    }
+    let sign = g.prog.ops[i].shown
+    let sum = if shown.len() == 2 { "$first $sign ${shown[1]}" } else { "$sign($first)" }
+    let hint = if g.prog.ops[i].ty.width() < 8 { "\n  cast to a wider type first, such as pl.Int64" } else { "" }
+    base.Error { class: "OverflowError", text: "$sum doesn't fit $ty$about$hint" }
+}
+fn true_at(m: Machine, i: u64, row: u64) -> bool { base.has(m.slots[i].r.words, row) && base.has(m.slots[i].r.flags(), row) }
+fn value_text(a: scalar.Arg, row: u64) -> str {
+    if !base.has(a.valid, row) { return "null" }
+    if a.ty.kind() is .Text { return "\"${a.views[row].text(a.heap)}\"" }
+    let out = ""
+    scalar.write_value(a.ty, false, if a.ty is .Boolean { (a.words[row >> 6] >> (row & 63)) & 1 } else { a.words[row] }, mut out)
+    out
+}
