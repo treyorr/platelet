@@ -3,6 +3,9 @@ namespace base
 
 /// The most rows in a unit, whose edges depend only on the input.
 pub const UNIT: u64 = 262144
+/// The most rows in a block that the engine makes: seven batches, so that text views take less than 2 MiB. macOS keeps any number of
+/// freed buffers up to that size for the next time, but only 64 larger ones, and writing to new memory takes twice as long.
+pub const BLOCK: u64 = 114688
 
 /// `rows` consecutive rows from row `from` of row group or block `group` on. They may run into the groups after it.
 @derive(Copy, Eq)

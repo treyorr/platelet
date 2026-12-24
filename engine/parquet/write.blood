@@ -10,7 +10,7 @@ pub struct WriteWorker { keep: base.KeepWorker, encoder: Encoder, group: Vec<u8>
 pub enum Part { Rows(base.Block), Group { rows: u64, bytes: Vec<u8>, columns: Vec<Written> } }
 
 pub fn Write.new(fields: [base.Field], codec: Codec) -> Write needs { base.Caller } {
-    Write { fields: fields.to_vec(), codec, seed: base.Caller.seed(), least: LEAST, keep: base.Keep { types: [f.ty for f in fields] } }
+    Write { fields: fields.to_vec(), codec, seed: base.Caller.seed(), least: LEAST, keep: base.Keep { types: [f.ty for f in fields], most: base.UNIT } }
 }
 
 impl base.Sink<WriteWorker, Vec<Part>> for Write {
@@ -82,7 +82,7 @@ fn Write.write(s: Write, file: base.NewFile, move parts: Vec<Part>) needs { std.
 fn Write.write_small(s: Write, file: base.NewFile, move blocks: Vec<base.Block>, mut at: u64, mut groups: Vec<Placed>) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     if blocks.len() == 0 { return }
     let t = base.Table { fields: s.fields.clone(), blocks: move blocks }
-    let all = Write { fields: s.fields.clone(), codec: s.codec, seed: s.seed, least: 0, keep: base.Keep { types: s.keep.types.clone() } }
+    let all = Write { fields: s.fields.clone(), codec: s.codec, seed: s.seed, least: 0, keep: base.Keep { types: s.keep.types.clone(), most: base.UNIT } }
     for made in move base.pour<WriteWorker, Vec<Part>, Write>(t.view(), all)? {
         for p in move made {
             if move p is .Group { rows, bytes, columns } {

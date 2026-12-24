@@ -76,6 +76,7 @@ View.len() .at() .hash(heap, seed: Seed) .same(xh, y, yh) .less(xh, y, yh) .keep
 canonical(x: u64) -> u64                                the bits of a float, the same for all floats that are equal
 
 const UNIT = 262144   struct Unit { group, from, rows }
+const BLOCK = 114688                                    the most rows in a block of a result
 cut(groups: [u64], edges: [Vec<u64>]) -> Vec<Unit>      rows of each group, and where to cut those above UNIT
 even_edges(rows) -> Vec<u64>                            every UNIT rows
 struct Seed { a, b }   Seed.of(raw: u64) -> Seed        for hashes of user data; .key() -> std.crypto.SipKey for std.SecureMap
@@ -126,7 +127,7 @@ trait Sink<W, P> {                                      W: what a worker reuses.
     take(s, mut w, lanes: [Lane], n, expected) !        n > 0 rows count in each lane; expected: a guess for the whole unit
     close(s, mut w) -> P !                              the unit ends
 }
-struct Keep { types: Vec<Type> }                        implements Sink<KeepWorker, Vec<Block>>: a frame
+struct Keep { types: Vec<Type>, most: u64 }             implements Sink<KeepWorker, Vec<Block>>: a frame, in blocks of at most so many rows
 ```
 
 What becomes of the parts, in unit order, is a function of the sink's own: `rows.finish`, or `Write.finish`, which writes a file.
@@ -168,7 +169,7 @@ Group<K> implements Sink<GroupWorker<K>, Part<K>>       the first lanes are the 
 finish<K>(s: Group<K>, move parts: Vec<Part<K>>) -> Vec<Block> needs T, C !         groups in first-seen order
 
 struct By { ty: Type, down: bool, last: bool }          last: nulls go last
-struct Pile { by: Vec<By> }                             implements Sink<PileWorker, Stack>: the keys of a sort, one lane each. More lanes stay as they are
+struct Pile { by: Vec<By> }                             implements Sink<PileWorker, Vec<Stack>>: the keys of a sort, one lane each. More lanes stay as they are
 order(by: [By], stacks: [Stack], carried: [Type]) -> Order needs T, C !          the rows in order, for a shelf to pick; lanes after the keys move along
 struct Order { rows: Vec<u32>, blocks: Vec<Block> }     blocks: the carried columns, in the new order
 

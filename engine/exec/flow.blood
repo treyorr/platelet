@@ -104,7 +104,7 @@ fn keep(f: Flow, st: Store, outs: [Emit], fields: Vec<base.Field>, limit: u64) -
             let lanes: Vec<u64> = [if g.prog.ops[e.op].act is .Lane(x) { g.place[x] } else { 0 } for e in outs]
             if move s.table.save(lanes, limit)? is .Some(done) { return .Ok(move done) }
         }
-        let sink = base.Keep { types: [e.ty for e in outs] }
+        let sink = base.Keep { types: [e.ty for e in outs], most: base.BLOCK }
         let out: Vec<base.Block> = []
         let from: u64 = 0
         // Without a condition every row counts, so it is known how many units it takes.

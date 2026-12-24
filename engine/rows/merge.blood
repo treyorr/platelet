@@ -1,9 +1,6 @@
 /// Combines the parts of all units and puts the groups in first-seen order.
 namespace rows
 
-/// Rows an output block should have.
-const BLOCK: u64 = 131072
-
 @inline(always)
 fn part_of(hash: u64, bits: u64) -> u64 { if bits == 0 { 0 } else { hash >> ((64 - bits) & 63) } }
 
@@ -197,7 +194,7 @@ fn spans<K: std.Copy>(tables: [Table<K>], units: u64) -> Vec<Span> {
             let (a, b) = range(t.ends, u)
             n += b - a
         }
-        if s.rows > 0 && s.rows + n > BLOCK {
+        if s.rows > 0 && s.rows + n > base.BLOCK {
             out.push(Span { from: s.from, to: u, rows: s.rows })
             s = Span { from: u, to: u, rows: 0 }
         }

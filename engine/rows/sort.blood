@@ -9,23 +9,28 @@ pub struct By { pub ty: base.Type, pub down: bool, pub last: bool }
 
 /// The sink that keeps the keys of all rows. The first lanes are the keys, and those behind them are kept as they are.
 pub struct Pile { pub by: Vec<By> }
-/// The keys of one unit. `words` compare as unsigned numbers; for text they are the first bytes, and `views` and `heap` have it all.
+/// The keys of some rows that follow each other. `words` compare as unsigned numbers; for text they are the first bytes, and `views` and `heap`
+/// have it all. A unit makes several of these, so that no buffer gets larger than those of a block.
 pub struct Stack { rows: u64, keys: Vec<Heap> }
 struct Heap { words: Vec<u64>, valid: Vec<u8>, views: Vec<base.View>, heap: Vec<u8>, low: u64, high: u64 }
-pub struct PileWorker { loaded: base.Register, now: Stack }
+pub struct PileWorker { loaded: base.Register, now: Stack, full: Vec<Stack> }
 
 fn Stack.new(keys: u64) -> Stack { Stack { rows: 0, keys: [Heap { words: [], valid: [], views: [], heap: [], low: std.u64.MAX, high: 0 } for _ in 0..keys] } }
 
-impl base.Sink<PileWorker, Stack> for Pile {
-    fn start(s: Pile) -> PileWorker { PileWorker { loaded: base.Register.new(), now: Stack.new(0) } }
+impl base.Sink<PileWorker, Vec<Stack>> for Pile {
+    fn start(s: Pile) -> PileWorker { PileWorker { loaded: base.Register.new(), now: Stack.new(0), full: [] } }
     fn open(s: Pile, mut w: PileWorker) { w.now = Stack.new(0) }
     fn take(s: Pile, mut w: PileWorker, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } {
+        let most = base.BLOCK * 2
+        for l in lanes { if l.ty.kind() is .Text { most = base.BLOCK } }
+        if w.now.rows + n > most { s.finish(mut w) }
         let from = w.now.rows
         if from == 0 {
             w.now = Stack.new(lanes.len())
+            let room = std.num.min(expected + n, most)
             for i in 0..lanes.len() {
-                w.now.keys[i].words = Vec.with_capacity(expected + n)
-                if lanes[i].ty.kind() is .Text { w.now.keys[i].views = Vec.with_capacity(expected + n) }
+                w.now.keys[i].words = Vec.with_capacity(room)
+                if lanes[i].ty.kind() is .Text { w.now.keys[i].views = Vec.with_capacity(room) }
             }
         }
         for i in 0..lanes.len() {
@@ -45,14 +50,19 @@ impl base.Sink<PileWorker, Stack> for Pile {
         }
         w.now.rows = from + n
     }
-    fn close(s: Pile, mut w: PileWorker) -> Stack fails { base.Error } {
-        for i in 0..std.num.min(s.by.len(), w.now.keys.len()) {
-            let (low, high) = extent(w.now.keys[i].words, w.now.keys[i].valid)
-            w.now.keys[i].low = low
-            w.now.keys[i].high = high
-        }
-        std.mem.replace(mut w.now, Stack.new(0))
+    fn close(s: Pile, mut w: PileWorker) -> Vec<Stack> fails { base.Error } {
+        s.finish(mut w)
+        std.mem.take(mut w.full)
     }
+}
+fn Pile.finish(s: Pile, mut w: PileWorker) {
+    if w.now.rows == 0 { return }
+    for i in 0..s.by.len() {
+        let (low, high) = extent(w.now.keys[i].words, w.now.keys[i].valid)
+        w.now.keys[i].low = low
+        w.now.keys[i].high = high
+    }
+    w.full.push(std.mem.replace(mut w.now, Stack.new(0)))
 }
 
 /// Bytes `8 * c` to `8 * c + 7` of a text as a number that compares like them. Behind its end there are zeros.
@@ -170,7 +180,7 @@ fn add_field(f: Field, by: By, h: Heap, from: u64, mut out: [u64]) {
         out[i] |= ((if flags[i] != 0 { x } else { f.null }) >> down) << up
     }
 }
-/// The first words of rows `from..` of a unit, whose groups are `ids`.
+/// The first words of rows `from..` of a stack, whose groups are `ids`.
 fn Plan.words(p: Plan, s: Stack, ids: [u32], from: u64, mut out: [u64]) {
     if out.len() == 0 { return }
     if p.ids == 0 { for x in mut out { x = 0 } } else { for i in 0..out.len() { out[i] = ids[from + i].to_u64() << ((64 - p.ids) & 63) } }
@@ -253,7 +263,7 @@ fn splitters(p: Plan, stacks: [Stack], ids: [u32], starts: [u64]) -> Vec<u64> {
     out
 }
 
-/// The rows of a unit, their words and what they carry by range, in order within each, and where the ranges end.
+/// The rows of a stack, their words and what they carry by range, in order within each, and where the ranges end.
 struct Split { rows: Vec<u32>, words: Vec<u64>, cols: Vec<Vec<u64>>, valid: Vec<Vec<u8>>, ends: Vec<u32> }
 fn split_worker(p: Plan, stacks: [Stack], ids: [u32], starts_at: [u64], cuts: [u64], carried: u64, q: base.Queue) -> base.Lot<Split> needs { base.Caller } {
     let out = base.Lot.new<Split>()

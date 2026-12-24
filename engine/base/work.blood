@@ -83,8 +83,8 @@ pub trait Sink<W, P> {
     fn close(s: Self, mut w: W) -> P from {} fails { Error };
 }
 
-/// The sink that keeps what it gets, as blocks of about `UNIT` rows at most.
-pub struct Keep { pub types: Vec<Type> }
+/// The sink that keeps what it gets, as blocks of `most` rows at most.
+pub struct Keep { pub types: Vec<Type>, pub most: u64 }
 pub struct KeepWorker { full: Vec<Block>, cols: Vec<Column>, rows: u64, scratch: Register }
 fn KeepWorker.finish(mut w: KeepWorker) { w.full.push(Block { rows: w.rows, cols: std.mem.take(mut w.cols) }) }
 impl Sink<KeepWorker, Vec<Block>> for Keep {
@@ -94,13 +94,13 @@ impl Sink<KeepWorker, Vec<Block>> for Keep {
         w.rows = 0
     }
     fn take(s: Keep, mut w: KeepWorker, lanes: [Lane], n: u64, expected: u64) fails { Error } {
-        let much = w.rows >= UNIT
+        let much = w.rows + n > s.most && w.rows > 0
         for c in w.cols { much = much || c.heap.len() > MAX_HEAP / 2 }
         if much {
             w.finish()
             Sink.open<Keep>(s, mut w)
         }
-        if w.rows == 0 { for c in mut w.cols { c.reserve(std.num.min(std.num.max(n, expected), UNIT + BATCH)) } }
+        if w.rows == 0 { for c in mut w.cols { c.reserve(std.num.min(std.num.max(n, expected), s.most)) } }
         for i in 0..lanes.len() { w.cols[i].append(lanes[i], mut w.scratch) }
         w.rows += n
         for c in w.cols { if c.heap.len() > MAX_HEAP { fail unsupported("more than 2 GiB of text in one part of a column isn't supported yet") } }

@@ -32,7 +32,9 @@ fn grouping(f: Flow, st: Store, at: Option<u64>) -> rows.Grouping from { f, st }
 fn pile(f: Flow, st: Store, by: [rows.By], outs: [Emit]) -> Vec<rows.Stack> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     with_input<Vec<rows.Stack>>(f, st, outs) { g, s => try {
         let sink = rows.Pile { by: by.to_vec() }
-        run<rows.PileWorker, rows.Stack, rows.Pile>(g, s, sink, 0, s.units())?
+        let out: Vec<rows.Stack> = []
+        for part in move run<rows.PileWorker, Vec<rows.Stack>, rows.Pile>(g, s, sink, 0, s.units())? { for x in move part { out.push(move x) } }
+        out
     } }?
 }
 

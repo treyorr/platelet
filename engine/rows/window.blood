@@ -313,14 +313,14 @@ pub fn quantile(q: f64, by: By, to: base.Type, g: Grouping, stacks: [Stack]) -> 
     let lists = sorted(keys, stacks, g.ids, g.count())?
     let order: Vec<u32> = Vec.with_capacity(g.rows)
     for l in lists { base.append<u32>(mut order, l) }
-    let units = base.Queue.of((g.count() + BLOCK - 1) / BLOCK)
+    let units = base.Queue.of((g.count() + base.BLOCK - 1) / base.BLOCK)
     base.in_order(std.tasks.run_workers(units.width()) { _ => quantile_worker(q, by, to, g, stacks, starts_of(stacks), order, units) })?
 }
 fn quantile_worker(q: f64, by: By, to: base.Type, g: Grouping, stacks: [Stack], starts: [u64], order: [u32], units: base.Queue) -> base.Lot<base.Block> needs { base.Caller } {
     let out = base.Lot.new<base.Block>()
     while units.take() is .Some(b) {
-        let first = b * BLOCK
-        let n = std.num.min(BLOCK, g.count() - first)
+        let first = b * base.BLOCK
+        let n = std.num.min(base.BLOCK, g.count() - first)
         let c = base.Column.sized(to, n)
         let words: Vec<u64> = Vec.filled(n, 0)
         let at: Vec<u32> = [i.to_u32() for i in 0..n]

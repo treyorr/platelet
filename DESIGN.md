@@ -241,6 +241,12 @@ fast ones wait. Inside a unit, work runs on *batches* of up to 16,384 rows in bu
 crosses a page, so it is either all dictionary codes or all plain values. What a unit produces is combined in input
 order, so results, float sums included, don't depend on threads.
 
+**Results come in blocks of 114,688 rows.** That is seven batches, and it keeps the largest buffer of a column, 16 bytes per text, below
+2 MiB. macOS holds on to any number of freed buffers up to that size, but only to 64 larger ones; the rest goes back to the system,
+which hands out zeroed pages the next time. A join of 10M rows spent a quarter of its time on those page faults when blocks were as
+large as units, and the largest join of the benchmark more than half. The buffers of a sort follow the same limit. Parquet files
+still get row groups of a whole unit.
+
 **Cuts follow pages.** A unit that starts inside a page decompresses the page again, which once cost a file with one large
 page six times what Polars took. So the page headers of a row group that will be cut are read once, in parallel, and cuts go
 where pages end. The pages of different columns need not end together, and in files that Polars writes they never do. A
