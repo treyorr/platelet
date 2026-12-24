@@ -34,4 +34,4 @@ packages = ["src/platelet"]
 path = "build_engine.py"
 
 [tool.hatch.build.targets.sdist]
-exclude = ["/.claude", "/engine/**/.blood"]
+exclude = ["/.claude", "/site", "/engine/**/.blood"]

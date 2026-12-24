@@ -25,7 +25,7 @@ What is still open in Polars 2.2.0, and what we do instead:
 | `max` skips NaN although NaN compares greater than infinity | NaN is the largest float, everywhere |
 | `median()` and `quantile(0.5)` disagree | Both interpolate linearly |
 | Some aggregations silently leave the streaming engine | `explain()` prints the plan that runs, and marks steps that hold all rows |
-| 46.6 MB download, 155 MB installed, about 80 ms to import | 2.0 MB, 4.1 MB, about 3 ms |
+| 46.6 MB download, 155 MB installed, about 80 ms to import | 2.0 MB, 4.1 MB, about 2 ms |
 
 ## 2. The Python surface
 

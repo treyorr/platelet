@@ -403,7 +403,7 @@ def main():
     parser.add_argument("--cases", default=",".join(CASES), help="comma-separated; also: import, size (default: all)")
     parser.add_argument("--rows", type=int, default=10_000_000)
     parser.add_argument("--threads", default=str(os.cpu_count()), help="one table per count, as in 10,1 (default: all cores)")
-    parser.add_argument("--rounds", type=int, default=3, help="fresh processes per library and case (default 3)")
+    parser.add_argument("--rounds", type=int, default=5, help="fresh processes per library and case (default 5)")
     parser.add_argument("--runs", type=int, default=6, help="runs per process; the first is reported apart (default 6)")
     parser.add_argument("--json", type=Path, metavar="OUT")
     parser.add_argument("--prepare", action="store_true", help="only write the input files")
