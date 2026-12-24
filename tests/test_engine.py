@@ -18,7 +18,7 @@ import pytest
 
 from harness import import_platelet
 
-SRC = str(Path(__file__).parent.parent / "src")
+SRC = str(Path(import_platelet().__file__).parent.parent)  # the engine under test, which mutate.py keeps elsewhere
 
 
 @pytest.fixture(scope="module")

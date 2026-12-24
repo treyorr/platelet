@@ -171,9 +171,9 @@ def suite(copy: Path, *options) -> tuple[list[str], str]:
     used = subprocess.run([sys.executable, "-c", "import platelet; print(platelet.__file__)"], env=env, text=True, capture_output=True)
     if not used.stdout.startswith(str(copy)):
         raise Unplantable(f"the suite would not test this copy but {used.stdout or used.stderr}")
-    command = [sys.executable, "-m", "pytest", str(TESTS / "test_parity.py"), str(TESTS / "test_design.py"),
-               *(str(TESTS / f"test_{name}.py") for name in ("parquet", "csv", "write")),
-               "-q", "--tb=no", "-rfE", "-p", "no:cacheprovider", "-k", "platelet or design or test_parquet or test_csv or test_write", *options]
+    # Everything but what Polars has to pass, random pipelines and the tests of the tests.
+    files = [str(p) for p in sorted(TESTS.glob("test_*.py"), key=lambda p: (p.stem != "test_parity", p)) if p.stem != "test_judge"]
+    command = [sys.executable, "-m", "pytest", *files, "-q", "--tb=no", "-rfE", "-p", "no:cacheprovider", "-k", "platelet or not test_parity", *options]
     try:
         run = subprocess.run(command, cwd=ROOT, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
     except subprocess.TimeoutExpired:

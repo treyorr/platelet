@@ -25,7 +25,7 @@ What is still open in Polars 2.2.0, and what we do instead:
 | `max` skips NaN although NaN compares greater than infinity | NaN is the largest float, everywhere |
 | `median()` and `quantile(0.5)` disagree | Both interpolate linearly |
 | Some aggregations silently leave the streaming engine | `explain()` prints the plan that runs, and marks steps that hold all rows |
-| 46.6 MB download, 155 MB installed, about 80 ms to import | 0.5 MB, 1 MB, about 3 ms |
+| 46.6 MB download, 155 MB installed, about 80 ms to import | 2.0 MB, 4.1 MB, about 3 ms |
 
 ## 2. The Python surface
 
@@ -259,6 +259,10 @@ files get row groups of a whole unit.
 was gone, and when memory gets short the kernel compresses that garbage and unpacks it again. So `csrc/memory.c` keeps freed buffers of 128 KiB and more
 itself, up to an eighth of the machine's memory. After a second without a query it tells the kernel that their content is garbage. They no longer count
 as ours then, and the kernel may take them for nothing.
+
+What a query has freed may be of no use for the rest of it: small arrays when it wants large ones. Such leftovers once made a group-by with 5M groups
+peak at 525 MiB instead of 390. So a request also gets a buffer one size larger, and when new memory is needed, leftovers are unmapped until all buffers
+together are within an eighth of the most that was ever in use at once.
 
 **Cuts follow pages.** A unit that starts inside a page decompresses the page again, which once cost a file with one large
 page six times what Polars took. So the page headers of a row group that will be cut are read once, in parallel, and cuts go

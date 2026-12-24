@@ -3,6 +3,9 @@
  * compresses garbage when memory gets short. Here a freed block stays mapped for the next query. After a second without one the kernel is
  * told that nobody needs what is in it. Then it isn't counted as memory of this process, and the kernel can have it for nothing.
  *
+ * Freed blocks that don't fit what is asked for next must not add up, or a query would need more memory than it uses. So a block may be
+ * one size larger than it has to be, and all blocks together stay within what was ever in use at once, and an eighth.
+ *
  * The engine and the glue are linked with these functions in place of the C library's. Python and everything else keep theirs. */
 #ifdef __APPLE__
 #include <dispatch/dispatch.h>
@@ -40,6 +43,7 @@ static size_t filled;                 /* slots that aren't free */
 static int32_t hot[CLASSES];          /* 1 + the slot of the block that was freed last */
 static int32_t cold[CLASSES];         /* the same for blocks whose pages the kernel may take */
 static size_t hot_bytes, most_hot;
+static size_t live, most_live;        /* bytes in use, and the most since all freed blocks were cold */
 static uint64_t last;                 /* when a large block was last taken or freed */
 static int waiting, forked;           /* whether `cool` is going to run, and whether it never can */
 static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
@@ -106,6 +110,7 @@ static void cool(void *unused) {
         push(&cold[c], s);
     }
     waiting = hot_bytes > 0;
+    if (!waiting) most_live = live;
     if (waiting) dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)IDLE), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), NULL, cool);
     os_unfair_lock_unlock(&lock);
 }
@@ -119,6 +124,30 @@ static void in_child(void) {
 }
 __attribute__((constructor)) static void on_fork(void) { pthread_atfork(before_fork, after_fork, in_child); }
 
+/* Counts a block of class `c` that comes with new pages, and unmaps hot ones if that makes too many. Smaller ones go first, since what grows
+ * leaves them behind. It is called with the lock, but lets go of it while the kernel works. */
+static void count(int c) {
+    struct { void *at; size_t n; } old[64];
+    live += bytes_of(c);
+    if (live > most_live) most_live = live;
+    for (;;) {
+        int n = 0;
+        for (int i = 0; i < CLASSES; i++) {
+            int k = i < c ? c - 1 - i : i;
+            for (Slot *s; n < 64 && live + hot_bytes > most_live + most_live / 8 && (s = pop(&hot[k])); n++) {
+                hot_bytes -= bytes_of(k);
+                old[n].at = (void *)s->at;
+                old[n].n = bytes_of(k);
+                s->at = GONE;  /* before the address can come back as another block */
+            }
+        }
+        if (!n) return;
+        os_unfair_lock_unlock(&lock);
+        for (int i = 0; i < n; i++) munmap(old[i].at, old[i].n);
+        os_unfair_lock_lock(&lock);
+    }
+}
+
 /* A new block, or nothing if the C library has to do it. */
 static void *map(size_t n, int c) {
     void *p = mmap(NULL, bytes_of(c), PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
@@ -131,6 +160,7 @@ static void *map(size_t n, int c) {
         while (slots[i].at > GONE) i = (i + 1) % SLOTS;
         filled += !slots[i].at;
         slots[i] = (Slot){(uintptr_t)p, n, c, 0};
+        count(c);
     }
     os_unfair_lock_unlock(&lock);
     if (room) return p;
@@ -144,11 +174,20 @@ static void *take(size_t n, int zeroed) {
     os_unfair_lock_lock(&lock);
     last = now();
     Slot *s = pop(&hot[c]);
+    if (!s && c + 1 < CLASSES) s = pop(&hot[c + 1]);
     int was_hot = s != NULL;
-    if (was_hot) hot_bytes -= bytes_of(c);
-    else s = pop(&cold[c]);
-    if (s) s->used = n;
+    if (!s) s = pop(&cold[c]);
+    if (s) {
+        c = s->class;
+        s->used = n;
+    }
     void *p = s ? (void *)s->at : NULL;
+    if (was_hot) {
+        hot_bytes -= bytes_of(c);
+        live += bytes_of(c);
+    } else if (s) {
+        count(c);
+    }
     os_unfair_lock_unlock(&lock);
     if (!p) return map(n, c);
     if (!was_hot) tell(p, bytes_of(c), MADV_FREE_REUSE);
@@ -166,6 +205,7 @@ static int give(void *p) {
         return 0;
     }
     size_t n = bytes_of(s->class);
+    live -= n;
     if (!most_hot) {
         size_t size = sizeof most_hot;
         sysctlbyname("hw.memsize", &most_hot, &size, NULL, 0);
@@ -218,7 +258,7 @@ void *realloc(void *p, size_t n) {
         Slot *s = find((uintptr_t)p);
         if (s) {
             used = s->used;
-            if (n >= LARGE && n <= MOST && class_of(n) == s->class) {
+            if (n >= LARGE && n <= bytes_of(s->class) && n > bytes_of(s->class) / 2) {
                 s->used = n;
                 os_unfair_lock_unlock(&lock);
                 return p;

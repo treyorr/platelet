@@ -47,8 +47,8 @@ fn part_bits(input: u64) -> u64 {
 }
 
 /// Selected rows of a unit after its table was given up: first in file order, and then ordered by partition, so many at a time that both
-/// copies fit the cache.
-const RUN: u64 = 65536
+/// copies fit the cache. A block of the result has as many, so it can take the memory of a run that has been merged.
+const RUN: u64 = 131072
 struct Rest<K> {
     keys: Vec<K>
     heap: Vec<u8>

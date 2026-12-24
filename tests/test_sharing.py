@@ -117,6 +117,25 @@ def test_arrow_gets_back_the_text_that_was_copied(pl):
     assert pa.total_allocated_bytes() - before < rest / 10
 
 
+def test_what_a_query_frees_does_not_add_up(pl):
+    """Memory that is kept for later must not raise the peak: with 5M groups it once did, from 390 MiB to 525."""
+    code = """
+import ctypes, os, numpy as np, platelet as pl
+def used(at):
+    b = (ctypes.c_uint64 * 64)()
+    ctypes.CDLL(None).proc_pid_rusage(os.getpid(), 4, b)
+    return b[at] >> 20
+r = np.random.default_rng(5)
+f = pl.DataFrame({"id": r.integers(0, 1 << 40, 4_000_000), "v": r.random(4_000_000)}).collect()
+start = used(9)
+out = f.group_by("id").agg(pl.col("v").sum(), pl.len()).collect()
+assert out.height > 3_999_000
+print(used(30) - start)  # the most since the process began
+"""
+    if sys.platform == "darwin":
+        assert int(run(code)) < 280
+
+
 def test_replacing_a_column_over_and_over_keeps_one(pl):
     """And an idle process gives back what it doesn't use."""
     code = """

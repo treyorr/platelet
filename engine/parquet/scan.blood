@@ -34,7 +34,8 @@ pub fn Scan.project(mut s: Scan, columns: [u64], bounds: [base.Bound]) needs { s
     let large: Vec<u64> = [g for g in 0..s.footer.groups.len() if s.rows[g] > base.UNIT]
     for k in 0..large.len() { s.pages_at[large[k]] = (k + 1) * columns.len() }
     let q = base.Queue.of(large.len() * columns.len())
-    let listed = base.in_order(std.tasks.run_workers(q.width()) { _ => list_worker(s, large, q) })?
+    // Reading the headers of a chunk takes less time than starting a thread.
+    let listed = base.in_order(std.tasks.run_workers(std.num.min(q.width(), 1 + q.n / 6)) { _ => list_worker(s, large, q) })?
     Vec.append_move(mut s.pages, move listed)
     let edges: Vec<Vec<u64>> = [[] for _ in s.footer.groups]
     for g in large { edges[g] = page_edges(s.pages.view_of()[s.pages_at[g]..s.pages_at[g] + columns.len()], s.footer.groups[g].rows) }

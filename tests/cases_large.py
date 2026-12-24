@@ -91,6 +91,13 @@ large("group_by growing keys", lambda pl, t: t.group_by((pl.col("id") // 4000).a
     pl.col("v").sum(), pl.col("id").min().alias("first")))
 large("group_by keys that turn out many", lambda pl, t: t.group_by(
     pl.when(pl.col("id") % 262_144 < 100_000).then(pl.col("few")).otherwise(pl.col("many")).alias("a"), "text_few").agg(pl.col("v").sum(), pl.col("x").sum()), approx={"x": 1e-11})
+# The same within one unit, whose groups nothing merges afterwards: those found before the keys turned out many must be found again.
+START = lambda pl, t: t.head(200_000).with_columns(
+    pl.when(pl.col("id") < 40_000).then(pl.col("id") % 10).otherwise(pl.col("id") * 7919 % 701).alias("a"),
+    pl.when(pl.col("id") < 40_000).then(pl.col("id") % 7).otherwise(pl.col("id") * 104_729 % 709).alias("b"))
+large("group_by keys that turn out many, in one unit", lambda pl, t: START(pl, t).group_by("a", "b").agg(pl.col("v").sum(), pl.col("id").min().alias("first")))
+large("window over keys that turn out many, in one unit", lambda pl, t: START(pl, t).select("id", pl.col("id").min().over("a", "b").alias("first")))
+large("unique keys that turn out many, in one unit", lambda pl, t: START(pl, t).select("a", "b").unique())
 # Sums of small numbers become sums of large ones on the way, and some don't fit 64 bits until the end.
 large("sums that grow", lambda pl, t: t.group_by((pl.col("id") % 50).alias("few")).agg(
     pl.when(pl.col("id") % 100_000 < 50_000).then(pl.col("id") % 5 - 2).when(pl.col("id") < 400_000).then(pl.lit(2**58)).otherwise(pl.lit(-(2**58))).sum().alias("s"),
