@@ -8,3 +8,5 @@ build/
 .ruff_cache/
 .cache/
 .DS_Store
+*.so
+.blood/

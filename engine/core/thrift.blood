@@ -1,0 +1,94 @@
+/// Thrift compact protocol, as far as Parquet needs it. Reads never pass the end of `b`.
+namespace platelet.core
+
+@inline
+@overflow(wrap)
+fn varint(b: [u8], mut p: u64) -> u64 fails { Bad } {
+    let r: u64 = 0
+    let sh: u64 = 0
+    loop {
+        if p >= b.len() { fail .Truncated }
+        if sh > 63 { fail .Thrift }
+        let x = b[p]
+        p += 1
+        r |= (x & 0x7f).to_u64() << sh
+        if x < 0x80 { return r }
+        sh += 7
+    }
+}
+
+@inline
+@overflow(wrap)
+fn zigzag(b: [u8], mut p: u64) -> i64 fails { Bad } {
+    let n = varint(b, mut p)?
+    ((n >> 1) ^ (0u64 - (n & 1))).to_i64()
+}
+
+/// A size or count, which must not be negative.
+fn size(b: [u8], mut p: u64) -> u64 fails { Bad } {
+    let n = zigzag(b, mut p)?
+    if n < 0 { fail .Thrift }
+    n.to_u64()
+}
+
+fn advance(b: [u8], mut p: u64, n: u64) fails { Bad } {
+    if n > b.len() - p { fail .Truncated }
+    p += n
+}
+
+fn binary(b: [u8], mut p: u64) -> [u8] from { b } fails { Bad } {
+    let n = varint(b, mut p)?
+    let at = p
+    advance(b, mut p, n)?
+    b[at..at + n]
+}
+
+/// Next field's wire type, or `.None` at the end of the struct. `id` starts at zero.
+@inline
+fn field(b: [u8], mut p: u64, mut id: i64) -> Option<u8> fails { Bad } {
+    if p >= b.len() { fail .Truncated }
+    let h = b[p]
+    p += 1
+    if h == 0 { return .None }
+    let d = h >> 4
+    if d != 0 {
+        if id > 100000 { fail .Thrift }
+        id += d.to_i64()
+    } else { id = zigzag(b, mut p)? }
+    .Some(h & 15)
+}
+
+/// A list's element type and length. Every element takes at least one byte, which bounds the length.
+fn list(b: [u8], mut p: u64) -> (u8, u64) fails { Bad } {
+    if p >= b.len() { fail .Truncated }
+    let h = b[p]
+    p += 1
+    let n: u64 = (h >> 4).to_u64()
+    if n == 15 { n = varint(b, mut p)? }
+    if n > b.len() - p { fail .Truncated }
+    (h & 15, n)
+}
+
+fn skip(b: [u8], mut p: u64, ty: u8, depth: u64) fails { Bad } {
+    if depth > 16 { fail .Thrift }
+    match ty {
+        1 | 2 => (),
+        3 => advance(b, mut p, 1)?,
+        4 | 5 | 6 => {
+            let _ = varint(b, mut p)?
+        },
+        7 => advance(b, mut p, 8)?,
+        8 => {
+            let _ = binary(b, mut p)?
+        },
+        9 | 10 => {
+            let (et, n) = list(b, mut p)?
+            for _ in 0..n { if et <= 2 { advance(b, mut p, 1)? } else { skip(b, mut p, et, depth + 1)? } }
+        },
+        12 => {
+            let id: i64 = 0
+            while field(b, mut p, mut id)? is .Some(t) { skip(b, mut p, t, depth + 1)? }
+        },
+        _ => fail .Thrift,
+    }
+}

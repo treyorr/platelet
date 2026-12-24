@@ -1,0 +1,130 @@
+namespace platelet.core
+
+fn groups_of(keys: [u64], valid: [u8], row: u64, mut g: Groups<u64>, mut ix: Index) -> Vec<u32> {
+    let ids: Vec<u32> = Vec.filled(keys.len(), 0)
+    assign<u64>(keys, [], valid, row, mut g, mut ix, mut ids.view_of_mut())
+    ids
+}
+
+test "groups come in first-seen order, with null as one of them" {
+    let g = Groups.new<u64>(0)
+    let ix = Index { slots: [] }
+    reset_index(mut ix, 0)
+    assert groups_of([5, 9, 5, 0, 0], [1, 1, 1, 0, 1], 100, mut g, mut ix) == [0u32, 1, 0, 2, 3]
+    assert g.first == [100u32, 101, 103, 104]
+    assert g.null == 2
+}
+
+test "a table grows past its first size" {
+    let g = Groups.new<u64>(0)
+    let ix = Index { slots: [] }
+    reset_index(mut ix, 0)
+    let keys: Vec<u64> = [i * 1024 for i in 0u64..5000]
+    let first = groups_of(keys, [], 0, mut g, mut ix)
+    assert groups_of(keys, [], 0, mut g, mut ix) == first
+    assert g.keys == keys
+}
+
+fn state(f: Fold, xs: [u64], valid: [u8]) -> Vec<u64> {
+    let acc: Vec<u64> = Vec.filled(f.width(), f.start())
+    let ids: Vec<u32> = Vec.filled(xs.len(), 0)
+    fold(f, ids, xs, valid, mut acc.view_of_mut())
+    acc
+}
+fn floats(xs: [f64]) -> Vec<u64> { [x.to_bits() for x in xs] }
+
+test "aggregates skip nulls, and NaN is the largest float" {
+    assert state(.Count, [1, 2, 3], [1, 0, 1]) == [2u64]
+    assert state(.MinI, [3, (-4i64).to_u64(), 9], [])[0].to_i64() == -4
+    assert state(.MaxI, [3, (-4i64).to_u64(), 9], [1, 1, 0])[0] == 3
+    let nan = std.f64.NAN
+    assert std.f64.from_bits(state(.MinF, floats([nan, 2.0, 1.5]), [])[0]) == 1.5
+    assert std.f64.from_bits(state(.MaxF, floats([1.0, nan, 2.0]), [])[0]).is_nan()
+    assert std.f64.from_bits(state(.MinF, floats([nan, nan]), [])[0]).is_nan()
+}
+
+test "integer sums pass the 64-bit range and come back" {
+    let top = std.i64.MAX.to_u64()
+    let low = std.i64.MIN.to_u64()
+    let over = state(.SumI, [top, 1], [])
+    assert over[1] != sign(over[0])
+    let back = state(.SumI, [top, 1, (-1i64).to_u64(), low], [])
+    assert back[1] == sign(back[0]) && back[0].to_i64() == -1
+    assert wide_to_f64(over[0], over[1]) == 9223372036854775808.0
+}
+
+fn keeps(how: Test, flip: bool, word: u64, xs: [u64]) -> u64 {
+    let r = Reader.new(.I64)
+    r.n = xs.len()
+    r.words = xs.to_vec()
+    let out: Vec<u64> = [0]
+    let v = Verdicts { dicts: 0, table: [] }
+    test_leaf(r, Leaf { source: 0, how, flip, word, view: NO_VIEW, heap: [] }, mut v, mut out.view_of_mut())
+    out[0]
+}
+
+fn int_filter(op: u8, x: f64, xs: [i64]) -> u64 fails { Error } {
+    let fields = [Field { name: "a", ty: .I64, shown: "Int64", leaf: 0, optional: true }]
+    let sources: Vec<Source> = []
+    let l = leaf_of(fields, mut sources, "a", op, .Float(x))?
+    let ws: Vec<u64> = [v.to_u64() for v in xs]
+    keeps(l.how, l.flip, l.word, ws)
+}
+
+test "integers compare with floats exactly" {
+    let xs = [-3i64, 2, 3, std.i64.MAX]
+    assert int_filter(4, 2.5, xs)? == 0b1100    // >
+    assert int_filter(5, 3.0, xs)? == 0b1100    // >=
+    assert int_filter(2, -2.5, xs)? == 0b0001   // <
+    assert int_filter(3, 1e300, xs)? == 0b1111  // <=
+    assert int_filter(4, 1e300, xs)? == 0
+    assert int_filter(0, 2.5, xs)? == 0         // ==
+    assert int_filter(1, 2.5, xs)? == 0b1111    // !=
+    assert int_filter(0, 3.0, xs)? == 0b0100
+    assert int_filter(4, 9223372036854775807.0, xs)? == 0   // 2**63 as a float
+    assert int_filter(2, std.f64.NAN, xs)? == 0b1111        // NaN is above everything
+}
+
+test "float comparisons treat NaN as the largest value" {
+    let xs = floats([1.0, std.f64.NAN, 3.0])
+    let two = (2.0f64).to_bits()
+    assert keeps(.LeF, true, two, xs) == 0b110    // > 2
+    assert keeps(.LtF, false, two, xs) == 0b001   // < 2
+    assert keeps(.NumF, true, 0, xs) == 0b010     // == NaN
+}
+
+fn unit_rows(groups: [u64]) -> Vec<(u64, u64, u64)> {
+    let gs: Vec<Group> = [Group { rows: g, chunks: [] } for g in groups]
+    [(u.group, u.from, u.rows) for u in cut(gs)]
+}
+
+test "units cut large row groups and join small ones" {
+    assert unit_rows([]) == []
+    assert unit_rows([0, 0]) == []
+    assert unit_rows([10, 0, 20]) == [(0u64, 0u64, 30u64)]
+    assert unit_rows([UNIT + 5, 7]) == [(0u64, 0u64, UNIT), (0u64, UNIT, 12u64)]
+    let total: u64 = 0
+    for u in unit_rows([UNIT - 1, 2, UNIT * 3, 1]) { total += u.2 }
+    assert total == UNIT * 4 + 2
+}
+
+test "a table is given up only when its keys are mostly distinct" {
+    assert !mostly_distinct(4000, 4000, UNIT, 8000)      // too early to say
+    assert mostly_distinct(8192, 8192, UNIT, 16384)
+    assert !mostly_distinct(8192, 1000, UNIT, 16384)
+    assert !mostly_distinct(120000, 120000, UNIT, 240000)  // nearly done anyway
+}
+
+test "a plan step reports its mistakes" {
+    let schema = Schema { grouped: false, fields: [Field { name: "price", ty: .F64, shown: "Float64", leaf: 0, optional: true }] }
+    let step = std.bytes.Bytes.new()
+    step.push_byte(2)
+    step.push_u32_le(1)
+    step.push_u32_le(5)
+    step.push_str("prcie")
+    let class = try { let _ = check(schema.encode(), step.view_of())?; "" } catch { e => "${e.class}: ${e.text}" }
+    assert class == "ColumnNotFoundError: no column \"prcie\"\n  did you mean \"price\"?\n  columns: price"
+    let cut = step.view_of()[0..9]
+    let garbled = try { let _ = check(schema.encode(), cut)?; "" } catch { e => e.class }
+    assert garbled == "EngineError"
+}

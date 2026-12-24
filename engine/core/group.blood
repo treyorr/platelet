@@ -1,0 +1,279 @@
+/// Group tables: keys to dense group ids in first-seen order, and one array of state per aggregate.
+namespace platelet.core
+
+const NONE: u32 = 4294967295
+
+/// A group key. Text keys point into a heap that travels beside them.
+trait Key {
+    fn hash(k: Self, heap: [u8]) -> u64;
+    fn same(a: Self, ah: [u8], b: Self, bh: [u8]) -> bool;
+    fn keep(k: Self, from: [u8], mut to: Vec<u8>) -> Self from {};
+    fn blank() -> Self from {};
+    /// The entries of the reader's dictionary.
+    fn dict(r: Reader) -> [Self] from { r };
+    /// Compacts the selected rows of a batch that isn't held as codes.
+    fn pick(r: Reader, sel: [u64], mut out: [Self]);
+    /// Appends keys to a list with its own heap.
+    fn store(ks: [Self], from: [u8], mut to: Vec<Self>, mut heap: Vec<u8>);
+    /// Writes keys to an output column at the places `at`.
+    fn put(ks: [Self], from: [u8], at: [u32], mut c: Column);
+}
+impl Key for u64 {
+    @inline(always)
+    fn hash(k: u64, heap: [u8]) -> u64 { std.hash.wymix(k ^ 0xA0761D6478BD642F, 0xE7037ED1A0B428DB) }
+    @inline(always)
+    fn same(a: u64, ah: [u8], b: u64, bh: [u8]) -> bool { a == b }
+    @inline(always)
+    fn keep(k: u64, from: [u8], mut to: Vec<u8>) -> u64 { k }
+    fn blank() -> u64 { 0 }
+    fn dict(r: Reader) -> [u64] { r.dict.view_of() }
+    fn pick(r: Reader, sel: [u64], mut out: [u64]) { pick_words(r, sel, mut out) }
+    fn store(ks: [u64], from: [u8], mut to: Vec<u64>, mut heap: Vec<u8>) { append<u64>(mut to, ks) }
+    fn put(ks: [u64], from: [u8], at: [u32], mut c: Column) { for i in 0..ks.len() { c.words[at[i].to_u64()] = ks[i] } }
+}
+impl Key for View {
+    @inline(always)
+    fn hash(k: View, heap: [u8]) -> u64 { View.hash(k, heap) }
+    @inline(always)
+    fn same(a: View, ah: [u8], b: View, bh: [u8]) -> bool { View.same(a, ah, b, bh) }
+    @inline(always)
+    fn keep(k: View, from: [u8], mut to: Vec<u8>) -> View { View.keep(k, from, mut to) }
+    fn blank() -> View { NO_VIEW }
+    fn dict(r: Reader) -> [View] { r.dict_views.view_of() }
+    fn pick(r: Reader, sel: [u64], mut out: [View]) {
+        let _ = compact<View, Views>(Views { xs: r.views }, r.n, sel, mut out)
+    }
+    fn store(ks: [View], from: [u8], mut to: Vec<View>, mut heap: Vec<u8>) { for k in ks { to.push(View.keep(k, from, mut heap)) } }
+    fn put(ks: [View], from: [u8], at: [u32], mut c: Column) { for i in 0..ks.len() { c.views[at[i].to_u64()] = View.keep(ks[i], from, mut c.heap) } }
+}
+
+/// Compacts the selected eight-byte values of a batch that isn't held as codes.
+fn pick_words(r: Reader, sel: [u64], mut out: [u64]) {
+    let _ = if r.held is .Bytes { compact<u64, Plain>(r.plain(), r.n, sel, mut out) } else { compact<u64, Words>(Words { xs: r.words }, r.n, sel, mut out) }
+}
+
+struct Groups<K> {
+    keys: Vec<K>
+    heap: Vec<u8>
+    first: Vec<u32>        // the row that opened the group, counted from the start of its unit
+    null: u32              // the group of the null key, or NONE
+    cells: Vec<Vec<u64>>   // state, one array per `Cell`
+}
+fn Groups.new<K: std.Copy>(cells: u64) -> Groups<K> { Groups<K> { keys: [], heap: [], first: [], null: NONE, cells: [[] for _ in 0..cells] } }
+
+/// The hash index over a `Groups`: high half the hash's tag, low half the group id plus one. A worker
+/// keeps one and clears it between tables. The table index comes from the hash bits above the tag,
+/// and partitions from the bits above those.
+struct Index { slots: Vec<u64> }
+
+/// Clears the index and sizes it for `groups` groups at no more than half load.
+fn reset_index(mut ix: Index, groups: u64) {
+    let want: u64 = 1024
+    while want < groups * 2 { want *= 2 }
+    if ix.slots.len() != want { ix.slots = Vec.filled(want, 0) } else { for s in mut ix.slots { s = 0 } }
+}
+
+/// Makes room for `more` groups on top of those in `g`.
+fn reserve_index<K: Key + std.Copy>(mut ix: Index, g: Groups<K>, more: u64) {
+    let want = ix.slots.len()
+    while want < (g.keys.len() + more) * 2 { want *= 2 }
+    if want == ix.slots.len() { return }
+    ix.slots = Vec.filled(want, 0)
+    let mask = want - 1
+    for i in 0..g.keys.len() {
+        if i == g.null.to_u64() { continue }
+        let hv = Key.hash<K>(g.keys[i], g.heap)
+        let h = (hv >> 32) & mask
+        while ix.slots[h] != 0 { h = h.wrapping_add(1) & mask }
+        ix.slots[h] = (hv << 32) | (i + 1)
+    }
+}
+
+/// The id of `key`, opening a group when it is new. The index has room.
+@inline(always)
+@overflow(wrap)
+fn find<K: Key + std.Copy>(key: K, heap: [u8], row: u64, mut g: Groups<K>, mut slots: [u64]) -> u32 requires slots.len > 0 {
+    let mask = slots.len() - 1
+    let hv = Key.hash<K>(key, heap)
+    let h = (hv >> 32) & mask
+    loop {
+        let s = slots[h]
+        if s == 0 { break }
+        if ((s ^ (hv << 32)) >> 32) == 0 && Key.same<K>(g.keys[(s & 0xffffffff) - 1], g.heap, key, heap) { return (s - 1).to_u32() }
+        h = (h + 1) & mask
+    }
+    let id = g.keys.len()
+    slots[h] = (hv << 32) | (id + 1)
+    g.keys.push(Key.keep<K>(key, heap, mut g.heap))
+    g.first.push(row.to_u32())
+    id.to_u32()
+}
+
+/// The group of the null key.
+fn find_null<K: Key + std.Copy>(row: u64, mut g: Groups<K>) -> u32 {
+    if g.null == NONE {
+        g.null = g.keys.len().to_u32()
+        g.keys.push(Key.blank<K>())
+        g.first.push(row.to_u32())
+    }
+    g.null
+}
+
+/// Group ids for a run of keys. `valid` is empty when there are no nulls. `row` numbers the first.
+@inline(never)
+fn assign<K: Key + std.Copy>(keys: [K], heap: [u8], valid: [u8], row: u64, mut g: Groups<K>, mut ix: Index, mut out: [u32]) requires keys.len == out.len {
+    reserve_index<K>(mut ix, g, keys.len())
+    if valid.len() == 0 { for i in 0..keys.len() { out[i] = find<K>(keys[i], heap, row.wrapping_add(i), mut g, mut ix.slots.view_of_mut()) } }
+    else {
+        for i in 0..keys.len() {
+            out[i] = if valid[i] != 0 { find<K>(keys[i], heap, row.wrapping_add(i), mut g, mut ix.slots.view_of_mut()) } else { find_null<K>(row.wrapping_add(i), mut g) }
+        }
+    }
+}
+
+/// Group ids for dictionary codes, hashing each entry once: `known` maps a code to its group.
+@inline(never)
+fn assign_codes<K: Key + std.Copy>(codes: [u32], dict: [K], heap: [u8], valid: [u8], row: u64, mut known: Vec<u32>, mut g: Groups<K>, mut ix: Index, mut out: [u32]) requires codes.len == out.len {
+    for i in 0..codes.len() {
+        if valid.len() != 0 && valid[i] == 0 {
+            out[i] = find_null<K>(row.wrapping_add(i), mut g)
+            continue
+        }
+        let c = codes[i].to_u64()
+        let id = known[c]
+        if id == NONE {
+            reserve_index<K>(mut ix, g, 1)
+            id = find<K>(dict[c], heap, row.wrapping_add(i), mut g, mut ix.slots.view_of_mut())
+            known[c] = id
+        }
+        out[i] = id
+    }
+}
+
+/// One array of aggregate state. `source` is an index into the query's columns.
+@derive(Copy, Eq)
+enum Fold { Rows, Count, SumI, SumF, MinI, MaxI, MinF, MaxF }
+@derive(Copy, Eq)
+struct Cell { fold: Fold, source: u64 }
+
+/// Words of state per group: integer sums are 128 bits wide, so only the final value can overflow.
+@inline
+fn Fold.width(f: Fold) -> u64 { if f is .SumI { 2 } else { 1 } }
+
+fn Fold.start(f: Fold) -> u64 {
+    match f {
+        .MinI => std.i64.MAX.to_u64(),
+        .MaxI => std.i64.MIN.to_u64(),
+        .MinF => std.f64.NAN.to_bits(),
+        .MaxF => std.f64.NEG_INFINITY.to_bits(),
+        _ => 0,
+    }
+}
+
+/// Gives new groups their starting state.
+fn widen<K: std.Copy>(mut g: Groups<K>, cells: [Cell]) {
+    for c in 0..cells.len() {
+        let want = g.keys.len() * cells[c].fold.width()
+        let start = cells[c].fold.start()
+        while g.cells[c].len() < want { g.cells[c].push(start) }
+    }
+}
+
+/// How one value joins a group's state. NaN is the largest float, for min and max alike.
+trait Step { fn step(acc: u64, x: u64) -> u64; }
+@derive(Copy) struct AddF {}
+@derive(Copy) struct LeastI {}
+@derive(Copy) struct MostI {}
+@derive(Copy) struct LeastF {}
+@derive(Copy) struct MostF {}
+@derive(Copy) struct AddN {}
+impl Step for AddF { @inline(always) fn step(acc: u64, x: u64) -> u64 { (std.f64.from_bits(acc) + std.f64.from_bits(x)).to_bits() } }
+impl Step for LeastI { @inline(always) fn step(acc: u64, x: u64) -> u64 { if x.to_i64() < acc.to_i64() { x } else { acc } } }
+impl Step for MostI { @inline(always) fn step(acc: u64, x: u64) -> u64 { if x.to_i64() > acc.to_i64() { x } else { acc } } }
+impl Step for LeastF {
+    @inline(always)
+    fn step(acc: u64, x: u64) -> u64 {
+        let a = std.f64.from_bits(acc)
+        if std.f64.from_bits(x) < a || a != a { x } else { acc }
+    }
+}
+impl Step for MostF {
+    @inline(always)
+    fn step(acc: u64, x: u64) -> u64 {
+        let v = std.f64.from_bits(x)
+        if v > std.f64.from_bits(acc) || v != v { x } else { acc }
+    }
+}
+impl Step for AddN { @inline(always) fn step(acc: u64, x: u64) -> u64 { acc.wrapping_add(x) } }
+
+@inline(never)
+fn fold_rows<S: Step>(ids: [u32], xs: [u64], valid: [u8], mut acc: [u64]) requires ids.len == xs.len {
+    if valid.len() == 0 {
+        for i in 0..ids.len() {
+            let g = ids[i].to_u64()
+            acc[g] = Step.step<S>(acc[g], xs[i])
+        }
+    } else {
+        for i in 0..ids.len() {
+            let g = ids[i].to_u64()
+            if valid[i] != 0 { acc[g] = Step.step<S>(acc[g], xs[i]) }
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+fn add_wide(mut acc: [u64], g: u64, lo: u64, hi: u64) {
+    let sum = acc[g * 2] + lo
+    let carry: u64 = if sum < lo { 1 } else { 0 }
+    acc[g * 2] = sum
+    acc[g * 2 + 1] += hi + carry
+}
+/// The high word of a 64-bit integer widened to 128 bits.
+@inline(always)
+fn sign(x: u64) -> u64 { (x.to_i64() >> 63).to_u64() }
+
+@inline(never)
+fn sum_wide(ids: [u32], xs: [u64], valid: [u8], mut acc: [u64]) requires ids.len == xs.len {
+    for i in 0..ids.len() {
+        if valid.len() == 0 || valid[i] != 0 { add_wide(mut acc, ids[i].to_u64(), xs[i], sign(xs[i])) }
+    }
+}
+
+@inline(never)
+fn count_rows(ids: [u32], valid: [u8], mut acc: [u64]) {
+    for i in 0..ids.len() {
+        let g = ids[i].to_u64()
+        acc[g] = acc[g].wrapping_add(if valid.len() == 0 { 1 } else { valid[i].to_u64() })
+    }
+}
+
+/// Adds rows to the state behind one cell.
+fn fold(f: Fold, ids: [u32], xs: [u64], valid: [u8], mut acc: [u64]) {
+    match f {
+        .Rows => count_rows(ids, [], mut acc),
+        .Count => count_rows(ids, valid, mut acc),
+        .SumI => sum_wide(ids, xs, valid, mut acc),
+        .SumF => fold_rows<AddF>(ids, xs, valid, mut acc),
+        .MinI => fold_rows<LeastI>(ids, xs, valid, mut acc),
+        .MaxI => fold_rows<MostI>(ids, xs, valid, mut acc),
+        .MinF => fold_rows<LeastF>(ids, xs, valid, mut acc),
+        .MaxF => fold_rows<MostF>(ids, xs, valid, mut acc),
+    }
+}
+
+/// Adds the state of the groups `from` of another table to this one's groups `ids`.
+fn merge(f: Fold, ids: [u32], from: [u32], other: [u64], mut acc: [u64]) requires ids.len == from.len {
+    if f is .SumI {
+        for i in 0..ids.len() {
+            let o = from[i].to_u64()
+            add_wide(mut acc, ids[i].to_u64(), other[o * 2], other[o * 2 + 1])
+        }
+        return
+    }
+    let xs: Vec<u64> = [other[o.to_u64()] for o in from]
+    match f {
+        .Rows | .Count => fold_rows<AddN>(ids, xs, [], mut acc),
+        _ => fold(f, ids, xs, [], mut acc),
+    }
+}

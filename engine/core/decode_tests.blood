@@ -1,0 +1,165 @@
+namespace platelet.core
+
+/// `bytes` with the slack that decoders may read.
+fn padded(bytes: [u8]) -> Vec<u8> {
+    let b = bytes.to_vec()
+    b.resize_u8(bytes.len() + SLACK, 0)
+    b
+}
+
+/// Packs codes as the writer of a bit-packed run does.
+fn pack(codes: [u32], width: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.zeroed_u8((codes.len() * width + 7) / 8)
+    for i in 0..codes.len() {
+        for k in 0..width {
+            let at = i * width + k
+            if ((codes[i] >> k.to_u32()) & 1) == 1 { out[at / 8] |= 1u8 << (at % 8).to_u8() }
+        }
+    }
+    out
+}
+
+test "codes of every width come back, also in pieces" {
+    for width in 1..33 {
+        let codes: Vec<u32> = [((i * 2654435761) & low_bits(width)).to_u32() for i in 0u64..64]
+        let b: Vec<u8> = [width.to_u8(), 17]   // eight groups of eight, packed
+        b.push_bytes(pack(codes, width))
+        let end = b.len()
+        let page = padded(b)
+        for step in [64u64, 13, 1] {
+            let r = Runs.at(page, 0, end)?
+            let got: Vec<u32> = Vec.filled(64, 0)
+            let i: u64 = 0
+            let top: u64 = 0
+            while i < 64 {
+                let k = std.num.min(step, 64 - i)
+                top = std.num.max(top, read_codes(mut r, page, mut got.slice_mut(i, i + k))?)
+                i += k
+            }
+            assert got == codes
+            let most: u64 = 0
+            for c in codes { most = std.num.max(most, c.to_u64()) }
+            assert top == most
+        }
+        let r = Runs.at(page, 0, end)?
+        skip_codes(mut r, page, 21)?
+        let one: Vec<u32> = [0]
+        let _ = read_codes(mut r, page, mut one.view_of_mut())?
+        assert one[0] == codes[21]
+    }
+}
+
+test "a repeated run and a packed run follow each other" {
+    let page = padded([2, 10, 3, 3, 0b11100100, 0b11100100])   // five times 3, then 0 1 2 3 0 1 2 3
+    let r = Runs.at(page, 0, 6)?
+    let got: Vec<u32> = Vec.filled(13, 9)
+    assert read_codes(mut r, page, mut got.view_of_mut())? == 3
+    assert got == [3u32, 3, 3, 3, 3, 0, 1, 2, 3, 0, 1, 2, 3]
+}
+
+fn codes_failure(bytes: [u8], n: u64) -> Option<Bad> {
+    let page = padded(bytes)
+    try {
+        let r = Runs.at(page, 0, bytes.len())?
+        let got: Vec<u32> = Vec.filled(n, 0)
+        let _ = read_codes(mut r, page, mut got.view_of_mut())?
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "malformed runs fail" {
+    assert codes_failure([], 1) is .Some(.Runs)
+    assert codes_failure([33, 2, 0], 1) is .Some(.Runs)          // too wide
+    assert codes_failure([2, 0, 0], 1) is .Some(.Runs)           // an empty run
+    assert codes_failure([2, 10, 3], 6) is .Some(_)              // asks for more than there is
+    assert codes_failure([8, 17, 1, 2, 3], 8) is .Some(.Runs)    // a packed run cut short
+    assert codes_failure([2, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff], 1) is .Some(_)
+}
+
+test "levels become a bitmap" {
+    let b = padded([20, 1, 6, 0, 3, 0b00000101])   // ten ones, three zeros, then 1 0 1 and padding
+    let bits: Vec<u64> = [0, 0]
+    assert read_levels(b, 0, 6, 16, mut bits.view_of_mut())? == 12
+    assert bits[0] == 0b1010001111111111
+    assert count_range(bits, 8, 8) == 4
+}
+
+test "levels must cover their rows" {
+    let b = padded([20, 1])
+    let bits: Vec<u64> = [0, 0]
+    let failed = try { let _ = read_levels(b, 0, 2, 16, mut bits.view_of_mut())?; false } catch { e => e == Bad.Levels }
+    assert failed
+}
+
+test "views hold short text inline and long text by place" {
+    let text = "héllo, a longer text"
+    let b: Vec<u8> = std.bytes.of_str(text)
+    let whole = b.len()
+    b.resize_u8(whole + SLACK, 7)
+    for len in [0u64, 1, 3, 4, 5, 11, 12] {
+        let v = view_at(b, 0, len)
+        assert v.len() == len
+        let clean: Vec<u8> = b.view_of()[0..len].to_vec()
+        clean.resize_u8(len + SLACK, 0)
+        assert v == view_at(clean, 0, len)   // nothing past the end leaks in
+    }
+    let v = view_at(b, 0, whole)
+    assert v.text(b) == text
+    let heap: Vec<u8> = [1, 2, 3]
+    let kept = View.keep(v, b, mut heap)
+    assert kept.at() == 3
+    heap.resize_u8(heap.len() + SLACK, 0)
+    assert View.same(kept, heap, v, b) && View.hash(kept, heap) == View.hash(v, b)
+}
+
+test "text compares in byte order" {
+    let sorted = ["", "a", "ab", "abcd", "abcde", "abcdefghijkl", "abcdefghijklm", "abcdefghijkln", "abd", "b", "é"]
+    for i in 0..sorted.len() {
+        for k in 0..sorted.len() {
+            let (x, xh) = view_of_text(sorted[i])
+            let (y, yh) = view_of_text(sorted[k])
+            assert View.less(x, xh, y, yh) == (i < k)
+            assert View.same(x, xh, y, yh) == (i == k)
+        }
+    }
+}
+
+fn views_of(bytes: [u8], n: u64) -> Option<Bad> {
+    let b = padded(bytes)
+    let out: Vec<View> = Vec.filled(n, NO_VIEW)
+    let p: u64 = 0
+    try { plain_views(b, mut p, bytes.len(), mut out.view_of_mut())?; .None } catch { e => .Some(e) }
+}
+
+test "plain text is checked" {
+    assert views_of([2, 0, 0, 0, 0xc3, 0xa9, 0, 0, 0, 0], 2) is .None
+    assert views_of([1, 0, 0, 0, 0xc3, 1, 0, 0, 0, 0xa9], 2) is .Some(.Utf8)   // a character split over two values
+    assert views_of([3, 0, 0, 0, 'a', 'b'], 1) is .Some(.Truncated)
+    assert views_of([0xff, 0xff, 0xff, 0xff, 'a'], 1) is .Some(.Truncated)
+    assert views_of([1, 0, 0], 1) is .Some(.Truncated)
+}
+
+test "selection kernels agree with a plain loop" {
+    let n: u64 = 200
+    let xs: Vec<u64> = [i * 3 for i in 0u64..n]
+    for pattern in [0u64, 1, 0x8000000000000001, 0x5555555555555555, 0xfffffffffffffffe, std.u64.MAX] {
+        let sel: Vec<u64> = [pattern & low_bits(n - w * 64) for w in 0u64..words(n)]
+        let want: Vec<u64> = []
+        for i in 0..n { if ((sel[i / 64] >> (i % 64)) & 1) == 1 { want.push(xs[i]) } }
+        let got: Vec<u64> = Vec.filled(n + 64, 0)
+        assert compact<u64, Words>(Words { xs }, n, sel, mut got.view_of_mut()) == want.len()
+        assert got.view_of()[0..want.len()] == want.view_of()
+        assert count_bits(sel) == want.len()
+    }
+}
+
+test "nulls spread over their rows and bitmaps shift" {
+    let src: Vec<u64> = [7, 8, 9, 0]
+    let out: Vec<u64> = Vec.filled(6, 1)
+    spread<u64>(src, [0b101001], mut out.view_of_mut())
+    assert out[0] == 7 && out[3] == 8 && out[5] == 9
+    let bits: Vec<u64> = [0x8000000000000000, 0b11, 0]
+    let shifted: Vec<u64> = [0]
+    assert shift_bits(bits, 63, 3, mut shifted.view_of_mut()) == 3
+    assert shifted[0] == 0b111
+}

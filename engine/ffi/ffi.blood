@@ -1,0 +1,155 @@
+/// The C ABI. A call answers 1 when it worked and 2 when it failed; a trap leaves zero, which the C
+/// side tells apart with `blood_last_trap_code`. Bytes go back through a `Reply` that the caller owns.
+namespace platelet.ffi
+
+/// What Blood can't express itself. See `csrc/shim.c`.
+priv extern service C {
+    fn reply(to: u64, bytes: [u8]) = "plc_reply"
+    fn addr_words(xs: [u64]) -> u64 = "plc_addr"
+    fn addr_views(xs: [platelet.core.View]) -> u64 = "plc_addr"
+    fn addr_bytes(xs: [u8]) -> u64 = "plc_addr"
+}
+
+const OK: i32 = 1
+const FAILED: i32 = 2
+
+/// `Class\nmessage`.
+fn refuse(to: u64, e: platelet.core.Error) -> i32 needs { C } {
+    C.reply(to, "${e.class}\n${e.text}")
+    FAILED
+}
+
+@export("pl_scan")
+pub fn scan(path: [u8], to: u64) -> i32 {
+    provide { C, std.sys.SystemFs } {
+        try {
+            let s = platelet.core.scan(path)?
+            C.reply(to, s.encode())
+            OK
+        } catch { e => refuse(to, e) }
+    }
+}
+
+@export("pl_check")
+pub fn check(schema: [u8], step: [u8], to: u64) -> i32 {
+    provide { C } {
+        try {
+            let s = platelet.core.check(schema, step)?
+            C.reply(to, s)
+            OK
+        } catch { e => refuse(to, e) }
+    }
+}
+
+/// Runs a plan and answers a frame handle, or zero with the error in `to`.
+@export("pl_collect")
+pub fn collect(plan: [u8], to: u64) -> u64 {
+    provide { C, std.sys.SystemFs, std.tasks.PoolTasks } {
+        try {
+            let f = platelet.core.collect(plan)?
+            let h = keep(move Shared.new<platelet.core.Frame>(move f))
+            if h == 0 { let _ = refuse(to, full()) }
+            h
+        } catch { e => {
+            let _ = refuse(to, e)
+            0
+        } }
+    }
+}
+
+fn full() -> platelet.core.Error { platelet.core.Error { class: "EngineError", text: "too many frames and exported batches are alive (65,535 at most)" } }
+
+priv const FRAME: std.hot.BoxKey<Shared<platelet.core.Frame>> = std.hot.box_key<Shared<platelet.core.Frame>>()
+
+/// Parks a reference behind a handle. Zero when the table is full.
+fn keep(move f: Shared<platelet.core.Frame>) -> u64 {
+    match move std.hot.try_box_new_shared_with_key<Shared<platelet.core.Frame>>(move f, FRAME) {
+        .Ok(h) => h,
+        .Err(back) => {
+            Shared.release(move back)
+            0
+        },
+    }
+}
+
+/// Another reference to the frame behind `h`. The slot is held only while the count goes up.
+fn share(h: u64) -> Option<Shared<platelet.core.Frame>> {
+    while true {
+        match move std.hot.try_box_lease<Shared<platelet.core.Frame>>(h, FRAME) {
+            .Claimed(pair) => {
+                let (lease, f) = move pair
+                let mine = f.share()
+                std.hot.box_restore<Shared<platelet.core.Frame>>(move lease, move f)
+                return .Some(move mine)
+            },
+            .Invalid => return .None,
+            .Busy => {},
+        }
+    }
+    .None
+}
+
+/// A second handle to the same frame; zero when the table is full.
+@export("pl_frame_share")
+pub fn frame_share(h: u64) -> u64 {
+    let .Some(f) = share(h) else { return 0 }
+    keep(move f)
+}
+
+@export("pl_frame_free")
+pub fn frame_free(h: u64) {
+    match move std.hot.try_box_into_inner<Shared<platelet.core.Frame>>(h) {
+        .Some(f) => Shared.release(move f),
+        .None => (),
+    }
+}
+
+@export("pl_frame_schema")
+pub fn frame_schema(h: u64, to: u64) -> i32 {
+    provide { C } {
+        let .Some(f) = share(h) else { return FAILED }
+        let bytes: Vec<u8> = f.with { x => x.schema.encode() }
+        Shared.release(move f)
+        C.reply(to, bytes)
+        OK
+    }
+}
+
+@repr(C) @derive(Copy)
+pub struct Shape { rows: u64, blocks: u64, cols: u64 }
+
+@export("pl_frame_shape")
+pub fn frame_shape(h: u64, mut out: Shape) -> i32 {
+    let .Some(f) = share(h) else { return FAILED }
+    out = f.with { x => Shape { rows: x.rows, blocks: x.blocks.len(), cols: x.schema.fields.len() } }
+    Shared.release(move f)
+    OK
+}
+
+/// Where one column of one block lies. The addresses hold for as long as any handle to the frame.
+@repr(C) @derive(Copy)
+pub struct Place { rows: u64, nulls: u64, valid: u64, values: u64, heap: u64, heap_len: u64, text: u64 }
+
+@export("pl_frame_place")
+pub fn frame_place(h: u64, block: u64, col: u64, mut out: Place) -> i32 {
+    provide { C } {
+        let .Some(f) = share(h) else { return FAILED }
+        let found: Option<Place> = f.with { x => place(x, block, col) }
+        Shared.release(move f)
+        let .Some(p) = found else { return FAILED }
+        out = p
+        OK
+    }
+}
+
+fn place(f: platelet.core.Frame, block: u64, col: u64) -> Option<Place> needs { C } {
+    if block >= f.blocks.len() || col >= f.blocks[block].cols.len() { return .None }
+    let c = f.blocks[block].cols[col]
+    let text = c.ty is .Str
+    .Some(Place {
+        rows: f.blocks[block].rows, nulls: c.nulls
+        valid: if c.valid.len() == 0 { 0 } else { C.addr_words(c.valid) }
+        values: if text { C.addr_views(c.views) } else { C.addr_words(c.words) }
+        heap: C.addr_bytes(c.heap), heap_len: c.heap.len(), text: if text { 1 } else { 0 }
+    })
+}

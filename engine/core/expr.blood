@@ -1,0 +1,160 @@
+/// Expressions and schemas as Python sends them, and errors about columns.
+namespace platelet.core
+
+enum Expr {
+    Col(str)
+    Int(i64)
+    Float(f64)
+    Text(str)
+    Bool(bool)
+    Null
+    Huge(str)              // an integer beyond 64 bits, as decimal text
+    Other(str)             // a literal of a type the engine has no use for yet, by name
+    Compare { op: u8, l: Expr, r: Expr }
+    Both { l: Expr, r: Expr }
+    Either { l: Expr, r: Expr }
+    Agg { of: Expr, fun: u8 }
+    Len
+    Alias { of: Expr, name: str }
+}
+
+const FUNS: [str; 5] = ["sum", "count", "mean", "min", "max"]
+const OPS: [str; 6] = ["==", "!=", "<", "<=", ">", ">="]
+const MAX_DEPTH: u64 = 200
+
+/// The Python side built something the engine doesn't understand: our bug.
+fn garbled() -> Error { Error { class: "EngineError", text: "malformed plan; this is a bug in platelet" } }
+
+fn take(b: [u8], mut p: u64, n: u64) -> [u8] from { b } fails { Error } {
+    if n > b.len() - p { fail garbled() }
+    p += n
+    b[p - n..p]
+}
+fn take_byte(b: [u8], mut p: u64) -> u8 fails { Error } { take(b, mut p, 1)?[0] }
+fn take_u32(b: [u8], mut p: u64) -> u64 fails { Error } { std.bytes.load_u32_le(take(b, mut p, 4)?, 0).to_u64() }
+fn take_u64(b: [u8], mut p: u64) -> u64 fails { Error } { std.bytes.load_u64_le(take(b, mut p, 8)?, 0) }
+fn take_bytes(b: [u8], mut p: u64) -> [u8] from { b } fails { Error } {
+    let n = take_u32(b, mut p)?
+    take(b, mut p, n)?
+}
+fn take_text(b: [u8], mut p: u64) -> str fails { Error } {
+    let text = take_bytes(b, mut p)?
+    std.text.from_utf8_slice(text) catch { std.Malformed { .. } => fail garbled() }
+}
+
+fn take_expr(b: [u8], mut p: u64, depth: u64) -> Expr fails { Error } {
+    if depth > MAX_DEPTH { fail unsupported("an expression can't be nested more than $MAX_DEPTH deep") }
+    match take_byte(b, mut p)? {
+        1 => .Col(take_text(b, mut p)?),
+        2 => .Int(take_u64(b, mut p)?.to_i64()),
+        3 => .Float(std.f64.from_bits(take_u64(b, mut p)?)),
+        4 => .Text(take_text(b, mut p)?),
+        5 => .Bool(take_byte(b, mut p)? != 0),
+        6 => .Null,
+        7 => .Huge(take_text(b, mut p)?),
+        8 => .Other(take_text(b, mut p)?),
+        16 => {
+            let op = take_byte(b, mut p)?
+            if op > 5 { fail garbled() }
+            let l = take_expr(b, mut p, depth + 1)?
+            .Compare { op, l: move l, r: take_expr(b, mut p, depth + 1)? }
+        },
+        17 => {
+            let l = take_expr(b, mut p, depth + 1)?
+            .Both { l: move l, r: take_expr(b, mut p, depth + 1)? }
+        },
+        18 => {
+            let l = take_expr(b, mut p, depth + 1)?
+            .Either { l: move l, r: take_expr(b, mut p, depth + 1)? }
+        },
+        32 => {
+            let fun = take_byte(b, mut p)?
+            if fun > 4 { fail garbled() }
+            .Agg { fun, of: take_expr(b, mut p, depth + 1)? }
+        },
+        33 => .Len,
+        48 => {
+            let name = take_text(b, mut p)?
+            .Alias { name: move name, of: take_expr(b, mut p, depth + 1)? }
+        },
+        _ => fail garbled(),
+    }
+}
+
+/// What a frame looks like between steps: the columns, and whether it was grouped already.
+pub struct Schema { pub grouped: bool, pub fields: Vec<Field> }
+
+pub fn Schema.encode(s: Schema) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(if s.grouped { 1 } else { 0 })
+    b.push_u32_le(s.fields.len().to_u32())
+    for f in s.fields {
+        b.push_byte(match f.ty { .I64 => 0, .F64 => 1, .Str => 2, .Other => 3 })
+        for t in [f.name.clone(), f.shown.clone()] {
+            b.push_u32_le(t.len().to_u32())
+            b.push_str(t)
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+fn Schema.decode(b: [u8]) -> Schema fails { Error } {
+    let p: u64 = 0
+    let grouped = take_byte(b, mut p)? != 0
+    let fields: Vec<Field> = []
+    for _ in 0..take_u32(b, mut p)? {
+        let ty: Type = match take_byte(b, mut p)? { 0 => .I64, 1 => .F64, 2 => .Str, _ => .Other }
+        let name = take_text(b, mut p)?
+        fields.push(Field { name: move name, ty, shown: take_text(b, mut p)?, leaf: 0, optional: true })
+    }
+    Schema { grouped, fields }
+}
+
+fn find_field(fields: [Field], name: str) -> u64 fails { Error } {
+    for i in 0..fields.len() { if fields[i].name == name { return i } }
+    let text = "no column \"$name\""
+    let best: u64 = name.len() / 3 + 2
+    let near: str = ""
+    for f in fields {
+        let d = distance(name, f.name)
+        if d < best {
+            best = d
+            near = f.name.clone()
+        }
+    }
+    if near.len() > 0 { text.push("\n  did you mean \"$near\"?") }
+    if fields.len() > 0 {
+        let shown: Vec<str> = [fields[i].name.clone() for i in 0..std.num.min(fields.len(), 20u64)]
+        text.push("\n  columns: ${std.text.join(shown, ", ")}")
+        if fields.len() > 20 { text.push(", and ${fields.len() - 20} more") }
+    }
+    fail Error { class: "ColumnNotFoundError", text }
+}
+
+/// Finds a column that is about to be read.
+fn find_readable(fields: [Field], name: str) -> u64 fails { Error } {
+    let i = find_field(fields, name)?
+    if fields[i].ty is .Other { fail unsupported("column \"$name\" has type ${fields[i].shown}, which platelet can't read yet") }
+    i
+}
+
+fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+
+/// Edit distance in bytes, for suggestions. Long names aren't compared.
+fn distance(a: str, b: str) -> u64 {
+    let x: [u8] = a
+    let y: [u8] = b
+    if x.len() > 64 || y.len() > 64 { return 1000 }
+    let row: Vec<u64> = [j for j in 0..y.len() + 1]
+    for i in 0..x.len() {
+        let diagonal = row[0]
+        row[0] = i + 1
+        for j in 0..y.len() {
+            let same = lower(x[i]) == lower(y[j])
+            let best = std.num.min(diagonal + (if same { 0 } else { 1 }), std.num.min(row[j], row[j + 1]) + 1)
+            diagonal = row[j + 1]
+            row[j + 1] = best
+        }
+    }
+    row[y.len()]
+}

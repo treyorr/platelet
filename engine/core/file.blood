@@ -1,0 +1,66 @@
+/// A Parquet file, read with positioned reads into a window that each column reader owns.
+namespace platelet.core
+
+/// Readable bytes kept past the end of every buffer, so eight-byte loads need no special tail.
+const SLACK: u64 = 32
+
+struct Window { bytes: std.bytes.Bytes, at: u64, len: u64 }
+
+fn Window.new() -> Window { Window { bytes: std.bytes.Bytes.new(), at: 0, len: 0 } }
+
+/// Makes the window cover file bytes `at..at + need`, keeping what it already holds of them.
+fn load_window(mut w: Window, fd: std.os.Fd, at: u64, need: u64) needs { std.sys.Fs } fails { Bad } {
+    if at >= w.at && at + need <= w.at + w.len { return }
+    let keep: u64 = if at >= w.at && at < w.at + w.len { w.at + w.len - at } else { 0 }
+    if keep > 0 { w.bytes.copy_within(0, at - w.at, keep) }
+    w.bytes.truncate(keep)
+    w.at = at
+    w.len = keep
+    w.bytes.reserve(need - keep + SLACK)
+    let got = std.sys.Fs.read_at(fd, at + keep, need - keep, mut w.bytes) catch { _ => fail .Io }
+    if got != need - keep { fail .Truncated }
+    w.len = need
+    w.bytes.resize(need + SLACK, 0)
+}
+
+pub fn open_file(path: [u8]) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_bytes(path), .Read, 0) catch { std.sys.IoError { kind, .. } => fail io_error(kind, path) }
+}
+
+/// Closes a file that was only read, where a failure changes nothing.
+fn close_file(move fd: std.os.Fd) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn io_error(kind: std.sys.IoKind, path: [u8]) -> Error {
+    let class = if kind is .NotFound { "FileNotFoundError" } else if kind is .Denied { "PermissionError" } else { "OSError" }
+    Error { class, text: "$kind: ${show_path(path)}" }
+}
+
+pub fn show_path(path: [u8]) -> str { std.text.from_utf8_lossy(path) }
+
+/// Reads the footer with one read when it fits in the last 64 KiB.
+pub fn read_footer(fd: std.os.Fd, path: [u8]) -> Footer needs { std.sys.Fs } fails { Error } {
+    let len = std.sys.Fs.size(fd) catch { std.sys.IoError { kind, .. } => fail io_error(kind, path) }
+    let not_parquet = Error { class: "ParseError", text: "${show_path(path)} is not a Parquet file" }
+    if len < 12 { fail move not_parquet }
+    let w = Window.new()
+    let tail: u64 = std.num.min(len, 65536u64)
+    try { load_window(mut w, fd, len - tail, tail)? } catch { b => fail b.error(show_path(path)) }
+    let b = w.bytes.view_of()
+    let magic = std.bytes.load_u32_le(b, tail - 4)
+    if magic == 0x45524150 { fail unsupported("${show_path(path)} is encrypted, which platelet can't read") }
+    if magic != MAGIC { fail move not_parquet }
+    let size = std.bytes.load_u32_le(b, tail - 8).to_u64()
+    if size > len - 12 { fail Bad.Truncated.error("the footer of ${show_path(path)}") }
+    let at = len - 8 - size
+    try {
+        load_footer(mut w, fd, at, size, len)?
+    } catch { b => fail b.error("the footer of ${show_path(path)}") }
+}
+
+fn load_footer(mut w: Window, fd: std.os.Fd, at: u64, size: u64, len: u64) -> Footer needs { std.sys.Fs } fails { Bad } {
+    load_window(mut w, fd, at, size)?
+    let from = at - w.at
+    parse_footer(w.bytes.view_of()[from..from + size], len)?
+}

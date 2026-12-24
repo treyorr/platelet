@@ -29,5 +29,8 @@ Repository = "https://github.com/treyorr/platelet"
 [tool.hatch.build.targets.wheel]
 packages = ["src/platelet"]
 
+[tool.hatch.build.targets.wheel.hooks.custom]
+path = "build_engine.py"
+
 [tool.hatch.build.targets.sdist]
-exclude = ["/.claude"]
+exclude = ["/.claude", "/engine/**/.blood"]

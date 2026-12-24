@@ -1,0 +1,273 @@
+/// Filters: comparisons of a column with a literal, combined with `&` and `|`. Each comparison is
+/// reduced to one of a few tests plus a flip, so that NaN and mixed types cost nothing per row.
+/// Null compares as null, and a filter without `~` keeps a row exactly when it holds with null
+/// taken as false.
+namespace platelet.core
+
+@derive(Copy, Eq)
+enum Test {
+    Always                 // every value that isn't null
+    LtI, LeI, EqI
+    LtF, LeF, EqF, NumF    // NumF: not NaN
+    LtS, LeS, EqS
+}
+
+struct Leaf { source: u64, how: Test, flip: bool, word: u64, view: View, heap: Vec<u8> }
+
+@derive(Copy)
+enum Op { Leaf(u64), Both, Either }
+
+/// Conjuncts in the order written, each in postfix form over `leaves`.
+struct Filter { leaves: Vec<Leaf>, all: Vec<Vec<Op>> }
+
+/// Adds one predicate. `source_of` is filled by the caller through `Sources`.
+fn add_filter(mut f: Filter, fields: [Field], mut sources: Vec<Source>, e: Expr) fails { Error } {
+    if e is .Both { l, r } {
+        add_filter(mut f, fields, mut sources, l)?
+        add_filter(mut f, fields, mut sources, r)?
+        return
+    }
+    let ops: Vec<Op> = []
+    postfix(mut f.leaves, fields, mut sources, e, mut ops)?
+    f.all.push(move ops)
+}
+
+fn postfix(mut leaves: Vec<Leaf>, fields: [Field], mut sources: Vec<Source>, e: Expr, mut ops: Vec<Op>) fails { Error } {
+    match e {
+        .Both { l, r } => {
+            postfix(mut leaves, fields, mut sources, l, mut ops)?
+            postfix(mut leaves, fields, mut sources, r, mut ops)?
+            ops.push(.Both)
+        },
+        .Either { l, r } => {
+            postfix(mut leaves, fields, mut sources, l, mut ops)?
+            postfix(mut leaves, fields, mut sources, r, mut ops)?
+            ops.push(.Either)
+        },
+        .Compare { op, l, r } => {
+            let leaf = compare(fields, mut sources, op, l, r)?
+            ops.push(.Leaf(leaves.len()))
+            leaves.push(move leaf)
+        },
+        .Col(name) => {
+            let f = fields[find_field(fields, name)?]
+            if f.shown == "Boolean" { fail unsupported("column \"$name\" has type Boolean, which platelet can't read yet") }
+            fail mismatch("a filter needs a Boolean, and column \"$name\" is ${f.shown}\n  compare it with something: pl.col(\"$name\") > 0")
+        },
+        .Alias { of, .. } => postfix(mut leaves, fields, mut sources, of, mut ops)?,
+        .Agg { .. } | .Len => fail unsupported("a filter can't hold an aggregate yet"),
+        _ => fail mismatch("a filter needs a comparison, not a plain value"),
+    }
+}
+
+/// The expression under any aliases.
+fn strip(e: Expr) -> Expr {
+    match e {
+        .Alias { of, .. } => strip(of),
+        _ => e.clone(),
+    }
+}
+
+fn compare(fields: [Field], mut sources: Vec<Source>, op: u8, l: Expr, r: Expr) -> Leaf fails { Error } {
+    let a = strip(l)
+    let b = strip(r)
+    if a is .Col(x) {
+        if b is .Col(y) {
+            let i = fields[find_readable(fields, x)?]
+            let j = fields[find_readable(fields, y)?]
+            if i.ty != j.ty && (i.ty is .Str || j.ty is .Str) {
+                fail mismatch("cannot compare ${i.shown} column \"$x\" with ${j.shown} column \"$y\"")
+            }
+            fail unsupported("comparing two columns isn't supported yet: \"$x\" ${OPS[op.to_u64()]} \"$y\"")
+        }
+        return leaf_of(fields, mut sources, x, op, b)?
+    }
+    if b is .Col(y) {
+        let turned: [u8; 6] = [0, 1, 4, 5, 2, 3]
+        return leaf_of(fields, mut sources, y, turned[op.to_u64()], a)?
+    }
+    fail unsupported("a comparison needs a column on one side and a value on the other")
+}
+
+fn leaf_of(fields: [Field], mut sources: Vec<Source>, name: str, op: u8, lit: Expr) -> Leaf fails { Error } {
+    let i = find_readable(fields, name)?
+    let f = fields[i]
+    // == != < <= > >=: a base test, and whether it is negated.
+    let flip = op == 1 || op >= 4
+    let base: u64 = if op <= 1 { 2 } else if op == 2 || op == 5 { 0 } else { 1 }
+    let out = Leaf { source: 0, how: .Always, flip, word: 0, view: NO_VIEW, heap: [] }
+    let ints: [Test; 3] = [.LtI, .LeI, .EqI]
+    let floats: [Test; 3] = [.LtF, .LeF, .EqF]
+    let texts: [Test; 3] = [.LtS, .LeS, .EqS]
+    match lit {
+        .Int(x) => {
+            if f.ty is .Str { fail refuse(f, "Int64", "$x", "pl.Int64") }
+            if f.ty is .F64 {
+                let v = x.to_f64()
+                if v.to_i64() != x || x == std.i64.MAX { fail mismatch("the value $x doesn't fit Float64 column \"$name\" exactly") }
+                out.how = floats[base]
+                out.word = v.to_bits()
+            } else {
+                out.how = ints[base]
+                out.word = x.to_u64()
+            }
+        },
+        .Float(x) => {
+            if f.ty is .Str { fail refuse(f, "Float64", "$x", "pl.Float64") }
+            if f.ty is .F64 {
+                if x.is_nan() {
+                    // Nothing is greater than NaN, and only NaN equals it.
+                    if base == 0 { out.how = .NumF }
+                    if base == 2 {
+                        out.how = .NumF
+                        out.flip = !flip
+                    }
+                } else {
+                    out.how = floats[base]
+                    out.word = x.to_bits()
+                }
+            } else { int_with_float(mut out, base, x) }
+        },
+        .Text(s) => {
+            if !(f.ty is .Str) { fail refuse(f, "String", "\"$s\"", "pl.String") }
+            out.how = texts[base]
+            let (v, heap) = view_of_text(s)
+            out.view = v
+            out.heap = heap
+        },
+        .Bool(x) => fail refuse(f, "Boolean", if x { "True" } else { "False" }, "pl.Boolean"),
+        .Null => fail mismatch("comparing column \"$name\" with None is null for every row"),
+        .Huge(x) => fail mismatch("the value $x doesn't fit ${f.shown} column \"$name\""),
+        .Other(t) => fail unsupported("platelet has no literals of type $t yet"),
+        _ => fail unsupported("a comparison needs a column on one side and a value on the other"),
+    }
+    out.source = source(mut sources, fields, i)
+    out
+}
+
+fn refuse(f: Field, ty: str, shown: str, cast: str) -> Error {
+    mismatch("cannot compare ${f.shown} column \"${f.name}\" with $ty $shown\n  use a value of type ${f.shown}")
+}
+
+/// Compares integers with a float exactly, by moving the float to the integer that decides.
+fn int_with_float(mut out: Leaf, base: u64, x: f64) {
+    let limit: f64 = 9223372036854775808.0
+    // `.Always` with the flip toggled is "never".
+    if x.is_nan() || x >= limit {
+        if base == 2 { out.flip = !out.flip }
+        return
+    }
+    if x < 0.0 - limit || (base == 2 && x.floor() != x) {
+        out.flip = !out.flip
+        return
+    }
+    let edge = if base == 0 { x.ceil() } else { x.floor() }
+    if edge >= limit { return }
+    out.how = if base == 0 { .LtI } else if base == 1 { .LeI } else { .EqI }
+    out.word = edge.to_i64().to_u64()
+}
+
+trait Hit { fn hit(t: Self, x: u64) -> bool; }
+@derive(Copy) struct IsLtI { t: i64 }
+@derive(Copy) struct IsLeI { t: i64 }
+@derive(Copy) struct IsEqI { t: u64 }
+@derive(Copy) struct IsLtF { t: f64 }
+@derive(Copy) struct IsLeF { t: f64 }
+@derive(Copy) struct IsEqF { t: f64 }
+@derive(Copy) struct IsNumF {}
+impl Hit for IsLtI { @inline(always) fn hit(t: IsLtI, x: u64) -> bool { x.to_i64() < t.t } }
+impl Hit for IsLeI { @inline(always) fn hit(t: IsLeI, x: u64) -> bool { x.to_i64() <= t.t } }
+impl Hit for IsEqI { @inline(always) fn hit(t: IsEqI, x: u64) -> bool { x == t.t } }
+impl Hit for IsLtF { @inline(always) fn hit(t: IsLtF, x: u64) -> bool { std.f64.from_bits(x) < t.t } }
+impl Hit for IsLeF { @inline(always) fn hit(t: IsLeF, x: u64) -> bool { std.f64.from_bits(x) <= t.t } }
+impl Hit for IsEqF { @inline(always) fn hit(t: IsEqF, x: u64) -> bool { std.f64.from_bits(x) == t.t } }
+impl Hit for IsNumF { @inline(always) fn hit(t: IsNumF, x: u64) -> bool { std.f64.from_bits(x) == std.f64.from_bits(x) } }
+
+@inline(never)
+@overflow(wrap)
+fn test_rows<R: Rows<u64> + std.Copy, H: Hit + std.Copy>(rows: R, n: u64, h: H, mut out: [u64]) {
+    for w in 0..n / 64 {
+        let m: u64 = 0
+        for k in 0..64 { m |= (if Hit.hit<H>(h, Rows.at<R>(rows, w * 64 + k)) { 1u64 } else { 0u64 }) << k }
+        out[w] = m
+    }
+    if n % 64 != 0 {
+        let m: u64 = 0
+        for k in 0..n % 64 { if Hit.hit<H>(h, Rows.at<R>(rows, n / 64 * 64 + k)) { m |= 1u64 << k } }
+        out[n / 64] = m
+    }
+}
+
+fn test_words<R: Rows<u64> + std.Copy>(rows: R, n: u64, l: Leaf, mut out: [u64]) {
+    let f = std.f64.from_bits(l.word)
+    let i = l.word.to_i64()
+    match l.how {
+        .LtI => test_rows<R, IsLtI>(rows, n, IsLtI { t: i }, mut out),
+        .LeI => test_rows<R, IsLeI>(rows, n, IsLeI { t: i }, mut out),
+        .EqI => test_rows<R, IsEqI>(rows, n, IsEqI { t: l.word }, mut out),
+        .LtF => test_rows<R, IsLtF>(rows, n, IsLtF { t: f }, mut out),
+        .LeF => test_rows<R, IsLeF>(rows, n, IsLeF { t: f }, mut out),
+        .EqF => test_rows<R, IsEqF>(rows, n, IsEqF { t: f }, mut out),
+        .NumF => test_rows<R, IsNumF>(rows, n, IsNumF {}, mut out),
+        _ => (),
+    }
+}
+
+fn test_views(views: [View], heap: [u8], l: Leaf, mut out: [u64]) {
+    for i in 0..views.len() {
+        if i % 64 == 0 { out[i / 64] = 0 }
+        let v = views[i]
+        let hit = match l.how {
+            .LtS => View.less(v, heap, l.view, l.heap),
+            .LeS => !View.less(l.view, l.heap, v, heap),
+            _ => View.same(v, heap, l.view, l.heap),
+        }
+        if hit { out[i / 64] |= 1u64 << (i % 64) }
+    }
+}
+
+/// A leaf's answers for every entry of one dictionary, one byte each.
+struct Verdicts { dicts: u64, table: Vec<u8> }
+
+/// Evaluates one leaf over the loaded batch of its column. `out` holds the batch's words.
+fn test_leaf(r: Reader, l: Leaf, mut known: Verdicts, mut out: [u64]) {
+    let n = r.n
+    if l.how is .Always { for w in 0..words(n) { out[w] = std.u64.MAX } }
+    else {
+        match r.held {
+            .Bytes => test_words<Plain>(r.plain(), n, l, mut out),
+            .Words => test_words<Words>(Words { xs: r.words }, n, l, mut out),
+            .Views => test_views(r.views.view_of()[0..n], r.heap(), l, mut out),
+            .Codes => {
+                if known.dicts != r.dicts { judge(r, l, mut known) }
+                test_codes(r.codes.view_of()[0..n], known.table, mut out)
+            },
+        }
+    }
+    for w in 0..words(n) {
+        let x = if l.flip { ~out[w] } else { out[w] }
+        if r.has_nulls { x &= r.valid[w] }
+        out[w] = x & low_bits(n - w * 64)
+    }
+}
+
+fn judge(r: Reader, l: Leaf, mut known: Verdicts) {
+    let n = r.dict_len
+    let bits: Vec<u64> = Vec.filled(words(n) + 1, 0)
+    if r.text { test_views(r.dict_views.view_of()[0..n], r.dict_heap, l, mut bits.view_of_mut()) }
+    else { test_words<Words>(Words { xs: r.dict }, n, l, mut bits.view_of_mut()) }
+    known.dicts = r.dicts
+    // One entry more, for the code that null rows carry when the dictionary is empty.
+    known.table = [((bits[i / 64] >> (i % 64)) & 1).to_u8() for i in 0..n + 1]
+}
+
+@inline(never)
+@overflow(wrap)
+fn test_codes(codes: [u32], table: [u8], mut out: [u64]) {
+    for w in 0..words(codes.len()) {
+        let m: u64 = 0
+        let base = w * 64
+        for k in 0..std.num.min(codes.len() - base, 64u64) { m |= table[codes[base + k].to_u64()].to_u64() << k }
+        out[w] = m
+    }
+}

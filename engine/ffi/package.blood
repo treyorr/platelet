@@ -1,0 +1,6 @@
+/// The C ABI over `platelet.core`: calls, handles and the addresses of result buffers.
+Package {
+    name: "platelet.ffi"
+    deps: [Dep { name: "platelet.core" }]
+    ffi: Ffi { symbols: ["pl_*", "plc_*"] }
+}

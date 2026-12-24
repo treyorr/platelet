@@ -1,0 +1,52 @@
+/// What can go wrong, in the two forms the engine uses.
+namespace platelet.core
+
+/// An error for the user. `class` is the name of the Python class that carries it.
+pub struct Error { pub class: str, pub text: str }
+
+pub fn unsupported(text: str) -> Error { Error { class: "UnsupportedError", text: text.clone() } }
+pub fn mismatch(text: str) -> Error { Error { class: "TypeMismatchError", text: text.clone() } }
+
+/// Why bytes could not be decoded. The caller that knows the file and column turns it into an `Error`.
+@derive(Copy, Eq)
+pub enum Bad {
+    Truncated
+    Thrift
+    Page
+    Codec
+    Dict
+    Runs
+    Levels
+    Utf8
+    Rows
+    Encoding { id: i64 }
+    Compression { id: i64 }
+    Io
+}
+
+pub fn Bad.error(b: Bad, place: str) -> Error {
+    let parse = "ParseError"
+    match b {
+        .Encoding { id } => unsupported("$place uses Parquet encoding ${encoding_name(id)}, which platelet can't read yet"),
+        .Compression { id } => unsupported("$place uses ${codec_name(id)} compression, which platelet can't read yet"),
+        .Truncated => Error { class: parse, text: "$place ends too early; the file is damaged" },
+        .Thrift => Error { class: parse, text: "$place has a malformed Thrift header; the file is damaged" },
+        .Page => Error { class: parse, text: "$place has an inconsistent page header; the file is damaged" },
+        .Codec => Error { class: parse, text: "$place doesn't decompress; the file is damaged" },
+        .Dict => Error { class: parse, text: "$place refers to a missing dictionary entry; the file is damaged" },
+        .Runs => Error { class: parse, text: "$place has malformed run lengths; the file is damaged" },
+        .Levels => Error { class: parse, text: "$place has malformed null markers; the file is damaged" },
+        .Utf8 => Error { class: parse, text: "$place holds text that is not UTF-8" },
+        .Rows => Error { class: parse, text: "$place holds a different number of rows than its row group; the file is damaged" },
+        .Io => Error { class: "OSError", text: "$place could not be read" },
+    }
+}
+
+fn encoding_name(id: i64) -> str {
+    match id {
+        3 => "RLE", 4 => "BIT_PACKED", 5 => "DELTA_BINARY_PACKED", 6 => "DELTA_LENGTH_BYTE_ARRAY", 7 => "DELTA_BYTE_ARRAY", 9 => "BYTE_STREAM_SPLIT", _ => "number $id"
+    }
+}
+fn codec_name(id: i64) -> str {
+    match id { 3 => "LZO", 4 => "Brotli", 5 => "LZ4", 7 => "LZ4_RAW", _ => "unknown (number $id)" }
+}

@@ -1,0 +1,135 @@
+/// The RLE / bit-packed hybrid that holds dictionary codes, readable a piece at a time.
+namespace platelet.core
+
+@derive(Copy)
+struct Runs {
+    width: u64    // bits per code
+    pos: u64      // the next run header
+    end: u64
+    left: u64     // codes left in the current run
+    packed: bool
+    code: u32     // the repeated code of an RLE run
+    bit: u64      // where the next packed code starts
+}
+
+fn Runs.at(b: [u8], pos: u64, end: u64) -> Runs fails { Bad } {
+    if pos >= end || end + SLACK > b.len() { fail .Runs }
+    let width = b[pos].to_u64()
+    if width > 32 { fail .Runs }
+    Runs { width, pos: pos + 1, end, left: 0, packed: false, code: 0, bit: 0 }
+}
+
+/// Starts the next run.
+@overflow(wrap)
+fn next_run(mut r: Runs, b: [u8]) fails { Bad } {
+    let p = r.pos
+    let h = varint(b, mut p)?
+    if p > r.end || (h >> 1) == 0 || (h >> 1) > MAX_PAGE { fail .Runs }
+    if (h & 1) == 0 {
+        let bytes = (r.width + 7) / 8
+        if bytes > r.end - p { fail .Runs }
+        r.code = (std.bytes.load_u64_le(b, p) & low_bits(bytes * 8)).to_u32()
+        r.pos = p + bytes
+        r.left = h >> 1
+        r.packed = false
+    } else {
+        let bytes = (h >> 1) * r.width
+        if bytes > r.end - p { fail .Runs }
+        r.bit = p * 8
+        r.pos = p + bytes
+        r.left = (h >> 1) * 8
+        r.packed = true
+    }
+}
+
+/// Decodes `out.len()` codes and answers the largest, for one check against the dictionary.
+@overflow(wrap)
+fn read_codes(mut r: Runs, b: [u8], mut out: [u32]) -> u64 fails { Bad } {
+    let n = out.len()
+    let at: u64 = 0
+    let top: u64 = 0
+    while at < n {
+        if r.left == 0 { next_run(mut r, b)? }
+        let take = std.num.min(r.left, n - at)
+        if r.packed {
+            top = std.num.max(top, unpack(b, r.bit, r.width, mut out[at..at + take]))
+            r.bit += take * r.width
+        } else {
+            for i in at..at + take { out[i] = r.code }
+            top = std.num.max(top, r.code.to_u64())
+        }
+        r.left -= take
+        at += take
+    }
+    top
+}
+
+@overflow(wrap)
+fn skip_codes(mut r: Runs, b: [u8], n: u64) fails { Bad } {
+    let left = n
+    while left > 0 {
+        if r.left == 0 { next_run(mut r, b)? }
+        let take = std.num.min(r.left, left)
+        r.bit += take * r.width
+        r.left -= take
+        left -= take
+    }
+}
+
+/// Unpacks codes of `width` bits starting at bit `from`. Answers the largest.
+@overflow(wrap)
+fn unpack(b: [u8], from: u64, width: u64, mut out: [u32]) -> u64 {
+    let n = out.len()
+    let bit = from
+    let i: u64 = 0
+    let top: u64 = 0
+    if width > 0 && width <= 14 {
+        // Up to the next byte edge one by one, then eight codes per step.
+        while i < n && (bit & 7) != 0 {
+            let c = code_at(b, bit, width)
+            out[i] = c.to_u32()
+            top = std.num.max(top, c)
+            bit += width
+            i += 1
+        }
+        let groups = (n - i) / 8
+        top = std.num.max(top, unpack_groups(b, bit >> 3, width, mut out[i..i + groups * 8]))
+        bit += groups * 8 * width
+        i += groups * 8
+    }
+    while i < n {
+        let c = code_at(b, bit, width)
+        out[i] = c.to_u32()
+        top = std.num.max(top, c)
+        bit += width
+        i += 1
+    }
+    top
+}
+
+@inline(always)
+@overflow(wrap)
+fn code_at(b: [u8], bit: u64, width: u64) -> u64 { (std.bytes.load_u64_le(b, bit >> 3) >> (bit & 7)) & low_bits(width) }
+
+/// Eight codes from two loads. Widths 1 to 14: four codes and a bit offset fit one load.
+@inline(never)
+@overflow(wrap)
+fn unpack_groups(b: [u8], from: u64, width: u64, mut out: [u32]) -> u64 {
+    let m = (1u64 << width) - 1
+    let half = (width * 4) >> 3
+    let sh = (width * 4) & 7
+    let p = from
+    let top: u32 = 0
+    for g in 0..out.len() / 8 {
+        let w = std.bytes.load_u64_le(b, p)
+        let x = std.bytes.load_u64_le(b, p + half) >> sh
+        p += width
+        let d = [(w & m).to_u32(), ((w >> width) & m).to_u32(), ((w >> (width * 2)) & m).to_u32(), ((w >> (width * 3)) & m).to_u32(),
+                 (x & m).to_u32(), ((x >> width) & m).to_u32(), ((x >> (width * 2)) & m).to_u32(), ((x >> (width * 3)) & m).to_u32()]
+        put8(d, mut out[g * 8..g * 8 + 8])
+        for k in 0..8 { top = if d[k] > top { d[k] } else { top } }
+    }
+    top.to_u64()
+}
+@inline(always)
+fn put8(d: [u32; 8], mut out: [u32]) requires out.len == 8 { for k in 0..8 { out[k] = d[k] } }

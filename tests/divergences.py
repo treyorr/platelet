@@ -1,0 +1,150 @@
+"""Every deliberate difference from Polars 2.2.0, once. A difference that isn't here is a bug.
+
+Cases refer to entries by key, and state the exact platelet result they expect. The suite fails on an
+entry no case uses, on a case that names no entry, and on an entry whose difference no longer exists.
+AMBIGUITIES, below, lists the places where Polars differs from itself.
+"""
+
+from typing import NamedTuple
+
+
+class Divergence(NamedTuple):
+    polars: str
+    platelet: str
+    why: str
+
+
+DIVERGENCES = {
+    "counts-are-int64": Divergence(
+        "len, count, n_unique, len_chars and integer ranks are UInt32, so pl.len() - 1 on an empty frame is 4294967295",
+        "they are Int64",
+        "subtracting from a count is common, and must not wrap",
+    ),
+    "integers-are-int64": Divergence(
+        "a Python integer on its own, as in lit(1) or then(1).otherwise(0), is Int32",
+        "it is Int64",
+        "that is its type in DataFrame({...}) too",
+    ),
+    "bool-sum-is-int64": Divergence(
+        "the sum of a Boolean is UInt32",
+        "it is Int64",
+        "it is a count",
+    ),
+    "sums-are-64-bit": Divergence(
+        "Int32 and UInt32 sums keep their width; UInt8 and UInt16 sums become Int64",
+        "sums, cumulative ones too, are Int64 for signed types and UInt64 for unsigned types",
+        "a 32-bit total overflows on ordinary data",
+    ),
+    "overflow-raises": Divergence(
+        "integer + - * //, negation, abs and sums wrap",
+        "they raise OverflowError at collect",
+        "no silent wrong numbers",
+    ),
+    "nan-is-largest": Divergence(
+        "max skips NaN, although NaN sorts and compares above infinity",
+        "max returns NaN when there is one",
+        "one rule everywhere: max agrees with the last row of a sort",
+    ),
+    "quantile-is-linear": Divergence(
+        "quantile() takes the nearest value by default",
+        "it interpolates linearly, as median does",
+        "median() and quantile(0.5) must agree",
+    ),
+    "strings-are-values": Divergence(
+        'then("big") and otherwise("big") look for a column called big',
+        "a bare string is a column only where columns are selected; elsewhere it is a value",
+        "the most common Polars question on Stack Overflow",
+    ),
+    "missing-column-suggests-lit": Divergence(
+        'with_columns(x="big") and select(x="big") say that there is no column called big',
+        'the message also suggests pl.lit("big")',
+        "a bare string there is a column, as in Polars, but often meant as a value",
+    ),
+    "no-lists": Divergence(
+        "a bare column in agg gives a List",
+        "TypeMismatchError",
+        "platelet has no list type",
+    ),
+    "times-are-microseconds": Divergence(
+        "timestamps in milliseconds or nanoseconds keep their unit",
+        "they become microseconds, and raise if that would lose something",
+        "there is one Datetime type",
+    ),
+    "csv-big-integers": Divergence(
+        "CSV integers beyond Int64 are read as Int128",
+        "UInt64 if every value of the column fits, else String",
+        "platelet has no 128-bit integers",
+    ),
+    "strict-types": Divergence(
+        "Booleans act as numbers, numbers turn into strings in when/then, coalesce and fill_null, "
+        "and a Date compares with a Datetime",
+        "TypeMismatchError: nothing converts to or from String, Boolean or temporal types without cast()",
+        "an implicit conversion hides a mistake in the query",
+    ),
+    "no-int128": Divergence(
+        "UInt64 with a signed type gives Int128",
+        "TypeMismatchError",
+        "no type in platelet holds both",
+    ),
+    "exact-int-float-compare": Divergence(
+        "the integer is rounded to Float64 first, so 2**53 + 1 == 2.0**53",
+        "the comparison is exact",
+        "no silent wrong numbers",
+    ),
+    "literals-must-fit": Divergence(
+        "a literal that doesn't fit widens the column",
+        "TypeMismatchError",
+        "a literal takes the type of the column beside it, so a column's type never depends on a value",
+    ),
+    "concat-widens": Divergence(
+        "concat raises on Int32 with Int64",
+        "integers of different widths widen, as in every other operation",
+        "one widening rule",
+    ),
+    "errors-at-the-call": Divergence(
+        "a wrong name or type raises at collect()",
+        "it raises in the method that was called wrongly",
+        "the traceback points at the user's line",
+    ),
+    "error-classes": Divergence(
+        "InvalidOperationError, SchemaError, ComputeError, DuplicateError and others",
+        "the classes of DESIGN.md section 4, with a message that names the column",
+        "a class says what kind of mistake it was",
+    ),
+    "to-dict-gives-lists": Divergence(
+        "to_dict() returns Series",
+        "it returns lists",
+        "platelet has no Series",
+    ),
+}
+
+
+class Ambiguity(NamedTuple):
+    streaming: str
+    in_memory: str
+    platelet: str
+    why: str
+
+
+# Where Polars' two engines disagree. A case that names an entry
+# states platelet's answer itself. Any other disagreement fails as an ambiguous reference.
+AMBIGUITIES = {
+    "mean-of-datetimes": Ambiguity(
+        "off by a microsecond once the sum passes 2**53, and not the same in every run",
+        "sums as Float64, so off by a microsecond too, but not always the same way",
+        "the exact mean, rounded down to a microsecond",
+        "a datetime is an integer, and its mean has one right answer",
+    ),
+    "negative-zero-among-keys": Ambiguity(
+        "group_by on several keys shows a -0.0 key as 0.0",
+        "it shows the first value seen, as both engines do for a single key and for unique()",
+        "the first value seen",
+        "one rule for any number of keys",
+    ),
+    "unselected-cast-in-agg": Ambiguity(
+        "a cast in agg can't fail on a value that when/then doesn't select, as both engines have it in select",
+        "it raises InvalidOperationError",
+        "it can't fail",
+        "when/then is how one guards an operation",
+    ),
+}

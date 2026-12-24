@@ -1,0 +1,161 @@
+"""Promises of DESIGN.md that Polars can't be the reference for."""
+
+import hashlib
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import polars
+import pyarrow as pa
+import pytest
+
+from compare import to_table
+from frames import shaped
+from files import from_parquet
+from harness import CASES, Library, import_platelet, judge, reference
+
+SURFACE = {
+    "module": """DataFrame read_parquet read_csv scan_parquet scan_csv from_arrow col lit when len concat coalesce
+        Boolean Int8 Int16 Int32 Int64 UInt8 UInt16 UInt32 UInt64 Float32 Float64 String Date Datetime Duration
+        PlateletError ColumnNotFoundError TypeMismatchError DuplicateColumnError OverflowError CastError ParseError EngineError""",
+    "frame": """select with_columns filter group_by join sort unique head tail slice drop rename collect explain schema
+        columns to_dict rows item to_numpy write_parquet write_csv lazy __arrow_c_stream__""",
+    "expr": """alias cast sum mean min max count len n_unique std var median quantile first last is_null is_not_null is_nan
+        is_in is_between fill_null fill_nan abs round clip over shift cum_sum rank str dt""",
+    "str": "contains starts_with ends_with replace slice to_lowercase to_uppercase strip_chars len_chars to_date",
+    "dt": "year month day hour weekday truncate",
+}
+OWNERS = {
+    "module": lambda pl: pl,
+    "frame": lambda pl: pl.DataFrame,
+    "expr": lambda pl: type(pl.col("a")),
+    "str": lambda pl: pl.col("a").str,
+    "dt": lambda pl: pl.col("a").dt,
+}
+
+
+@pytest.fixture(scope="module")
+def pl():
+    return import_platelet()
+
+
+@pytest.mark.parametrize("owner, name", [(o, n) for o, names in SURFACE.items() for n in names.split()])
+def test_surface(pl, owner, name):
+    getattr(OWNERS[owner](pl), name)
+
+
+@pytest.mark.parametrize("name", ["Series", "LazyFrame", "SQLContext", "sql"])
+def test_left_out(pl, name):
+    pl.DataFrame
+    assert not hasattr(pl, name)
+
+
+def test_there_is_one_frame(pl):
+    f = pl.DataFrame({"a": [1]})
+    assert f.lazy() is f
+    assert type(f.select("a")) is type(f.collect()) is pl.DataFrame
+    assert pl.scan_parquet is pl.read_parquet and pl.scan_csv is pl.read_csv
+
+
+def test_errors_share_a_base(pl):
+    for name in SURFACE["module"].split():
+        if name.endswith("Error"):
+            assert issubclass(getattr(pl, name), pl.PlateletError)
+
+
+def test_a_missing_file_is_reported_at_the_call(pl):
+    for scan in (pl.scan_parquet, pl.scan_csv):
+        with pytest.raises(FileNotFoundError, match="no such file.parquet"):
+            scan("no such file.parquet")
+
+
+def test_repr_and_explain_never_run_the_query(pl):
+    f = pl.from_arrow(pa.table({"a": [2**63 - 1]})).select(pl.col("a") + 1)
+    assert "a" in repr(f) and f.explain()
+    with pytest.raises(pl.OverflowError):
+        f.collect()
+
+
+def test_data_leaves_without_collect(pl):
+    f = pl.from_arrow(pa.table({"a": [1, 2, 3]})).filter(pl.col("a") > 1)
+    assert to_table(f).to_pydict() == {"a": [2, 3]}
+    assert f.to_dict() == {"a": [2, 3]} and f.rows() == [(2,), (3,)] and len(f) == 2
+
+
+def test_a_collected_frame_holds_its_data(pl, tmp_path):
+    path = tmp_path / "t.parquet"
+    polars.DataFrame({"a": [1, 2]}).write_parquet(path)
+    f = pl.read_parquet(path).collect()
+    path.unlink()
+    assert f.to_dict() == {"a": [1, 2]}
+
+
+@pytest.mark.parametrize("source", [lambda t: t, lambda t: t.to_reader(max_chunksize=7), polars.from_arrow], ids=["table", "reader", "polars"])
+def test_from_arrow_takes_any_capsule(pl, source):
+    table = pa.table({"a": list(range(20)), "s": ["x", None] * 10})
+    assert to_table(pl.from_arrow(source(table)).collect()).to_pydict() == table.to_pydict()
+
+
+# --- Independence of the thread count --------------------------------------------------------------
+
+ORDER_SENSITIVE = {
+    "group_by with float sums": lambda pl, t, big: t.group_by("s").agg(pl.col("x").sum(), pl.col("y").mean()),
+    "group_by, many groups": lambda pl, t, big: t.group_by("i").agg(pl.col("x").sum()),
+    "group_by with std": lambda pl, t, big: t.group_by("k").agg(pl.col("x").std()),
+    "float sum": lambda pl, t, big: t.select(pl.col("x").sum()),
+    "join": lambda pl, t, big: t.select("id", "x").join(big, on="id"),
+    "join with duplicates": lambda pl, t, big: big.join(t.select("k", "x").head(1000), left_on="id", right_on="k"),
+    "sort with ties": lambda pl, t, big: t.select("id", "k", "f").sort("k", "f"),
+    "unique": lambda pl, t, big: t.select("k", "s").unique(),
+    "unique, first row kept": lambda pl, t, big: t.select("id", "i").unique("i"),
+}
+
+
+def arrow_bytes(name) -> str:
+    """A hash of the stream as delivered: values, null slots and batch boundaries."""
+    pl = import_platelet()
+    t, big = (pl.scan_parquet(from_parquet(n, shaped("200000")[n])) for n in ("t", "big"))
+    out = ORDER_SENSITIVE[name](pl, t, big).collect()
+    sink = pa.BufferOutputStream()
+    reader = pa.RecordBatchReader.from_stream(out)
+    with pa.ipc.new_stream(sink, reader.schema) as writer:
+        for batch in reader:
+            writer.write_batch(batch)
+    return hashlib.sha256(sink.getvalue()).hexdigest()
+
+
+def judge_partial_overflow() -> str:
+    """Judge platelet on every case whose partial sums overflow but whose total fits."""
+    import cases_exprs  # noqa: F401 (fills CASES)
+
+    library = Library(import_platelet())
+    chosen = [c for c in CASES if c.name.startswith("partial overflow/")]
+    # Those that read Parquet first: they need less of platelet.
+    for case in sorted(chosen, key=lambda c: "Parquet" not in c.name):
+        judge(case, reference(case), library.run(case), lambda name: getattr(library.pl, name))
+    return f"{len(chosen)} cases"
+
+
+def in_fresh_processes(call, threads) -> list[str]:
+    """The result of `call` in one new process per thread count."""
+    processes = [
+        subprocess.Popen([sys.executable, "-c", f"import test_design; print(test_design.{call})"], text=True, cwd=Path(__file__).parent,
+                         env={**os.environ, "BLOOD_THREADS": str(n)}, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        for n in threads
+    ]
+    outputs = [(p.communicate(), p.returncode) for p in processes]
+    for n, ((_, stderr), code) in zip(threads, outputs):
+        assert code == 0, f"with BLOOD_THREADS={n}:\n{stderr}"
+    return [stdout for (stdout, _), _ in outputs]
+
+
+@pytest.mark.parametrize("name", ORDER_SENSITIVE)
+def test_output_is_the_same_bytes_for_any_thread_count(pl, name):
+    arrow_bytes(name)  # here first, so that a missing feature is reported as one
+    assert len(set(in_fresh_processes(f"arrow_bytes({name!r})", (1, 3, 10)))) == 1
+
+
+def test_partial_overflow_for_any_thread_count(pl):
+    judge_partial_overflow()
+    assert len(set(in_fresh_processes("judge_partial_overflow()", (1, 10)))) == 1
