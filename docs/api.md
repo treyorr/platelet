@@ -8,7 +8,7 @@ It is the parts of the Polars API that analytical queries are made of, under the
 **Input** `DataFrame(dict)` `scan_parquet` `scan_csv` `read_parquet` `read_csv` `from_arrow` (a table of any library that hands out Arrow streams, such as
 pyarrow and Polars)
 
-**Expressions** `col` (also `col.name`) `lit` `when` `len` `concat` `coalesce`, `sum` `mean` `min` `max` of one column name, operators, and `not_` `alias` `cast` `sum` `mean` `min` `max` `count` `n_unique` `std` `var` `median` `quantile` `first`
+**Expressions** `col` (also `col.name`) `lit` `when` `len` `concat` `coalesce`, `sum` `mean` `min` `max` of one column name, operators, and `not_` `alias` `cast` `sum` `mean` `min` `max` `count` `n_unique` `unique` `filter` (inside an aggregate) `std` `var` `median` `quantile` `first`
 `last` `is_null` `is_not_null` `is_nan` `is_in` `is_between` `fill_null` `fill_nan` `abs` `round` `clip` `over` `shift` `cum_sum` `rank`
 
 **Text** `str.` `contains` `starts_with` `ends_with` `replace` `replace_all` `slice` `to_lowercase` `to_uppercase` `strip_chars` `len_chars` `to_date`
@@ -70,6 +70,7 @@ Where platelet gives another answer than Polars 2.2.0, it is on purpose:
 - Spilling to disk. Joins, sorts, `unique`, windows, medians and group-bys with very many groups hold their rows in memory. `explain()` says which steps do. Polars
   spills, so use it for those when the data is larger than memory.
 - Lists, structs, `Decimal` and `Categorical`. A Parquet file may have such columns as long as the query doesn't touch them.
+- `filter` of an expression outside an aggregate, and `first()` or `last()` of one.
 - Right joins (swap the frames), `over()` inside `over()`, and joins on conditions other than equality.
 - Files in cloud storage, several files at once, JSON, and Parquet files with brotli compression (reading works, writing doesn't).
 - `Series`, SQL and Python functions on rows aren't planned.

@@ -147,7 +147,7 @@ fn needs_before(step: Node, after: Wanted, fields: [base.Field]) -> Wanted needs
             let made = Wanted.new(false)
             for a in args {
                 let n = name_of(a)?
-                if after.has(n) { w.reads(a) }
+                if after.has(n) || unique_of(a) is .Some(_) { w.reads(a) }
                 made.add(n)
             }
             if name == "with_columns" { for f in fields { if after.has(f.name) && !made.has(f.name) { w.add(f.name) } } }

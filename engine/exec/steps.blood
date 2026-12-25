@@ -63,7 +63,7 @@ fn apply_alone(mut f: Flow, mut st: Store, step: Node, want: Wanted, found: Foun
 
 fn filter(mut f: Flow, mut st: Store, args: [Node]) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let nodes: Vec<Node> = []
-    for a in args { nodes.push(spread(a, [])?) }
+    for a in args { nodes.push(spread(unfiltered(a)?, [])?) }
     resolve(mut f, mut st, nodes, false)?
     for n in nodes {
         let v = lower(mut f, n)?
@@ -100,6 +100,14 @@ fn bare_name(n: Node) -> Option<str> {
 
 /// `select` and `with_columns`. Answers whether the result has one row whatever comes in.
 fn project(mut f: Flow, mut st: Store, args: [Node], want: Wanted, found: Found, more: bool) -> bool needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if !more && args.len() == 1 {
+        if unique_of(args[0]) is .Some(x) {
+            let single = project(mut f, mut st, [x], Wanted.new(true), found, false)?
+            unique(mut f, mut st, [], [.Text("first")])?
+            st.held = true
+            return single
+        }
+    }
     let names: Vec<str> = []
     let seen = std.SecureMap.with_key<str, u64>(base.Caller.seed().key())
     for a in args {
@@ -116,7 +124,7 @@ fn project(mut f: Flow, mut st: Store, args: [Node], want: Wanted, found: Found,
     let which: Vec<u64> = []
     for i in 0..args.len() {
         if !want.has(names[i]) { continue }
-        nodes.push(spread(args[i], [])?)
+        nodes.push(spread(unfiltered(args[i])?, [])?)
         which.push(i)
     }
     let single = !more && args.len() > 0 && (if st.dry { is_single(args)? } else { found.single })
@@ -241,7 +249,7 @@ fn cut_rows(mut f: Flow, mut st: Store, from: i64, n: Option<u64>) needs { std.s
 fn sort(mut f: Flow, mut st: Store, args: [Node], options: [base.Literal], found: Found) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     if options.len() != args.len() * 2 { fail garbled() }
     let nodes: Vec<Node> = []
-    for a in args { nodes.push(spread(a, [])?) }
+    for a in args { nodes.push(spread(unfiltered(a)?, [])?) }
     resolve(mut f, mut st, nodes, false)?
     if !st.dry && !f.settled() {
         settle(mut f, mut st, ALL)?
@@ -289,13 +297,13 @@ fn group_by(mut f: Flow, mut st: Store, args: [Node], keys: u64, want: Wanted, f
         names.push(move name)
     }
     let by: Vec<Node> = []
-    for a in args[0..keys] { by.push(spread(a, [])?) }
+    for a in args[0..keys] { by.push(spread(unfiltered(a)?, [])?) }
     let of: Vec<Node> = []
     let which: Vec<u64> = []
     let calls = Distinct.new()
     for i in keys..args.len() {
         if !want.has(names[i]) { continue }
-        let n = in_groups(args[i], by, mut calls)?
+        let n = in_groups(unfiltered(args[i])?, by, mut calls)?
         of.push(move n)
         which.push(i)
     }

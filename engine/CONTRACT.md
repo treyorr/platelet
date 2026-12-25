@@ -279,6 +279,7 @@ missing   is_null(x)   is_not_null(x)   is_nan(x)   fill_null(x, y)   fill_nan(x
 choice    when(condition, value, .., otherwise)     as many pairs as there are branches; otherwise is a null value if absent
 type      cast(x; type name, strict, time zone or empty)
 reduce    len()   count sum mean min max n_unique median first last (x)   std var (x; ddof)   quantile(x; q)
+many      filter(x, condition)     only inside an aggregate   unique(x)     only as all of a select
 window    over(x, key..)   shift(x, fill or null; n)   cum_sum(x)   rank(x; method, descending)
 text      str.contains(x; pattern, literal)   str.starts_with str.ends_with (x; text)
           str.replace str.replace_all (x; pattern, value, literal)   str.slice(x; offset, length or null)

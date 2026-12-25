@@ -407,6 +407,8 @@ fn lower_call(mut p: Program, g: Function, vals: Vec<Val>, options: [base.Litera
             args.push(all[all.len() - 1].clone())
             choose(mut p, shown, args)
         },
+        .Filter => fail base.unsupported("filter() changes how many values there are, and can only stand inside an aggregate\n  filter the frame, or aggregate: pl.col(\"a\").filter(...).sum()"),
+        .Unique => fail base.unsupported("unique() changes how many values there are, and can only stand alone in select()\n  for whole rows: .unique(\"a\")"),
         _ => lower_one(mut p, g, vals, options)?,
     }
 }

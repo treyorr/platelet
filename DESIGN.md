@@ -51,7 +51,7 @@ under their Polars names, so Polars lazy code runs unchanged. `lazy()` returns t
 (`not_` is `~`), and:
 
 ```
-alias cast  sum mean min max count len n_unique std var median quantile first last
+alias cast  filter unique  sum mean min max count len n_unique std var median quantile first last
 is_null is_not_null is_nan is_in is_between fill_null fill_nan abs round clip
 over shift cum_sum rank
 str: contains starts_with ends_with replace replace_all slice to_lowercase to_uppercase strip_chars len_chars to_date
@@ -247,6 +247,10 @@ expression keep what needs room in functions of its own, and a level costs about
 **Checking runs the same code.** `check` applies the step to a flow without rows, so an expression that passes is one that can run,
 and the rules are written once. `collect()` too first applies the steps dry, then goes back over them to see which columns
 each needs, and then runs them without the others. `explain()` prints what the dry run did.
+
+**`filter` and `unique` of an expression** change how many values there are, which no kernel does. So `filter` is allowed only inside an
+aggregate, and becomes a `when` before anything runs: aggregates skip its nulls. `n_unique` counts null, so there the one null too many is
+taken off. `unique` must be the whole `select`, and is then a step.
 
 **Rows are picked, not moved.** A sort leaves a list of row numbers, and so does a join for each side. The columns stay where they are
 and are gathered by whichever step reads them next, a batch at a time. Large sorts make an exception (below). A column that no one reads costs nothing, and a filter

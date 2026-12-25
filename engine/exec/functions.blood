@@ -15,6 +15,7 @@ enum Role {
     Part(scalar.Part), Truncate
     Rows, Reduce(Reduce)
     Over, Shift, CumSum, Rank
+    Filter, Unique                  // where.blood
 }
 @derive(Copy, Eq)
 enum Reduce { Sum, Count, Len, Mean, Min, Max, First, Last, Var, Std, Median, Quantile, Unique }
@@ -84,6 +85,8 @@ fn function(name: str) -> Function fails { base.Error } {
         "median" => (.Reduce(.Median), 1, 0, "median"),
         "quantile" => (.Reduce(.Quantile), 1, 1, "quantile"),
         "n_unique" => (.Reduce(.Unique), 1, 0, "n_unique"),
+        "filter" => (.Filter, 2, 0, "filter"),
+        "unique" => (.Unique, 1, 0, "unique"),
         "over" => (.Over, 2, 0, "over"),
         "shift" => (.Shift, 2, 1, "shift"),
         "cum_sum" => (.CumSum, 1, 0, "cum_sum"),

@@ -4,13 +4,13 @@ Work on the roadmap (issue #2), branch `now-roadmap`. Newest state first; the lo
 
 ## State
 
-- Suite: 14874 passed, 12 skipped (macOS). `blood test`: 59 of 59.
+- Suite: 15819 passed, 13 skipped (macOS). `blood test`: 59 of 59.
 - CI: green on macOS arm64, Linux x86-64 and Linux arm64, with fuzzing, sanitizers and the check for old processors.
-- PDS-H: 20 of 22 run unmodified and match Polars. q20 needs `Expr.unique`, q21 `Expr.filter` in `agg`.
+- PDS-H: all 22 run unmodified and match Polars at SF 0.01 and SF 1.
 
 ## Next step
 
-`Expr.filter` in aggregates and `Expr.unique`, then the join planner.
+The join planner.
 
 ## PDS-H before any planner work
 
@@ -42,3 +42,4 @@ Worst at SF 10: q19 10.4x, q9 7.0x, q8 6.7x, q10 5.8x, q2 5.3x, q5 5.2x.
 
 1. Linux and releases: builds, CI, `release.yml`, the import error on old processors, README. A CSV bug that fuzzing found: `"x"\r,y` lost a byte.
 2. `pl.sum/min/max/mean`, `not_`, `GroupBy.len`, `pl.col.name`, `pl.LazyFrame`, and the PDS-H benchmark and tests.
+3. `Expr.filter` in aggregates and `Expr.unique`. All 22 PDS-H queries run.

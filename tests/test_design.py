@@ -24,7 +24,7 @@ SURFACE = {
         PlateletError ColumnNotFoundError TypeMismatchError DuplicateColumnError OverflowError CastError ParseError EngineError""",
     "frame": """select with_columns filter group_by join sort unique head tail slice drop rename collect explain schema
         columns to_dict rows item to_numpy write_parquet write_csv lazy __arrow_c_stream__""",
-    "expr": """not_ alias cast sum mean min max count len n_unique std var median quantile first last is_null is_not_null is_nan
+    "expr": """not_ alias cast sum mean min max count len n_unique unique filter std var median quantile first last is_null is_not_null is_nan
         is_in is_between fill_null fill_nan abs round clip over shift cum_sum rank str dt""",
     "group_by": "agg len",
     "str": "contains starts_with ends_with replace slice to_lowercase to_uppercase strip_chars len_chars to_date",
@@ -88,6 +88,10 @@ def test_col_dot_name_is_a_column_and_nothing_else(pl):
     assert repr(copy.deepcopy(pl.col).a) == repr(pickle.loads(pickle.dumps(pl.col)).a) == repr(pl.col("a"))
     assert list(inspect.signature(pl.col).parameters) == ["name"] and inspect.unwrap(pl.col) is pl.col
     assert "platelet.col" in repr(pl.col)
+
+
+def test_unique_keeps_the_order(pl):
+    assert pl.DataFrame({"a": [3, 1, None, 3, 2, 1]}).select(pl.col("a").unique()).to_dict() == {"a": [3, 1, None, 2]}
 
 
 def test_a_missing_file_is_reported_at_the_call(pl):
