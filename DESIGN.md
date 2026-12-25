@@ -163,10 +163,11 @@ engine/rows       operators that need many rows at once: group tables, join, sor
 engine/scalar     functions from values to values: arithmetic, comparison, logic, cast, text, time
 engine/parquet    Parquet reader and writer
 engine/csv        CSV reader and writer
+engine/zstd       a decoder for the zstd frames of Parquet pages
 engine/base       types, columns, batches, bitmaps, text views, errors, files, workers, the scan of tables in memory
 ```
 
-`base` depends on nothing, `ffi` on `exec`, `exec` on the rest; the four in the middle know only `base`. Each is a
+`base` and `zstd` depend on nothing, `ffi` on `exec`, `exec` on the rest; the four in the middle know only `base`, and `parquet` also `zstd`. Each is a
 Blood package, so a type error in one doesn't stop work on another, and none but `ffi` declares foreign functions,
 so the compiler refuses unsafe code everywhere else. `engine/CONTRACT.md` lists what a package may use of another. The CSV
 package is called `platelet.csv`, because `csv` is Blood's own.
@@ -311,6 +312,13 @@ query, and its memory stayed ours for good. So a block from before a fork gets n
 What a query has freed may be of no use for the rest of it: small arrays when it wants large ones. Such leftovers once made a group-by with 5M groups
 peak at 525 MiB instead of 390. So a request also gets a buffer one size larger, and when new memory is needed, leftovers are unmapped until all buffers
 together are within an eighth of the most that was ever in use at once.
+
+**Zstd has its own decoder.** Half of the CPU time of PDS-H at scale factor 10 went into the loop over zstd sequences. What limits that
+loop is waiting, not work: which table entries describe the next sequence is only known after three lookups for this one. `engine/zstd` keeps
+that chain short and does the rest beside it, without a branch on anything that the data makes unpredictable. It takes 15 to 30% less time
+than Blood's decoder, and about half of libzstd's. It decodes a single frame without a dictionary and checks the checksum if there is one.
+Anything else, damage included, goes to Blood's decoder, which then gives the result or the error. So an error has one source, and
+the fast loop only has to notice that something is wrong. The tests hold the two against each other on whole and on damaged frames.
 
 **Cuts follow pages.** A unit that starts inside a page decompresses the page again, which once cost a file with one large
 page six times what Polars took. So the page headers of a row group that will be cut are read once, in parallel, and cuts go

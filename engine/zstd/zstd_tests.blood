@@ -1,0 +1,109 @@
+namespace zstd
+
+@overflow(wrap)
+fn mix(x: u64) -> u64 {
+    let h = x * 0x9e37_79b9_7f4a_7c15
+    h = (h ^ (h >> 32)) * 0xd6e8_feb8_6659_fd93
+    h ^ (h >> 29)
+}
+
+/// Bytes of one of eight kinds: noise, small numbers, prices, one byte, words, short periods, long repeats, skewed.
+@overflow(wrap)
+fn sample(kind: u64, n: u64, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n + 4096)
+    let i: u64 = 0
+    while out.len() < n {
+        let r = mix(seed * 1_000_003 + i)
+        match kind {
+            0 => out.push_u64_le(r),
+            1 => out.push_u64_le(r % 300),
+            2 => out.push_u64_le(((r % 1_000_000).to_f64() / 100.0).to_bits()),
+            3 => out.push_byte((seed & 255).to_u8()),
+            4 => { for k in 0..2 + r % 9 { out.push_byte((97 + mix(r % 500 + k * 7919) % 26).to_u8()) }; out.push_byte(' ') }
+            5 => { let d = 1 + r % 20; for k in 0..d * (1 + (r >> 8) % 12) { out.push_byte((mix(r + k % d) & 255).to_u8()) } }
+            6 => {
+                let len = 1 + (r >> 8) % 4000
+                if (r & 3) == 0 || out.len() < 5000 { for k in 0..len { out.push_byte((mix(r + k) & 255).to_u8()) } }
+                else { let from = (r >> 20) % (out.len() - len); for k in 0..len { let x = out[from + k]; out.push_byte(x) } }
+            }
+            _ => out.push_byte((r.trailing_zeros() + 60).to_u8()),
+        }
+        i += 1
+    }
+    out.truncate(n)
+    out
+}
+
+fn packed(data: [u8], checksum: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let e = std.compress.zstd.Encoder.with_options(std.compress.zstd.EncodeOptions { window_log: 21, checksum: checksum, content_size: .Some(data.len()) })
+    e.push(data, mut out)
+    e.finish(mut out) catch { _ => assert false }
+    out
+}
+
+/// What the two decoders make of `frame`: 0 both refuse it, 1 only this one does, 2 the same bytes. Anything else fails.
+fn judge(frame: [u8], raw: u64, mut s: Scratch, mut z: std.compress.zstd.DecompressScratch) -> u64 {
+    let good: Vec<u8> = []
+    let fine = try { std.compress.zstd.decompress_with_scratch_into(frame, raw, mut z, mut good)? == raw } catch { _ => false }
+    let out: Vec<u8> = Vec.zeroed_u8(raw + SLACK)
+    let mine = try { unpack(frame, raw, mut s, mut out)?; true } catch { Unfit {} => false }
+    if !mine { return if fine { 1 } else { 0 } }
+    assert fine
+    assert out[0..raw].eq(good[0..raw])
+    2
+}
+
+test "frames of every kind and size come out as they went in" {
+    let s = Scratch.new()
+    for kind in 0..8 {
+        for n in [1u64, 9, 200, 4000, 70_000, 131_072, 131_073, 400_000] {
+            let data = sample(kind, n, kind * 31 + n)
+            for checksum in [false, true] {
+                let frame = packed(data, checksum)
+                let out: Vec<u8> = Vec.zeroed_u8(n + SLACK)
+                // It must be this decoder that did it: nothing here is left to the general one.
+                let mine = try { unpack(frame, n, mut s, mut out)?; true } catch { Unfit {} => false }
+                assert mine
+                assert out[0..n].eq(data)
+            }
+        }
+    }
+}
+
+test "a damaged frame is refused, or read as the general decoder reads it" {
+    let s = Scratch.new()
+    let z = std.compress.zstd.DecompressScratch.new()
+    let refused: u64 = 0
+    let read: u64 = 0
+    for seed in 0..1500 {
+        let n = 1 + mix(seed) % (if seed % 10 == 0 { 200_000 } else { 6000 })
+        let frame = packed(sample(seed % 8, n, seed), false)
+        for k in 0..1 + mix(seed + 77) % 3 {
+            let r = mix(seed * 16 + k)
+            // Headers and tables come first in a frame, and matter the most.
+            let at = if (r & 1) == 0 { (r >> 8) % frame.len() } else { (r >> 8) % std.num.min(frame.len(), 60) }
+            frame[at] = if (r & 2) == 0 { frame[at] ^ (1 << ((r >> 2) & 7)).to_u8() } else { ((r >> 40) & 255).to_u8() }
+        }
+        if seed % 13 == 0 { frame.truncate(mix(seed + 5) % frame.len()) }
+        if judge(frame, n, mut s, mut z) == 2 { read += 1 } else { refused += 1 }
+    }
+    // Both happen, or the test shows nothing.
+    assert refused > 300
+    assert read > 100
+}
+
+test "a wrong size, a wrong checksum and bytes after the end are refused" {
+    let s = Scratch.new()
+    let data = sample(4, 5000, 1)
+    let frame = packed(data, true)
+    let out: Vec<u8> = Vec.zeroed_u8(6000 + SLACK)
+    assert try { unpack(frame, 5000, mut s, mut out)?; true } catch { Unfit {} => false }
+    assert !(try { unpack(frame, 4999, mut s, mut out)?; true } catch { Unfit {} => false })
+    let bent = frame.clone()
+    bent[frame.len() - 1] = bent[frame.len() - 1] ^ 1
+    assert !(try { unpack(bent, 5000, mut s, mut out)?; true } catch { Unfit {} => false })
+    let more = frame.clone()
+    more.push_byte(0)
+    assert !(try { unpack(more, 5000, mut s, mut out)?; true } catch { Unfit {} => false })
+}

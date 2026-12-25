@@ -52,7 +52,7 @@ fn data_head(b: [u8], mut p: u64, v2: bool, mut h: PageHead) fails { Bad } {
     }
 }
 
-struct Inflater { zstd: std.compress.zstd.DecompressScratch }
+struct Inflater { zstd: std.compress.zstd.DecompressScratch, quick: zstd.Scratch }
 
 /// Runs a decompressor that writes to a slice. The declared size, which can't be more than `most` times the data, is
 /// checked before memory is set aside for it.
@@ -68,13 +68,21 @@ fn inflate_onto(src: [u8], raw_len: u64, mut out: Vec<u8>, run: ([u8], mut Vec<u
     out.resize_u8(raw_len + base.SLACK, 0)
 }
 
+/// Tries the decoder for the frames that Parquet writers make. What it doesn't take, and what is damaged, is left to the
+/// general decoder. So is a size that is much more than the data's, as memory is set aside for it here.
+fn quick_zstd(src: [u8], raw_len: u64, mut s: zstd.Scratch, mut out: Vec<u8>) -> bool {
+    if raw_len > 4096 && raw_len / 1024 > src.len() { return false }
+    room(mut out, raw_len + zstd.SLACK)
+    try { zstd.unpack(src, raw_len, mut s, mut out)?; true } catch { zstd.Unfit {} => false }
+}
+
 /// Decompresses `src` into `out`, leaving `base.SLACK` readable bytes after `raw_len`.
 fn inflate(mut z: Inflater, codec: i64, src: [u8], raw_len: u64, mut out: Vec<u8>) fails { Bad } {
     match codec {
         1 => inflate_slice(src, raw_len, 64, mut out) { b, mut to => (try snappy.decompress_slice(b, mut to)).ok() }?,
         2 => inflate_onto(src, raw_len, mut out) { b, mut to => (try std.compress.gzip.decompress_into(b, raw_len, mut to)).ok() }?,
         4 => inflate_onto(src, raw_len, mut out) { b, mut to => (try brotli.decompress_into(b, raw_len, mut to)).ok() }?,
-        6 => inflate_onto(src, raw_len, mut out) { b, mut to => (try std.compress.zstd.decompress_with_scratch_into(b, raw_len, mut z.zstd, mut to)).ok() }?,
+        6 => if !quick_zstd(src, raw_len, mut z.quick, mut out) { inflate_onto(src, raw_len, mut out) { b, mut to => (try std.compress.zstd.decompress_with_scratch_into(b, raw_len, mut z.zstd, mut to)).ok() }? },
         7 => inflate_slice(src, raw_len, 255, mut out) { b, mut to => (try lz4.decompress_block_slice(b, mut to)).ok() }?,
         _ => fail .Compression { id: codec },
     }

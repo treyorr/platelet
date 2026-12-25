@@ -5,7 +5,8 @@ Ratios are platelet / Polars unless a line says otherwise, so above 1 is worse. 
 
 ## State
 
-Blood 0.0.23. No change to the engine yet: the numbers in `docs/benchmarks.md` are the baseline (SF 10 time 0.90, SF 1 time 1.02).
+Blood 0.0.23. Against the engine at the start of the branch (`bench/ab.py`, new time / old time): PDS-H SF 10 0.91, SF 1 0.92, core suite 0.99.
+The published comparison with Polars in `docs/benchmarks.md` is still that of 0.1.0 (SF 10 time 0.90, SF 1 time 1.02).
 
 ## How to measure
 
@@ -28,3 +29,23 @@ the checkout. New time / old time, geometric means of `bench/ab.py`:
 
 `j5` showed 1.18 in that run and 1.01 when repeated with five rounds. The library is 1.7% smaller: 3,985,440 to 3,919,648 bytes, and 1,912,061 to
 1,876,957 compressed. Suite: 17039 passed, 13 skipped. `blood test`: 61 of 61.
+
+### Where the time goes at SF 10
+
+Self time, mean of the 22 queries, before any change: zstd sequences 48% (17 to 74%), `pread` 5%, unpacking of bit-packed numbers 4.5%, `narrow` 3.5%
+(q4 22%), `test_codes` 3.4% (q19 17%), seeks 3%, `memmove` 2.3%, Huffman literals 1.7%, zstd's tables 1.5%. The queries keep 8.6 of 10 cores busy.
+At SF 1 it is 6.4, and only 2.7 to 3.9 for q16, q2, q22, q11 and q10. So small inputs lose their time in waiting, not in work.
+
+### A zstd decoder of our own
+
+Kept. On an M4 a sequence cost 4.2 to 5.4 ns in Blood's decoder and 5.4 to 8 ns in libzstd 1.5.7, nearly all of it latency: about 20 cycles from one
+state to the next. `engine/zstd` needs 3.2 to 3.8 ns. New time / old time:
+
+| | time | peak memory | worst query | best query |
+|---|--:|--:|--:|--:|
+| PDS-H, SF 10 | 0.908 | 0.97 | 0.987 (q18) | 0.826 (q6) |
+| PDS-H, SF 1 | 0.915 | 0.94 | 0.984 (q16, q21) | 0.839 (q19) |
+| 25 core queries (snappy) | 0.994 | 1.00 | 1.020 (spike_hc) | 0.930 (j3) |
+
+Tried and dropped: decoding the sequences of four blocks in lockstep, and copying afterwards. It hides the latency, but needs about 100 instructions per
+sequence instead of 65. It broke even on the fast cores and would lose on the slow ones.

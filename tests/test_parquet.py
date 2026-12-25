@@ -87,6 +87,26 @@ def test_every_codec(tmp_path, codec, pages):
     compare(in_micros(TABLE), read(path))
 
 
+@pytest.mark.parametrize("level", [-7, 1, 3, 9, 19, 22])
+def test_zstd_of_every_level(tmp_path, level):
+    """Levels differ in the kinds of blocks, tables and distances they use. Pages of a megabyte have several blocks."""
+    rng = np.random.default_rng(level + 7)
+    n = 300_000
+    words = [f"{w} {w * 7 % 1000:x}" for w in range(3000)]
+    table = pa.table({
+        "noise": rng.integers(-(2**63), 2**63 - 1, n),
+        "near": np.cumsum(rng.integers(0, 9, n)),
+        "price": rng.integers(0, 10**6, n) / 100,
+        "same": np.full(n, 7),
+        "period": np.tile(np.arange(13), n // 13 + 1)[:n],
+        "flag": pa.array(rng.random(n) < 0.02),
+        "text": [words[i] for i in rng.zipf(1.3, n) % 3000],
+    })
+    path = tmp_path / "f.parquet"
+    pq.write_table(table, path, compression="zstd", compression_level=level, use_dictionary=False, row_group_size=n)
+    compare(in_micros(table), read(path))
+
+
 @pytest.mark.parametrize("codec", ["uncompressed", "snappy", "gzip", "zstd", "lz4", "brotli"])
 def test_files_of_polars(tmp_path, codec):
     path = tmp_path / "f.parquet"

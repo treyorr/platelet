@@ -112,16 +112,11 @@ jobs:
       - uses: ./.github/actions/setup-blood
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq clang-18 libclang-rt-18-dev
 
-      # One test starts fibers, which only Blood's VM runs. A sanitized build is native, so it is refused there, and
-      # the engine job runs it. Anything else that is refused or fails is a failure.
       - name: Engine tests with AddressSanitizer
         working-directory: engine
         run: |
           "$BLOOD" pkg fetch
-          out=$("$BLOOD" test --asan 2>&1) || true
-          echo "$out"
-          echo "$out" | grep -q ' failed=0 skipped=0 refused=1'
-          echo "$out" | grep -q '^refused base.the first failure in order wins'
+          "$BLOOD" test --asan
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:

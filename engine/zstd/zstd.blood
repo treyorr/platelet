@@ -1,0 +1,753 @@
+/// Decompresses one zstd frame of the kind that Parquet writers make, and leaves others to the general decoder.
+/// A sequence costs little work but much waiting: the next one's table entries depend on this one's bit counts. The loop
+/// in `run` keeps that chain short (look up, add, shift, mask) and does all else beside it, without branches on what the
+/// data holds where they can't be predicted.
+namespace zstd
+
+/// A damaged frame, or one with something in it that this decoder doesn't do: the general decoder tells which.
+pub struct Unfit {}
+
+/// A block's tables: 512 entries for literal lengths, 512 for match lengths and 256 for offsets.
+const TAB: u64 = 1280
+const MOST: u64 = 131072
+/// How many bytes `unpack` needs after the end of what it writes.
+pub const SLACK: u64 = 256
+
+// A table entry has in bits 0 to 5 how many bits the next state takes, and from bit 55 on the next state without them.
+// A length's entry has the length from bit 8 on, or, with EXTRA, its base from there and its extra bits from bit 32 on.
+// An offset's entry has the extra bits from bit 8 on, the next state's from bit 16 on, and the sum of both in bits 0 to 5.
+const EXTRA: u64 = 0x40_0000_0000_0000
+
+@derive(Copy)
+struct Block {
+    lit_kind: u64 = 0      // 0 stored, 1 one byte repeated, 2 Huffman, 3 Huffman with the last table
+    lit_at: u64 = 0
+    lit_len: u64 = 0       // once decompressed
+    lit_size: u64 = 0
+    four: bool = false
+    count: u64 = 0
+    bits_at: u64 = 0
+    end: u64 = 0
+}
+
+pub struct Scratch {
+    tabs: Vec<u64>
+    logs: [u64; 3]
+    huff: Vec<u16>
+    huff_log: u64
+    lits: Vec<u8>
+    norm: Vec<i64>
+    cells: Vec<u64>
+    spots: Vec<u8>
+    old: u64        // of 1024 sequences, about how many repeat a distance
+    weights: Vec<u8>
+}
+
+pub fn Scratch.new() -> Scratch {
+    Scratch { tabs: [], logs: [0; 3], huff: [], huff_log: 0, lits: [], norm: [], cells: [], spots: [], old: 0, weights: [] }
+}
+
+fn ready(mut s: Scratch) {
+    if s.tabs.len() == 0 {
+        s.tabs = Vec.filled(TAB, 0)
+        s.huff = Vec.filled(2048, 0)
+        s.norm = Vec.filled(256, 0)
+        s.cells = Vec.filled(64, 0)
+        s.spots = Vec.filled(512, 0)
+        s.weights = Vec.filled(256, 0)
+    }
+    s.huff_log = 0
+    s.logs = [0; 3]
+}
+
+fn le(b: [u8], at: u64, n: u64) -> u64 fails { Unfit } {
+    if at > b.len() || n > b.len() - at { fail Unfit {} }
+    let v: u64 = 0
+    for i in 0..n { v |= b[at + i].to_u64() << (8 * i) }
+    v
+}
+/// The eight bytes from `at` on, with zeros for those past the end.
+fn word(b: [u8], at: u64) -> u64 {
+    if b.len() >= 8 && at <= b.len() - 8 { return std.bytes.load_u64_le(b, at) }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < 8 && at < b.len() && i < b.len() - at { v |= b[at + i].to_u64() << (8 * i); i += 1 }
+    v
+}
+
+@inline(always)
+@overflow(wrap)
+fn mask(n: u64) -> u64 { ~(0xffff_ffff_ffff_ffff << (n & 63)) }
+@inline(always)
+@overflow(wrap)
+fn bits_of(w: u64, shift: u64, n: u64) -> u64 { (w >> (shift & 63)) & mask(n) }
+
+/// Where a backward bit stream starts: `p` counts the bits of `b` below the next one to read.
+fn stream_start(b: [u8], at: u64, end: u64) -> u64 fails { Unfit } {
+    if end <= at || end > b.len() || b[end - 1] == 0 { fail Unfit {} }
+    (end - 1) * 8 + (63 - b[end - 1].to_u64().leading_zeros())
+}
+/// The next `n` bits, 32 at most, of a backward bit stream. `at` is at least 8 bytes into `b`.
+@overflow(wrap)
+fn take(b: [u8], mut p: u64, low: u64, n: u64) -> u64 fails { Unfit } {
+    if p < low || n > p - low || (p >> 3) < 7 || (p >> 3) >= b.len() { fail Unfit {} }
+    let w = std.bytes.load_u64_le(b, (p >> 3) - 7)
+    let v = bits_of(w, ((p & 7) | 56) - n, n)
+    p -= n
+    v
+}
+
+/// Reads the counts of an FSE table from `b[at..end]` into `norm`. Answers the end, the table's log and the number of symbols.
+@overflow(wrap)
+fn read_counts(b: [u8], at: u64, end: u64, most_log: u64, most: u64, mut norm: [i64]) -> (u64, u64, u64) fails { Unfit } {
+    if at >= end || norm.len() < 256 || most > 256 { fail Unfit {} }
+    let log = (b[at].to_u64() & 15) + 5
+    if log > most_log { fail Unfit {} }
+    let p = at * 8 + 4
+    let left: i64 = (1 << log.to_i64()) + 1
+    let half: i64 = 1 << log.to_i64()
+    let nb = log + 1
+    let n: u64 = 0
+    let zero = false
+    while left > 1 {
+        if p > end * 8 { fail Unfit {} }
+        let w = word(b, p >> 3) >> (p & 7)
+        if zero {
+            let again: u64 = 0
+            loop {
+                if p > end * 8 { fail Unfit {} }
+                let two = (word(b, p >> 3) >> (p & 7)) & 3
+                p += 2
+                again += two
+                if two != 3 { break }
+            }
+            if again > most - n { fail Unfit {} }
+            for i in 0..again { norm[n + i] = 0 }
+            n += again
+            zero = false
+            continue
+        }
+        if n >= most { fail Unfit {} }
+        let max = 2 * half - 1 - left
+        let c: i64 = (w & mask(nb - 1)).to_i64()
+        if c < max { p += nb - 1 }
+        else {
+            c = (w & mask(nb)).to_i64()
+            if c >= half { c -= max }
+            p += nb
+        }
+        c -= 1
+        left -= if c < 0 { 0 - c } else { c }
+        norm[n] = c
+        n += 1
+        zero = c == 0
+        if left < 1 { fail Unfit {} }
+        while left < half { nb -= 1; half = half >> 1 }
+    }
+    let stop = (p + 7) >> 3
+    if stop > end { fail Unfit {} }
+    (stop, log, n)
+}
+
+/// Builds the FSE table of the counts `norm[..n]` in `to`. A symbol's entry is `blank[symbol]`, with the bits that the
+/// next state takes added `times` times, and the next state without them from bit 55 on.
+@overflow(wrap)
+fn build(norm: [i64], n: u64, log: u64, blank: [u64], times: u64, mut spots: [u8], mut to: [u64]) fails { Unfit } {
+    let size: u64 = 1 << log
+    if log > 9 || size > to.len() || spots.len() < 512 || n > norm.len() || n > blank.len() || n > 64 { fail Unfit {} }
+    let next: [u64; 64] = [0; 64]
+    let high = size
+    for s in 0..n {
+        if norm[s] == -1 {
+            if high == 0 { fail Unfit {} }
+            high -= 1
+            spots[high & 511] = s.to_u8()
+            next[s & 63] = 1
+        } else { next[s & 63] = norm[s].to_u64() }
+    }
+    let step = (size >> 1) + (size >> 3) + 3
+    let at: u64 = 0
+    for s in 0..n {
+        let k = norm[s]
+        while k > 0 {
+            spots[at & 511] = s.to_u8()
+            at = (at + step) & (size - 1)
+            while at >= high { at = (at + step) & (size - 1) }
+            k -= 1
+        }
+    }
+    if at != 0 { fail Unfit {} }
+    for i in 0..size {
+        let s = spots[i & 511].to_u64() & 63
+        let x = next[s]
+        next[s] = x + 1
+        let nb = log - (63 - x.leading_zeros())
+        if s >= blank.len() { fail Unfit {} }
+        to[i] = blank[s] + nb * times + (((x << nb) - size) << 55)
+    }
+}
+
+const LL_BASE: [u64; 36] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536]
+const LL_BITS: [u64; 36] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+const ML_BASE: [u64; 53] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027, 2051, 4099, 8195, 16387, 32771, 65539]
+const ML_BITS: [u64; 53] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+const LL_NORM: [i64; 36] = [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1]
+const ML_NORM: [i64; 53] = [1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1]
+const OF_NORM: [i64; 29] = [1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1]
+
+const LL_BLANK: [u64; 36] = lengths36()
+const ML_BLANK: [u64; 53] = lengths53()
+const OF_BLANK: [u64; 32] = offsets()
+const PLAIN: [u64; 13] = weights13()
+fn lengths36() -> [u64; 36] {
+    let t: [u64; 36] = [0; 36]
+    for i in 0..36 { t[i] = blank(LL_BASE[i], LL_BITS[i]) }
+    t
+}
+fn lengths53() -> [u64; 53] {
+    let t: [u64; 53] = [0; 53]
+    for i in 0..53 { t[i] = blank(ML_BASE[i], ML_BITS[i]) }
+    t
+}
+fn offsets() -> [u64; 32] {
+    let t: [u64; 32] = [0; 32]
+    for i in 0..32 { t[i] = (i << 8) | i }
+    t
+}
+fn weights13() -> [u64; 13] {
+    let t: [u64; 13] = [0; 13]
+    for i in 0..13 { t[i] = i << 8 }
+    t
+}
+fn blank(base: u64, extra: u64) -> u64 { (base << 8) | (if extra == 0 { 0 } else { (extra << 32) | EXTRA }) }
+
+/// Reads one of a block's three tables (0 literal lengths, 1 match lengths, 2 offsets). Answers where the next one starts.
+fn read_table(b: [u8], at: u64, end: u64, which: u64, mode: u64, mut s: Scratch) -> u64 fails { Unfit } {
+    if mode == 3 {
+        if s.logs[which] == 0 { fail Unfit {} }
+        return at
+    }
+    let blank: [u64] = if which == 0 { LL_BLANK } else if which == 1 { ML_BLANK } else { OF_BLANK }
+    let stop = at
+    let log: u64 = 0
+    let from = which * 512
+    if mode == 1 {
+        if at >= end { fail Unfit {} }
+        let x = b[at].to_u64()
+        if x >= blank.len() { fail Unfit {} }
+        if which == 2 && x > 27 { fail Unfit {} }
+        s.tabs[from] = blank[x]
+        if which == 2 { s.old = if x < 2 { 1024 } else { 0 } }
+        stop = at + 1
+    } else {
+        let n: u64 = 0
+        if mode == 0 {
+            log = if which == 2 { 5 } else { 6 }
+            n = if which == 0 { 36 } else if which == 1 { 53 } else { 28 }
+            for i in 0..n { s.norm[i] = if which == 0 { LL_NORM[i] } else if which == 1 { ML_NORM[i] } else { OF_NORM[i] } }
+        } else {
+            let r = read_counts(b, at, end, if which == 2 { 8 } else { 9 }, blank.len(), mut s.norm)?
+            stop = r.0; log = r.1; n = r.2
+        }
+        // Offsets of more than 27 bits don't fit the sequence loop.
+        if which == 2 && (n > 28 || mode == 0) { if mode == 0 { n = 29 } else { fail Unfit {} } }
+        build(s.norm, n, log, blank, if which == 2 { 65537 } else { 1 }, mut s.spots, mut s.tabs[from..from + (1 << log)])?
+        if which == 2 { s.old = (std.num.max(s.norm[0], 0 - s.norm[0]) + std.num.max(s.norm[1], 0 - s.norm[1])).to_u64() * 1024 >> log }
+    }
+    s.logs[which] = log + 1
+    stop
+}
+
+/// Reads the headers and the tables of a compressed block.
+@overflow(wrap)
+fn read_block(b: [u8], at: u64, end: u64, mut s: Scratch) -> Block fails { Unfit } {
+    if end - at < 2 || at < 8 { fail Unfit {} }
+    let k = Block { end: end }
+    let h = word(b, at)
+    let kind = h & 3
+    let form = (h >> 2) & 3
+    k.lit_kind = kind
+    let p = at
+    if kind < 2 {
+        if (form & 1) == 0 { k.lit_len = (h >> 3) & 31; p += 1 }
+        else if form == 1 { k.lit_len = (h >> 4) & 4095; p += 2 }
+        else { k.lit_len = (h >> 4) & 0xfffff; p += 3 }
+        k.lit_size = if kind == 0 { k.lit_len } else { 1 }
+    } else {
+        let wide: u64 = if form < 2 { 10 } else if form == 2 { 14 } else { 18 }
+        k.lit_len = (h >> 4) & mask(wide)
+        k.lit_size = (h >> (4 + wide)) & mask(wide)
+        k.four = form != 0
+        p += (4 + 2 * wide) >> 3
+    }
+    k.lit_at = p
+    if p > end || k.lit_size > end - p || k.lit_len > MOST { fail Unfit {} }
+    p += k.lit_size
+    if p >= end { fail Unfit {} }
+    let n = b[p].to_u64()
+    p += 1
+    if n >= 128 {
+        if n < 255 { n = ((n - 128) << 8) + le(b, p, 1)?; p += 1 }
+        else { n = le(b, p, 2)? + 0x7f00; p += 2 }
+    }
+    k.count = n
+    if n == 0 { if p != end { fail Unfit {} }; return k }
+    if p >= end { fail Unfit {} }
+    let modes = b[p].to_u64()
+    p += 1
+    if (modes & 3) != 0 { fail Unfit {} }
+    p = read_table(b, p, end, 0, modes >> 6, mut s)?
+    p = read_table(b, p, end, 2, (modes >> 4) & 3, mut s)?
+    p = read_table(b, p, end, 1, (modes >> 2) & 3, mut s)?
+    k.bits_at = p
+    k
+}
+
+/// Reads a Huffman table from `b[at..end]`. Answers where the streams start.
+@overflow(wrap)
+fn read_huffman(b: [u8], at: u64, end: u64, mut s: Scratch) -> u64 fails { Unfit } {
+    if at >= end { fail Unfit {} }
+    let h = b[at].to_u64()
+    let p = at + 1
+    let n: u64 = 0
+    if h >= 128 {
+        n = h - 127
+        if (n + 1) / 2 > end - p { fail Unfit {} }
+        for i in 0..n { s.weights[i] = if (i & 1) == 0 { b[p + i / 2] >> 4 } else { b[p + i / 2] & 15 } }
+        p += (n + 1) / 2
+    } else {
+        if h > end - p { fail Unfit {} }
+        let stop = p + h
+        let r = read_counts(b, p, stop, 6, 13, mut s.norm)?
+        build(s.norm, r.2, r.1, PLAIN, 1, mut s.spots, mut s.cells)?
+        let low = r.0 * 8
+        let q = stream_start(b, r.0, stop)?
+        let s1 = take(b, mut q, low, r.1)?
+        let s2 = take(b, mut q, low, r.1)?
+        loop {
+            if n >= 254 { fail Unfit {} }
+            let c = s.cells[s1 & 63]
+            s.weights[n] = ((c >> 8) & 15).to_u8()
+            n += 1
+            let nb = c & 63
+            if nb > q - low { s.weights[n] = ((s.cells[s2 & 63] >> 8) & 15).to_u8(); n += 1; break }
+            let more = take(b, mut q, low, nb)?
+            // The two states take turns.
+            s1 = s2
+            s2 = (c >> 55) + more
+        }
+        p = stop
+    }
+    let sum: u64 = 0
+    for i in 0..n {
+        if s.weights[i] > 11 { fail Unfit {} }
+        if s.weights[i] > 0 { sum += 1 << (s.weights[i].to_u64() - 1) }
+    }
+    if sum == 0 { fail Unfit {} }
+    let log = 64 - sum.leading_zeros()
+    if log > 11 { fail Unfit {} }
+    let rest = (1 << log) - sum
+    if (rest & (rest - 1)) != 0 { fail Unfit {} }
+    s.weights[n] = (64 - rest.leading_zeros()).to_u8()
+    n += 1
+    // Codes sort by weight and then by symbol. The table is looked up with 11 bits, however short its codes are.
+    let first: [u64; 16] = [0; 16]
+    for i in 0..n {
+        let w = (s.weights[i] & 15).to_u64()
+        if w > 0 { first[w] += (1 << (w - 1)) << (11 - log) }
+    }
+    let at_entry: u64 = 0
+    for w in 1..16 { let len = first[w]; first[w] = at_entry; at_entry += len }
+    if at_entry != 2048 { fail Unfit {} }
+    for i in 0..n {
+        let w = (s.weights[i] & 15).to_u64()
+        if w > 0 {
+            let e = ((i << 8) | (log + 1 - w)).to_u16()
+            let len: u64 = (1 << (w - 1)) << (11 - log)
+            let from = first[w]
+            if from + len > 2048 { fail Unfit {} }
+            for x in from..from + len { s.huff[x] = e }
+            first[w] = from + len
+        }
+    }
+    s.huff_log = log
+    p
+}
+
+/// Decodes `n` symbols of one Huffman stream that starts at bit `p` into `out[o..]`.
+@overflow(wrap)
+fn huff_tail(b: [u8], tab: [u16], mut p: u64, low: u64, mut out: [u8], o: u64, n: u64) fails { Unfit } {
+    let i: u64 = 0
+    while i < n {
+        if p < low || (p >> 3) < 7 { fail Unfit {} }
+        // What lies below the stream isn't its own; a symbol that needs it is noticed at the end.
+        let w = std.bytes.load_u64_le(b, (p >> 3) - 7) << (8 - (p & 7))
+        let e = tab[w >> 53].to_u64()
+        out[o + i] = (e >> 8).to_u8()
+        p -= e & 63
+        i += 1
+    }
+    if p != low { fail Unfit {} }
+}
+
+/// Five symbols, the first lowest. `k` has the stream's next bits on top, and a one below the last.
+@inline(always)
+@overflow(wrap)
+fn five(tab: [u16], mut k: u64) -> u64 {
+    let a = tab[k >> 53].to_u64()
+    k = k << (a & 63)
+    let b = tab[k >> 53].to_u64()
+    k = k << (b & 63)
+    let c = tab[k >> 53].to_u64()
+    k = k << (c & 63)
+    let d = tab[k >> 53].to_u64()
+    k = k << (d & 63)
+    let e = tab[k >> 53].to_u64()
+    k = k << (e & 63)
+    (a >> 8) | (b & 0xff00) | ((c & 0xff00) << 8) | ((d & 0xff00) << 16) | ((e & 0xff00) << 24)
+}
+
+/// Decodes `n` symbols, a multiple of five, of each of four streams, the output of each `seg` after the last one's.
+@inline(never)
+@overflow(wrap)
+fn huff_four(b: [u8], tab: [u16], seg: u64, n: u64, mut ps: [u64; 4], mut out: [u8]) -> bool {
+    if tab.len() < 2048 || b.len() < 8 { return false }
+    if n > MOST || seg > MOST || 3 * seg + n + 8 > out.len() { return false }
+    let last = b.len() - 8
+    // Bit c of the byte after the eight from a on is the next one: they are shifted by as much as was read of the last.
+    let a0 = (ps[0] >> 3) - 7; let c0 = 8 - (ps[0] & 7)
+    let a1 = (ps[1] >> 3) - 7; let c1 = 8 - (ps[1] & 7)
+    let a2 = (ps[2] >> 3) - 7; let c2 = 8 - (ps[2] & 7)
+    let a3 = (ps[3] >> 3) - 7; let c3 = 8 - (ps[3] & 7)
+    let i: u64 = 0
+    while i < n {
+        if a0 > last || a1 > last || a2 > last || a3 > last { return false }
+        let k0 = (std.bytes.load_u64_le(b, a0) | 1) << (c0 & 63)
+        let k1 = (std.bytes.load_u64_le(b, a1) | 1) << (c1 & 63)
+        let k2 = (std.bytes.load_u64_le(b, a2) | 1) << (c2 & 63)
+        let k3 = (std.bytes.load_u64_le(b, a3) | 1) << (c3 & 63)
+        std.bytes.store_u64_le_slice(mut out, i, five(tab, mut k0))
+        std.bytes.store_u64_le_slice(mut out, seg + i, five(tab, mut k1))
+        std.bytes.store_u64_le_slice(mut out, 2 * seg + i, five(tab, mut k2))
+        std.bytes.store_u64_le_slice(mut out, 3 * seg + i, five(tab, mut k3))
+        c0 = k0.trailing_zeros(); a0 -= c0 >> 3; c0 = c0 & 7
+        c1 = k1.trailing_zeros(); a1 -= c1 >> 3; c1 = c1 & 7
+        c2 = k2.trailing_zeros(); a2 -= c2 >> 3; c2 = c2 & 7
+        c3 = k3.trailing_zeros(); a3 -= c3 >> 3; c3 = c3 & 7
+        i += 5
+    }
+    ps[0] = a0 * 8 + 64 - c0; ps[1] = a1 * 8 + 64 - c1; ps[2] = a2 * 8 + 64 - c2; ps[3] = a3 * 8 + 64 - c3
+    true
+}
+
+/// Decodes a block's literals into `s.lits`, with 64 bytes after them.
+@overflow(wrap)
+fn read_literals(b: [u8], k: Block, mut s: Scratch) fails { Unfit } {
+    let n = k.lit_len
+    if s.lits.len() < n + 64 { s.lits.resize_u8(n + 64 + 4096, 0) }
+    if k.lit_kind == 0 { s.lits.copy_from_slice(0, b, k.lit_at, n); return }
+    if k.lit_kind == 1 { for i in 0..n { s.lits[i] = b[k.lit_at] }; return }
+    let end = k.lit_at + k.lit_size
+    let at = k.lit_at
+    if k.lit_kind == 2 { at = read_huffman(b, at, end, mut s)? }
+    if s.huff_log == 0 { fail Unfit {} }
+    if !k.four {
+        let p = stream_start(b, at, end)?
+        huff_tail(b, s.huff, mut p, at * 8, mut s.lits, 0, n)?
+        return
+    }
+    if end - at < 10 || n < 6 { fail Unfit {} }
+    let l0 = le(b, at, 2)?; let l1 = le(b, at + 2, 2)?; let l2 = le(b, at + 4, 2)?
+    let s0 = at + 6
+    if l0 + l1 + l2 >= end - s0 { fail Unfit {} }
+    let starts: [u64; 4] = [s0, s0 + l0, s0 + l0 + l1, s0 + l0 + l1 + l2]
+    let ps: [u64; 4] = [stream_start(b, starts[0], starts[1])?, stream_start(b, starts[1], starts[2])?, stream_start(b, starts[2], starts[3])?, stream_start(b, starts[3], end)?]
+    let seg = (n + 3) / 4
+    if 3 * seg > n { fail Unfit {} }
+    // Each round stores eight bytes, five of them good, so the last few symbols are left to the loop for one stream.
+    let short = n - 3 * seg
+    let whole = if short < 8 { 0 } else { (short - 8) / 5 * 5 }
+    if !huff_four(b, s.huff, seg, whole, mut ps, mut s.lits) { fail Unfit {} }
+    for j in 0..4 {
+        let p = ps[j]
+        huff_tail(b, s.huff, mut p, starts[j] * 8, mut s.lits, j * seg + whole, (if j == 3 { n - 3 * seg } else { seg }) - whole)?
+    }
+}
+
+@inline(always)
+fn copy16(from: [u8], at: u64, mut to: [u8], o: u64) { std.simd.u8x16.store(std.simd.u8x16.load(from, at), mut to, o) }
+@inline(always)
+fn move16(mut to: [u8], from: u64, o: u64) { std.simd.u8x16.store(std.simd.u8x16.load(to, from), mut to, o) }
+
+/// Row d: the bytes 0 to 15 of a text that repeats after d.
+const STEPS: [u8; 256] = pattern()
+fn pattern() -> [u8; 256] {
+    let t: [u8; 256] = [0; 256]
+    for d in 1..16 { for i in 0..16 { t[d * 16 + i] = (i % d).to_u8() } }
+    t
+}
+/// The first multiple of d from 16 on.
+const FAR: [u8; 16] = multiples()
+fn multiples() -> [u8; 16] {
+    let t: [u8; 16] = [0; 16]
+    for d in 1..16 { t[d] = ((15 + d) / d * d).to_u8() }
+    t
+}
+
+/// Copies a match that reaches back less than 16 bytes. `out` has 32 bytes after its end.
+@inline
+@overflow(wrap)
+fn copy_near(mut out: [u8], to: u64, d: u64, ml: u64) {
+    let v = std.simd.u8x16.swizzle(std.simd.u8x16.load(out, to - d), std.simd.u8x16.load(STEPS, (d & 15) * 16))
+    std.simd.u8x16.store(v, mut out, to)
+    let far = FAR[d & 15].to_u64()
+    let i: u64 = 16
+    while i < ml { move16(mut out, to + i - far, to + i); i += 16 }
+}
+
+/// Copies one sequence of any length. `out` has 64 bytes after `end`, and `lits` as many after `have`.
+@inline(never)
+@overflow(wrap)
+fn copy_long(lits: [u8], cur: u64, have: u64, ll: u64, mut out: [u8], pos: u64, end: u64, d: u64, ml: u64) fails { Unfit } {
+    if pos > end || cur > have || ll > have - cur || ll > end - pos { fail Unfit {} }
+    let x: u64 = 0
+    while x < ll { copy16(lits, cur + x, mut out, pos + x); x += 16 }
+    let to = pos + ll
+    if d - 1 >= to || ml > end - to { fail Unfit {} }
+    if d < 16 { copy_near(mut out, to, d, ml); return }
+    x = 0
+    while x < ml { move16(mut out, to - d + x, to + x); x += 16 }
+}
+
+@derive(Copy)
+struct State { ls: u64, ms: u64, os: u64, p: u64, pos: u64, cur: u64, ra: u64, rb: u64, rc: u64 }
+
+/// Reads and copies `n` sequences, all but a block's last. `lits` has 64 bytes after the literals, and `out` as many
+/// after `end`. False: the block is damaged. What is read past the ends of the streams is noticed after the last one.
+/// `fresh`: hardly any sequence repeats an earlier distance, so that a branch on that is cheaper than none.
+@inline(always)
+@overflow(wrap)
+fn run(b: [u8], tl: [u64], tm: [u64], to: [u64], lits: [u8], n: u64, end: u64, fresh: bool, mut st: State, mut out: [u8]) -> bool {
+    let size = out.len()
+    if size < 256 || size.to_i64() < 256 || size > (1 << 60) || end > size - 64 { return false }
+    if lits.len() < 64 || lits.len().to_i64() < 64 || lits.len() > (1 << 60) { return false }
+    if b.len() < 16 || b.len().to_i64() < 16 || b.len() > (1 << 60) || tl.len() < 512 || tm.len() < 512 || to.len() < 256 { return false }
+    let last = b.len() - 8
+    let have = lits.len() - 64
+    // One comparison each for `pos`, `from` and `cur` covers all that a short sequence reads and writes.
+    let room = size - 192
+    let ls = st.ls; let ms = st.ms; let os = st.os; let pos = st.pos; let cur = st.cur
+    let ra = st.ra; let rb = st.rb; let rc = st.rc
+    // The next bit to read is bit t of the eight bytes from `at` on: 56 to 63, and what t has above bit 5 doesn't count.
+    let at = (st.p >> 3) - 7
+    let t = st.p | 56
+    let left = n
+    while left > 0 {
+        if at > last || pos > room || cur > have || ls >= 512 || ms >= 512 || os >= 256 { return false }
+        let le = tl[ls]
+        let me = tm[ms]
+        let oe = to[os]
+        let w = std.bytes.load_u64_le(b, at)
+        // Shifts take the low six bits of a count, so entries are subtracted whole.
+        let ox = oe >> 8
+        let on = oe >> 16
+        let d1 = t - ox
+        let top = 0xffff_ffff_ffff_ffff << (ox & 63)
+        let of = ((w >> (d1 & 63)) & ~top) - top
+        left -= 1
+        if ((le | me) & EXTRA) != 0 {
+            let mx = (me >> 32) & 31
+            let lx = (le >> 32) & 31
+            // The offset takes 27 bits at most: there are 29 left, and a match length takes 16.
+            let ml = ((me >> 8) & 0x3ffff) + bits_of(w, d1 - mx, mx)
+            let q = at * 8 + (t & 63) - (ox & 63) - mx
+            let next = (q >> 3) - 7
+            if next > last { return false }
+            let v = std.bytes.load_u64_le(b, next)
+            let e0 = ((q & 7) | 56) - lx
+            let ll = ((le >> 8) & 0x3ffff) + bits_of(v, e0, lx)
+            let e1 = e0 - le
+            let e2 = e1 - me
+            let e3 = e2 - on
+            ls = (le >> 55) + bits_of(v, e1, le)
+            ms = (me >> 55) + bits_of(v, e2, me)
+            os = (oe >> 55) + bits_of(v, e3, on)
+            at = next + ((e3 >> 3) & 7) - 7
+            t = e3 | 56
+            let d = distance(of, ll, mut ra, mut rb, mut rc)
+            if !copy_any(lits, cur, have, ll, mut out[0..size], pos, end, d, ml) { return false }
+            cur += ll
+            pos += ll + ml
+            continue
+        }
+        let ll = (le >> 8) & 63
+        let ml = (me >> 8) & 63
+        // The next states' bits, the offset's lowest. The next round waits for nothing but this: keep it short.
+        let d4 = (t - oe) - (le + me)
+        let y = w >> (d4 & 63)
+        os = (oe >> 55) + (y & mask(on))
+        ms = (me >> 55) + bits_of(y, on, me)
+        ls = (le >> 55) + bits_of(y, on + me, le)
+        // Offset and states take 53 bits at most, so that d4 doesn't go below zero.
+        at = at + ((d4 >> 3) & 7) - 7
+        t = d4 | 56
+        // Codes 1 to 3 stand for one of the last three distances, and those after them if there are no literals.
+        let d: u64 = 0
+        if fresh {
+            if of > 3 { d = of - 3; rc = rb; rb = ra; ra = d }
+            else { d = distance(of, ll, mut ra, mut rb, mut rc) }
+        } else {
+            // Which of them a sequence has is hard to predict: there are no branches here.
+            let code = if ll == 0 { of + 1 } else { of }
+            let old = if code == 1 { ra } else { rb }
+            let old = if code >= 3 { rc } else { old }
+            d = if of > 3 { of - 3 } else { old }
+            if ((of ^ 3) | ll) == 0 { d = ra - 1 }
+            rc = if code >= 3 { rb } else { rc }
+            rb = if code == 1 { rb } else { ra }
+            ra = d
+        }
+        let copy = pos + ll
+        // Also true for a distance of zero, and for one that goes back too far and wraps around.
+        let from = copy - d
+        if from >= copy { return false }
+        std.simd.u8x16.store(std.simd.u8x16.load(lits, cur), mut out, pos)
+        cur += ll
+        pos = copy + ml
+        if d >= 16 {
+            std.simd.u8x16.store(std.simd.u8x16.load(out, from), mut out, copy)
+            if ml > 16 {
+                std.simd.u8x16.store(std.simd.u8x16.load(out, from + 16), mut out, copy + 16)
+                std.simd.u8x16.store(std.simd.u8x16.load(out, from + 32), mut out, copy + 32)
+            }
+        } else { copy_near(mut out[0..size], copy, d, ml) }
+    }
+    st = State { ls: ls, ms: ms, os: os, p: at * 8 + (t & 63), pos: pos, cur: cur, ra: ra, rb: rb, rc: rc }
+    pos <= end && cur <= have
+}
+@inline(never)
+fn run_fresh(b: [u8], tl: [u64], tm: [u64], to: [u64], lits: [u8], n: u64, end: u64, mut st: State, mut out: [u8]) -> bool {
+    run(b, tl, tm, to, lits, n, end, true, mut st, mut out)
+}
+@inline(never)
+fn run_mixed(b: [u8], tl: [u64], tm: [u64], to: [u64], lits: [u8], n: u64, end: u64, mut st: State, mut out: [u8]) -> bool {
+    run(b, tl, tm, to, lits, n, end, false, mut st, mut out)
+}
+
+/// The distance that offset code `of` stands for.
+@inline
+@overflow(wrap)
+fn distance(of: u64, ll: u64, mut ra: u64, mut rb: u64, mut rc: u64) -> u64 {
+    let code = if ll == 0 { of + 1 } else { of }
+    let d = if of > 3 { of - 3 } else if code == 1 { ra } else if code == 2 { rb } else if code == 3 { rc } else { ra - 1 }
+    if code >= 3 { rc = rb }
+    if code >= 2 { rb = ra }
+    ra = d
+    d
+}
+
+/// Copies one sequence of any length.
+@inline(never)
+@overflow(wrap)
+fn copy_any(lits: [u8], cur: u64, have: u64, ll: u64, mut out: [u8], pos: u64, end: u64, d: u64, ml: u64) -> bool {
+    if pos > end || cur > have || ll > have - cur || ll > end - pos { return false }
+    let x: u64 = 0
+    while x < ll { copy16(lits, cur + x, mut out, pos + x); x += 16 }
+    let to = pos + ll
+    if d - 1 >= to || ml > end - to { return false }
+    if d < 16 { copy_near(mut out, to, d, ml); return true }
+    x = 0
+    while x < ml { move16(mut out, to - d + x, to + x); x += 16 }
+    true
+}
+
+/// Reads a block's sequences and copies them. `lits` has 64 bytes after the literals, `out` as many after `end`.
+@overflow(wrap)
+fn read_sequences(b: [u8], k: Block, s: Scratch, lits: [u8], end: u64, mut st: State, mut out: [u8]) fails { Unfit } {
+    let low = k.bits_at * 8
+    let p = stream_start(b, k.bits_at, k.end)?
+    st.ls = take(b, mut p, low, s.logs[0] - 1)?
+    st.os = take(b, mut p, low, s.logs[2] - 1)?
+    st.ms = take(b, mut p, low, s.logs[1] - 1)?
+    st.p = p
+    st.cur = 0
+    let tl = s.tabs[0..512]; let tm = s.tabs[512..1024]; let to = s.tabs[1024..TAB]
+    let good = if s.old < 32 { run_fresh(b, tl, tm, to, lits, k.count - 1, end, mut st, mut out) }
+        else { run_mixed(b, tl, tm, to, lits, k.count - 1, end, mut st, mut out) }
+    if !good { fail Unfit {} }
+    // No states follow the last one, and the stream must be at its end.
+    let le = s.tabs[st.ls & 511]
+    let me = s.tabs[512 + (st.ms & 511)]
+    let oe = s.tabs[1024 + (st.os & 255)] >> 8
+    p = st.p
+    let of = (1 << (oe & 63)) + take(b, mut p, low, oe & 63)?
+    let ml = ((me >> 8) & 0x3ffff) + take(b, mut p, low, (me >> 32) & 31)?
+    let ll = ((le >> 8) & 0x3ffff) + take(b, mut p, low, (le >> 32) & 31)?
+    if p != low { fail Unfit {} }
+    let d = distance(of, ll, mut st.ra, mut st.rb, mut st.rc)
+    if !copy_any(lits, st.cur, lits.len() - 64, ll, mut out, st.pos, end, d, ml) { fail Unfit {} }
+    st.cur += ll
+    st.pos += ll + ml
+}
+
+/// Decompresses the frame `b` into `out[..raw]`. `out` has SLACK bytes more, whose contents don't matter.
+@overflow(wrap)
+pub fn unpack(b: [u8], raw: u64, mut s: Scratch, mut out: [u8]) fails { Unfit } {
+    if b.len() < 9 || out.len() < SLACK || raw > out.len() - SLACK { fail Unfit {} }
+    if le(b, 0, 4)? != 0xfd2fb528 { fail Unfit {} }
+    let d = b[4].to_u64()
+    let single = (d & 32) != 0
+    // Dictionaries and reserved bits.
+    if (d & 11) != 0 { fail Unfit {} }
+    let sum = (d & 4) != 0
+    let p: u64 = 5
+    let window: u64 = 0
+    if !single {
+        let w = b[5].to_u64()
+        if (w >> 3) > 17 { fail Unfit {} }
+        window = (1 << (10 + (w >> 3))) + (1 << (7 + (w >> 3))) * (w & 7)
+        p += 1
+    }
+    let size_len: u64 = if (d >> 6) == 0 { if single { 1 } else { 0 } } else { 1 << (d >> 6) }
+    if size_len > 0 {
+        if le(b, p, size_len)? + (if size_len == 2 { 256 } else { 0 }) != raw { fail Unfit {} }
+        p += size_len
+    }
+    // Then no match can reach further back than the window.
+    if !single && window < raw { fail Unfit {} }
+    ready(mut s)
+    let most = if single && raw < MOST { raw } else if !single && window < MOST { window } else { MOST }
+    let st = State { ls: 0, ms: 0, os: 0, p: 0, pos: 0, cur: 0, ra: 1, rb: 4, rc: 8 }
+    let done = false
+    while !done {
+        let h = le(b, p, 3)?
+        p += 3
+        done = (h & 1) != 0
+        let kind = (h >> 1) & 3
+        let len = h >> 3
+        if kind == 3 || len > most { fail Unfit {} }
+        let size = if kind == 1 { 1 } else { len }
+        if size > b.len() - p { fail Unfit {} }
+        let room = if raw - st.pos < most { raw - st.pos } else { most }
+        if kind < 2 {
+            if len > room { fail Unfit {} }
+            if kind == 0 { std.slice.copy_bytes(mut out[st.pos..st.pos + len], b[p..p + len]) }
+            else { for i in 0..len { out[st.pos + i] = b[p] } }
+            st.pos += len
+        } else {
+            let k = read_block(b, p, p + size, mut s)?
+            let direct = k.lit_kind == 0 && k.lit_at + k.lit_len + 64 <= b.len()
+            if !direct { read_literals(b, k, mut s)? }
+            let lits: [u8] = if direct { b[k.lit_at..k.lit_at + k.lit_len + 64] } else { s.lits[0..k.lit_len + 64] }
+            let end = st.pos + room
+            st.cur = 0
+            if k.count > 0 { read_sequences(b, k, s, lits, end, mut st, mut out)? }
+            if st.cur > k.lit_len || k.lit_len - st.cur > end - st.pos { fail Unfit {} }
+            std.slice.copy_bytes(mut out[st.pos..st.pos + k.lit_len - st.cur], lits[st.cur..k.lit_len])
+            st.pos += k.lit_len - st.cur
+        }
+        p += size
+    }
+    if st.pos != raw || p + (if sum { 4 } else { 0 }) != b.len() { fail Unfit {} }
+    if sum && le(b, p, 4)? != (std.hash.xxh64(out[0..raw], 0) & 0xffff_ffff) { fail Unfit {} }
+}

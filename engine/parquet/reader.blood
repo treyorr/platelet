@@ -66,7 +66,7 @@ fn Reader.new(c: Column) -> Reader {
     dict.views = [base.NO_VIEW]
     Reader {
         ty: c.field.ty, phys: c.phys, form: c.form, text: c.form is .Text, width: c.field.ty.width(), optional: true, codec: 0, at: 0, end: 0, rows: 0, win: Window.new()
-        inflater: Inflater { zstd: std.compress.zstd.DecompressScratch.new() }
+        inflater: Inflater { zstd: std.compress.zstd.DecompressScratch.new(), quick: zstd.Scratch.new() }
         head: NO_HEAD
         body: 0, left: 0, lag: 0, open: false, page: [], in_page: false, made: [], flags: [], words: [], kept: [], levels: [], nulls: false, row: 0, coded: false
         runs: Runs { width: 0, pos: 0, end: 0, left: 0, packed: false, code: 0, bit: 0 }
