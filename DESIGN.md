@@ -161,8 +161,21 @@ so the compiler refuses unsafe code everywhere else. `engine/CONTRACT.md` lists 
 package is called `platelet.csv`, because `csv` is Blood's own.
 
 Blood builds to a static library, and clang links it with the C files into one
-`_engine.abi3.so`. There is one wheel per platform (`cp310-abi3`) and it links nothing but libc. It is tested on macOS; the engine also builds on Linux, x86-64 and arm64. We don't
+`_engine.abi3.so`. There is one wheel per platform (`cp310-abi3`) and it links nothing but libc. We don't
 use ctypes, because it is about seven times slower per call and has to import a module to start.
+
+**Platforms.** macOS 15 on arm64, and Linux with glibc 2.28 on x86-64 and arm64. CI builds each wheel and runs the whole suite on it. The Linux
+wheels are built in `manylinux_2_28` containers, since that sets the oldest glibc, and linked with LLD, which makes them smaller than GNU ld does.
+`tests/guard.py` holds what a release must keep: a wheel of at most 2.2 MB, an import of at most 10 ms on top of Python (about 2 ms on a laptop),
+and no library but the system's C library. Nothing is measured for speed on Linux yet.
+
+**Old processors.** Blood compiles for x86-64-v3, and on Linux arm64 for ARMv8.2 with dot product. An older processor would end Python with
+"Illegal instruction", so the import asks first and raises `ImportError`. The C files are built for the baseline of the architecture and the engine
+has no constructors, so nothing runs a newer instruction before that. CI tries it with QEMU on processors that lack the features. Rosetta, which
+runs x86-64 containers on a Mac, has AVX2 and BMI2 but leaves them out of CPUID, so it is recognised by name.
+
+**Sanitizers.** `PLATELET_SANITIZE=1` builds the engine and the C files with AddressSanitizer, and the C files with UndefinedBehaviorSanitizer.
+It leaves `memory.c` out, since the sanitizer has to see every block. So `memory.c` is the one file no sanitizer looks at.
 
 **Plans travel as calls.** A plan is a list of nodes: a source, then steps. A node is a column, a literal, or a call: a
 name, a list of argument nodes and a list of literal options. Functions, aggregates and steps all look like this

@@ -6,7 +6,11 @@ A small, fast DataFrame library for Python. It has the core of the Polars API, a
 uv add platelet        # or: pip install platelet
 ```
 
-**Alpha.** macOS 15 or later on Apple silicon, Python 3.10 or later.
+**Alpha.** Python 3.10 or later, on:
+
+- macOS 15 or later on Apple silicon.
+- Linux with glibc 2.28 or later, on x86-64 (x86-64-v3: Intel Haswell, AMD Excavator or newer) and arm64 (ARMv8.2 with dot product). On an older
+  processor the import says what is missing. musl, as in Alpine, doesn't work.
 
 ```python
 import platelet as pl
@@ -46,6 +50,9 @@ Oslo        2     11.6
 It beats Polars' streaming engine in 23 of 25 queries, and pandas in all 18 that have a pandas version. The memory savings are for queries on files: on data
 that is in memory already, platelet often takes more than the others. Measured on an Apple M4. [All results, the method and the caveats](https://github.com/treyorr/platelet/blob/main/docs/benchmarks.md)
 
+The 25 queries are scans, filters, group-bys, single joins and sorts on generated data, one or two tables at a time, on one Apple M4. They don't cover
+queries that join many tables, as TPC-H and PDS-H do. There platelet is behind Polars today, and work on it is under way.
+
 ## What you get
 
 - **Lazy by default.** Files are read in pieces, and only the columns and row groups that a query needs.
@@ -56,7 +63,7 @@ that is in memory already, platelet often takes more than the others. Measured o
 
 ## Not yet
 
-Linux, Windows, nested types, cloud storage and spilling to disk. Joins, sorts and large group-bys must fit in memory; use Polars when they don't.
+Windows, nested types, cloud storage and spilling to disk. Joins, sorts and large group-bys must fit in memory; use Polars when they don't.
 
 ## More
 

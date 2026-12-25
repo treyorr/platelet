@@ -2,6 +2,10 @@
 
 platelet is faster than Polars in 23 of 25 queries, and faster than pandas in all 18 that have a pandas version.
 
+The 25 queries are scans, filters, group-bys, single joins and sorts on generated data, one or two tables at a time, on one Apple M4. They don't cover
+queries that join many tables, as TPC-H and PDS-H do. There platelet is behind Polars today, and work on it is under way. Nothing here was measured
+on Linux.
+
 Against pandas 3.1.2 and Polars 2.2.0 with its streaming engine, on an Apple M4 with 10 cores and 16 GB, macOS 27, Python 3.13, 10 threads each. A time is the
 median of 25 warm runs, five in each of five fresh processes that took turns, one process at a time. Memory is the most that the process ever held, its input
 included. The pandas queries are the fastest spelling we found for each, and seven queries have none.
