@@ -25,7 +25,17 @@ struct Split {
 struct Quotes { inside: u64, closed: u64, fresh: u64, odd: bool }     // all ones within quotes; the byte before closes them; it ends a field or is a quote
 fn Quotes.new() -> Quotes { Quotes { inside: 0, closed: 0, fresh: 1, odd: false } }
 
-/// Takes the bits out of `ends` that lie within quotes. `q` and `cr` are the block's quotes and carriage returns.
+/// Those of the carriage returns `cr`, of the block at `block`, that have a newline after them. Others are text, which may
+/// not follow a closing quote.
+@inline(always)
+@overflow(wrap)
+fn line_crs(d: [u8], block: u64, cr: u64) -> u64 requires block + 65 <= d.len {
+    if cr == 0 { return 0 }
+    cr & (std.simd.u8x64.load(d, block + 1) == '\n').bitmask()
+}
+
+/// Takes the bits out of `ends` that lie within quotes. `q` and `cr` are the block's quotes, and its carriage returns that
+/// end a line.
 @inline(always)
 @overflow(wrap)
 fn Quotes.take(mut s: Quotes, ends: u64, q: u64, cr: u64, known: u64) -> u64 {
@@ -70,7 +80,7 @@ fn split_even(d: [u8], from: u64, to: u64, stop: u64, sep: u8, width: u64, most:
         if any || q != 0 {
             if !any && block > from { quotes.fresh = if d[block - 1] == sep || d[block - 1] == '\n' { 1 } else { 0 } }
             any = true
-            m = quotes.take(m, q, (v == '\r').bitmask(), known)
+            m = quotes.take(m, q, line_crs(d, block, (v == '\r').bitmask()), known)
         }
         lines += (nl & m).popcount()
         let end = k + m.popcount()
@@ -129,7 +139,7 @@ fn split_any(d: [u8], from: u64, to: u64, stop: u64, sep: u8, width: u64, most: 
         let v = std.simd.u8x64.load(d, block)
         let known = base.low_bits(to - block)
         let ends = ((v == '\n') | (v == sep)).bitmask() & known
-        let m = quotes.take(ends, (v == '"').bitmask() & known, (v == '\r').bitmask(), known)
+        let m = quotes.take(ends, (v == '"').bitmask() & known, line_crs(d, block, (v == '\r').bitmask()), known)
         s.odd = quotes.odd
         while m != 0 {
             let p = block + m.trailing_zeros()

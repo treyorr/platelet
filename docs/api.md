@@ -60,12 +60,13 @@ Where platelet gives another answer than Polars 2.2.0, it is on purpose:
 - Nothing converts to or from text, Booleans or dates without `cast()`.
 - A plain string is a column only where columns are selected. In `then("big")` it is text.
 - CSV values with leading zeros, such as postcodes, stay text.
+- In CSV, a carriage return after a closing quote must be followed by a newline. Polars reads `"x"\r,y`; platelet refuses it.
 
 [tests/divergences.py](../tests/divergences.py) has the whole list with the reasons.
 
 ## Not there yet
 
-- Linux and Windows.
+- Windows, Intel Macs and Linux with musl.
 - Spilling to disk. Joins, sorts, `unique`, windows, medians and group-bys with very many groups hold their rows in memory. `explain()` says which steps do. Polars
   spills, so use it for those when the data is larger than memory.
 - Lists, structs, `Decimal` and `Categorical`. A Parquet file may have such columns as long as the query doesn't touch them.
