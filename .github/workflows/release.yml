@@ -1,4 +1,4 @@
-# Releases to PyPI. Trusted Publishing is configured for this file name and the environment `pypi`: there are no secrets.
+# Releases to PyPI. Trusted Publishing is configured for this file name, with no environment: there are no secrets.
 # A tag v<version> builds, tests and publishes. A run by hand builds and tests, and publishes only if it is run on a tag.
 name: release
 
@@ -35,9 +35,6 @@ jobs:
     if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    environment:
-      name: pypi
-      url: https://pypi.org/project/platelet/
     permissions:
       id-token: write
     steps:

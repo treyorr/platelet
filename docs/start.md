@@ -13,8 +13,6 @@ It needs Python 3.10 or later, on:
 - macOS 15 or later on Apple silicon.
 - Linux with glibc 2.28 or later, on x86-64 (x86-64-v3: Intel Haswell, AMD Excavator or newer) and arm64 (ARMv8.2 with dot product). There is no build for musl, as in Alpine.
 
-Version 0.1.0a1 on PyPI has a wheel for macOS only, so Linux needs a newer release.
-
 It has no dependencies.
 
 ## A first query
