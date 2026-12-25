@@ -3,3 +3,4 @@ polars==2.2.0
 pyarrow==27.0.0
 numpy==2.5.5
 tpchgen-cli==4.0.0
+duckdb==2.0.1

@@ -58,7 +58,7 @@ const ending = `<footer>
   <div class="last">
     <p class="line">It stops <br>the bleeding.</p>
     ${command}
-    <nav aria-label="Links"><a href="${GITHUB}">GitHub</a> <a href="${PYPI}">PyPI</a></nav>
+    <nav aria-label="Links"><a href="/docs/">Docs</a> <a href="${GITHUB}">GitHub</a> <a href="${PYPI}">PyPI</a></nav>
   </div>
 </footer>`;
 
@@ -127,7 +127,7 @@ export const page = ({ css, js, code, output }) => `<!doctype html>
 </head>
 <body>
 <header>
-  <nav aria-label="Project"><a href="${GITHUB}">GitHub</a> <a href="${PYPI}">PyPI</a></nav>
+  <nav aria-label="Project"><a href="/docs/">Docs</a> <a href="${GITHUB}">GitHub</a> <a href="${PYPI}">PyPI</a></nav>
   <button type="button" id="sound" aria-pressed="false">sound</button>
 </header>
 <main>

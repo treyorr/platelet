@@ -69,4 +69,4 @@ Windows, nested types, cloud storage and spilling to disk. Joins, sorts and larg
 
 ## More
 
-[API, differences from Polars and limits](https://github.com/treyorr/platelet/blob/main/docs/api.md) · [Benchmarks](https://github.com/treyorr/platelet/blob/main/docs/benchmarks.md) · [Design](https://github.com/treyorr/platelet/blob/main/DESIGN.md) · [Contributing](https://github.com/treyorr/platelet/blob/main/CONTRIBUTING.md) · MIT license
+[Docs](https://platelet.dev/docs/) · [API, differences from Polars and limits](https://github.com/treyorr/platelet/blob/main/docs/api.md) · [Benchmarks](https://github.com/treyorr/platelet/blob/main/docs/benchmarks.md) · [Design](https://github.com/treyorr/platelet/blob/main/DESIGN.md) · [Contributing](https://github.com/treyorr/platelet/blob/main/CONTRIBUTING.md) · MIT license

@@ -260,3 +260,18 @@ def test_damaged_files_fail_with_a_typed_error(tmp_path, name):
     assert done.returncode == 0, (done.returncode, done.stderr[-3000:])
     read_, refused = map(int, done.stdout.split())
     assert refused > 100
+
+
+def test_keys_that_are_numbers_in_one_row_group_and_codes_in_the_next(tmp_path):
+    """Both are in one unit. The groups that were found by their number have to be found again in a dictionary, or `last` is wrong. They are few,
+    because a larger index would be built anew."""
+    few = np.arange(300) % 40 + 280
+    keys = np.concatenate([np.arange(300), few, np.arange(300), few + 10]).astype("u2")
+    polars.DataFrame({"k": keys, "i": np.arange(len(keys))}).write_parquet(tmp_path / "x.parquet", row_group_size=300)
+    meta = pq.read_metadata(tmp_path / "x.parquet")
+    assert [meta.row_group(i).column(0).has_dictionary_page for i in range(4)] == [False, True, False, True]
+    values, first, counts = np.unique(keys, return_index=True, return_counts=True)
+    order = np.argsort(first)
+    last = {k: i for i, k in enumerate(keys.tolist())}
+    got = pl.scan_parquet(tmp_path / "x.parquet").group_by("k").agg(pl.len(), pl.col("i").last()).rows()
+    assert got == [(k, n, last[k]) for k, n in zip(values[order].tolist(), counts[order].tolist())]

@@ -1,0 +1,81 @@
+/* The docs pages: the colours and type of the landing page, in one column that is for reading. */
+@font-face { font-family: Gloock; src: url(/fonts/gloock-docs.woff2) format("woff2"); font-display: swap; }
+@font-face { font-family: "Commit Mono"; src: url(/fonts/commit-mono-docs.woff2) format("woff2"); font-display: swap; }
+:root {
+  --obsidian: #090807; --bone: #ece7dc; --crimson: #c8102e; --tint: #f0475f; --ash: #8b8378;
+  --edge: clamp(16px, 5vw, 40px);
+  color-scheme: dark; background: var(--obsidian); color: var(--bone);
+  font: 400 clamp(15px, 0.35vw + 14px, 17px)/1.65 "Commit Mono", ui-monospace, monospace; font-synthesis: none; -webkit-text-size-adjust: 100%;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { max-width: calc(76ch + 2 * var(--edge)); margin: 0 auto; padding: 0 var(--edge); overflow-wrap: break-word; }
+a { color: inherit; text-decoration: underline; text-decoration-color: var(--crimson); text-decoration-thickness: 2px; text-underline-offset: 0.3em; }
+a:hover { text-decoration-color: currentColor; }
+:focus-visible { outline: 2px solid var(--bone); outline-offset: 3px; }
+.skip { position: absolute; left: var(--edge); top: -100px; padding: 10px 14px; background: var(--bone); color: var(--obsidian); }
+.skip:focus { top: 8px; }
+.hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+
+header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; column-gap: 32px; padding-top: 20px; }
+.name, h1, h2, h3, dt { font-family: Gloock, Georgia, serif; font-weight: 400; letter-spacing: -0.025em; }
+.name { font-size: 2.2rem; line-height: 1.4; text-decoration: none; }
+header nav { display: flex; flex-wrap: wrap; column-gap: 22px; font-size: 14px; }
+header nav a { display: flex; align-items: center; min-height: 44px; }
+header nav a:not([aria-current]) { text-decoration-color: transparent; }
+header nav a:hover { text-decoration-color: currentColor; }
+header nav a[aria-current] { text-decoration-color: var(--crimson); }
+
+main { padding-top: 56px; }
+h1, h2, h3 { line-height: 1.12; scroll-margin-top: 16px; text-wrap: balance; }
+h1 { font-size: clamp(2.3rem, 7vw, 3.6rem); }
+h2 { font-size: clamp(1.7rem, 4.5vw, 2.3rem); margin-top: 3.4em; }
+h2 + h3 { margin-top: 1.4em; }
+h3 { font-size: 1.4rem; margin-top: 2.8em; }
+h3 code { font: inherit; }
+p, ul, pre, .table, .contents { margin-top: 1.15em; }
+p, li { text-wrap: pretty; }
+/* Everything is monospace here, so code within a sentence is told apart by its brightness. */
+p, li, td { color: #b7b1a6; }
+p code, li code, td code, p a, li a, td a, strong code { color: var(--bone); }
+ul { padding-left: 2ch; }
+li { padding-left: 1ch; }
+li + li { margin-top: 0.3em; }
+li::marker { content: "– "; color: var(--ash); }
+strong { font-weight: 400; color: var(--tint); }
+code, samp, pre { font-family: inherit; font-size: inherit; }
+p code, li code, td code { overflow-wrap: anywhere; }
+
+pre { overflow-x: auto; line-height: 1.6; font-size: 0.93em; }
+pre.python, pre.sh, pre.text { border-left: 1px solid #3a3632; padding: 2px 0 2px 2ch; }
+pre i { font-style: normal; color: var(--tint); }
+pre s { text-decoration: none; color: var(--ash); }
+/* What Python prints is on paper, as on the landing page. */
+.output { background: var(--bone); color: var(--obsidian); padding: 14px 2ch; forced-color-adjust: none; }
+.output.raised { white-space: pre-wrap; }
+.output:focus-visible { outline-color: var(--tint); }
+
+.table { overflow-x: auto; }
+table { border-collapse: collapse; min-width: 100%; }
+th, td { text-align: left; vertical-align: top; padding: 8px 2ch 8px 0; border-bottom: 1px solid #3a3632; }
+th { font-weight: 400; color: var(--ash); }
+.right { text-align: right; } .middle { text-align: center; }
+
+.contents { margin-top: 3em; }
+.contents > p { color: var(--ash); }
+.contents dl > div { display: grid; grid-template-columns: 14ch 1fr; column-gap: 2ch; border-top: 1px solid #3a3632; padding: 8px 0; margin-top: 8px; }
+.contents dt { font-size: 1.15rem; }
+.contents dt a { text-decoration-color: transparent; }
+.contents dt a:hover { text-decoration-color: currentColor; }
+.contents ul { display: flex; flex-wrap: wrap; column-gap: 2.5ch; padding: 0; margin: 0; list-style: none; font-size: 0.93em; }
+.contents li { padding: 0; margin: 0; }
+.contents li::marker { content: ""; }
+.contents li a { display: inline-block; padding: 2px 0; text-decoration-thickness: 1px; }
+
+footer { margin-top: 96px; padding: 24px 0 48px; border-top: 1px solid #3a3632; font-size: 14px; color: var(--ash); }
+
+@media (max-width: 560px) {
+  main { padding-top: 32px; }
+  h2 { margin-top: 2.6em; }
+  header nav { column-gap: 16px; }
+  .contents dl > div { display: block; }
+}

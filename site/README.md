@@ -1,12 +1,14 @@
 # platelet.dev
 
-One static page. `build.mjs` fills the template in `src/page.mjs` and writes `dist/`. The page makes no requests to other sites. Without JavaScript it shows the same content.
+A landing page and the docs. `build.mjs` fills the template in `src/page.mjs` and writes `dist/`. Each page makes no requests to other sites. Without JavaScript it shows the same content.
 
 ```
 npm ci
 npm run build      # writes dist/
 npm run preview    # serves it at http://127.0.0.1:4173
 ```
+
+**The docs** at `/docs/` are the Markdown files `start.md`, `reference.md`, `lambda.md` and `databases.md` in `../docs`, so they read on GitHub too. `src/docs.mjs` turns them into pages, styled by `src/docs.css`. It knows only the Markdown that they use, and the build stops at anything else and at a dead link or anchor. `reference.md` is written by `python docs/reference.py` from the docstrings, and `tests/test_readme.py` checks that it is current and runs the examples of the others. The docs have their own, larger subsets of the fonts, and no script.
 
 **Numbers** come from `../bench/results.json`, and `src/data.mjs` formats them. The build stops if a number on the page differs from the tables in `../docs/benchmarks.md`. Every row of the benchmarks shows pandas, Polars and platelet; its multiple is against Polars, rounded down, and to a tenth if it is below 3. Import times are shown to a tenth of a millisecond, and the docs round them to whole ones.
 
