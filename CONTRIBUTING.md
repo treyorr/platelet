@@ -7,7 +7,7 @@ Thanks for your interest in `platelet`!
 2. Read `DESIGN.md` for the engine architecture and invariants before changing core execution paths.
 3. Build the engine and run the tests, which compare every result with Polars. Both must work before you open a pull request.
 
-It takes Clang 16 or later and [Blood](https://github.com/anomalyco/blood) 0.0.22, on macOS 15 (Apple silicon) or Linux (x86-64-v3 or ARMv8.2 with
+It takes Clang 16 or later and [Blood](https://github.com/anomalyco/blood) 0.0.23, on macOS 15 (Apple silicon) or Linux (x86-64-v3 or ARMv8.2 with
 dot product). On Linux, LLD makes a smaller library if it is installed.
 
 ```

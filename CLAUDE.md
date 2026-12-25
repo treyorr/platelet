@@ -5,7 +5,7 @@ DataFrame library: Python API in `src/platelet`, engine in Blood under `engine/`
 
 ## Commands
 
-- Blood: `~/.blood/bin/blood` (0.0.22, pinned). Load the `blood` skill before writing `.blood` files.
+- Blood: `~/.blood/bin/blood` (0.0.23, pinned). Load the `blood` skill before writing `.blood` files.
 - Python: `.venv/bin/python`. Build the engine: `.venv/bin/python build_engine.py`
 - Tests: `.venv/bin/python tests/run.py` (four processes, any pytest option). Before a milestone also `tests/mutate.py`, which plants known bugs and reports any that the suite misses.
 - Benchmark: `lockf -k .cache/bench.lock .venv/bin/python bench/run.py`. The lock stops parallel runs from disturbing each other.
