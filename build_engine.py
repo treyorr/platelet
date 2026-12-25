@@ -1,4 +1,9 @@
-"""Builds src/platelet/_engine.abi3.so. Run it as `python build_engine.py`; hatchling runs it for a wheel."""
+"""Builds src/platelet/_engine.abi3.so. Run it as `python build_engine.py`; hatchling runs it for a wheel.
+
+PLATELET_SANITIZE=1 builds it for tests of memory safety: engine and C files with AddressSanitizer, and the C files also with
+UndefinedBehaviorSanitizer (Blood takes one of the two). Python itself isn't built so, and the runtime has to be loaded first:
+LD_PRELOAD=$(clang -print-file-name=libclang_rt.asan-x86_64.so).
+"""
 
 import os
 import shutil
@@ -30,6 +35,12 @@ def _find_clang():
     return "clang"
 
 
+def _has_lld(cc):
+    # Clang answers with a bare name if it doesn't find the program.
+    found = subprocess.run([cc, "-print-prog-name=ld.lld"], capture_output=True, text=True).stdout.strip()
+    return os.path.isabs(found) or shutil.which(found) is not None
+
+
 def build():
     machine = os.uname().machine
     if sys.platform == "darwin" and machine == "arm64":
@@ -45,19 +56,32 @@ def build():
     env = {**os.environ, "BLOOD_CC": cc}
     if sys.platform == "darwin":
         env["MACOSX_DEPLOYMENT_TARGET"] = MACOS
+    # The packages that Blood ships outside its std store, as engine/package.lock pins them. A machine that has them does nothing.
+    subprocess.run([blood, "pkg", "fetch"], cwd=ROOT / "engine", env=env, check=True)
+    sanitize = os.environ.get("PLATELET_SANITIZE") == "1"
     subprocess.run(
-        [blood, "build", "platelet.ffi", "--emit", "staticlib", "--emit-header", str(work / "platelet_ffi.h"), "-o", str(work / "libplatelet.a")],
+        [blood, "build", "platelet.ffi", *(["--asan"] if sanitize else []), "--emit", "staticlib", "--emit-header", str(work / "platelet_ffi.h"), "-o", str(work / "libplatelet.a")],
         cwd=ROOT / "engine", env=env, check=True)
-    c_sources = [str(ROOT / "csrc" / name) for name in ("_engine.c", "values.c", "shim.c", "memory.c")]
+    # memory.c replaces malloc, and the sanitizer has to see every block, so it is left out of a sanitized build.
+    names = ("_engine.c", "values.c", "shim.c") if sanitize else ("_engine.c", "values.c", "shim.c", "memory.c")
+    c_sources = [str(ROOT / "csrc" / name) for name in names]
     if sys.platform == "darwin":
         # -x drops local symbols while linking. Running strip afterwards would break the signature.
         cmd = [cc, "-O2", "-Wall", "-Wextra", "-bundle", "-undefined", "dynamic_lookup", "-fvisibility=hidden",
                f"-I{sysconfig.get_path('include')}", f"-I{work}", *c_sources, str(work / "libplatelet.a"),
                "-Wl,-exported_symbol,_PyInit__engine", "-Wl,-dead_strip", "-Wl,-x", "-o", str(OUT)]
     else:
-        cmd = [cc, "-O2", "-Wall", "-Wextra", "-shared", "-fPIC", "-fvisibility=hidden",
+        # The C files are for any processor of the architecture, whatever this compiler's default: the import checks the processor first.
+        baseline = "-march=x86-64" if machine == "x86_64" else "-march=armv8-a"
+        cmd = [cc, "-O2", baseline, "-Wall", "-Wextra", "-shared", "-fPIC", "-fvisibility=hidden",
                f"-I{sysconfig.get_path('include')}", f"-I{work}", *c_sources, str(work / "libplatelet.a"),
-               "-Wl,-Bsymbolic-functions", "-Wl,--gc-sections", "-Wl,--exclude-libs,ALL", "-lm", "-lpthread", "-ldl", "-o", str(OUT)]
+               "-Wl,-Bsymbolic-functions", "-Wl,--gc-sections", "-Wl,--exclude-libs,ALL", "-Wl,--strip-all", "-lm", "-lpthread", "-ldl", "-o", str(OUT)]
+        if _has_lld(cc) and not sanitize:
+            # LLD makes the library 7% smaller than GNU ld does, which the size limit in tests/guard.py needs on x86-64.
+            cmd += ["-fuse-ld=lld", "-Wl,--icf=safe", "-Wl,-O2"]
+    if sanitize:
+        cmd += ["-g", "-fno-omit-frame-pointer", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-shared-libasan"]
+        cmd = [arg for arg in cmd if arg != "-Wl,--strip-all"]
     subprocess.run(cmd, env=env, check=True)
 
 
