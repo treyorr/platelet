@@ -59,7 +59,9 @@ def import_ms():
         took("import platelet", empty)  # writes the .pyc files, if the installer didn't
         # The two take turns, so that a busy stretch on the machine slows both and not only one of them.
         times = [(took("pass", empty), took("import platelet", empty)) for _ in range(IMPORTS)]
-    return min(with_it for _, with_it in times) - min(bare for bare, _ in times)
+    bare, with_it = min(a for a, _ in times), min(b for _, b in times)
+    print(f"      bare Python starts in {bare:.1f} ms, with `import platelet` in {with_it:.1f} ms")
+    return with_it - bare
 
 
 def main():
@@ -84,6 +86,8 @@ def main():
     check(needed and not extra, f"it links {', '.join(needed)}" + (f"; not allowed: {', '.join(extra)}" if extra else ""))
     took = import_ms()
     check(took <= IMPORT_MS, f"importing it takes {took:.1f} ms more than starting Python (at most {IMPORT_MS:g})")
+    if took > IMPORT_MS:  # where the time goes, for whoever reads the log of CI
+        subprocess.run([sys.executable, "-X", "importtime", "-c", "import platelet"], cwd=tempfile.gettempdir(), check=True)
     sys.exit(1 if failed else 0)
 
 
