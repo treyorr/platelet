@@ -287,9 +287,9 @@ def test_work_grows_with_the_number_of_columns_and_not_its_square(pl):
         assert pa.table(out)[f"column {n - 1}"].to_pylist() == [n - 1]
         return time.process_time() - start
 
-    # Four times as many columns take four times as long, and 16 times if work grew with the square.
-    few, many = (min(work(n) for _ in range(3)) for n in (10_000, 40_000))
-    assert many < 8 * few
+    # 8 times as many columns take 8 times as long, or 17 where they no longer fit the caches, and 64 if work grew with the square.
+    few, many = (min(work(n) for _ in range(3)) for n in (5_000, 40_000))
+    assert many < 32 * few
 
 
 @pytest.mark.parametrize("page", [1, 999, 300_000, 1 << 40])
