@@ -360,7 +360,7 @@ ascending order, so the output is filled in parallel, one chunk at a time.
 
 **Sort.** Every key becomes a number whose unsigned order is the order asked for, nulls and descending included, and as many as fit
 share a word. The rows are cut into ranges of about equal count by their first word, at values found in a sample taken at fixed places,
-and each range is radix-sorted by one worker. Rows that tie are ordered by the words after it, and last by position. Text gives
+and each range is radix-sorted by one worker. A range has 32,768 rows, and down to 2,048 when there are few in all. Rows that tie are ordered by the words after it, and last by position. Text gives
 its first eight bytes, and only ties look at the rest. When there are more rows than the cache holds, up to eight columns of fixed width
 move along with the keys, because gathering them afterwards would read memory at random. A step that keeps only some of the rows
 turns that off.
