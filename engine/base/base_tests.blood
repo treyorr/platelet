@@ -133,7 +133,7 @@ test "a view may start anywhere in a bitmap" {
         let c = made(ty, 150, true)
         let v = c.view()
         let w = ty.width()
-        let rest = ColumnView { ty, rows: 150 - skip, data: if ty is .Boolean { v.data } else { v.data[skip * w..150 * w] }, heap: v.heap, valid: v.valid, shift: skip }
+        let rest = ColumnView { ty, rows: 150 - skip, data: if ty is .Boolean { v.data } else { v.data[skip * w..150 * w] }, words: [], views: [], heap: v.heap, valid: v.valid, shift: skip }
         assert listed(one_block(rest), ty) == wanted(ty, skip, 150, true)
     } }
 }
@@ -183,7 +183,7 @@ test "workers share a scan of borrowed memory" {
     let n = UNIT * 3 + 5
     let bytes: Vec<u8> = Vec.zeroed_u8(n * 4)
     for i in 0..n { std.bytes.store_u32_le(mut bytes.items, i * 4, i.to_u32()) }
-    let v = ColumnView { ty: .UInt32, rows: n, data: bytes, heap: [], valid: [], shift: 0 }
+    let v = ColumnView { ty: .UInt32, rows: n, data: bytes, words: [], views: [], heap: [], valid: [], shift: 0 }
     provide { std.tasks.PoolTasks, Alone(1) } {
         let t = one_block(v)
         let layout = Layout.of(t.rows)

@@ -170,7 +170,9 @@ fn bits_at(addr: u64, shift: u64, rows: u64) -> [u8] from {} needs { std.Unsafe,
 fn column_at(p: Place) -> base.ColumnView from {} needs { std.Unsafe, C } {
     let ty = base.TYPES[p.ty]
     let data = if ty is .Boolean { bits_at(p.values, p.shift, p.rows) } else { slice_at<u8>(p.values, p.rows * ty.width()) }
-    base.ColumnView { ty, rows: p.rows, data, heap: slice_at<u8>(p.heap, p.heap_len), valid: bits_at(p.valid, p.shift, p.rows), shift: p.shift }
+    let words = if ty.width() == 8 && (p.values & 7) == 0 { slice_at<u64>(p.values, p.rows) } else { slice_at<u64>(0, 0) }
+    let views = if (ty.kind() is .Text) && (p.values & 7) == 0 { slice_at<base.View>(p.values, p.rows) } else { slice_at<base.View>(0, 0) }
+    base.ColumnView { ty, rows: p.rows, data, words, views, heap: slice_at<u8>(p.heap, p.heap_len), valid: bits_at(p.valid, p.shift, p.rows), shift: p.shift }
 }
 
 /// What `plc_import` made of a stream. `Import` and `Piece` in csrc/shim.h.
@@ -282,21 +284,37 @@ fn text_column(t: Text) -> (base.Column, Vec<u64>) {
 fn too_long() -> base.Error { base.unsupported("more than 2 GiB of text in one chunk of a column isn't supported yet") }
 fn bad_text() -> base.Error { base.Error { class: "ParseError", text: "a text column from Arrow points outside its buffers" } }
 
-/// Text behind offsets: the bytes are copied in one go, and each value gets its view.
+/// Text behind offsets: inline strings stay in their views with no heap, and longer ones are copied into `c.heap`.
 fn gather_text(t: Text, heap: [u8]) -> base.Column fails { base.Error } {
     let (c, bits) = text_column(t)
     let wide = t.size == 8
     let first = offset(t.values, 0, wide)
     let last = offset(t.values, t.rows, wide)
-    if last < first { fail bad_text() }
-    if last - first > base.MAX_HEAP - base.SLACK { fail too_long() }
-    c.heap.push_bytes(heap[first..last])
-    c.heap.resize_u8(last - first + base.SLACK, 0)
+    if last < first || last > heap.len() { fail bad_text() }
+    let has_slack = heap.len() >= base.INLINE
+    let safe_end = if has_slack { heap.len() - base.INLINE } else { 0 }
+    let tail: [u8; 16] = [0; 16]
     let from = first
     for i in 0..t.rows {
         let to = offset(t.values, i + 1, wide)
         if to < from || to > last { fail bad_text() }
-        if base.has(bits, i) { c.put_view(i, base.view_at(c.heap, from - first, to - from)) }
+        if base.has(bits, i) {
+            let len = to - from
+            if len <= base.INLINE {
+                let v = if has_slack && from <= safe_end { base.view_at(heap, from, len) } else {
+                    for k in 0..len { tail[k] = heap[from + k] }
+                    for k in len..12 { tail[k] = 0 }
+                    base.view_at(tail, 0, len)
+                }
+                c.put_view(i, v)
+            } else {
+                let at = c.heap.len()
+                if at + len > base.MAX_HEAP { fail too_long() }
+                let prefix = std.bytes.load_u32_le(heap, from).to_u64()
+                c.heap.push_bytes(heap[from..to])
+                c.put_view(i, base.View { a: len | (prefix << 32), b: at << 32 })
+            }
+        }
         from = to
     }
     c

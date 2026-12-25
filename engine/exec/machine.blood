@@ -103,6 +103,7 @@ fn fill(g: Stage, s: Input, c: Cursor, m: Machine, i: u64, mut r: base.Register,
     match g.prog.ops[i].act {
         .Lane(x) => {
             let l = base.Lane { sel: m.chosen(), kept: n, ..c.lane(s, g.place[x]) }
+            if l.is_direct_words() || l.is_direct_views() { return }
             if l.ty is .Boolean { l.load_bits(mut r) } else { l.load(mut r) }
         },
         .Constant { word, text, null } => repeat(g.prog.ops[i].ty, word, text, null, n, mut r),
@@ -147,6 +148,16 @@ fn argument(g: Stage, s: Input, c: Cursor, m: Machine, i: u64, seen: base.Type) 
     let ty = if is_int(own) && is_int(seen) { seen } else { own }
     let text = own.kind() is .Text
     let n = if own is .Boolean { base.words(m.kept) } else { m.kept }
+    if g.prog.ops[i].act is .Lane(x) {
+        let l = base.Lane { sel: m.chosen(), kept: m.kept, ..c.lane(s, g.place[x]) }
+        if l.is_direct_words() || l.is_direct_views() {
+            return scalar.Arg {
+                ty, words: if text { m.slots[i].r.words.view_of()[0..0] } else { l.words[0..n] },
+                views: if text { l.views[0..n] } else { m.slots[i].r.views.view_of()[0..0] },
+                heap: l.heap, valid: l.valid, same: false,
+            }
+        }
+    }
     let heap = if text && g.prog.ops[i].act is .Lane(_) { heap_of(g, s, c, i) } else { m.slots[i].r.heap.view_of() }
     scalar.Arg {
         ty, words: m.slots[i].r.words.view_of()[0..if text { 0 } else { n }], views: m.slots[i].r.views.view_of()[0..if text { n } else { 0 }], heap
@@ -158,6 +169,14 @@ fn heap_of(g: Stage, s: Input, c: Cursor, i: u64) -> [u8] from { s, c } { c.lane
 /// What the sink gets.
 fn emitted(g: Stage, s: Input, c: Cursor, m: Machine, e: Emit) -> base.Lane from { s, c, m } {
     if raw(g.prog, e) {
+        if m.slots[e.op].turn == m.turn && !(g.prog.ops[e.op].ty is .Boolean) {
+            let src = c.lane(s, if g.prog.ops[e.op].act is .Lane(x) { g.place[x] } else { 0 })
+            let direct = base.Lane { sel: m.chosen(), kept: m.kept, ..src }
+            if direct.is_direct_words() || direct.is_direct_views() { return direct }
+            let l = m.slots[e.op].r.lane(e.ty)
+            if e.ty.kind() is .Text { return base.Lane { heap: src.heap, ..l } }
+            return l
+        }
         let l = c.lane(s, if g.prog.ops[e.op].act is .Lane(x) { g.place[x] } else { 0 })
         return base.Lane { sel: m.chosen(), kept: m.kept, ..l }
     }

@@ -1,6 +1,7 @@
 """Builds src/platelet/_engine.abi3.so. Run it as `python build_engine.py`; hatchling runs it for a wheel."""
 
 import os
+import shutil
 import subprocess
 import sys
 import sysconfig
@@ -16,22 +17,44 @@ OUT = ROOT / "src/platelet/_engine.abi3.so"
 MACOS = "15.0"  # Blood's floor
 
 
+def _find_clang():
+    if cc := os.environ.get("BLOOD_CC"):
+        return cc
+    for name in ("clang-19", "clang-18", "clang-17", "clang-16", "clang"):
+        if shutil.which(name):
+            return name
+    return "clang"
+
+
 def build():
-    if sys.platform != "darwin" or os.uname().machine != "arm64":
-        raise SystemExit("platelet builds on macOS arm64 only for now")
+    machine = os.uname().machine
+    if sys.platform == "darwin" and machine == "arm64":
+        pass
+    elif sys.platform == "linux" and machine in ("x86_64", "aarch64"):
+        pass
+    else:
+        raise SystemExit(f"platelet does not build on {sys.platform} {machine} yet")
     work = ROOT / "build"
     work.mkdir(exist_ok=True)
     blood = os.environ.get("BLOOD") or str(Path.home() / ".blood/bin/blood")
-    env = {**os.environ, "MACOSX_DEPLOYMENT_TARGET": MACOS}
+    cc = _find_clang()
+    env = {**os.environ, "BLOOD_CC": cc}
+    if sys.platform == "darwin":
+        env["MACOSX_DEPLOYMENT_TARGET"] = MACOS
     subprocess.run(
         [blood, "build", "platelet.ffi", "--emit", "staticlib", "--emit-header", str(work / "platelet_ffi.h"), "-o", str(work / "libplatelet.a")],
         cwd=ROOT / "engine", env=env, check=True)
-    # -x drops local symbols while linking. Running strip afterwards would break the signature.
-    subprocess.run(
-        ["clang", "-O2", "-Wall", "-Wextra", "-bundle", "-undefined", "dynamic_lookup", "-fvisibility=hidden",
-         f"-I{sysconfig.get_path('include')}", f"-I{work}", *(str(ROOT / "csrc" / name) for name in ("_engine.c", "values.c", "shim.c", "memory.c")), str(work / "libplatelet.a"),
-         "-Wl,-exported_symbol,_PyInit__engine", "-Wl,-dead_strip", "-Wl,-x", "-o", str(OUT)],
-        env=env, check=True)
+    c_sources = [str(ROOT / "csrc" / name) for name in ("_engine.c", "values.c", "shim.c", "memory.c")]
+    if sys.platform == "darwin":
+        # -x drops local symbols while linking. Running strip afterwards would break the signature.
+        cmd = [cc, "-O2", "-Wall", "-Wextra", "-bundle", "-undefined", "dynamic_lookup", "-fvisibility=hidden",
+               f"-I{sysconfig.get_path('include')}", f"-I{work}", *c_sources, str(work / "libplatelet.a"),
+               "-Wl,-exported_symbol,_PyInit__engine", "-Wl,-dead_strip", "-Wl,-x", "-o", str(OUT)]
+    else:
+        cmd = [cc, "-O2", "-Wall", "-Wextra", "-shared", "-fPIC", "-fvisibility=hidden",
+               f"-I{sysconfig.get_path('include')}", f"-I{work}", *c_sources, str(work / "libplatelet.a"),
+               "-Wl,-Bsymbolic-functions", "-Wl,--gc-sections", "-Wl,--exclude-libs,ALL", "-lm", "-lpthread", "-ldl", "-o", str(OUT)]
+    subprocess.run(cmd, env=env, check=True)
 
 
 class EngineBuildHook(BuildHookInterface):

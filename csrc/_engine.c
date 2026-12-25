@@ -8,6 +8,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/random.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 
 #include "platelet_ffi.h"
 #include "shim.h"
@@ -79,7 +82,21 @@ static uint64_t seed;
 uint64_t plc_seed(void) { return seed; }
 
 #define NAP 50000000u /* how long Ctrl-C may go unnoticed, in nanoseconds */
+#ifdef __APPLE__
 static uint64_t now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+static int is_main_thread(void) { return pthread_main_np(); }
+#else
+static uint64_t now(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+#ifdef __linux__
+static int is_main_thread(void) { return (pid_t)syscall(SYS_gettid) == getpid(); }
+#else
+static int is_main_thread(void) { return 0; }
+#endif
+#endif
 static uint64_t me(void) { return (uint64_t)(uintptr_t)pthread_self(); }
 
 int plc_listens(uint64_t call) { return ((Call *)(uintptr_t)call)->caller == me(); }
@@ -222,7 +239,7 @@ static PyObject *collect(PyObject *Py_UNUSED(module), PyObject *args) {
     Reply r = {0};
     Call call = {.looked = now(), .caller = me()};
     call.thread = PyEval_SaveThread();
-    uint64_t handle = pl_collect(BYTES(plan), pthread_main_np() ? TO(&call) : 0, TO(&r));
+    uint64_t handle = pl_collect(BYTES(plan), is_main_thread() ? TO(&call) : 0, TO(&r));
     PyEval_RestoreThread(call.thread);
     if (call.stop) { /* the handler's exception is pending */
         if (handle) pl_frame_free(handle);

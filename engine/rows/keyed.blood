@@ -23,7 +23,7 @@ struct Digit { words: Groups<u64>, views: Groups<base.View>, index: Index, known
 const MAX_CODES: u64 = 262144
 
 fn Keyed.new(keys: u64, seed: base.Seed) -> Keyed {
-    let digits: Vec<Digit> = [Digit { words: Groups.new<u64>(0, seed), views: Groups.new<base.View>(0, seed), index: Index { slots: Vec.filled(1024, 0) }, known: Known.none(), ids: [], cap: 1 } for _ in 0..keys if keys > 1]
+    let digits: Vec<Digit> = [Digit { words: Groups.new<u64>(0, seed), views: Groups.new<base.View>(0, seed), index: Index.new(), known: Known.none(), ids: [], cap: 1 } for _ in 0..keys if keys > 1]
     Keyed { columns: [base.Register.new() for _ in 0..keys + 1], known: Known.none(), digits: move digits, seen: [], codes: [], batch: [], packs: false }
 }
 /// Forgets the groups.
@@ -34,9 +34,15 @@ fn Keyed.open(mut k: Keyed) {
     k.codes.clear()
 }
 
+@inline(always)
+fn key_direct(l: base.Lane) -> bool { (l.is_direct_words() && !(l.ty.kind() is .Float)) || l.is_direct_views() }
+@inline(always)
+fn key_flags(l: base.Lane, r: base.Register) -> [u64] from { l, r } { if key_direct(l) { l.valid } else { r.flags() } }
+
 fn by_code(l: base.Lane) -> bool { l.held is .Codes && !(l.ty.kind() is .Float) }
 /// Loads a key, or only its codes if it has some and `coded` says that these will do.
 fn load_key(l: base.Lane, n: u64, coded: bool, mut r: base.Register) {
+    if key_direct(l) { return }
     if coded && by_code(l) {
         l.load_nulls(mut r)
         l.load_codes(mut r)
@@ -45,12 +51,12 @@ fn load_key(l: base.Lane, n: u64, coded: bool, mut r: base.Register) {
     l.load(mut r)
     if l.ty.kind() is .Float { for i in 0..n { r.words[i] = base.canonical(r.words[i]) } }
 }
-/// Loads the keys. If they have to be `whole`, several are packed.
+/// Loads the keys. If they have to be `whole`, individual keys are loaded ready for `pack_spill`.
 fn Keyed.load(mut k: Keyed, lanes: [base.Lane], n: u64, whole: bool) {
     let keys = k.columns.len() - 1
-    let packs = keys > 1 && (whole || k.packs)
+    let packs = keys > 1 && k.packs
     for i in 0..keys { load_key(lanes[i], n, !whole && !packs, mut k.columns[i]) }
-    if packs {
+    if !whole && packs {
         let to = std.mem.replace(mut k.columns[keys], base.Register.new())
         pack(lanes[0..keys], k.columns, n, mut to)
         k.columns[keys] = move to
@@ -72,7 +78,12 @@ fn Keyed.assign<K: Key + std.Copy>(mut k: Keyed, lanes: [base.Lane], n: u64, row
     assign<K>(Key.loaded<K>(k.columns[keys]), k.columns[keys].heap, [], row, mut g, mut ix, mut out)
 }
 fn assign_column<K: Key + std.Copy>(l: base.Lane, r: base.Register, n: u64, row: u64, mut known: Known, mut g: Groups<K>, mut ix: Index, mut out: [u32]) {
-    if !by_code(l) { return assign<K>(Key.loaded<K>(r)[0..n], l.heap, r.flags(), row, mut g, mut ix, mut out) }
+    if !by_code(l) {
+        let ks = Key.key_slice<K>(l, r, n)
+        let flags = key_flags(l, r)
+        if !(l.ty.kind() is .Float) && Key.direct_assign<K>(ks, flags, row, l.ty.kind() is .Int, mut g, mut ix, mut out) { return }
+        return assign<K>(ks, l.heap, flags, row, mut g, mut ix, mut out)
+    }
     let dict = Key.dict<K>(l)
     if known.dict != l.dict || known.ids.len() < dict.len() {
         known.ids = Vec.filled(dict.len(), NONE)
@@ -164,7 +175,7 @@ fn open_groups<K: Key + std.Copy>(mut k: Keyed, lanes: [base.Lane], fresh: [u32]
         }
         regs.push(move r)
     }
-    let values: Vec<base.Lane> = [base.Lane { heap: k.digits[c].views.heap, ..lanes[c] } for c in 0..lanes.len()]
+    let values: Vec<base.Lane> = [base.Lane { held: .Plain, heap: k.digits[c].views.heap, ..lanes[c] } for c in 0..lanes.len()]
     let to = base.Register.new()
     pack(values, regs, n, mut to)
     let packed = Key.loaded<K>(to)
