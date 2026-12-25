@@ -11,6 +11,7 @@ from operator import or_
 from pathlib import Path
 
 import numpy as np
+import polars
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
@@ -290,3 +291,27 @@ def test_groups_larger_than_a_unit_with_pages_of_any_size(pl, tmp_path, page):
     want = t.filter(pc.not_equal(t["k"], 3))
     got = pa.table(pl.scan_parquet(path).filter(pl.col("k") != 3).collect())
     assert got.cast(want.schema).combine_chunks().equals(want.combine_chunks())
+
+
+@pytest.mark.parametrize("groups", ["one", "few", "many", "one of many is large", "no keys"])
+def test_different_values_of_groups(pl, groups):
+    n = 700_000
+    r = np.random.default_rng(6)
+    keys = {"one": lambda: np.zeros(n, int), "few": lambda: r.integers(0, 20, n), "many": lambda: r.integers(0, 90_000, n), "no keys": lambda: np.zeros(n, int),
+            "one of many is large": lambda: np.where(r.random(n) < .5, 7, r.integers(0, 90_000, n))}[groups]()
+    floats = np.array([0.0, -0.0, np.nan, -np.nan, 1.5, -1.5])[r.integers(0, 6, n)]
+    t = pa.table({
+        "k": pa.array(keys, mask=keys == 3), "l": pa.array([None if k % 5 == 4 else f"group {k % 11}" for k in keys.tolist()]),
+        "i": pa.array(r.integers(-9, 9, n) * 2**59, mask=r.random(n) < .1), "large": r.integers(0, 2**62, n) // 2**44, "x": pa.array(floats, mask=r.random(n) < .1),
+        "s": pa.array([f"text {x}, long enough for a heap" if x > 5 else str(x) for x in r.integers(0, 40, n).tolist()]), "b": r.random(n) < .5,
+    })
+    values = ["i", "large", "x", "s", "b"]
+    by = [] if groups == "no keys" else ["k", "l"]
+    f, g = pl.from_arrow(t), polars.from_arrow(t)
+    # Alone, and beside something that is computed as rows come by.
+    for more in ([], ["i"]):
+        mine = [pl.col(c).n_unique() for c in values] + [pl.col(c).count().alias("n") for c in more]
+        theirs = [polars.col(c).n_unique().cast(polars.Int64) for c in values] + [polars.col(c).count().cast(polars.Int64).alias("n") for c in more]
+        got = pa.table((f.group_by(*by).agg(*mine) if by else f.select(*mine)).collect())
+        want = (g.group_by(*by, maintain_order=True).agg(*theirs) if by else g.select(*theirs)).to_arrow()
+        assert got.cast(want.schema).combine_chunks().equals(want.combine_chunks())

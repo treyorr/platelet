@@ -350,6 +350,11 @@ the rows: the numbers are a list of picked rows into it. A shift is a list of pi
 (ranks by value within it) and bring the results home. Medians, quantiles and counts of different values can't be kept in a group
 table as rows come by, so `group_by` uses the same numbers for them, and holds the rows in memory.
 
+**Different values** are pairs of a group's number and a value; texts and floats are numbered first. The pairs are split into partitions, and
+a table of each, small enough for the cache, keeps the first of equal ones. Groups that follow each other share a partition, which then
+counts them alone. If one group has more than a sixteenth of the rows, the hash of the pair decides instead, so that a large group is
+split too.
+
 **Unique** numbers groups the same way, and keeps the first or last row of each. The rows that stay are a picked list in input order.
 
 **Join.** The right side is indexed and the left one looks its keys up, whichever is larger: that gives the order for free, and is
