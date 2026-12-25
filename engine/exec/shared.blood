@@ -108,11 +108,21 @@ fn Seen.known_until(s: Seen, nodes: [Node], ids: [u64]) -> u64 {
 /// Notes that a step has run, and marks it if someone comes back to it.
 @inline(never)
 fn Seen.passed(mut s: Seen, nodes: [Node], i: u64, id: u64, marks: bool, mut out: Vec<Node>) {
-    if !is_dear(nodes[0..i + 1]) { return }
+    if !is_dear(nodes[0..i + 1]) && !is_filtered_file(nodes[0..i + 1]) { return }
     while s.met.len() <= id { s.met.push(false) }
     if s.met[id] { return }
     s.met[id] = true
     if marks && s.uses.contains(id) { out.push(.Call { name: "share", args: [], options: [.Int(s.place(id).to_i64())] }) }
+}
+/// Whether a plan reads a file and leaves out some of its rows.
+fn is_filtered_file(nodes: [Node]) -> bool {
+    for i in 0..nodes.len() {
+        if nodes[i] is .Call { name, .. } {
+            if i == 0 && name != "scan_parquet" && name != "scan_csv" { return false }
+            if name == "filter" { return true }
+        }
+    }
+    false
 }
 fn Seen.place(s: Seen, id: u64) -> u64 {
     for k in 0..s.uses.len() { if s.uses[k] == id { return k } }
@@ -183,15 +193,19 @@ fn with_columns_kept(n: Node, move args: Vec<Node>, s: Seen) -> Node {
     with_args(n, move args)
 }
 
-/// Rows that a later part of the plan reads again: those columns of `fields` that aren't dead.
-struct Shared { place: u64, fields: Vec<base.Field>, dead: Vec<bool>, share: f64, rel: Rel }
+/// Rows that a later part of the plan reads again.
+struct Shared { place: u64, flow: Flow }
+/// So many values are kept of a file that is filtered. If there seem to be more, it is read again instead: holding them could take more memory
+/// than all else that the query does.
+const MOST_KEPT: f64 = 4000000.0
 
 @inline(never)
 fn share(mut f: Flow, mut st: Store, options: [base.Literal]) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     if st.dry { return }
     let .Int(place) = options[0] else { fail garbled() }
-    settle(mut f, mut st, ALL)?
-    st.shared.push(Shared { place: place.to_u64(), fields: f.cols.fields.clone(), dead: [op == DEAD for op in f.ops], share: f.share, rel: f.rel.clone() })
+    let from_file = f.kind is .Parquet || f.kind is .Csv
+    if !from_file || f.guess(st)?.rows * f.live().len().to_f64() <= MOST_KEPT { settle(mut f, mut st, ALL)? }
+    st.shared.push(Shared { place: place.to_u64(), flow: f.clone() })
 }
 @inline(never)
 fn from_shared(options: [base.Literal], st: Store) -> Flow needs { base.Caller } fails { base.Error } {
@@ -202,13 +216,6 @@ fn from_shared(options: [base.Literal], st: Store) -> Flow needs { base.Caller }
         let Schema { fields, .. } = Schema.decode(schema)?
         return Flow.new(.Nothing, Columns.of(move fields), Rel.none())
     }
-    for x in st.shared {
-        if x.place != place.to_u64() { continue }
-        let f = Flow.new(.Table, Columns.of(x.fields.clone()), x.rel.clone())
-        for i in 0..x.dead.len() { if x.dead[i] { f.ops[i] = DEAD } }
-        f.share = x.share
-        f.restart()
-        return f
-    }
+    for x in st.shared { if x.place == place.to_u64() { return x.flow.clone() } }
     fail base.broken("a plan refers to rows that were not kept")
 }

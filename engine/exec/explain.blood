@@ -21,7 +21,7 @@ fn write_plan(nodes: [Node], given: [Given], want: Wanted, indent: str, mut out:
             if args[0] is .Plan { nodes: inner, .. } { write_plan(inner, given, needs, "$indent    ", mut out)? }
             continue
         }
-        write_step(name, args, options, found[k].held, indent, mut out)
+        write_step(name, args, options, found[k].held, is_dear(nodes[0..k]), indent, mut out)
         for a in args { if a is .Plan { nodes: inner, .. } { write_plan(inner, given, wants[k], "$indent    ", mut out)? } }
     }
 }
@@ -41,8 +41,8 @@ fn write_join(fields: [base.Field], args: [Node], options: [base.Literal], want:
 }
 /// The line of any other step.
 @inline(never)
-fn write_step(name: str, args: [Node], options: [base.Literal], held: bool, indent: str, mut out: Vec<str>) {
-    if name == "share" { return out.push("${indent}share ${shown_place(.Call { name: name.clone(), args: [], options: options.to_vec() })}  [holds all rows]") }
+fn write_step(name: str, args: [Node], options: [base.Literal], held: bool, dear: bool, indent: str, mut out: Vec<str>) {
+    if name == "share" { return out.push("${indent}share ${shown_place(.Call { name: name.clone(), args: [], options: options.to_vec() })}  [holds all rows${if dear { "" } else { " if they are few" }}]") }
     let list: Vec<str> = []
     let keys: u64 = if name == "group_by" && options.len() == 1 { if options[0] is .Int(k) { k.to_u64() } else { 0 } } else { 0 }
     for i in 0..args.len() {

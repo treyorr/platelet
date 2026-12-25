@@ -239,7 +239,8 @@ that would have failed on a row that a later filter leaves out may not fail (`ex
 **What a plan has twice runs once.** `f.join(f.group_by(..).agg(..), on=..)` has `f` in it twice, as a plan holds the steps and not their
 result. After the filters have moved, every beginning of every frame in the plan gets a number, the same only for the same steps. Where one
 comes up again that has a join, a `group_by`, a sort, a `unique` or a `concat` in it, its rows are kept the first time with all columns that anyone reads
-(`exec/shared.blood`). `explain()` prints the plan after both, with `share 1` and `shared 1` where that happened.
+(`exec/shared.blood`). So are the rows of a file after a filter, but only if a guess says that they come to 4 million values or fewer. If there are
+more, the file is read again, because holding them might take more memory than the rest of the query. `explain()` prints the plan after both, with `share 1` and `shared 1` where that happened.
 
 **Flows.** Then the steps are applied one after the other to a *flow*: a source, a
 program of expressions, the tests a row must pass, and which expression each column of the frame is. A filter adds a test, a

@@ -195,6 +195,17 @@ def test_what_a_plan_has_in_common_runs_once(pl, tmp_path):
     assert pl.concat([x, y, x]).rows() == [(1,), (2,), (1,)]
 
 
+@pytest.mark.parametrize("n", [1000, 5_000_000])
+def test_a_filtered_file_is_kept_if_few_rows_are_left(pl, tmp_path, n):
+    k = np.arange(n)
+    pq.write_table(pa.table({"k": k, "a": k % 7, "b": k % 5, "c": k % 3}), tmp_path / "t.parquet")
+    few = pl.scan_parquet(tmp_path / "t.parquet").filter(pl.col("a") > 2)
+    q = few.group_by("b").agg(pl.col("a").max(), pl.len()).join(few.filter(pl.col("c") == 1).group_by("b").agg(d=pl.col("k").sum()), on="b").sort("b")
+    assert "share 1  [holds all rows if they are few]" in q.explain() and "    shared 1: 3 of 4 columns (k, b, c)" in q.explain()
+    left = k % 7 > 2
+    assert q.rows() == [(b, 6, int((left & (k % 5 == b)).sum()), int(k[left & (k % 5 == b) & (k % 3 == 1)].sum())) for b in range(5)]
+
+
 def test_validate_sees_rows_that_match_nothing(pl):
     few = pl.from_arrow(pa.table({"k": [1, 2, 3, 4], "a": [1, 1, 1, 9]})).filter(pl.col("a") > 8)
     twice = pl.from_arrow(pa.table({"k": [4, 5, 5, 6, 7, 8], "b": [1, 1, 1, 1, 1, 1]})).filter(pl.col("b") > 0)
