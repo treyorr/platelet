@@ -11,7 +11,7 @@
 #ifdef __linux__
 #define _GNU_SOURCE
 #include <dlfcn.h>
-#include <malloc.h>
+#include <signal.h>
 #include <unistd.h>
 #else
 #include <dispatch/dispatch.h>
@@ -91,7 +91,12 @@ static size_t phys_mem(void) {
     long pages = sysconf(_SC_PHYS_PAGES);
     return pages > 0 ? (size_t)pages * page_size() : (size_t)1 << 32;
 }
-static void release_pages(void *p, size_t n) { while (madvise(p, n, MADV_DONTNEED) && errno == EAGAIN) {} }
+/* A cold block is all zeros here, which `take` relies on. The kernel refuses for memory that is locked, as after mlockall. */
+static void release_pages(void *p, size_t n) {
+    int failed;
+    while ((failed = madvise(p, n, MADV_DONTNEED)) && errno == EAGAIN) {}
+    if (failed) memset(p, 0, n);
+}
 static void reclaim_pages(void *p, size_t n) { (void)p; (void)n; }
 
 #ifdef __GLIBC__
@@ -103,19 +108,26 @@ static void *sys_malloc(size_t n) { return __libc_malloc(n); }
 static void *sys_calloc(size_t c, size_t s) { return __libc_calloc(c, s); }
 static void *sys_realloc(void *p, size_t n) { return __libc_realloc(p, n); }
 static void sys_free(void *p) { __libc_free(p); }
+/* These two have no such names. Under LD_PRELOAD the plain ones may be another allocator's, which knows nothing of blocks from above. */
 static int (*next_posix_memalign)(void **, size_t, size_t);
-static pthread_once_t align_once = PTHREAD_ONCE_INIT;
-static void load_posix_memalign(void) { next_posix_memalign = dlsym(RTLD_NEXT, "posix_memalign"); }
+static size_t (*next_usable_size)(void *);
+static pthread_once_t next_once = PTHREAD_ONCE_INIT;
+static void load_next(void) {
+    next_posix_memalign = dlsym(RTLD_NEXT, "posix_memalign");
+    next_usable_size = dlsym(RTLD_NEXT, "malloc_usable_size");
+}
 static int sys_posix_memalign(void **out, size_t align, size_t n) {
-    pthread_once(&align_once, load_posix_memalign);
+    pthread_once(&next_once, load_next);
     return next_posix_memalign ? next_posix_memalign(out, align, n) : ENOMEM;
 }
+static size_t sys_usable_size(void *p) { pthread_once(&next_once, load_next); return next_usable_size(p); }
 #else
 static void *(*next_malloc)(size_t);
 static void *(*next_calloc)(size_t, size_t);
 static void *(*next_realloc)(void *, size_t);
 static void (*next_free)(void *);
 static int (*next_posix_memalign)(void **, size_t, size_t);
+static size_t (*next_usable_size)(void *);
 static pthread_once_t sys_once = PTHREAD_ONCE_INIT;
 static void load_sys(void) {
     next_malloc = dlsym(RTLD_NEXT, "malloc");
@@ -123,12 +135,14 @@ static void load_sys(void) {
     next_realloc = dlsym(RTLD_NEXT, "realloc");
     next_free = dlsym(RTLD_NEXT, "free");
     next_posix_memalign = dlsym(RTLD_NEXT, "posix_memalign");
+    next_usable_size = dlsym(RTLD_NEXT, "malloc_usable_size");
 }
 static void *sys_malloc(size_t n) { pthread_once(&sys_once, load_sys); return next_malloc(n); }
 static void *sys_calloc(size_t c, size_t s) { pthread_once(&sys_once, load_sys); return next_calloc(c, s); }
 static void *sys_realloc(void *p, size_t n) { pthread_once(&sys_once, load_sys); return next_realloc(p, n); }
 static void sys_free(void *p) { pthread_once(&sys_once, load_sys); next_free(p); }
 static int sys_posix_memalign(void **out, size_t align, size_t n) { pthread_once(&sys_once, load_sys); return next_posix_memalign(out, align, n); }
+static size_t sys_usable_size(void *p) { pthread_once(&sys_once, load_sys); return next_usable_size(p); }
 #endif
 #endif
 
@@ -241,13 +255,17 @@ static void *cool_thread(void *unused) {
         nanosleep(&ts, NULL);
     }
 }
+/* The thread takes no signals, which are for Python's threads. */
 static void schedule_cool(void) {
     pthread_attr_t attr;
     pthread_t th;
+    sigset_t all, old;
     if (pthread_attr_init(&attr) != 0) return;
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    waiting = 1;
-    if (pthread_create(&th, &attr, cool_thread, NULL) != 0) waiting = 0;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &old);
+    waiting = pthread_create(&th, &attr, cool_thread, NULL) == 0;
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
     pthread_attr_destroy(&attr);
 }
 #endif
@@ -332,7 +350,7 @@ static void *take(size_t n, int zeroed) {
 #ifdef __APPLE__
     if (zeroed) memset(p, 0, n);
 #else
-    /* MADV_DONTNEED anonymous pages on Linux are already guaranteed zero-filled on fault. */
+    /* `release_pages` left zeros in a cold one. */
     if (zeroed && was_hot) memset(p, 0, n);
 #endif
     return p;
@@ -431,7 +449,7 @@ void *realloc(void *p, size_t n) {
 #ifdef __APPLE__
         used = malloc_size(p);
 #else
-        used = malloc_usable_size(p);
+        used = sys_usable_size(p);
 #endif
     }
     void *q = malloc(n);

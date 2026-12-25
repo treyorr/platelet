@@ -55,9 +55,12 @@ def test_results_do_not_depend_on_the_hash_seed():
     assert len({run(GROUPS, PLATELET_HASH_SEED=seed) for seed in ("0", "1", "18446744073709551615", "")}) == 1
 
 
+# Half of what a thread gets on macOS, 512 KiB. Linux gives 8 MiB, and takes what it keeps for a thread itself from that.
+SMALL_STACK = 256 * 1024 if sys.platform == "darwin" else 512 * 1024
+
+
 @pytest.mark.parametrize("chain", ["or", "alias"])
 def test_the_deepest_expression_fits_half_of_a_small_stack(pl, chain):
-    """Threads on macOS get 512 KiB. Half of it has to do."""
     f = pl.from_arrow(pa.table({"a": [1, 2]}))
 
     def nested(depth):
@@ -73,7 +76,7 @@ def test_the_deepest_expression_fits_half_of_a_small_stack(pl, chain):
             except pl.UnsupportedError as e:
                 seen.append(str(e))
 
-    before = threading.stack_size(256 * 1024)
+    before = threading.stack_size(SMALL_STACK)
     try:
         t = threading.Thread(target=work)
         t.start()
@@ -101,7 +104,7 @@ def test_the_deepest_frames_within_frames_fit_half_of_a_small_stack(pl, step):
             except pl.UnsupportedError as e:
                 seen.append(str(e))
 
-    before = threading.stack_size(256 * 1024)
+    before = threading.stack_size(SMALL_STACK)
     try:
         t = threading.Thread(target=work)
         t.start()

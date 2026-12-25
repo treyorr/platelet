@@ -18,11 +18,15 @@ MACOS = "15.0"  # Blood's floor
 
 
 def _find_clang():
+    """Blood needs Clang 16. Linux distributions may call an older one `clang` and have the newer beside it."""
     if cc := os.environ.get("BLOOD_CC"):
         return cc
-    for name in ("clang-19", "clang-18", "clang-17", "clang-16", "clang"):
-        if shutil.which(name):
-            return name
+    if sys.platform == "linux":
+        for name in ("clang", *(f"clang-{version}" for version in range(30, 15, -1))):
+            if path := shutil.which(name):
+                version = subprocess.run([path, "-dumpversion"], capture_output=True, text=True).stdout
+                if version.split(".")[0].isdigit() and int(version.split(".")[0]) >= 16:
+                    return name
     return "clang"
 
 
@@ -65,7 +69,9 @@ class EngineBuildHook(BuildHookInterface):
             return
         build()
         build_data["pure_python"] = False
-        build_data["tag"] = f"cp310-abi3-macosx_{MACOS.replace('.', '_')}_arm64"
+        # A wheel for PyPI needs a manylinux tag, which auditwheel gives it.
+        platform = f"macosx_{MACOS.replace('.', '_')}_arm64" if sys.platform == "darwin" else f"linux_{os.uname().machine}"
+        build_data["tag"] = f"cp310-abi3-{platform}"
         build_data["artifacts"].append("src/platelet/_engine.abi3.so")
 
 
