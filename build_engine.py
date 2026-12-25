@@ -84,7 +84,8 @@ def build():
                "-Wl,-Bsymbolic-functions", "-Wl,--gc-sections", "-Wl,--exclude-libs,ALL", "-Wl,--strip-all", "-lm", "-lpthread", "-ldl", "-o", str(OUT)]
         if _has_lld(cc) and not sanitize:
             # LLD makes the library 7% smaller than GNU ld does, which the size limit in tests/guard.py needs on x86-64.
-            cmd += ["-fuse-ld=lld", "-Wl,--icf=safe", "-Wl,-O2"]
+            # Functions with the same code become one. Nothing in the engine or the C files asks whether two functions are the same.
+            cmd += ["-fuse-ld=lld", "-Wl,--icf=all", "-Wl,-O2"]
     if sanitize:
         # memory.c replaces malloc, and the sanitizer has to see every block.
         cmd += ["-DPLATELET_PLAIN_MALLOC", "-g", "-fno-omit-frame-pointer", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-shared-libasan"]

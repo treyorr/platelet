@@ -268,3 +268,19 @@ memory, sums of one column of each side, in ms (`k` is dense or 60 random bits, 
   waiting), and key and row in one slot (10% faster for random integers, 10 to 15% slower for texts).
 - Polars is still ahead where few rows meet many and no order is asked of it: 15M rows that find one of 1.5M random keys take it 38 ms and us 85, a third of which is the
   order. Joins whose order nobody can see could do without; that would need to follow the order through the plan.
+
+### The size of the wheel
+
+Linux x86-64 has the largest, and new joins would have left 25 KB below the limit of 2.2 MB. `squeeze.py` compresses wheels again with zopfli, which only looks longer for the same
+format: 77 KB less on macOS. What else was tried, for the macOS library compressed with gzip:
+
+| | KB | core suite |
+|---|--:|--:|
+| `--opt 3` (as it is) | 2,043 | 1.00 |
+| `--opt 2` | 1,959 | 1.02 |
+| `--opt s` | 1,700 | 1.05 |
+| `--lto thin`, `full` | 2,157, 2,069 | |
+| `@cold` on 166 functions of the planner | 2,036 | |
+
+Blood can't build a library for C with a profile (PGO). std's fork is compiled for each kind of worker (137 KB); a version on top of `par_for_chunks_mut` would be a third of
+that, but the thread that called may then not run a worker itself, and it is the one that has to notice Ctrl-C.
