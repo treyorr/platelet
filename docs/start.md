@@ -184,6 +184,8 @@ platelet.TypeMismatchError: cannot compare String column "city" with Int64 2
 
 All errors about data or a query are a `pl.PlateletError`. The [API reference](reference.md#errors) lists them.
 
+To get an error in place of a killed process when memory runs out, [set a limit](reference.md#set_memory_limit).
+
 ## Where it differs from Polars
 
 - Integer overflow raises an error, in sums too. Counts are `Int64`.

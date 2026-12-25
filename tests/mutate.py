@@ -26,7 +26,7 @@ ENOUGH = 10  # failures, after which a run stops
 class Mutation(NamedTuple):
     name: str
     bug: str
-    old: str  # must occur exactly once in the engine; any run of whitespace matches any other
+    old: str  # must occur exactly once in the engine or csrc; any run of whitespace matches any other
     new: str
 
 
@@ -171,6 +171,16 @@ MUTATIONS = [
              "copy_rows(parts[u].left.view_of()[skip..skip + n], begins[u], mut out[j..j + n])", "copy_rows(parts[u].left.view_of()[skip..skip + n], 0, mut out[j..j + n])"),
     Mutation("gather_null", "rows that a join found nothing for get the values of the first row",
              "r.nulls = !all_there(picks)", "r.nulls = false"),
+    Mutation("forked_pages", "after a fork, memory goes back in name only",
+             "if (!shared || mmap(", "if (1 || mmap("),
+    Mutation("never_stale", "memory that a busy process doesn't need stays for good",
+             "t - slots[*from - 1].freed < STALE", "1"),
+    Mutation("kept_over", "memory that is kept doesn't make way for the limit",
+             "if (allowed < most) most = allowed;", "(void)allowed;"),
+    Mutation("gives_up_once", "only the first query that is over the limit stops",
+             "atomic_compare_exchange_strong(&gives_up, &self, 0);", "(void)self;"),
+    Mutation("limit_unseen", "a query over the limit goes on",
+             "in_use <= limit || ", "1 || "),
 ]
 
 
@@ -178,9 +188,10 @@ class Unplantable(Exception):
     pass
 
 
-def locate(engine: Path, mutation: Mutation) -> tuple[Path, re.Match]:
+def locate(tree: Path, mutation: Mutation) -> tuple[Path, re.Match]:
     pattern = re.compile(r"\s+".join(map(re.escape, mutation.old.split())))
-    sources = [p for p in sorted(engine.rglob("*.blood")) if p.is_file() and not p.name.endswith("_tests.blood")]
+    engine = [p for p in sorted((tree / "engine").rglob("*.blood")) if p.is_file() and not p.name.endswith("_tests.blood")]
+    sources = engine + sorted((tree / "csrc").glob("*.c"))
     found = [(path, match) for path in sources for match in pattern.finditer(path.read_text())]
     if len(found) != 1:
         raise Unplantable(f"its code occurs {len(found)} times in the engine, not once: {' '.join(mutation.old.split())[:90]}")
@@ -199,7 +210,7 @@ def build(tree: Path, name: str, mutation: Mutation | None) -> Path:
         else:
             shutil.copy(source, copy / part)
     if mutation:
-        path, match = locate(copy / "engine", mutation)
+        path, match = locate(copy, mutation)
         text = path.read_text()
         path.write_text(text[:match.start()] + mutation.new + text[match.end():])
     done = subprocess.run([sys.executable, "build_engine.py"], cwd=copy, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -247,7 +258,7 @@ def main():
     unplantable = {}
     for m in mutations:
         try:
-            locate(args.tree / "engine", m)
+            locate(args.tree, m)
         except Unplantable as e:
             unplantable[m.name] = str(e)
             print(f"{m.name:12} CAN'T BE PLANTED: {e}")

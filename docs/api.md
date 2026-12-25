@@ -54,6 +54,22 @@ platelet.TypeMismatchError: cannot compare Int64 column "riders" with String "2"
   cast one side: pl.col("riders").cast(pl.String)
 ```
 
+## Memory
+
+A query that needs more memory than there is gets the whole process killed. With a limit it stops with an error that you can catch:
+
+```python
+pl.set_memory_limit(2_000_000_000)  # bytes; None for no limit
+try:
+    result = trips.sort("km").collect()
+except pl.MemoryLimitError:
+    ...
+```
+
+The limit counts what queries work on and every frame that is alive, but not data that a frame shares with NumPy or Arrow. The environment variable
+`PLATELET_MEMORY_LIMIT` sets it too. Memory that a query has freed stays with the process for the next one, and goes back to the system after a second
+without a query.
+
 ## Differences from Polars
 
 Where platelet gives another answer than Polars 2.2.0, it is on purpose:

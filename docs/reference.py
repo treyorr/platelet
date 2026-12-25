@@ -14,7 +14,7 @@ SOURCE = DOCS.parent / "src" / "platelet"
 WIDTH = 72  # a signature that is longer gets a line for each parameter
 
 # Where the functions of a module go.
-MODULES = {"_io": "Reading", "_functions": "Functions"}
+MODULES = {"_io": "Reading", "_functions": "Functions", "_config": "Memory"}
 # Functions that belong with something else than their module.
 MOVED = {"concat": "Frames"}
 SYMBOLS = {
@@ -141,7 +141,7 @@ def build():
     trees = {module: parse(module) for module in sorted(set(origin.values()))}
     defined = {module: definitions(tree) for module, tree in trees.items()}
     other_names = {module: aliases(tree) for module, tree in trees.items()}
-    sections = {title: [] for title in ("Reading", "Frames", "Group-by", "Expressions", "Text", "Time", "Functions", "Types", "Errors")}
+    sections = {title: [] for title in ("Reading", "Frames", "Group-by", "Expressions", "Text", "Time", "Functions", "Types", "Memory", "Errors")}
 
     frame = defined["_frame"]["DataFrame"]
     init = next(f for f in methods(frame) if f.name == "__init__")

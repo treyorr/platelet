@@ -116,6 +116,10 @@ Lambda gives a function CPU power in proportion to its memory. At 1,769 MB it ha
 given, so more memory can also make a query faster. Memory can be set from 128 MB to 10,240 MB. Bytes that you read from S3 count against it, along
 with what the query needs. Measure with your own data.
 
+When a function runs out of memory, Lambda stops it without a Python error. To get one, set a limit below the function's memory. For 2,048 MB, set the
+environment variable `PLATELET_MEMORY_LIMIT` to `1600000000`. A query that needs more then raises `pl.MemoryLimitError`, and the next event finds a
+process that still works.
+
 ## Errors
 
 A bad input raises a typed error, such as `pl.ParseError` for a damaged file. Let it propagate, and Lambda records the invocation as failed. See the

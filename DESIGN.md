@@ -186,7 +186,7 @@ has no constructors, so nothing runs a newer instruction before that. CI tries i
 runs x86-64 containers on a Mac, has AVX2 and BMI2 but leaves them out of CPUID, so it is recognised by name.
 
 **Sanitizers.** `PLATELET_SANITIZE=1` builds the engine and the C files with AddressSanitizer, and the C files with UndefinedBehaviorSanitizer.
-It leaves `memory.c` out, since the sanitizer has to see every block. So `memory.c` is the one file no sanitizer looks at.
+It leaves out all of `memory.c` but three stubs, since the sanitizer has to see every block. So `memory.c` is the one file no sanitizer looks at.
 
 **Plans travel as calls.** A plan is a list of nodes: a source, then steps. A node is a column, a literal, or a call: a
 name, a list of argument nodes and a list of literal options. Functions, aggregates and steps all look like this
@@ -302,6 +302,11 @@ files get row groups of a whole unit.
 was gone, and when memory gets short the kernel compresses that garbage and unpacks it again. So `csrc/memory.c` keeps freed buffers of 128 KiB and more
 itself, up to an eighth of the machine's memory. After a second without a query it tells the kernel that their content is garbage. They no longer count
 as ours then, and the kernel may take them for nothing. On Linux, where the kernel takes them at once, a thread of our own does this and ends when nothing is left to do.
+It then also has glibc give back what is left of small blocks; the allocator of macOS doesn't do so when asked. A server may never be idle for a
+second, so a block that nobody wanted for ten goes back even while queries run.
+
+After a fork, pages that existed before are the child's too, and macOS ignores the advice about them without saying so: one `subprocess.run` after a large
+query, and its memory stayed ours for good. So a block from before a fork gets new pages in place of the advice.
 
 What a query has freed may be of no use for the rest of it: small arrays when it wants large ones. Such leftovers once made a group-by with 5M groups
 peak at 525 MiB instead of 390. So a request also gets a buffer one size larger, and when new memory is needed, leftovers are unmapped until all buffers
@@ -391,6 +396,18 @@ than a `u32` can number fails with `UnsupportedError` at once.
 **Out of core.** Scans, filters, projections and low-cardinality aggregates run in memory that doesn't grow with
 the input. High-cardinality group-by, join builds and sort hold their data, and `explain()` says so. We
 don't spill to disk yet; Polars does.
+
+**The memory limit.** `set_memory_limit` is for a process that must survive a query that is too large. `memory.c` knows the bytes of all large buffers in use.
+Workers compare them with the limit where they ask about Ctrl-C, before each batch, and a query that is over unwinds in the same way, with a
+`MemoryLimitError`. An allocation itself never fails because of the limit: in Blood that would be a trap, which leaks. Columns and tables are allocated
+whole, but their pages only become memory when a batch writes to them, so a query mostly stops before it has what it asked for. In the
+22 PDS-H queries, under 33 limits each at scale factor 1 and 16 at 10, it was over by at most 130 MB, and usually by 10 to 30. Afterwards nothing was left.
+
+The limit is for the process and not for a query, because the memory that kills a process is all of it. Frames that are alive count. If several
+queries run when it is exceeded, only the one that notices first gives up; the others go on with what it frees. Memory kept for the next query makes
+way for the limit too. Not counted are blocks below 128 KiB, of which a query on 10 threads may have 200 MB, and what others allocated, like
+the arrays of NumPy that a frame shares. Counting the process as the system does would include these, but that is slower to ask and would stop queries for
+what other libraries do. A sanitized build has no limit.
 
 ## 8. Files
 

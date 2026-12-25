@@ -102,11 +102,24 @@ static uint64_t me(void) { return (uint64_t)(uintptr_t)pthread_self(); }
 
 int plc_listens(uint64_t call) { return ((Call *)(uintptr_t)call)->caller == me(); }
 
+/* The query that gives up because all of them together went over the limit. The others go on, with the memory that it frees. */
+static _Atomic uint64_t gives_up;
+
+static int over_limit(Call *c) {
+    size_t in_use = plc_in_use(), limit = plc_limit();
+    uint64_t nobody = 0;
+    if (in_use <= limit || !atomic_compare_exchange_strong(&gives_up, &nobody, TO(c))) return 0;
+    c->in_use = in_use;
+    c->limit = limit;
+    atomic_store(&c->stop, 1);
+    return 1;
+}
+
 /* Python runs signal handlers on its main thread only, and that is waiting for the query. So it looks after them here,
  * every now and then. If a handler raises, the exception stays pending and the query stops. */
 int plc_stopped(uint64_t call) {
     Call *c = (Call *)(uintptr_t)call;
-    if (atomic_load_explicit(&c->stop, memory_order_relaxed)) return 1;
+    if (atomic_load_explicit(&c->stop, memory_order_relaxed) || over_limit(c)) return 1;
     if (c->caller != me()) return 0;
     uint64_t t = now();
     if (t - c->looked < NAP) return 0;
@@ -264,13 +277,18 @@ static PyObject *collect(PyObject *Py_UNUSED(module), PyObject *args) {
     if (!PyArg_ParseTuple(args, "S", &arg)) return NULL;
     Bytes plan = view(arg);
     Reply r = {0};
-    Call call = {.looked = now(), .caller = me()};
+    Call call = {.looked = now(), .caller = is_main_thread() ? me() : 0};
     call.thread = PyEval_SaveThread();
-    uint64_t handle = pl_collect(BYTES(plan), is_main_thread() ? TO(&call) : 0, TO(&r));
+    uint64_t handle = pl_collect(BYTES(plan), TO(&call), TO(&r));
+    if (call.stop && handle) pl_frame_free(handle);
+    uint64_t self = TO(&call);
+    atomic_compare_exchange_strong(&gives_up, &self, 0);
     PyEval_RestoreThread(call.thread);
-    if (call.stop) { /* the handler's exception is pending */
-        if (handle) pl_frame_free(handle);
+    if (call.stop) {
         free(r.data);
+        if (!PyErr_Occurred()) /* what a signal handler raised */
+            raise("MemoryLimitError", PyUnicode_FromFormat("%zu MB were in use when the query stopped, and the limit is %zu MB\n"
+                "  this counts all frames that are alive; see set_memory_limit", call.in_use / 1000000, call.limit / 1000000));
         return NULL;
     }
     return wrap(handle, &r);
@@ -326,6 +344,19 @@ static PyObject *from_lists(PyObject *Py_UNUSED(module), PyObject *args) {
     return import(stream);
 }
 
+/* The limit for large buffers in bytes, or none. */
+static PyObject *set_limit(PyObject *Py_UNUSED(module), PyObject *bytes) {
+    size_t n = bytes == Py_None ? SIZE_MAX : PyLong_AsSize_t(bytes);
+    if (PyErr_Occurred()) return NULL;
+    int done;
+    Py_BEGIN_ALLOW_THREADS
+    done = plc_set_limit(n);
+    Py_END_ALLOW_THREADS
+    return PyBool_FromLong(done);
+}
+
+static PyObject *in_use(PyObject *Py_UNUSED(module), PyObject *Py_UNUSED(none)) { return PyLong_FromSize_t(plc_in_use()); }
+
 static PyMethodDef methods[] = {
     {"scan", scan, METH_VARARGS, "scan(source) -> the schema of the file that a source node names"},
     {"check", check, METH_VARARGS, "check(schema, step) -> the schema after the step"},
@@ -336,6 +367,8 @@ static PyMethodDef methods[] = {
     {"arrow_schema", arrow_schema, METH_O, "arrow_schema(schema) -> an Arrow C schema capsule"},
     {"width", width, METH_O, "width(capsule) -> the number of columns that an Arrow C schema has, or -1"},
     {"from_lists", from_lists, METH_VARARGS, "from_lists(schema, columns, rows) -> Frame of lists, or of bytes that hold a column's values"},
+    {"set_limit", set_limit, METH_O, "set_limit(bytes or None) -> whether this build can have a limit for large buffers"},
+    {"in_use", in_use, METH_NOARGS, "in_use() -> the bytes of all large buffers that the engine and the glue hold"},
     {0}};
 
 /* The seed of all hashes. Results don't depend on it; PLATELET_HASH_SEED fixes it for tests of that. */

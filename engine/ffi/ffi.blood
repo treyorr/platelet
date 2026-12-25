@@ -15,7 +15,7 @@ priv shareable extern service C {
     fn listens(call: u64) -> i32 = "plc_listens"
 }
 
-/// Whoever made a call. `call` is zero for one that is too short to be stopped.
+/// Whoever made a call, a `Call` in `csrc/shim.h`. It is zero for one that is too short to be stopped.
 layer Calling(call: u64): base.Caller needs { C } {
     fn seed() -> base.Seed { base.Seed.of(C.seed()) }
     fn stopped() -> bool { call != 0 && C.stopped(call) != 0 }

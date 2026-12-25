@@ -899,6 +899,25 @@ pl.Duration(
 
 The type with a time zone. `time_unit` can only be "us".
 
+## Memory
+
+### `set_memory_limit`
+
+```python
+pl.set_memory_limit(bytes: int | None) -> None
+```
+
+Stop queries that need more memory than this, with a `MemoryLimitError`. `None` lifts the limit.
+
+An error can be caught, and the process goes on. Without a limit, a system that is short of memory may kill it.
+
+The limit is for the process. It counts the data that queries work on and all frames that are alive. It doesn't count small buffers, data
+that a frame shares with NumPy or Arrow, or what Python and other libraries use. Leave room for those: 80% of what the process may use
+is a good start. Queries check the limit between batches, so they can be over it for a moment. When several run at once, one of them
+stops and the others go on. Making a frame from Python data never fails because of the limit.
+
+The environment variable `PLATELET_MEMORY_LIMIT` sets a limit in bytes when platelet is imported.
+
 ## Errors
 
 ### `CastError`
@@ -932,6 +951,14 @@ class pl.EngineError(PlateletError)
 ```
 
 A bug in platelet.
+
+### `MemoryLimitError`
+
+```python
+class pl.MemoryLimitError(PlateletError, MemoryError)
+```
+
+A query that stopped because of `set_memory_limit`. Also a `MemoryError`.
 
 ### `OverflowError`
 

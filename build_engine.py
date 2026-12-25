@@ -70,9 +70,7 @@ def build():
         [blood, "build", "platelet.ffi", *(["--asan"] if sanitize else []), "--emit", "staticlib", "--emit-header", str(work / "platelet_ffi.h"), "-o", str(work / "libplatelet.a")],
         cwd=ROOT / "engine", env=env, check=True)
     _drop_hashes(work / "libplatelet.a")
-    # memory.c replaces malloc, and the sanitizer has to see every block, so it is left out of a sanitized build.
-    names = ("_engine.c", "values.c", "shim.c") if sanitize else ("_engine.c", "values.c", "shim.c", "memory.c")
-    c_sources = [str(ROOT / "csrc" / name) for name in names]
+    c_sources = [str(ROOT / "csrc" / name) for name in ("_engine.c", "values.c", "shim.c", "memory.c")]
     if sys.platform == "darwin":
         # -x drops local symbols while linking. Running strip afterwards would break the signature.
         cmd = [cc, "-O2", "-Wall", "-Wextra", "-bundle", "-undefined", "dynamic_lookup", "-fvisibility=hidden",
@@ -88,7 +86,8 @@ def build():
             # LLD makes the library 7% smaller than GNU ld does, which the size limit in tests/guard.py needs on x86-64.
             cmd += ["-fuse-ld=lld", "-Wl,--icf=safe", "-Wl,-O2"]
     if sanitize:
-        cmd += ["-g", "-fno-omit-frame-pointer", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-shared-libasan"]
+        # memory.c replaces malloc, and the sanitizer has to see every block.
+        cmd += ["-DPLATELET_PLAIN_MALLOC", "-g", "-fno-omit-frame-pointer", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-shared-libasan"]
         cmd = [arg for arg in cmd if arg != "-Wl,--strip-all"]
     if os.environ.get("PLATELET_SYMBOLS") == "1":
         # For profilers, which then name the functions.

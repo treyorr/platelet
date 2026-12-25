@@ -1,10 +1,12 @@
 """platelet: a DataFrame library with its engine written in Blood."""
 
+from ._config import set_memory_limit
 from ._errors import (
     CastError,
     ColumnNotFoundError,
     DuplicateColumnError,
     EngineError,
+    MemoryLimitError,
     OverflowError,
     ParseError,
     PlateletError,
@@ -38,9 +40,9 @@ __version__ = "0.1.0a1"
 
 __all__ = [
     "Boolean", "CastError", "ColumnNotFoundError", "DataFrame", "DataType", "Date", "Datetime", "DuplicateColumnError", "Duration",
-    "EngineError", "Expr", "Float32", "Float64", "Int16", "Int32", "Int64", "Int8", "LazyFrame", "OverflowError", "ParseError", "PlateletError",
-    "String", "TypeMismatchError", "UInt16", "UInt32", "UInt64", "UInt8", "UnsupportedError", "coalesce", "col", "concat", "from_arrow",
-    "len", "lit", "max", "mean", "min", "read_csv", "read_parquet", "scan_csv", "scan_parquet", "sum", "when",
+    "EngineError", "Expr", "Float32", "Float64", "Int16", "Int32", "Int64", "Int8", "LazyFrame", "MemoryLimitError", "OverflowError", "ParseError",
+    "PlateletError", "String", "TypeMismatchError", "UInt16", "UInt32", "UInt64", "UInt8", "UnsupportedError", "coalesce", "col", "concat", "from_arrow",
+    "len", "lit", "max", "mean", "min", "read_csv", "read_parquet", "scan_csv", "scan_parquet", "set_memory_limit", "sum", "when",
 ]
 
 

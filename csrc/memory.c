@@ -1,16 +1,23 @@
 /* Memory for large buffers on macOS and Linux. A result of 10M rows is a gigabyte, and what the C library does with one that was freed is
  * slow either way: it unmaps the block, and new pages cost more than the writing, or it keeps the block as if it were in use, and then the
  * kernel compresses garbage when memory gets short. Here a freed block stays mapped for the next query. After a second without one the kernel
- * is told that nobody needs what is in it. Then it isn't counted as memory of this process, and the kernel can have it for nothing.
+ * is told that nobody needs what is in it. Then it isn't counted as memory of this process, and the kernel can have it for nothing. In a
+ * process that is never idle, this happens to a block that nobody wanted for ten seconds.
  *
  * Freed blocks that don't fit what is asked for next must not add up, or a query would need more memory than it uses. So a block may be
  * one size larger than it has to be, and all blocks together stay within what was ever in use at once, and an eighth.
  *
- * The engine and the glue are linked with these functions in place of the C library's. Python and everything else keep theirs. */
-#if defined(__APPLE__) || defined(__linux__)
-#ifdef __linux__
+ * There may be a limit on what is in use. `malloc` never refuses because of it: a query asks between batches, and gives up in good order.
+ *
+ * The engine and the glue are linked with these functions in place of the C library's. Python and everything else keep theirs. A sanitizer
+ * has to see every block, so a build for one has none of this, and no limit. */
 #define _GNU_SOURCE
+#include "shim.h"
+
+#if !defined(PLATELET_PLAIN_MALLOC) && (defined(__APPLE__) || defined(__linux__))
+#ifdef __linux__
 #include <dlfcn.h>
+#include <malloc.h>
 #include <signal.h>
 #include <unistd.h>
 #else
@@ -21,7 +28,7 @@
 #endif
 #include <errno.h>
 #include <pthread.h>
-#include <stdint.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -33,7 +40,7 @@ enum {
     SLOTS = 1 << 16
 };
 static const size_t MOST = (size_t)1 << 36;
-static const uint64_t IDLE = 1000000000ull;
+static const uint64_t IDLE = 1000000000ull, STALE = 10000000000ull;
 
 /* Every block that we got from the system, by address, in a table with open addressing. */
 typedef struct {
@@ -41,15 +48,20 @@ typedef struct {
     size_t used;       /* bytes that were asked for */
     int32_t class;
     int32_t next;      /* 1 + the slot of the next one in the list, if the block was freed */
+    uint32_t forks;    /* how often the process had forked when the pages were new */
+    uint64_t freed;    /* when */
 } Slot;
 enum { GONE = 1 };
 
 static Slot slots[SLOTS];
 static size_t filled;                 /* slots that aren't free */
-static int32_t hot[CLASSES];          /* 1 + the slot of the block that was freed last */
+static int32_t hot[CLASSES];          /* 1 + the slot of the block that was freed last, so the oldest is at the end */
 static int32_t cold[CLASSES];         /* the same for blocks whose pages the kernel may take */
 static size_t hot_bytes, most_hot;
-static size_t live, most_live;        /* bytes in use, and the most since all freed blocks were cold */
+static _Atomic size_t live;           /* bytes in use. Changed with the lock, read without */
+static size_t most_live;              /* the most since freed blocks last became cold */
+static _Atomic size_t limit = SIZE_MAX;
+static uint32_t forks;
 static uint64_t last;                 /* when a large block was last taken or freed */
 static int waiting, forked;           /* whether `cool` is going to run, and whether it never can */
 
@@ -67,7 +79,11 @@ static size_t phys_mem(void) {
     return mem;
 }
 static void tell(void *p, size_t n, int advice) { while (madvise(p, n, advice) && errno == EAGAIN) {} }
-static void release_pages(void *p, size_t n) { tell(p, n, MADV_FREE_REUSABLE); }
+/* Pages that were there when the process forked are the child's too. The advice then does nothing, and says that it worked. So the block gets
+ * new pages. */
+static void release_pages(void *p, size_t n, int shared) {
+    if (!shared || mmap(p, n, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED) tell(p, n, MADV_FREE_REUSABLE);
+}
 static void reclaim_pages(void *p, size_t n) { tell(p, n, MADV_FREE_REUSE); }
 #else
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -92,7 +108,8 @@ static size_t phys_mem(void) {
     return pages > 0 ? (size_t)pages * page_size() : (size_t)1 << 32;
 }
 /* A cold block is all zeros here, which `take` relies on. The kernel refuses for memory that is locked, as after mlockall. */
-static void release_pages(void *p, size_t n) {
+static void release_pages(void *p, size_t n, int shared) {
+    (void)shared;
     int failed;
     while ((failed = madvise(p, n, MADV_DONTNEED)) && errno == EAGAIN) {}
     if (failed) memset(p, 0, n);
@@ -100,6 +117,8 @@ static void release_pages(void *p, size_t n) {
 static void reclaim_pages(void *p, size_t n) { (void)p; (void)n; }
 
 #ifdef __GLIBC__
+/* What the C library keeps of the small blocks that were freed. */
+static void trim(void) { malloc_trim(0); }
 extern void *__libc_malloc(size_t);
 extern void *__libc_calloc(size_t, size_t);
 extern void *__libc_realloc(void *, size_t);
@@ -122,6 +141,7 @@ static int sys_posix_memalign(void **out, size_t align, size_t n) {
 }
 static size_t sys_usable_size(void *p) { pthread_once(&next_once, load_next); return next_usable_size(p); }
 #else
+static void trim(void) {}
 static void *(*next_malloc)(size_t);
 static void *(*next_calloc)(size_t, size_t);
 static void *(*next_realloc)(void *, size_t);
@@ -188,72 +208,58 @@ static void sweep(void) {
     }
 }
 
+/* Tells the kernel of the block, which nobody else knows now, so without the lock. */
+static void chill(Slot *s) {
+    int shared = s->forks != forks;
+    s->forks = forks;
+    unlock_pool();
+    release_pages((void *)s->at, bytes_of(s->class), shared);
+    lock_pool();
+    push(&cold[s->class], s);
+}
+
+/* Chills all hot blocks if no query has wanted memory for a second, and otherwise those that were hot for too long. Answers whether some are
+ * left. It is called with the lock, and a query may begin or end meanwhile. */
+static int cool(void) {
+    size_t before = hot_bytes;
+    for (int c = 0; c < CLASSES;) {
+        uint64_t t = now();
+        int32_t *from = &hot[c];
+        if (t - last < IDLE) while (*from && t - slots[*from - 1].freed < STALE) from = &slots[*from - 1].next;
+        Slot *s = pop(from);
+        if (s) {
+            hot_bytes -= bytes_of(c);
+            chill(s);
+        } else c++;
+    }
+    if (hot_bytes < before) most_live = live + hot_bytes;
+    return hot_bytes != 0;
+}
+
 #ifdef __APPLE__
-/* Tells the kernel of all hot blocks, unless a query wants them meanwhile. */
-static void cool(void *unused) {
+static void cool_later(void *unused) {
     (void)unused;
     lock_pool();
-    for (int c = 0; c < CLASSES && now() - last >= IDLE;) {
-        Slot *s = pop(&hot[c]);
-        if (!s) {
-            c++;
-            continue;
-        }
-        hot_bytes -= bytes_of(c);
-        unlock_pool();
-        release_pages((void *)s->at, bytes_of(c));
-        lock_pool();
-        push(&cold[c], s);
-    }
-    waiting = hot_bytes > 0;
-    if (!waiting) most_live = live;
-    if (waiting) dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)IDLE), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), NULL, cool);
+    waiting = cool();
+    if (waiting) dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)IDLE), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), NULL, cool_later);
     unlock_pool();
 }
 static void schedule_cool(void) {
     waiting = 1;
-    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)IDLE), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), NULL, cool);
+    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)IDLE), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), NULL, cool_later);
 }
 #else
 static void *cool_thread(void *unused) {
     (void)unused;
-    for (;;) {
-        uint64_t wait_ns = IDLE;
+    for (int more = 1; more;) {
+        struct timespec second = {1, 0};
+        nanosleep(&second, NULL);
         lock_pool();
-        if (hot_bytes == 0) {
-            waiting = 0;
-            most_live = live;
-            unlock_pool();
-            return NULL;
-        }
-        uint64_t elapsed = now() - last;
-        if (elapsed >= IDLE) {
-            for (int c = 0; c < CLASSES && now() - last >= IDLE;) {
-                Slot *s = pop(&hot[c]);
-                if (!s) {
-                    c++;
-                    continue;
-                }
-                hot_bytes -= bytes_of(c);
-                unlock_pool();
-                release_pages((void *)s->at, bytes_of(c));
-                lock_pool();
-                push(&cold[c], s);
-            }
-            if (hot_bytes == 0) {
-                waiting = 0;
-                most_live = live;
-                unlock_pool();
-                return NULL;
-            }
-            wait_ns = IDLE;
-        } else {
-            wait_ns = IDLE - elapsed;
-        }
+        waiting = more = cool();
         unlock_pool();
-        struct timespec ts = {(time_t)(wait_ns / 1000000000ull), (long)(wait_ns % 1000000000ull)};
-        nanosleep(&ts, NULL);
     }
+    trim();
+    return NULL;
 }
 /* The thread takes no signals, which are for Python's threads. */
 static void schedule_cool(void) {
@@ -272,25 +278,29 @@ static void schedule_cool(void) {
 
 /* In a child of fork the lock has to be free, and nothing can run later. */
 static void before_fork(void) { lock_pool(); }
-static void after_fork(void) { unlock_pool(); }
+static void after_fork(void) {
+    forks++;
+    unlock_pool();
+}
 static void in_child(void) {
+    forks++;
     reset_lock_child();
     waiting = 0;
     forked = 1;
 }
 __attribute__((constructor)) static void on_fork(void) { pthread_atfork(before_fork, after_fork, in_child); }
 
-/* Counts a block of class `c` that comes with new pages, and unmaps hot ones if that makes too many. Smaller ones go first, since what grows
- * leaves them behind. It is called with the lock, but lets go of it while the kernel works. */
-static void count(int c) {
+/* Unmaps hot blocks until all together are as few as they should be. Those smaller than class `c` go first, since what grows leaves them
+ * behind. It is called with the lock, but lets go of it while the kernel works. */
+static void fit(int c) {
     struct { void *at; size_t n; } old[64];
-    live += bytes_of(c);
-    if (live > most_live) most_live = live;
     for (;;) {
         int n = 0;
+        size_t most = most_live + most_live / 8, allowed = limit;
+        if (allowed < most) most = allowed;
         for (int i = 0; i < CLASSES; i++) {
             int k = i < c ? c - 1 - i : i;
-            for (Slot *s; n < 64 && live + hot_bytes > most_live + most_live / 8 && (s = pop(&hot[k])); n++) {
+            for (Slot *s; n < 64 && live + hot_bytes > most && (s = pop(&hot[k])); n++) {
                 hot_bytes -= bytes_of(k);
                 old[n].at = (void *)s->at;
                 old[n].n = bytes_of(k);
@@ -304,6 +314,23 @@ static void count(int c) {
     }
 }
 
+/* Counts a block of class `c` that comes with new pages. */
+static void count(int c) {
+    live += bytes_of(c);
+    if (live > most_live) most_live = live;
+    fit(c);
+}
+
+size_t plc_in_use(void) { return atomic_load_explicit(&live, memory_order_relaxed); }
+size_t plc_limit(void) { return atomic_load_explicit(&limit, memory_order_relaxed); }
+int plc_set_limit(size_t bytes) {
+    lock_pool();
+    limit = bytes;
+    fit(CLASSES);
+    unlock_pool();
+    return 1;
+}
+
 /* A new block, or nothing if the C library has to do it. */
 static void *map(size_t n, int c) {
     void *p = mmap(NULL, bytes_of(c), PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
@@ -315,7 +342,7 @@ static void *map(size_t n, int c) {
         size_t i = hash((uintptr_t)p);
         while (slots[i].at > GONE) i = (i + 1) % SLOTS;
         filled += !slots[i].at;
-        slots[i] = (Slot){(uintptr_t)p, n, c, 0};
+        slots[i] = (Slot){.at = (uintptr_t)p, .used = n, .class = c, .forks = forks};
         count(c);
     }
     unlock_pool();
@@ -371,15 +398,9 @@ static int give(void *p) {
     if (!forked && hot_bytes + n <= most_hot) {
         push(&hot[s->class], s);
         hot_bytes += n;
-        last = now();
+        last = s->freed = now();
         if (!waiting) schedule_cool();
-    } else {
-        /* Nobody else knows the block now, so the kernel can be told without the lock. */
-        unlock_pool();
-        release_pages(p, n);
-        lock_pool();
-        push(&cold[s->class], s);
-    }
+    } else chill(s);
     unlock_pool();
     return 1;
 }
@@ -458,4 +479,8 @@ void *realloc(void *p, size_t n) {
     free(p);
     return q;
 }
+#else
+size_t plc_in_use(void) { return 0; }
+size_t plc_limit(void) { return SIZE_MAX; }
+int plc_set_limit(size_t bytes) { return bytes == SIZE_MAX; }
 #endif

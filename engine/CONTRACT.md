@@ -84,7 +84,7 @@ const BLOCK = 131072                                    the most rows in a block
 cut(groups: [u64], edges: [Vec<u64>]) -> Vec<Unit>      rows of each group, and where to cut those above UNIT
 even_edges(rows) -> Vec<u64>                            every UNIT rows
 struct Seed { a, b }   Seed.of(raw: u64) -> Seed        for hashes of user data; .key() -> std.crypto.SipKey for std.SecureMap
-service Caller { seed() -> Seed  stopped() -> bool  listens() -> bool }          ask stopped() before every batch
+service Caller { seed() -> Seed  stopped() -> bool  listens() -> bool }          ask stopped() before every batch: Ctrl-C, the memory limit
 layer Alone(raw)                                        a Caller for tests
 Queue.of(n) -> Queue   .take() -> Option<u64> needs C   .width() -> u64 needs T          numbers for workers; how many to start
 Lot.new<T>() -> Lot<T>   .put(q: Queue, i, move r: Result<T, Error>)             what one worker made
