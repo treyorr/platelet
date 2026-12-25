@@ -219,6 +219,35 @@ priv fn squeeze_bits(found: u64, x: u64, k: u64, ones: u64) -> u64 {
     if few { out } else { ~out & low_bits(k) }
 }
 
+/// Puts the lowest bits of `bits` at the places that are set in `x`, in order. In six rounds, each bit moves by the powers of two that make up its distance:
+/// the number of zeros below its place.
+@inline(always)
+@overflow(wrap)
+priv fn spread_bits(bits: u64, x: u64) -> u64 {
+    let (m, a) = round(x, ~x << 1, 1)
+    let (m, b) = round(m.0, m.1, 2)
+    let (m, c) = round(m.0, m.1, 4)
+    let (m, d) = round(m.0, m.1, 8)
+    let (m, e) = round(m.0, m.1, 16)
+    let (_, f) = round(m.0, m.1, 32)
+    let y = bits
+    y = (y & ~f) | ((y << 32) & f)
+    y = (y & ~e) | ((y << 16) & e)
+    y = (y & ~d) | ((y << 8) & d)
+    y = (y & ~c) | ((y << 4) & c)
+    y = (y & ~b) | ((y << 2) & b)
+    y = (y & ~a) | ((y << 1) & a)
+    y & x
+}
+/// The places among `m` that a round moves by `by`: those with an odd number of zeros below, of the zeros that are left in `k`.
+@inline(always)
+@overflow(wrap)
+priv fn round(m: u64, k: u64, by: u64) -> ((u64, u64), u64) {
+    let odd = std.u64.clmul(k, std.u64.MAX)
+    let move_ = odd & m
+    (((m ^ move_) | (move_ >> by), k & ~odd), move_)
+}
+
 /// Selects among the rows that `sel` selects: the k-th of them stays if bit k of `hits` is set.
 @inline(never)
 @overflow(wrap)
@@ -226,12 +255,13 @@ pub fn narrow(mut sel: [u64], hits: [u64]) {
     let k: u64 = 0
     for w in mut sel {
         let x = w
-        while x != 0 {
-            let bit = x & (0 - x)
-            if (hits[k >> 6] >> (k & 63)) & 1 == 0 { w ^= bit }
-            k += 1
-            x ^= bit
-        }
+        if x == 0 { continue }
+        let n = x.popcount()
+        let at = k & 63
+        let bits = hits[k >> 6] >> at
+        if at + n > 64 { bits |= hits[(k >> 6) + 1] << (64 - at) }
+        w = if x == std.u64.MAX { bits } else { spread_bits(bits, x) }
+        k += n
     }
 }
 

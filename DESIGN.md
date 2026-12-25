@@ -358,6 +358,12 @@ starting. A pattern of nothing but literals with `.*` between them needs no regu
 **A count needs no values.** If all that is asked of a joined column is how many of its values aren't null, the row list of its side already tells, as long as the
 column itself has no nulls. Then no value is fetched.
 
+**What runs for every row has no branch and no chain.** A verdict that is right for six rows of ten can't be predicted, and an addition that waits for the one before
+takes four or five cycles instead of a quarter. So dictionary codes are unpacked eight at a time with byte shuffles, their verdicts are joined as a tree, the bits of
+a second test are spread over the rows that the first one left with shifts, and a join's bitmap answers with bits, not with rows. If a unit has
+at most 64 groups, each has eight states that rows take in turns within a batch, and rows are counted once for all aggregates that need it. That changes
+the order in which floats are added, so it depends on the number of rows and groups alone.
+
 **Expressions** compile to a short program over batch registers. An operation that can fail
 reports the rows where it did, and they count only if the row is still selected and `when/then` chose that branch.
 

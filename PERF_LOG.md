@@ -5,8 +5,8 @@ Ratios are platelet / Polars unless a line says otherwise, so above 1 is worse. 
 
 ## State
 
-Blood 0.0.23. Against the engine at the start of the branch (`bench/ab.py`, new time / old time): PDS-H SF 10 time 0.81 and memory 0.84, SF 1 time 0.80 and memory 0.93,
-core suite time 1.00.
+Blood 0.0.23. Against the engine at the start of the branch (`bench/ab.py`, new time / old time): PDS-H SF 10 time 0.70 and memory 0.84, SF 1 time 0.70 and memory 0.92,
+core suite time 0.99 (products of measured steps).
 The published comparison with Polars in `docs/benchmarks.md` is still that of 0.1.0 (SF 10 time 0.90, SF 1 time 1.02).
 
 ## How to measure
@@ -111,3 +111,23 @@ in three blocks, so three workers wrote them while seven waited. New time / old 
 | all 22 | 0.978 | 0.980 |
 
 Memory is unchanged. The core suite, measured for the smaller blocks alone, is at 0.999.
+
+### Kernels without branches and chains
+
+Kept. After the decoder, the rest of a scan was the sum of loops that did one row at a time. Six were rewritten:
+
+| kernel | before | now |
+|---|---|---|
+| place a second test's verdicts at the rows that the first left | a branch per row that can't be predicted (24% of q4) | bit deposit in six rounds of shifts, one shift if all rows are left |
+| verdicts of dictionary codes | each bit waits for the last (19% of q19) | a tree of eight, and no bounds check up to 65,536 entries |
+| sums and counts for up to 64 groups | each row waits for the last (37% of q1) | eight states per group in turns, rows counted once |
+| a join's bitmap as a filter | 8 bytes, then 4 bytes, then a bit for each row | bits |
+| unpacking of codes | shifts of one word, and one by one above 14 bits | byte shuffles, eight codes a step up to 25 bits |
+
+New time / old time:
+
+| | time | peak memory | worst query | best query |
+|---|--:|--:|--:|--:|
+| PDS-H, SF 10 | 0.859 | 1.00 | 0.988 (q13) | 0.631 (q1) |
+| PDS-H, SF 1 | 0.875 | 0.99 | 0.992 (q14) | 0.666 (q1) |
+| 25 core queries | 0.989 | 1.00 | 1.040 (q8) | 0.935 (spike_polars) |

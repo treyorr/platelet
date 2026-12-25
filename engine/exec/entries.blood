@@ -2,9 +2,9 @@
 /// the answer of its entry. `Filter` does the same for comparisons with a constant.
 namespace exec
 
-/// A test's answers for every entry of one dictionary, one byte each, and at the end the one for null. There are none if the test
+/// A test's answers for every entry of one dictionary, as `test_codes` wants them, and the one for null. There are none if the test
 /// fails for an entry: perhaps no row that counts has it.
-struct Answers { dict: u64, table: Vec<u8> }
+struct Answers { dict: u64, table: Vec<u8>, null: bool }
 
 /// The values that a machine computes with in place of a batch: the entries of a dictionary, and a null.
 struct Entries { on: bool, words: Vec<u64>, views: Vec<base.View>, valid: Vec<u64> }
@@ -45,15 +45,15 @@ fn by_entry(g: Stage, s: Input, t: u64, mut c: Cursor, mut m: Machine) -> bool n
     if m.answers[t].dict != dict {
         // With more entries than rows it would be more work, not less.
         if std.num.max(c.lane(s, x).words.len(), c.lane(s, x).views.len()) >= m.kept { return false }
-        let table = judge_entries(g, s, t, x, mut c, mut m)
-        m.answers[t] = Answers { dict, table: move table }
+        let (table, null) = judge_entries(g, s, t, x, mut c, mut m)
+        m.answers[t] = Answers { dict, table: move table, null }
     }
     if m.answers[t].table.len() == 0 { return false }
     let nw = base.words(m.rows)
     let l = c.lane(s, x)
     test_codes(l.codes, m.answers[t].table, mut m.masks.slice_mut(0, nw))
     if l.valid.len() != 0 {
-        let null = if m.answers[t].table[m.answers[t].table.len() - 1] != 0 { std.u64.MAX } else { 0 }
+        let null = if m.answers[t].null { std.u64.MAX } else { 0 }
         for w in 0..nw { m.masks[w] = (m.masks[w] & l.valid[w]) | (null & ~l.valid[w]) }
     }
     for w in 0..nw { m.sel[w] &= m.masks[w] }
@@ -66,7 +66,7 @@ fn by_entry(g: Stage, s: Input, t: u64, mut c: Cursor, mut m: Machine) -> bool n
 }
 
 /// Runs the test on the entries, in the registers that it has for rows.
-fn judge_entries(g: Stage, s: Input, t: u64, x: u64, mut c: Cursor, mut m: Machine) -> Vec<u8> needs { std.sys.Fs } {
+fn judge_entries(g: Stage, s: Input, t: u64, x: u64, mut c: Cursor, mut m: Machine) -> (Vec<u8>, bool) needs { std.sys.Fs } {
     let l = c.lane(s, x)
     let words: Vec<u64> = l.words.to_vec()
     let views: Vec<base.View> = l.views.to_vec()
@@ -84,8 +84,10 @@ fn judge_entries(g: Stage, s: Input, t: u64, x: u64, mut c: Cursor, mut m: Machi
     m.kept = kept
     m.turn += 1
     let i = g.tests[t]
-    if done.is_err() || m.slots[i].bad.any { return [] }
+    if done.is_err() || m.slots[i].bad.any { return ([], false) }
     let words = m.slots[i].r.words.view_of()
     let flags = m.slots[i].r.flags()
-    [if base.has(words, k) && base.has(flags, k) { 1u8 } else { 0u8 } for k in 0..n + 1]
+    let table = Vec.zeroed_u8(table_size(n))
+    for k in 0..n { table[k] = if base.has(words, k) && base.has(flags, k) { 1 } else { 0 } }
+    (move table, base.has(words, n) && base.has(flags, n))
 }

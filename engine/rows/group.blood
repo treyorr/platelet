@@ -82,6 +82,7 @@ pub struct GroupWorker<K> {
     loaded: Vec<base.Register>   // per lane behind the keys
     index: Index
     ids: Vec<u32>
+    few: Few
     // the unit
     narrow: Vec<bool>            // cells that sum integers, all of them small so far
     groups: Groups<K>
@@ -94,7 +95,7 @@ pub struct GroupWorker<K> {
 impl<K: Key + std.Copy + std.Storable> base.Sink<GroupWorker<K>, Part<K>> for Group<K> {
     fn start(s: Group<K>) -> GroupWorker<K> {
         GroupWorker<K> {
-            keyed: Keyed.new(s.types.len(), s.seed), loaded: [base.Register.new() for _ in s.values], index: Index.new(), ids: Vec.filled(base.BATCH, 0), narrow: []
+            keyed: Keyed.new(s.types.len(), s.seed), loaded: [base.Register.new() for _ in s.values], index: Index.new(), ids: Vec.filled(base.BATCH, 0), few: Few.new(), narrow: []
             groups: Groups.new<K>(0, s.seed), rest: Rest.new<K>(s.values.len()), runs: [], spilling: false, hits: 0
         }
     }
@@ -201,7 +202,17 @@ fn aggregate<K: Key + std.Copy>(s: Group<K>, lanes: [base.Lane], n: u64, mut w: 
         }
     }
     widen<K>(mut w.groups, s.cells, w.narrow)
+    let groups = w.groups.keys.len()
+    let few = suits_few(n, groups)
+    w.few.counted = false
     for c in 0..s.cells.len() {
+        if few && !s.cells[c].fold.texts() {
+            let f = s.cells[c].fold
+            let x = if f is .Rows { 0 } else { s.cells[c].source }
+            let bits: [u64] = if f is .Rows { [] } else { val_flags(lanes[keys + x], w.loaded[x]) }
+            let xs: [u64] = if w.narrow[c] || f is .SumF { val_words(lanes[keys + x], w.loaded[x], n) } else { [] }
+            if w.few.fold(f, w.narrow[c], w.ids.view_of()[0..n], xs, bits, groups, mut w.groups.cells[c].view_of_mut()) { continue }
+        }
         if s.cells[c].fold is .Rows {
             fold(.Rows, w.ids.view_of()[0..n], [], [], mut w.groups.cells[c].view_of_mut())
             continue

@@ -527,6 +527,40 @@ pub fn seek_rows<K: Key + std.Copy>(ix: Lookup<K>, types: [base.Type], nulls_equ
     for i in 0..n { out[i] = (w.hits[i] & 0xffffffff).to_u32() }
 }
 
+pub fn Lookup.only_marks<K>(ix: Lookup<K>) -> bool { ix.bits.len() > 0 }
+/// Which keys of a batch there are, for an index that is only good for that.
+pub fn mark_rows<K: Key + std.Copy>(ix: Lookup<K>, types: [base.Type], nulls_equal: bool, lanes: [base.Lane], n: u64, mut w: Seeker, mut out: Vec<u64>) {
+    while w.loaded.len() < types.len() + 1 { w.loaded.push(base.Register.new()) }
+    base.grow(mut out, base.words(base.BATCH) + 1, 0)
+    let direct = key_direct(lanes[0])
+    if !direct { let _ = load_keys(types, nulls_equal, lanes, n, mut w.loaded) }
+    let flags = if direct { lanes[0].valid } else { w.loaded[0].flags() }
+    mark_bits<K>(Key.key_slice<K>(lanes[0], w.loaded[0], n), ix.low, ix.bits, mut out)
+    if flags.len() > 0 { for i in 0..base.words(n) { out[i] &= flags[i] } }
+}
+@inline(never)
+@overflow(wrap)
+fn mark_bits<K: Key + std.Copy>(keys: [K], low: u64, bits: [u64], mut out: [u64]) {
+    let n = bits.len() * 64
+    let whole = keys.len() / 8
+    for w in 0..base.words(keys.len()) { out[w] = 0 }
+    for b in 0..whole { out[b >> 3] |= mark_eight<K>(keys[b * 8..b * 8 + 8], low, n, bits) << ((b & 7) * 8) }
+    for i in whole * 8..keys.len() { out[i >> 6] |= mark_one<K>(keys[i], low, n, bits) << (i & 63) }
+}
+@inline(always)
+@overflow(wrap)
+fn mark_eight<K: Key + std.Copy>(k: [K], low: u64, n: u64, bits: [u64]) -> u64 requires k.len == 8 {
+    let x = (mark_one<K>(k[0], low, n, bits) | (mark_one<K>(k[1], low, n, bits) << 1)) | ((mark_one<K>(k[2], low, n, bits) | (mark_one<K>(k[3], low, n, bits) << 1)) << 2)
+    let y = (mark_one<K>(k[4], low, n, bits) | (mark_one<K>(k[5], low, n, bits) << 1)) | ((mark_one<K>(k[6], low, n, bits) | (mark_one<K>(k[7], low, n, bits) << 1)) << 2)
+    x | (y << 4)
+}
+@inline(always)
+@overflow(wrap)
+fn mark_one<K: Key + std.Copy>(k: K, low: u64, n: u64, bits: [u64]) -> u64 {
+    let place = Key.number<K>(k) - low
+    if place < n { (bits[place >> 6] >> (place & 63)) & 1 } else { 0 }
+}
+
 /// How many rows `seek` found.
 @inline(always)
 fn Lookup.count<K>(ix: Lookup<K>, hit: u64) -> u64 {

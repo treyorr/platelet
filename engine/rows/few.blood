@@ -1,0 +1,74 @@
+/// Sums and counts for a few groups. Then most rows belong to the group of a row just before, and a loop that adds each row to its group's state waits for the
+/// addition before it. So each group has eight states here, which take turns, and are added up at the end of the batch.
+namespace rows
+
+const AT_ONCE: u64 = 64
+const WAYS: u64 = 8
+
+struct Few {
+    ways: Vec<u64>          // by way and group
+    rows: Vec<u64>          // by group: the batch's rows, if they have been counted
+    counted: bool
+}
+fn Few.new() -> Few { Few { ways: Vec.filled(AT_ONCE * WAYS, 0), rows: Vec.filled(AT_ONCE, 0), counted: false } }
+/// Whether a batch of `n` rows with this many groups is worth it. It depends on nothing but the data, as the order of additions changes a sum of floats.
+fn suits_few(n: u64, groups: u64) -> bool { groups <= AT_ONCE && n >= groups * 32 }
+
+/// Adds a batch to the state of each group. Only for sums of one word.
+@inline(never)
+fn add_few<S: Step>(ids: [u32], xs: [u64], valid: [u64], groups: u64, mut ways: Vec<u64>, mut acc: [u64]) requires ids.len == xs.len {
+    for i in 0..ways.len() { ways[i] = 0 }
+    let whole = ids.len() / WAYS
+    let to = ways.items.slice_mut(0, AT_ONCE * WAYS)
+    if valid.len() == 0 { for i in 0..whole { add_eight<S>(ids[i * WAYS..i * WAYS + WAYS], xs[i * WAYS..i * WAYS + WAYS], 0xff, mut to) } }
+    else { for i in 0..whole { add_eight<S>(ids[i * WAYS..i * WAYS + WAYS], xs[i * WAYS..i * WAYS + WAYS], valid[i >> 3] >> ((i & 7) * 8), mut to) } }
+    for i in whole * WAYS..ids.len() { if valid.len() == 0 || set(valid, i) { to[ids[i].to_u64()] = Step.step<S>(to[ids[i].to_u64()], xs[i]) } }
+    for k in 0..WAYS { for g in 0..groups { acc[g] = Step.step<S>(acc[g], to[k * AT_ONCE + g]) } }
+}
+/// A value that is null counts as zero.
+@inline(always)
+@overflow(wrap)
+fn add_eight<S: Step>(ids: [u32], xs: [u64], bits: u64, mut to: [u64]) requires ids.len == 8 requires xs.len == 8 requires to.len == 512 {
+    for k in 0..8u64 {
+        let at = ((ids[k] & 63).to_u64() | (k << 6)) & 511
+        to[at] = Step.step<S>(to[at], xs[k] & (0 - ((bits >> k) & 1)))
+    }
+}
+
+/// Counts the rows of each group, or those with a value.
+@inline(never)
+@overflow(wrap)
+fn count_few(ids: [u32], valid: [u64], groups: u64, mut ways: Vec<u64>, mut out: [u64]) {
+    for i in 0..ways.len() { ways[i] = 0 }
+    let whole = ids.len() / WAYS
+    let to = ways.items.slice_mut(0, AT_ONCE * WAYS)
+    for i in 0..whole { count_eight(ids[i * WAYS..i * WAYS + WAYS], if valid.len() == 0 { 0xff } else { valid[i >> 3] >> ((i & 7) * 8) }, mut to) }
+    for i in whole * WAYS..ids.len() { if valid.len() == 0 || set(valid, i) { to[ids[i].to_u64()] += 1 } }
+    for k in 0..WAYS { for g in 0..groups { out[g] += to[k * AT_ONCE + g] } }
+}
+@inline(always)
+@overflow(wrap)
+fn count_eight(ids: [u32], bits: u64, mut to: [u64]) requires ids.len == 8 requires to.len == 512 {
+    for k in 0..8u64 {
+        let at = ((ids[k] & 63).to_u64() | (k << 6)) & 511
+        to[at] += (bits >> k) & 1
+    }
+}
+
+/// Adds a batch to one cell, if that is a count or a sum of one word.
+fn Few.fold(mut f: Few, fold: Fold, narrow: bool, ids: [u32], xs: [u64], valid: [u64], groups: u64, mut acc: [u64]) -> bool {
+    if fold is .Rows || (fold is .Count && valid.len() == 0) {
+        if !f.counted {
+            for g in 0..groups { f.rows[g] = 0 }
+            count_few(ids, [], groups, mut f.ways, mut f.rows.view_of_mut())
+            f.counted = true
+        }
+        for g in 0..groups { acc[g] = acc[g].wrapping_add(f.rows[g]) }
+        return true
+    }
+    if fold is .Count { count_few(ids, valid, groups, mut f.ways, mut acc) }
+    else if narrow { add_few<AddN>(ids, xs, valid, groups, mut f.ways, mut acc) }
+    else if fold is .SumF { add_few<AddF>(ids, xs, valid, groups, mut f.ways, mut acc) }
+    else { return false }
+    true
+}

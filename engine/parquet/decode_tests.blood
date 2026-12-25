@@ -21,18 +21,18 @@ fn pack(codes: [u32], width: u64) -> Vec<u8> {
 
 test "codes of every width come back, also in pieces" {
     for width in 1..33 {
-        let codes: Vec<u32> = [((i * 2654435761) & base.low_bits(width)).to_u32() for i in 0u64..64]
-        let b: Vec<u8> = [width.to_u8(), 17]   // eight groups of eight, packed
+        let codes: Vec<u32> = [((i * 2654435761) & base.low_bits(width)).to_u32() for i in 0u64..256]
+        let b: Vec<u8> = [width.to_u8(), 65]   // 32 groups of eight, packed
         b.push_bytes(pack(codes, width))
         let end = b.len()
         let page = padded(b)
-        for step in [64u64, 13, 1] {
+        for step in [256u64, 67, 40, 13, 1] {
             let r = Runs.at(page, 0, end)?
-            let got: Vec<u32> = Vec.filled(64, 0)
+            let got: Vec<u32> = Vec.filled(256, 0)
             let i: u64 = 0
             let top: u64 = 0
-            while i < 64 {
-                let k = std.num.min(step, 64 - i)
+            while i < 256 {
+                let k = std.num.min(step, 256 - i)
                 top = std.num.max(top, read_codes(mut r, page, mut got.slice_mut(i, i + k))?)
                 i += k
             }
