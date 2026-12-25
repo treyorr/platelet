@@ -276,6 +276,8 @@ layer Listening: Caller {
     fn seed() -> Seed { Seed.of(1) }
     fn stopped() -> bool { false }
     fn listens() -> bool { true }
+    fn clock() -> u64 { 0 }
+    fn peak() -> u64 { 0 }
 }
 test "nobody waits for what a trapped worker had taken" {
     provide { std.tasks.PoolTasks, Listening } {

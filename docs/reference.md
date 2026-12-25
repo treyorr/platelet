@@ -87,10 +87,11 @@ The number of rows. Runs the query unless the frame is collected.
 ### `DataFrame.explain`
 
 ```python
-DataFrame.explain() -> str
+DataFrame.explain(*, analyze: bool = False) -> str
 ```
 
-The plan that `collect()` would run, without running it.
+The plan that `collect()` would run, without running it. With `analyze=True` it runs, and each step comes with the milliseconds that it took,
+the rows that it left, and the most memory that was in use meanwhile. The result is thrown away.
 
 ### `DataFrame.select`
 

@@ -271,6 +271,12 @@ expression keep what needs room in functions of its own, and a level costs about
 and the rules are written once. `collect()` too first applies the steps dry, then goes back over them to see which columns
 each needs, and then runs them without the others. `explain()` prints what the dry run did.
 
+**`explain(analyze=True)` is the same run with a log.** `evaluate` tells the store when a step begins and ends. One line runs at a time, and gets the time and the
+memory peak since the last change, so a join's time is without its other side's, and all lines add up to the whole. Steps that only add to the program take no time, and
+their rows aren't known until something runs it: the flow remembers their lines, and the workers count the rows that a unit reads and those that pass, once per unit and only
+if there is a log. Nobody counts what passes the first of two filters, since tests run column by column, so that one has no number. A frame that ran early, to
+test another one for a later join, is listed under the join that it ran in. Clock and peak come from `base.Caller`, so the engine still declares no FFI.
+
 **`filter` and `unique` of an expression** change how many values there are, which no kernel does. So `filter` is allowed only inside an
 aggregate, and becomes a `when` before anything runs: aggregates skip its nulls. `n_unique` counts null, so there the one null too many is
 taken off. `unique` must be the whole `select`, and is then a step.

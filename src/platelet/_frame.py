@@ -93,9 +93,15 @@ class DataFrame:
     def __bool__(self) -> bool:
         raise TypeError("a frame is neither true nor false; compare len(frame) with 0 to see whether it has rows")
 
-    def explain(self) -> str:
-        """The plan that `collect()` would run, without running it."""
-        return _engine.explain(_plan.many(self._steps))
+    def explain(self, *, analyze: bool = False) -> str:
+        """The plan that `collect()` would run, without running it. With `analyze=True` it runs, and each step comes with the milliseconds that it took,
+        the rows that it left, and the most memory that was in use meanwhile. The result is thrown away."""
+        plan = _plan.many(self._steps)
+        if not analyze:
+            return _engine.explain(plan)
+        from ._show import analyzed
+
+        return analyzed(_engine.analyze(plan))
 
     # --- Columns
 

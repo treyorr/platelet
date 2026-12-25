@@ -18,6 +18,8 @@ struct Flow {
     made: Vec<Val>                   // what aggregates and windows came to in this step
     done: std.SecureMap<str, u64>    // which one, by `node_key`
     outside: Option<Columns>         // columns that only aggregates can use here
+    unfiltered: Vec<u64>             // the lines of the log that wait for the number of rows of the source
+    filtered: Vec<u64>               // and of those that pass all tests
 }
 const DEAD: u64 = 18446744073709551615
 const ALL: u64 = 18446744073709551615
@@ -25,7 +27,7 @@ const ALL: u64 = 18446744073709551615
 fn Flow.new(kind: Kind, move cols: Columns, move rel: Rel) -> Flow needs { base.Caller } {
     let f = Flow {
         kind, file: File.none(), rel: move rel, width: cols.fields.len(), had: 0, share: 1.0, cols: move cols, ops: [], prog: Program.new(), tests: [], numbers: [], made: []
-        done: std.SecureMap.with_key<str, u64>(base.Caller.seed().key()), outside: .None
+        done: std.SecureMap.with_key<str, u64>(base.Caller.seed().key()), outside: .None, unfiltered: [], filtered: []
     }
     f.all_lanes()
     f
@@ -62,20 +64,24 @@ fn Flow.settled(f: Flow) -> bool { f.kind is .Nothing || (f.kind is .Table && f.
 /// Every `T` has its own copy of this function, so what doesn't depend on it is in others.
 fn with_input<T>(f: Flow, st: Store, outs: [Emit], grain: base.Grain, work: (Stage, Input) -> Result<T, base.Error>) -> T needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let g = Stage.of(f.prog, f.tests, outs)
+    let meter = Meter.of(st)
     if f.kind is .Parquet || f.kind is .Csv {
         let sources = f.file.open(st)?
         let done = try {
             let all: Vec<Files> = [read_files(f, sources, g, grain)?]
-            work(g, Input { indexes: st.indexes, kind: f.kind, files: all, opened: [], table: base.TableScan.of([], [], 0, grain, []) })?
+            work(g, Input { indexes: st.indexes, kind: f.kind, files: all, opened: [], table: base.TableScan.of([], [], 0, grain, []), meter })?
         }
         close_all(sources)
+        tell_lines(meter, f, st)
         return (move done)?
     }
     let layouts = layouts_of(f)
     let views = views_of(f, st)
     let shelves = shelves_of(f, st, layouts, views)
     let spots: Vec<base.Spot> = [f.rel.cols[c] for c in g.columns]
-    work(g, Input { indexes: st.indexes, kind: .Table, table: base.TableScan.of(shelves, spots, f.rel.rows, grain, g.valued), files: [], opened: [] })?
+    let done = work(g, Input { indexes: st.indexes, kind: .Table, table: base.TableScan.of(shelves, spots, f.rel.rows, grain, g.valued), files: [], opened: [], meter })?
+    tell_lines(meter, f, st)
+    move done
 }
 @inline(never)
 fn read_files(f: Flow, sources: [base.Source], g: Stage, grain: base.Grain) -> Files from { sources } needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
@@ -194,6 +200,8 @@ fn Flow.restart(mut f: Flow) needs { base.Caller } {
     f.tests = []
     f.had = 0
     f.numbers = []
+    f.unfiltered = []
+    f.filtered = []
     f.forget()
     f.all_lanes()
 }

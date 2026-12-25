@@ -41,6 +41,21 @@ filter ("km" > 4)
 select "city", "km"
 ```
 
+`explain(analyze=True)` runs the plan and measures it. Each step comes with the time that it took, the rows that it left, and the most memory that the engine had in
+use meanwhile, frames that you hold included. Filters and expressions run together with the step after them that needs their rows, so they have no time of their own, and
+the rows of a filter are those that this step got: a join may have told the scan to leave out more. A frame inside a join is indented, and its steps aren't part of the join's
+time. The result is thrown away.
+
+```
+  ms       rows   MiB
+      6,001,215        scan_parquet lineitem.parquet: 7 of 16 columns (...)
+      5,916,591        filter ("l_shipdate" <= 1998-09-02)
+22.9          4  54.5  group_by "l_returnflag", "l_linestatus", -> "l_quantity".sum() as sum_qty, ...
+ 0.0          4   9.0  sort "l_returnflag", "l_linestatus"  [holds all rows]
+ 0.1          4   9.0  collect
+23.0                   in all
+```
+
 ## Errors
 
 Mistakes show up at the line that makes them, not when the query runs:

@@ -91,9 +91,12 @@ fn from_given(move g: Given, mut st: Store) -> Flow needs { base.Caller } {
 fn evaluate(nodes: [Node], mut st: Store, want: Wanted, mut out: Vec<Flow>) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let r = Run.of(nodes, mut st, want, mut out)?
     let k = out.len() - 1
+    st.source_line(nodes, r, mut out[k])?
     for i in 1..nodes.len() {
         prune(mut out[k], r.wants[i - 1])
+        let was = st.begin_step(nodes, i, r)?
         let _ = apply(mut out[k], mut st, nodes[i], r.wants[i], r.found[i])?
+        st.end_step(was, mut out[k], nodes[i])
     }
     prune(mut out[k], want)
 }

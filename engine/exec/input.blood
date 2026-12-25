@@ -7,12 +7,12 @@ enum Kind { Nothing, Parquet, Csv, Table }
 
 /// Only what `kind` names is in use; the other is empty and costs nothing.
 /// `files` is one, and `opened` has the pages of it that were opened before, if any were.
-struct Input { indexes: [Index], kind: Kind, files: [Files], opened: [parquet.Opened], table: base.TableScan }
+struct Input { indexes: [Index], kind: Kind, files: [Files], opened: [parquet.Opened], table: base.TableScan, meter: [Meter] }
 /// Where a worker is. `file` is the one that it reads, and `own` its number if the worker has opened it by itself, or `CLOSED`.
 struct Cursor { file: u64, own: i32, parquet: parquet.Cursor, csv: platelet.csv.Cursor, table: base.TableCursor }
 
 /// The same with pages that are open.
-fn Input.with(s: Input, opened: [parquet.Opened]) -> Input from { s, opened } { Input { indexes: s.indexes, kind: s.kind, files: s.files, opened, table: s.table } }
+fn Input.with(s: Input, opened: [parquet.Opened]) -> Input from { s, opened } { Input { indexes: s.indexes, kind: s.kind, files: s.files, opened, table: s.table, meter: s.meter } }
 
 fn Input.units(s: Input) -> u64 { if s.kind is .Table { s.table.units() } else { s.files[0].starts[s.files[0].names.len()] } }
 fn Input.rows(s: Input, unit: u64) -> u64 {

@@ -91,6 +91,8 @@ MUTATIONS = [
              "if odd(x, by) == 0 {", "if n == 12 || odd(x, by) == 0 {"),
     Mutation("cell_digits", "floats of more than 15 digits are cut to four behind the point",
              "if y < 1e11 {", "if y < 1e13 {"),
+    Mutation("tally", "a filter is said to leave the rows that it read",
+             "m.hits.fetch_add(hits, .Relaxed)", "m.hits.fetch_add(seen, .Relaxed)"),
     Mutation("leap_day", "the last day of February belongs to March",
              "* 146097) | 3)", "* 146097) | 3) + 2939745 * 4"),
     Mutation("column_place", "the footer puts every column where the row group begins",

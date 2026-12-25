@@ -1,0 +1,118 @@
+/// What `explain(analyze=True)` prints: the steps of a plan that ran, with the time, rows and memory of each.
+namespace exec
+
+/// A step. `ns` is without the steps of frames within it, which have lines of their own. `peak` is the most memory in use while it ran, of all that
+/// the engine holds. A `lazy` one left its work to the next step that needs the rows.
+struct Line { text: str, ns: u64, peak: u64, lazy: bool, rows: Atomic<u64> }
+/// The lines so far, if they are wanted. Line `at` is the one that runs, since `since`, and what runs outside of all goes to `rest`.
+struct Log { on: bool, lines: Vec<Line>, at: u64, since: u64, rest: u64, depth: u64 }
+fn Log.new(on: bool) -> Log { Log { on, lines: [], at: DEAD, since: 0, rest: 0, depth: 0 } }
+
+/// Counts the rows of a pipeline while it runs: those that it read, and those that passed all tests.
+struct Meter { seen: Atomic<u64>, hits: Atomic<u64> }
+@inline(never)
+fn Meter.of(st: Store) -> Vec<Meter> { if st.log.on { [Meter { seen: Atomic.new(0u64), hits: Atomic.new(0u64) }] } else { [] } }
+fn Meter.add(m: Meter, seen: u64, hits: u64) {
+    let _ = m.seen.fetch_add(seen, .Relaxed)
+    let _ = m.hits.fetch_add(hits, .Relaxed)
+}
+
+/// Tells the lines of a flow how many rows there were. Some pipelines run more than once, and may stop early.
+@inline(never)
+fn tell_lines(meters: [Meter], f: Flow, st: Store) {
+    for i in 0..meters.len() {
+        for l in f.unfiltered { st.log.lines[l].at_least(meters[i].seen.load(.Relaxed)) }
+        for l in f.filtered { st.log.lines[l].at_least(meters[i].hits.load(.Relaxed)) }
+    }
+}
+fn Line.at_least(l: Line, rows: u64) { if l.rows.load(.Relaxed) == DEAD || l.rows.load(.Relaxed) < rows { l.rows.store(rows, .Relaxed) } }
+
+/// Goes on with another line, and gives the time since the last change to the one that ran.
+@inline(never)
+fn Store.turn(mut st: Store, to: u64) needs { base.Caller } {
+    let (t, peak) = (base.Caller.clock(), base.Caller.peak())
+    let spent = t.wrapping_sub(st.log.since)
+    if st.log.at == DEAD { st.log.rest += spent } else {
+        st.log.lines[st.log.at].ns += spent
+        st.log.lines[st.log.at].peak = std.num.max(st.log.lines[st.log.at].peak, peak)
+    }
+    st.log.at = to
+    st.log.since = t
+}
+/// Adds a line, which runs from now on. Answers the one that did before.
+@inline(never)
+fn Store.add_line(mut st: Store, text: str) -> u64 needs { base.Caller } {
+    let was = st.log.at
+    st.log.lines.push(Line { text: text.clone(), ns: 0, peak: 0, lazy: false, rows: Atomic.new(DEAD) })
+    st.turn(st.log.lines.len() - 1)
+    was
+}
+fn Log.indent(l: Log) -> str { "    ".repeat(l.depth) }
+
+/// Before step `i` of a plan. Answers what `end_step` has to be told.
+@inline(never)
+fn Store.begin_step(mut st: Store, nodes: [Node], i: u64, r: Run) -> u64 needs { base.Caller } fails { base.Error } {
+    if !st.log.on { return DEAD }
+    let .Call { name, args, options } = nodes[i] else { fail garbled() }
+    let text: Vec<str> = []
+    if name == "join" { let _ = write_join(r.found[i - 1].fields, args, options, r.wants[i], st.log.indent(), mut text)? }
+    else { write_step(name, args, options, r.found[i].held, is_dear(nodes[0..i]), st.log.indent(), mut text) }
+    st.log.depth += 1
+    st.add_line(text[0])
+}
+@inline(never)
+fn Store.end_step(mut st: Store, was: u64, mut f: Flow, step: Node) needs { base.Caller } {
+    if !st.log.on { return }
+    let l = st.log.at
+    st.turn(was)
+    st.log.depth -= 1
+    st.passed(mut f, l, if step is .Call { name, .. } { name == "filter" } else { false })
+}
+/// Tells line `l` how many rows a flow has after it, or has it told when they are known.
+fn Store.passed(mut st: Store, mut f: Flow, l: u64, tests: bool) {
+    if f.settled() {
+        f.unfiltered = []
+        f.filtered = []
+        return st.log.lines[l].at_least(f.rel.rows)
+    }
+    st.log.lines[l].lazy = true
+    // Nobody counts what passes one of several filters.
+    if tests { f.filtered = [l] } else if f.filtered.len() > 0 { f.filtered.push(l) } else { f.unfiltered.push(l) }
+}
+/// The line of a plan's source.
+@inline(never)
+fn Store.source_line(mut st: Store, nodes: [Node], r: Run, mut f: Flow) needs { base.Caller } fails { base.Error } {
+    if !st.log.on { return }
+    let text: Vec<str> = []
+    write_source(nodes, r.found[0].fields, r.wants[0], st.log.indent(), mut text)?
+    let was = st.add_line(text[0])
+    let l = st.log.at
+    st.turn(was)
+    st.passed(mut f, l, false)
+}
+
+@inline(never)
+fn Line.shown(l: Line) -> str {
+    let rows = l.rows.load(.Relaxed)
+    "${l.ns} ${if rows == DEAD { "-" } else { "$rows" }} ${l.peak} ${if l.lazy { "1" } else { "0" }} ${l.text.replace("\n", "\\n")}"
+}
+
+/// Runs a plan like `collect`, and answers a line for each step instead of the rows: its nanoseconds, how many rows it left or `-`, the bytes in use,
+/// whether it was lazy, and its text.
+pub fn analyze(plan: [u8], given: [Given], cols: [base.ColumnView]) -> str needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let st = Store.new(false, given, cols)
+    st.log = Log.new(true)
+    st.log.since = base.Caller.clock()
+    let _ = base.Caller.peak()
+    let out: Vec<Flow> = []
+    evaluate(arrange(take_plan(plan)?, given)?, mut st, Wanted.new(true), mut out)?
+    let _ = st.add_line("collect")
+    let made = finish(mut out[0], mut st)?
+    st.turn(DEAD)
+    let last = st.log.lines.len() - 1
+    st.log.lines[last].at_least(made.rel.rows)
+    st.log.lines[last].ns += st.log.rest
+    let shown: Vec<str> = []
+    for i in 0..st.log.lines.len() { shown.push(st.log.lines[i].shown()) }
+    std.text.join(shown, "\n")
+}

@@ -70,6 +70,7 @@ fn run_unit<W, P, S: base.Sink<W, P>>(g: Stage, s: Input, sink: S, unit: u64, ma
         let lanes: Vec<base.Lane> = [emitted(g, s, c, m, e) for e in g.outs]
         base.Sink.take<S>(sink, mut w, lanes, m.kept, (hits.to_f64() / seen.to_f64() * rows.to_f64()).to_u64())?
     }
+    if s.meter.len() > 0 { s.meter[0].add(seen, hits) }
     base.Sink.close<S>(sink, mut w)?
 }
 

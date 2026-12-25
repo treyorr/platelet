@@ -100,7 +100,7 @@ def test_the_deepest_frames_within_frames_fit_half_of_a_small_stack(pl, step):
                 for _ in range(depth):
                     g = step(pl, f.select("k").head(2), g)
                 g = f.join(g, on="k", how="left")
-                assert g.explain().count("frame: ") == depth + 2
+                assert g.explain().count("frame: ") == depth + 2 and g.explain(analyze=True).count("frame: ") == depth + 2
                 seen.append(g.rows())
             except pl.UnsupportedError as e:
                 seen.append(str(e))
@@ -154,6 +154,49 @@ def test_explain_shows_what_a_join_reads(pl):
         'select "x", "z"']
     assert "frame: 1 of 3 columns (k)" in f.join(f, on="k", how="semi").explain()
     assert 'join cross  [' in f.join(f.select("x").rename({"x": "y"}), how="cross").explain()
+
+
+def _analyzed(q):
+    """What `explain(analyze=True)` measured: for each line the milliseconds, rows and MiB, or None, and the step."""
+    head, *lines, total = q.explain(analyze=True).splitlines()
+    at = [head.index(w) + len(w) for w in ("ms", "rows", "MiB")]
+    number = lambda text: float(text.replace(",", "")) if text.strip() else None
+    out = [(number(x[:at[0]]), number(x[at[0]:at[1]]), number(x[at[1]:at[2]]), x[at[2] + 2:]) for x in lines]
+    assert total.endswith("in all") and abs(number(total[:at[0]]) - sum(x[0] or 0 for x in out)) < 0.1 * len(out)
+    return out
+
+
+def test_analyze_counts_the_rows_of_each_step(pl, tmp_path):
+    n = 300_000
+    k = np.arange(n)
+    pq.write_table(pa.table({"k": k % 1000, "a": k % 7, "b": k}), tmp_path / "t.parquet", row_group_size=100_000)
+    few = pl.from_arrow(pa.table({"k": [1, 2, 3, 3], "x": [1, 2, 3, 4]}))
+    q = (
+        pl.scan_parquet(tmp_path / "t.parquet").filter(pl.col("a") > 2).filter(pl.col("b") * 2 >= 100_000).with_columns(c=pl.col("b") + 1)
+        .group_by("k").agg(pl.col("c").sum()).join(few.filter(pl.col("x") > 1).select("k"), on="k").sort("k").head(2)
+    )
+    left = (k % 7 > 2) & (k >= 50_000)
+    lines = _analyzed(q)
+    assert [x[3] for x in lines] == [*q.explain().splitlines(), "collect"]
+    assert [x[1] for x in lines] == [n, None, left.sum(), left.sum(), 1000, 3, 4, 3, 3, 3, 2, 2], lines
+    assert all(x[0] is not None for x in lines if x[3].startswith(("group_by", "join", "sort", "collect")))
+
+
+def test_analyze_fails_like_the_query(pl):
+    f = pl.from_arrow(pa.table({"a": [2**63 - 1]})).select(pl.col("a") + 1)
+    with pytest.raises(pl.OverflowError):
+        f.explain(analyze=True)
+    texts = pl.from_arrow(pa.table({"s": ["a\nb", "c"]})).filter(pl.col("s") == "a\nb")
+    assert [x[1] for x in _analyzed(texts)] == [2, 1, 1]
+
+
+def test_analyze_says_how_much_memory_was_in_use(pl):
+    if pl.from_arrow(pa.table({"a": np.zeros(1 << 20)})).explain(analyze=True).count(" 0.0") > 8:
+        pytest.skip("a build for a sanitizer doesn't know")
+    f = pl.from_arrow(pa.table({"a": np.random.default_rng(1).random(4_000_000)}))
+    before = _analyzed(f.head(1))[-1][2]
+    sort = next(x for x in _analyzed(f.sort("a")) if x[3].startswith("sort"))
+    assert before + 30 < sort[2] < before + 400 and sort[1] == 4_000_000
 
 
 def test_filters_move_below_joins(pl):

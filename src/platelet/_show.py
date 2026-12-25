@@ -116,6 +116,19 @@ def html(f) -> str:
     return f"<div><small>{size}</small><table class='dataframe'><thead>{head}{types}</thead><tbody>{''.join(rows)}</tbody></table></div>"
 
 
+def analyzed(raw: str) -> str:
+    """The steps of a plan that ran, from what the engine measured: nanoseconds, rows, bytes, whether a step left its work to the next, and its text."""
+    table, total = [("ms", "rows", "MiB", "")], 0
+    for line in raw.split("\n"):
+        ns, rows, peak, lazy, text = line.split(" ", 4)
+        total += int(ns)
+        idle = lazy == "1" and int(ns) < 100_000
+        table.append(("" if idle else f"{int(ns) / 1e6:,.1f}", "" if rows == "-" else f"{int(rows):,}", "" if idle else f"{int(peak) / 2**20:,.1f}", text))
+    table.append((f"{total / 1e6:,.1f}", "", "", "in all"))
+    a, b, c = (max(len(t[i]) for t in table) for i in range(3))
+    return "\n".join(f"{ms:>{a}}  {rows:>{b}}  {peak:>{c}}  {text}".rstrip() for ms, rows, peak, text in table)
+
+
 def _known(f):
     """The columns and the plan of a frame that isn't collected."""
     names = list(f.schema.items())
