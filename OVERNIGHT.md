@@ -4,13 +4,13 @@ Work on the roadmap (issue #2), branch `now-roadmap`. Newest state first; the lo
 
 ## State
 
-- Suite: 17029 passed, 13 skipped (macOS). `blood test`: 60 of 60.
+- Suite: 17037 passed, 13 skipped (macOS). `blood test`: 60 of 60.
 - CI: green on macOS arm64, Linux x86-64 and Linux arm64, with fuzzing, sanitizers and the check for old processors.
 - PDS-H: all 22 run unmodified and match Polars at SF 0.01 and SF 1.
 
 ## Next step
 
-`memory_limit` with a `MemoryLimitError` that can be caught, and memory that goes back between queries.
+Check CI for these commits, with the size of the x86-64 wheel. Then time PDS-H at SF 10 again, since scans, memory and the order of parts have changed since the table below.
 
 ## PDS-H at SF 10
 
@@ -49,8 +49,7 @@ is in use: rough numbers.
 - `release.yml` publishes from the environment `pypi`. A required reviewer there would add a last look before a release.
 - `pl.LazyFrame` is now another name for `pl.DataFrame`. The design left it out, but the PDS-H queries name it in their annotations and
   can't be imported without it.
-- The Linux x86-64 wheel is close to the 2.2 MB limit: see the log for its size. Compressing it with zopfli would save 4% more.
-
+- `--opt 2` for the engine would take another 4% off the wheels, and made PDS-H about 1% slower on the M4. It isn't used.
 - Until a release has Linux wheels, `docs/start.md` and `docs/lambda.md` say that 0.1.0a1 on PyPI is for macOS only. Take both sentences
   out with that release. PyPI also has an empty `0.0.1a0`, which pip installs on Linux when no version is asked for: consider yanking it.
 - The docs pages are built by `site/build.mjs` into `dist/docs/`. Nothing deploys them; the README links to https://platelet.dev/docs/.
@@ -74,3 +73,4 @@ is in use: rough numbers.
 9. `c1cf42f`: the test of many columns measures processor time, because CI's Macs are shared. The next commit: `scan_parquet` and `scan_csv` take lists, wildcards, bytes and open files. 64 files of a million rows each take 0.10 s and 98 MB, one file 47 MB; Polars takes 0.12 s. Fuzzed with files cut at random (6000 checks).
 10. `__arrow_c_schema__` and arrays of structs, so DuckDB and others read frames without pyarrow, both ways; `_repr_html_`; docs site at `/docs/` (start, API from the docstrings, Lambda, databases), whose examples run in the suite. The run of all 58 mutations on `4d50305` caught 57; `deaf_index` has a test now.
 11. Streaming sinks: writing lineitem at SF 10 (1.8 GB) again takes 850 MB at most instead of 2,340 (Polars: 1,300) and 4.8 to 7.9 s as before (Polars 5.4 to 5.8); a tenth of it as CSV 237 MB instead of 794 (Polars: 960). The peak stays at 1,000 MB for 2.5 GB of output. CI is green for everything under "Now": macOS, both Linuxes, sanitizers, fuzzing, site.
+12. **Memory limit and memory that goes back.** `pl.set_memory_limit(bytes)` and `PLATELET_MEMORY_LIMIT`; a query that is over stops with a `MemoryLimitError` (also a `MemoryError`). Checked with the 22 PDS-H queries under 33 limits each at SF 1 and 16 at SF 10, 1,078 runs: each gave the right answer or the error, none left memory behind, and the most over the limit was 130 MB (mostly 10 to 30). The limit doesn't count blocks below 128 KiB or memory shared with NumPy or Arrow. Found on the way: after a fork (any `subprocess.run`), macOS ignored that freed memory was no longer needed, so 2.5 GB stayed ours; fixed. A busy process now gives back what nobody wanted for ten seconds. 5 new mutations, all caught. **The CI of the streaming sinks had failed**: the x86-64 wheel was 2,208,468 bytes, 8 KB over the limit. The cause was `std`'s sort, compiled 30 times to order the parts of a query; placing them without a sort takes about 150 KB off a wheel, at the same speed (1.004).
