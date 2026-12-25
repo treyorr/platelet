@@ -301,6 +301,76 @@ static int exec_module(PyObject *module) {
     return PyModule_AddType(module, FrameType);
 }
 
+/* --- The processor --- */
+
+/* Blood compiles the engine for more than the oldest processor of its architecture, and on an older one the first such instruction would
+ * end Python with "Illegal instruction". So the import asks first. Nothing that runs before has such an instruction: the C files are built
+ * for the baseline, and the engine has no constructors. */
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#define CHECKS_CPU
+/* Adds `name` to the list if the processor lacks it. The names are those of /proc/cpuinfo. */
+static void need(char *missing, int has, const char *name) {
+    if (has) return;
+    if (*missing) strcat(missing, ", ");
+    strcat(missing, name);
+}
+#if defined(__x86_64__)
+#include <cpuid.h>
+#define NEEDS "an x86-64-v3 processor (Intel Haswell, AMD Excavator or newer)"
+/* Rosetta, which runs x86-64 containers on a Mac, has AVX2 and BMI2 since macOS 15 but doesn't say so in CPUID. It says who it is in
+ * the processor's name, and XCR0 says that it keeps the wide registers. */
+static int is_rosetta(void) {
+    unsigned a, b, c, d, name[4] = {0};
+    if (!__get_cpuid(0x80000002, &a, &b, &c, &d)) return 0;
+    name[0] = a, name[1] = b, name[2] = c;
+    return !strncmp((const char *)name, "VirtualApple", 12);
+}
+/* All that x86-64-v3 adds to the baseline. */
+static void find_missing(char *missing) {
+    unsigned a = 0, b = 0, c1 = 0, b7 = 0, c81 = 0, d = 0, xcr0 = 0, high = 0;
+    __get_cpuid(1, &a, &b, &c1, &d);
+    __get_cpuid_count(7, 0, &a, &b7, &b, &d);
+    __get_cpuid(0x80000001, &a, &b, &c81, &d);
+    if (c1 >> 27 & 1) __asm__("xgetbv" : "=a"(xcr0), "=d"(high) : "c"(0)); /* does the system save the wide registers? */
+    int hidden = (xcr0 & 6) == 6 && is_rosetta(); /* avx, avx2 and bmi2 are there, whatever CPUID says */
+    need(missing, c1 & 1, "pni");
+    need(missing, c1 >> 9 & 1, "ssse3");
+    need(missing, c1 >> 13 & 1, "cx16");
+    need(missing, c1 >> 19 & 1, "sse4_1");
+    need(missing, c1 >> 20 & 1, "sse4_2");
+    need(missing, c1 >> 23 & 1, "popcnt");
+    need(missing, c81 & 1, "lahf_lm");
+    need(missing, hidden || (c1 >> 28 & 1 && (xcr0 & 6) == 6), "avx");
+    need(missing, hidden || (b7 >> 5 & 1), "avx2");
+    need(missing, b7 >> 3 & 1, "bmi1");
+    need(missing, hidden || (b7 >> 8 & 1), "bmi2");
+    need(missing, c1 >> 12 & 1, "fma");
+    need(missing, c1 >> 29 & 1, "f16c");
+    need(missing, c81 >> 5 & 1, "abm");
+    need(missing, c1 >> 22 & 1, "movbe");
+    need(missing, c1 >> 27 & 1, "xsave");
+}
+#else
+#include <sys/auxv.h>
+#define NEEDS "an ARMv8.2 processor with dot product (Cortex-A55, Cortex-A75, Neoverse N1 or newer)"
+static void find_missing(char *missing) {
+    unsigned long has = getauxval(AT_HWCAP);
+    need(missing, (has & HWCAP_ATOMICS) != 0, "atomics");
+    need(missing, (has & HWCAP_ASIMDDP) != 0, "asimddp");
+}
+#endif
+#endif
+
 static PyModuleDef_Slot slots[] = {{Py_mod_exec, exec_module}, {0, NULL}};
 static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, .m_name = "_engine", .m_methods = methods, .m_slots = slots};
-PyMODINIT_FUNC PyInit__engine(void) { return PyModuleDef_Init(&module); }
+PyMODINIT_FUNC PyInit__engine(void) {
+#ifdef CHECKS_CPU
+    char missing[200] = "";
+    find_missing(missing);
+    if (*missing) {
+        PyErr_Format(PyExc_ImportError, "platelet needs " NEEDS ". This one lacks: %s", missing);
+        return NULL;
+    }
+#endif
+    return PyModuleDef_Init(&module);
+}
