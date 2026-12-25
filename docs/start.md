@@ -123,7 +123,8 @@ pl.scan_parquet(data).select(pl.len()).collect().item()
 
 ## Write files
 
-`write_parquet` and `write_csv` run the query and write to a path.
+`write_parquet` and `write_csv` run the query and write to a path, a piece at a time, so the result can be larger than memory. `sink_parquet` and `sink_csv` are
+the same functions.
 
 ```python
 pl.scan_parquet("day-*.parquet").filter(pl.col("km") > 4).write_csv("long.csv")

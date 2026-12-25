@@ -82,28 +82,27 @@ fn quote_from(mut to: std.bytes.Bytes, from: u64, sep: u8) {
     put_text(mut to, b, sep)
 }
 
-/// Writes the header and the parts to a file, and puts it in its place.
-pub fn Write.finish(s: Write, move file: base.NewFile, move parts: Vec<Vec<u8>>) needs { std.sys.Fs, base.Caller } fails { base.Error } {
-    let done = try {
-        if s.header {
-            let head = std.bytes.Bytes.new()
-            for i in 0..s.fields.len() {
-                if i > 0 { head.push_byte(s.sep) }
-                put_text(mut head, std.bytes.of_str(s.fields[i].name), s.sep)
-            }
-            head.push_byte('\n')
-            file.write(head)?
-        }
-        for p in move parts {
-            if base.Caller.stopped() { fail base.stopped() }
-            file.write(p)?
-        }
+/// Writes the text of the units one after another, and puts the file in its place. Whoever has one calls `finish`.
+pub linear struct Press { file: base.NewFile, texts: base.Turns<Vec<u8>>, room: u64 }
+pub fn Press.new(move file: base.NewFile) -> Press needs { std.tasks.Tasks } { Press { file: move file, texts: base.Turns.new<Vec<u8>>(), room: 2 * std.tasks.Tasks.width() } }
+pub fn Press.full(d: Press, i: u64) -> bool { d.texts.full(i, d.room) }
+pub fn Press.give(d: Press, i: u64, move p: Vec<u8>) needs { std.sys.Fs } fails { base.Error } {
+    if !d.texts.put(i, move p) { return }
+    while d.texts.next() is .Some(text) { d.file.write(text)? }
+}
+pub fn Write.head(s: Write, to: Press) needs { std.sys.Fs } fails { base.Error } {
+    if !s.header { return }
+    let head = std.bytes.Bytes.new()
+    for i in 0..s.fields.len() {
+        if i > 0 { head.push_byte(s.sep) }
+        put_text(mut head, std.bytes.of_str(s.fields[i].name), s.sep)
     }
-    match move done {
-        .Ok(_) => file.place()?,
-        .Err(e) => {
-            file.drop()
-            fail move e
-        },
-    }
+    head.push_byte('\n')
+    to.file.write(head)?
+}
+/// `done` says how it went. After a failure nothing is left of the file.
+pub fn Press.finish(move p: Press, move done: Result<(), base.Error>) needs { std.sys.Fs } fails { base.Error } {
+    let Press { file, texts, .. } = move p
+    texts.end()
+    file.settle(move done)?
 }

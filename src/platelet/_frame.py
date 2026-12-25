@@ -243,14 +243,16 @@ class DataFrame:
         return numpy.stack(columns, axis=1) if columns else numpy.empty((len(f), 0))
 
     def write_parquet(self, path: str | os.PathLike[str], *, compression: str = "zstd") -> None:
-        """Run the query and write the result to a Parquet file."""
+        """Run the query and write the result to a Parquet file, a row group at a time, so that the result doesn't have to fit in memory."""
         if a_text("compression", compression) not in (names := ("zstd", "snappy", "gzip", "lz4", "uncompressed", "brotli")):
             raise ValueError(f"compression must be one of {', '.join(names)}, not {compression!r}")
         self._write("write_parquet", [path_of("write_parquet", path), compression])
 
     def write_csv(self, path: str | os.PathLike[str], *, separator: str = ",", include_header: bool = True) -> None:
-        """Run the query and write the result to a CSV file."""
+        """Run the query and write the result to a CSV file, piece by piece, so that the result doesn't have to fit in memory."""
         self._write("write_csv", [path_of("write_csv", path), a_separator(separator), a_flag("include_header", include_header)])
+
+    sink_parquet, sink_csv = write_parquet, write_csv
 
     def _write(self, name, options):
         _engine.collect(_plan.many(self._then(name, options=options)._steps))

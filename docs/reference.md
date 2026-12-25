@@ -294,7 +294,9 @@ DataFrame.write_parquet(
 ) -> None
 ```
 
-Run the query and write the result to a Parquet file.
+Run the query and write the result to a Parquet file, a row group at a time, so that the result doesn't have to fit in memory.
+
+`DataFrame.sink_parquet` is the same method.
 
 ### `DataFrame.write_csv`
 
@@ -307,7 +309,9 @@ DataFrame.write_csv(
 ) -> None
 ```
 
-Run the query and write the result to a CSV file.
+Run the query and write the result to a CSV file, piece by piece, so that the result doesn't have to fit in memory.
+
+`DataFrame.sink_csv` is the same method.
 
 ### `concat`
 

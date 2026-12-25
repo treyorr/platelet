@@ -272,3 +272,15 @@ test "nobody waits for what a trapped worker had taken" {
         assert rest == 1
     }
 }
+
+test "a line gives in order what comes in any" {
+    let l = Line.new<str>()
+    l.waiting.push((1, "b"))
+    assert l.take() is .None && !l.full(1, 2) && l.full(2, 2)
+    l.waiting.push((2, "c"))
+    assert l.full(0, 2)
+    l.waiting.push((0, "a"))
+    let all = ""
+    while l.take() is .Some(x) { all.push(x) }
+    assert all == "abc" && l.next == 3 && !l.full(3, 1)
+}

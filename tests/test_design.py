@@ -23,7 +23,7 @@ SURFACE = {
         Boolean Int8 Int16 Int32 Int64 UInt8 UInt16 UInt32 UInt64 Float32 Float64 String Date Datetime Duration
         PlateletError ColumnNotFoundError TypeMismatchError DuplicateColumnError OverflowError CastError ParseError EngineError""",
     "frame": """select with_columns filter group_by join sort unique head tail slice drop rename collect explain schema
-        columns to_dict rows item to_numpy write_parquet write_csv lazy __arrow_c_stream__ __arrow_c_schema__ _repr_html_""",
+        columns to_dict rows item to_numpy write_parquet write_csv sink_parquet sink_csv lazy __arrow_c_stream__ __arrow_c_schema__ _repr_html_""",
     "expr": """not_ alias cast sum mean min max count len n_unique unique filter std var median quantile first last is_null is_not_null is_nan
         is_in is_between fill_null fill_nan abs round clip over shift cum_sum rank str dt""",
     "group_by": "agg len",
@@ -61,6 +61,7 @@ def test_there_is_one_frame(pl):
     assert f.lazy() is f and pl.LazyFrame is pl.DataFrame
     assert type(f.select("a")) is type(f.collect()) is pl.DataFrame
     assert pl.scan_parquet is pl.read_parquet and pl.scan_csv is pl.read_csv
+    assert pl.DataFrame.sink_parquet is pl.DataFrame.write_parquet and pl.DataFrame.sink_csv is pl.DataFrame.write_csv
 
 
 def test_errors_share_a_base(pl):

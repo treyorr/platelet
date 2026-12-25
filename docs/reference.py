@@ -106,7 +106,8 @@ def members(cls, prefix, skip=()):
         if "property" in decorators(f):
             out.append(entry(heading, f"{heading} -> {ast.unparse(f.returns)}", doc))
         else:
-            out.append(entry(heading, signature(heading, f, method=True), doc))
+            also = "".join(f"\n\n`{prefix}.{a}` is the same method." for a, b in aliases(cls).items() if b == f.name)
+            out.append(entry(heading, signature(heading, f, method=True), doc + also))
     return out
 
 

@@ -132,6 +132,51 @@ scan.filter(pl.col("k") < 3).write_csv(sys.argv[3] + ".csv")
         assert len({(tmp_path / f"{threads}.{kind}").read_bytes() for threads in ("1", "3", "10")}) == 1
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="Linux counts what the test itself had before the process began")
+@pytest.mark.parametrize("write", ["sink_parquet", "sink_csv"])
+def test_a_result_does_not_have_to_fit_in_memory(tmp_path, write):
+    n = 1_000_000
+    t = pa.table({"i": np.random.default_rng(1).integers(0, 1 << 60, n), "x": np.random.default_rng(2).random(n)})
+    pq.write_table(t, tmp_path / "in.parquet")
+    code = """
+import resource, sys
+sys.path.insert(0, sys.argv[1])
+from harness import import_platelet
+pl = import_platelet()
+getattr(pl.scan_parquet([sys.argv[2]] * int(sys.argv[4])), sys.argv[5])(sys.argv[3])
+print(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+"""
+
+    def peak(times):
+        done = subprocess.run([sys.executable, "-c", code, os.path.dirname(__file__), str(tmp_path / "in.parquet"), str(tmp_path / "out"), str(times), write],
+                              capture_output=True, text=True, env={**os.environ, "BLOOD_THREADS": "3"})
+        assert done.returncode == 0, done.stderr
+        return int(done.stdout)
+
+    few, many = peak(2), peak(16)
+    size = (tmp_path / "out").stat().st_size
+    assert size > 220_000_000 and many < few + size / 5
+    read = pl.scan_parquet if write == "sink_parquet" else pl.scan_csv
+    assert read(tmp_path / "out").select(pl.len(), lo=pl.col("i").min(), hi=pl.col("i").max()).rows() == [(16 * n, t["i"].to_numpy().min(), t["i"].to_numpy().max())]
+
+
+def test_small_and_large_units_in_turn(tmp_path):
+    """Some units leave enough rows for a row group of their own, some few, some none, and all rows stay in order."""
+    n = 5_000_000
+    unit = np.arange(n) // 262_144
+    share = np.array([1, 0.1, 0, 0.3, 0.01, 1, 0.2, 0.2, 0.2, 0.2, 0.2, 1, 0, 0, 0.05, 1, 1, 0.1, 0.1, 0.1])
+    keep = np.random.default_rng(4).random(n) < share[unit]
+    f = pl.from_arrow(pa.table({"i": np.arange(n), "keep": keep})).filter(pl.col("keep")).select("i", s=pl.col("i").cast(pl.String))
+    f.sink_parquet(tmp_path / "x.parquet")
+    back = pq.read_table(tmp_path / "x.parquet")
+    assert (back["i"].to_numpy() == np.arange(n)[keep]).all() and back["s"].to_pylist()[::9999] == [str(i) for i in np.arange(n)[keep][::9999]]
+    meta = pq.read_metadata(tmp_path / "x.parquet")
+    sizes = [meta.row_group(i).num_rows for i in range(meta.num_row_groups)]
+    assert max(sizes) <= 262_144 and len(sizes) < 16
+    f.sink_csv(tmp_path / "x.csv")
+    assert to_table(pl.read_csv(tmp_path / "x.csv").select("i"))["i"].to_numpy().tolist() == back["i"].to_numpy().tolist()
+
+
 def failing(tmp_path):
     """A query that fails only after some of its units are done."""
     (tmp_path / "bad.csv").write_text("a\n" + "1\n" * 5_000_000 + "x\n" + "1\n" * 5_000_000)

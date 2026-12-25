@@ -102,3 +102,13 @@ pub fn NewFile.drop(move f: NewFile) needs { std.sys.Fs } {
     let NewFile { file, .. } = move f
     std.sys.AtomicFile.abort(move file)
 }
+/// Places the file if all went well, and else drops it and passes the failure on.
+pub fn NewFile.settle(move f: NewFile, move done: Result<(), Error>) needs { std.sys.Fs } fails { Error } {
+    match move done {
+        .Ok(_) => f.place()?,
+        .Err(e) => {
+            f.drop()
+            fail move e
+        },
+    }
+}

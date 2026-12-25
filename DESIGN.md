@@ -44,7 +44,7 @@ as a table.
 ```
 select  with_columns  filter  group_by(...).agg  group_by(...).len  join  sort  unique  head  tail  slice
 drop  rename  collect  explain  schema  columns  to_dict  rows  item  to_numpy
-write_parquet  write_csv
+write_parquet  write_csv  sink_parquet  sink_csv
 ```
 
 **Input.** `read_parquet`, `read_csv`, `from_arrow` (any object with an Arrow PyCapsule method) and
@@ -429,12 +429,14 @@ read before the query runs, side by side. Up to 64 files stay open; if there are
 on, since a process may have only 256 files open on macOS. A worker that goes on keeps its buffers, and numbers dictionaries on, because
 a filter remembers what it found in one. A file in memory is a frame with one `UInt8` column, which holds on to Python's object; the plan has its handle.
 
-**Writing.** A sink encodes each unit in the worker that has it, and a last step writes the parts in order. Until then the
-whole encoded file is in memory. It is written beside its target and renamed, so a failure leaves no half-written file and
+**Writing.** A sink encodes each unit in the worker that has it, and whoever has the unit that is next writes it, and goes on with
+those behind it that are done. So a file larger than memory can be written, by `write_*` and `sink_*` alike, which are the same functions, and
+its bytes don't depend on the timing. A worker that is ahead of the others by twice their number waits before it begins another
+unit. The file is written beside its target and renamed, so a failure leaves no half-written file and
 an old one stays as it was, and a query may write to the file it reads. The file is created before the query runs, so that
 a bad path fails first.
 
-A Parquet row group is one unit. Units that a filter left with fewer than 65,536 rows are joined first. A column gets a
+A Parquet row group is one unit. Units that a filter left with fewer than 65,536 rows are joined first, by whoever brings the last of them. A column gets a
 dictionary if that takes less room than its values, up to 65,536 entries; one that shows more than 4,096 in its first 16,384
 values isn't tried further. Types are Parquet's logical ones, and Arrow's schema in the footer adds durations and the names
 of time zones. Least and greatest values are left out for a column with NaN, about which readers disagree, or with text of more than 128
