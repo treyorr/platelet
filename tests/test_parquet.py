@@ -303,11 +303,12 @@ def test_damaged_files_fail_with_a_typed_error(tmp_path, name, rows):
     assert refused > (100 if rows == 200 else 10)
 
 
-def test_keys_that_are_numbers_in_one_row_group_and_codes_in_the_next(tmp_path):
+@pytest.mark.parametrize("step", [1, -1])
+def test_keys_that_are_numbers_in_one_row_group_and_codes_in_the_next(tmp_path, step):
     """Both are in one unit. The groups that were found by their number have to be found again in a dictionary, or `last` is wrong. They are few,
-    because a larger index would be built anew."""
+    because a larger index would be built anew. Keys that ascend at first have no index at all until then."""
     few = np.arange(300) % 40 + 280
-    keys = np.concatenate([np.arange(300), few, np.arange(300), few + 10]).astype("u2")
+    keys = np.concatenate([np.arange(300)[::step], few, np.arange(300)[::step], few + 10]).astype("u2")
     polars.DataFrame({"k": keys, "i": np.arange(len(keys))}).write_parquet(tmp_path / "x.parquet", row_group_size=300)
     meta = pq.read_metadata(tmp_path / "x.parquet")
     assert [meta.row_group(i).column(0).has_dictionary_page for i in range(4)] == [False, True, False, True]
