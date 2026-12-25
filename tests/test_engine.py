@@ -172,6 +172,28 @@ def test_filters_move_below_joins(pl):
     assert late[0].startswith("frame") and late[1].startswith("join") and late[-1].startswith("filter"), late
 
 
+def test_what_a_plan_has_in_common_runs_once(pl, tmp_path):
+    f = pl.from_arrow(pa.table({"k": [1, 1, 2], "a": [1, 2, 3], "b": [4, 5, 6], "c": [7, 8, 9]}))
+    g = f.sort("a").with_columns(d=pl.col("b") + 1)
+    q = g.group_by("k").agg(pl.col("a").max()).join(g.filter(pl.col("d") > 0).select("k", "d"), on="k")
+    assert q.explain().splitlines() == [
+        "frame: 3 of 4 columns (k, a, b)",
+        'sort "a"  [holds all rows]',
+        'with_columns ("b" + 1) as d',
+        "share 1  [holds all rows]",
+        'group_by "k", -> "a".max()  [holds one row per group]',
+        'join inner on "k" = "k"  [holds all rows]',
+        "    shared 1: 2 of 5 columns (k, d)",
+        '    filter ("d" > 0)',
+        '    select "k", "d"']
+    assert q.rows() == [(1, 2, 5), (1, 2, 6), (2, 3, 7)]
+    # Files whose names are as long as each other aren't the same.
+    for name, value in (("x", 1), ("y", 2)):
+        pq.write_table(pa.table({"v": [value]}), tmp_path / f"{name}.parquet")
+    x, y = (pl.scan_parquet(tmp_path / f"{name}.parquet").sort("v") for name in "xy")
+    assert pl.concat([x, y, x]).rows() == [(1,), (2,), (1,)]
+
+
 def test_validate_sees_rows_that_match_nothing(pl):
     few = pl.from_arrow(pa.table({"k": [1, 2, 3, 4], "a": [1, 1, 1, 9]})).filter(pl.col("a") > 8)
     twice = pl.from_arrow(pa.table({"k": [4, 5, 5, 6, 7, 8], "b": [1, 1, 1, 1, 1, 1]})).filter(pl.col("b") > 0)

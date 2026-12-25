@@ -4,14 +4,13 @@ namespace exec
 /// The steps of a plan, one a line, with the columns that are read.
 pub fn explain(plan: [u8], given: [Given]) -> str needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let out: Vec<str> = []
-    write_plan(take_plan(plan)?, given, Wanted.new(true), "", mut out)?
+    write_plan(arrange(take_plan(plan)?, given)?, given, Wanted.new(true), "", mut out)?
     std.text.join(out, "\n")
 }
 
 // `write_plan` calls itself for each frame within a frame, so it keeps its own locals few, and the lines are made by
 // functions that it doesn't inline. Nesting at its deepest has to fit a small stack, which tests/test_engine.py checks.
-fn write_plan(written: [Node], given: [Given], want: Wanted, indent: str, mut out: Vec<str>) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    let nodes = early(written.to_vec(), given)?
+fn write_plan(nodes: [Node], given: [Given], want: Wanted, indent: str, mut out: Vec<str>) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let found = dry_run(nodes, given)?
     let wants = needs_of(nodes[1..], found, want)?
     write_source(nodes, found[0].fields, wants[0], indent, mut out)?
@@ -30,7 +29,7 @@ fn write_plan(written: [Node], given: [Given], want: Wanted, indent: str, mut ou
 @inline(never)
 fn write_source(nodes: [Node], fields: [base.Field], want: Wanted, indent: str, mut out: Vec<str>) fails { base.Error } {
     let read: Vec<str> = [f.name.clone() for f in fields if want.has(f.name)]
-    let source = if nodes[0] is .Call { name, .. } { if name == "frame" { "frame" } else { "$name ${base.show_path(file_of(nodes[0])?.path)}" } } else { "" }
+    let source = if nodes[0] is .Call { name, .. } { if name == "frame" { "frame" } else if name == "shared" { "shared ${shown_place(nodes[0])}" } else { "$name ${base.show_path(file_of(nodes[0])?.path)}" } } else { "" }
     out.push("$indent$source: ${if read.len() == fields.len() { "all" } else { "${read.len()} of" }} ${fields.len()} columns${if read.len() < fields.len() && read.len() > 0 { " (${std.text.join(read, ", ")})" } else { "" }}")
 }
 /// The line of a join, and what it needs of its right side.
@@ -43,6 +42,7 @@ fn write_join(fields: [base.Field], args: [Node], options: [base.Literal], want:
 /// The line of any other step.
 @inline(never)
 fn write_step(name: str, args: [Node], options: [base.Literal], held: bool, indent: str, mut out: Vec<str>) {
+    if name == "share" { return out.push("${indent}share ${shown_place(.Call { name: name.clone(), args: [], options: options.to_vec() })}  [holds all rows]") }
     let list: Vec<str> = []
     let keys: u64 = if name == "group_by" && options.len() == 1 { if options[0] is .Int(k) { k.to_u64() } else { 0 } } else { 0 }
     for i in 0..args.len() {
@@ -52,6 +52,11 @@ fn write_step(name: str, args: [Node], options: [base.Literal], held: bool, inde
     if name == "slice" || name == "tail" || name == "rename" { for o in options { list.push(shown_literal(o)) } }
     let holds = if name == "sort" || name == "unique" || name == "concat" || held { "  [holds all rows]" } else if name == "group_by" { "  [holds one row per group]" } else { "" }
     out.push("$indent$name ${std.text.join(list, ", ")}$holds")
+}
+/// The number of rows that are shared, from one.
+fn shown_place(n: Node) -> str {
+    if n is .Call { options, .. } { if options[0] is .Int(i) { return "${i + 1}" } }
+    ""
 }
 fn Joined.shown(j: Joined, args: [Node], options: [base.Literal]) -> str {
     let how = if options[0] is .Text(x) { x.clone() } else { "" }

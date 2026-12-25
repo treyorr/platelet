@@ -649,7 +649,11 @@ fn write_literal(l: base.Literal, mut out: str) {
         .Date(x) => out.push("d$x,"),
         .Datetime { us, zone } => out.push("m$us,$zone,"),
         .Duration(x) => out.push("s$x,"),
-        .Bytes(x) => out.push("y${x.len()},"),
+        .Bytes(x) => {
+            out.push("y")
+            for b in x { out.push("$b,") }
+            out.push(";")
+        },
         .Other(x) => out.push("o$x,"),
     }
 }

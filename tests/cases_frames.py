@@ -226,6 +226,21 @@ for how in ("inner", "left", "full", "semi", "anti"):
         .join(f.big.filter(pl.col("w") > 5), left_on="k", right_on="id", how=how)), shapes=("65", "1025"))
     frame(f"join {how}/reduced, keys that are expressions", lambda pl, f, how=how: (
         f.t.select("id", "i").filter(pl.col("id") < 9).join(f.big.filter(pl.col("w") > 5), left_on=pl.col("id") + 30, right_on=pl.col("id").cast(pl.Int32) + 1, how=how)), shapes=("65",))
+def shared(pl, f):
+    return f.t.select("id", "k", "i", "s").filter(pl.col("id") > 2).join(f.r.select("k", "w"), on="k", how="left").with_columns(n=pl.col("i") * 2)
+
+
+frame("shared/twice", lambda pl, f: shared(pl, f).join(shared(pl, f).group_by("k").agg(m=pl.col("n").max()), on="k"))
+frame("shared/each reads other columns", lambda pl, f: (
+    shared(pl, f).group_by("k").agg(pl.col("i").sum()).join(shared(pl, f).select("k", "s", "w"), on="k", how="left")))
+frame("shared/three times", lambda pl, f: (
+    shared(pl, f).select("id", "k").join(shared(pl, f).select("k", "n").head(5), on="k").join(shared(pl, f).select("id", "w"), on="id")))
+frame("shared/filtered differently", lambda pl, f: (
+    shared(pl, f).filter(pl.col("i") > 0).join(shared(pl, f).filter(pl.col("i") < 0, pl.col("w") == "p").select("k", j="i"), on="k", how="left")), shapes=("65", "1025"))
+frame("shared/within what is shared", lambda pl, f: (
+    pl.concat([shared(pl, f).sort("n", "id").select("id", "s"), shared(pl, f).sort("n", "id").select("id", "s"), shared(pl, f).select("id", "s")])))
+frame("shared/concat of the same", lambda pl, f: (
+    pl.concat([f.t.group_by("k").agg(pl.col("i").max()).sort("k")] * 2).sort("k", "i")))
 frame("join semi/a key that is an expression", lambda pl, f: f.t.select("id", "i").join(f.r, left_on=pl.col("i") % 5, right_on=pl.col("k") + 1, how="semi"))
 frame("join full/keys that are expressions", lambda pl, f: f.t.select("id", "i").join(f.r, left_on=pl.col("i") % 5, right_on=pl.col("k") + 1, how="full"))
 frame("join inner/keys that are expressions", lambda pl, f: f.t.select("id", "i").join(f.r, left_on=pl.col("i") % 5, right_on=pl.col("k") + 1))

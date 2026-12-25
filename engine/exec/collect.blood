@@ -43,7 +43,7 @@ pub fn check(schema: [u8], step: [u8]) -> Vec<u8> needs { std.sys.Fs, std.tasks.
 /// Runs a plan. `given` are the frames it refers to, and `cols` the columns of all of them.
 pub fn collect(plan: [u8], given: [Given], cols: [base.ColumnView]) -> Made needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let st = Store.new(false, given, cols)
-    let nodes = take_plan(plan)?
+    let nodes = arrange(take_plan(plan)?, given)?
     let out: Vec<Flow> = []
     evaluate(nodes, mut st, Wanted.new(true), mut out)?
     finish(mut out[0], mut st)?
@@ -58,6 +58,7 @@ fn start(n: Node, mut st: Store) -> Flow needs { base.Caller } fails { base.Erro
             for g in st.frames { if g.handle == h.to_u64() { return from_given(g.clone(), mut st) } }
             fail base.broken("a plan refers to a frame that is gone")
         }
+        if name == "shared" { return from_shared(options, st)? }
     }
     let file = file_of(n)?
     let Schema { fields, .. } = Schema.decode(file.schema)?
@@ -78,8 +79,7 @@ fn from_given(move g: Given, mut st: Store) -> Flow needs { base.Caller } {
 /// Frames within frames come back here, and a hundred levels have to fit the stack of a thread, which has 512 KiB on macOS. So flows
 /// are kept on the heap, and what `evaluate`, `apply`, `other` and the steps that call it can leave to another function, they do.
 @inline(never)
-fn evaluate(written: [Node], mut st: Store, want: Wanted, mut out: Vec<Flow>) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    let nodes = early(written.to_vec(), st.frames)?
+fn evaluate(nodes: [Node], mut st: Store, want: Wanted, mut out: Vec<Flow>) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let r = Run.of(nodes, mut st, want, mut out)?
     let k = out.len() - 1
     for i in 1..nodes.len() {

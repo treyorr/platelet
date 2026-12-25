@@ -1,0 +1,216 @@
+/// Runs what several parts of a plan have in common once, as in `f.join(f.group_by("k").agg(..), on="k")` with an `f` that is a query itself.
+///
+/// Where the steps from a source on have come before, they are replaced by a source called `shared`, and a step called `share` is added where
+/// they stood first. It keeps the rows, with every column that someone reads later.
+namespace exec
+
+/// A plan as it runs: with its filters moved, in the frames within it too, and with marks around what it has in common.
+@inline(never)
+fn arrange(move nodes: Vec<Node>, given: [Given]) -> Vec<Node> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let out = ordered(move nodes, given)?
+    if !has_frames(out) { return out }
+    let seen = Seen { ids: std.SecureMap.with_key<str, u64>(base.Caller.seed().key()), met: [], uses: [], needs: [] }
+    let _ = seen.walk(out, given, false)?
+    if seen.uses.len() == 0 { return out }
+    seen.met = []
+    seen.needs = [Wanted.new(false) for _ in seen.uses]
+    let marked = seen.walk(out, given, true)?
+    // What a later part reads has to be kept for it, and then steps before that may have to read more.
+    while seen.survey(marked, given, Wanted.new(true))? { marked = with_needs(marked, seen) }
+    marked
+}
+fn has_frames(nodes: [Node]) -> bool {
+    for n in nodes { if n is .Call { args, .. } { for a in args { if a is .Plan { .. } { return true } } } }
+    false
+}
+
+/// Moves the filters of a plan and of those within it.
+fn ordered(move nodes: Vec<Node>, given: [Given]) -> Vec<Node> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let out = early(move nodes, given)?
+    for i in 1..out.len() {
+        if !has_frames(out[i..i + 1]) { continue }
+        let args = args_of(out[i])
+        for k in 0..args.len() {
+            if args[k] is .Plan { nodes: inner, .. } { args[k] = with_nodes(args[k], ordered(inner.clone(), given)?) }
+        }
+        out[i] = with_args(out[i], move args)
+    }
+    out
+}
+@inline(never)
+fn args_of(n: Node) -> Vec<Node> { if n is .Call { args, .. } { args.clone() } else { [] } }
+/// The same frame with other steps.
+@inline(never)
+fn with_nodes(n: Node, move nodes: Vec<Node>) -> Node { if n is .Plan { schema, .. } { .Plan { schema: schema.clone(), nodes: move nodes } } else { n.clone() } }
+
+/// Every beginning of a plan has a number, the same only for those that are. `met` says which of them have run by the time that a walk has come
+/// so far, `uses` which are needed again, and `needs` what for.
+struct Seen { ids: std.SecureMap<str, u64>, met: Vec<bool>, uses: Vec<u64>, needs: Vec<Wanted> }
+
+fn Seen.number(mut s: Seen, key: str) -> u64 {
+    if s.ids.get_cloned_str(key) is .Some(i) { return i }
+    let i = s.ids.len()
+    s.ids.insert(key.clone(), i)
+    i
+}
+/// The numbers of a plan's beginnings: of the source alone, with one step, and so on.
+fn Seen.numbers(mut s: Seen, nodes: [Node]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in nodes {
+        let inner: Vec<u64> = []
+        if n is .Call { args, .. } {
+            for a in args { if a is .Plan { nodes: steps, .. } { inner.push(s.last_number(steps)) } }
+        }
+        let i = s.next_number(n, inner, if out.len() > 0 { out[out.len() - 1] } else { DEAD })
+        out.push(i)
+    }
+    out
+}
+@inline(never)
+fn Seen.last_number(mut s: Seen, nodes: [Node]) -> u64 {
+    let all = s.numbers(nodes)
+    all[all.len() - 1]
+}
+@inline(never)
+fn Seen.next_number(mut s: Seen, n: Node, inner: [u64], before: u64) -> u64 {
+    let shown: Vec<str> = ["$i" for i in inner]
+    s.number("$before ${std.text.join(shown, " ")} ${node_key(n)}")
+}
+
+/// Goes through a plan in the order in which it runs. Answers it with marks, or if there are to be none yet, finds what is needed again.
+fn Seen.walk(mut s: Seen, nodes: [Node], given: [Given], marks: bool) -> Vec<Node> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let ids = s.numbers(nodes)
+    let first = s.known_until(nodes, ids)
+    let out: Vec<Node> = [if first == 0 || !marks { nodes[0].clone() } else { s.source(nodes, first, ids[first], given)? }]
+    if first > 0 && !marks && !s.uses.contains(ids[first]) { s.uses.push(ids[first]) }
+    for i in first + 1..nodes.len() {
+        if has_frames(nodes[i..i + 1]) {
+            let args = args_of(nodes[i])
+            for k in 0..args.len() {
+                if args[k] is .Plan { nodes: inner, .. } { args[k] = with_nodes(args[k], s.walk(inner, given, marks)?) }
+            }
+            out.push(with_args(nodes[i], move args))
+        } else { out.push(nodes[i].clone()) }
+        s.passed(nodes, i, ids[i], marks, mut out)
+    }
+    out
+}
+/// How many steps of a plan have run elsewhere, if they are worth keeping.
+@inline(never)
+fn Seen.known_until(s: Seen, nodes: [Node], ids: [u64]) -> u64 {
+    let k = nodes.len() - 1
+    while k > 0 {
+        if ids[k] < s.met.len() { if s.met[ids[k]] { return k } }
+        k -= 1
+    }
+    0
+}
+/// Notes that a step has run, and marks it if someone comes back to it.
+@inline(never)
+fn Seen.passed(mut s: Seen, nodes: [Node], i: u64, id: u64, marks: bool, mut out: Vec<Node>) {
+    let dear = false
+    for n in nodes[1..i + 1] { if n is .Call { name, .. } { dear = dear || name == "join" || name == "group_by" || name == "unique" || name == "concat" || name == "sort" } }
+    if !dear { return }
+    while s.met.len() <= id { s.met.push(false) }
+    if s.met[id] { return }
+    s.met[id] = true
+    if marks && s.uses.contains(id) { out.push(.Call { name: "share", args: [], options: [.Int(s.place(id).to_i64())] }) }
+}
+fn Seen.place(s: Seen, id: u64) -> u64 {
+    for k in 0..s.uses.len() { if s.uses[k] == id { return k } }
+    0
+}
+@inline(never)
+fn Seen.source(s: Seen, nodes: [Node], steps: u64, id: u64, given: [Given]) -> Node needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let found = dry_run(nodes[0..steps + 1], given)?
+    let schema = (Schema { grouped: false, fields: found[steps].fields.clone() }).encode()
+    .Call { name: "shared", args: [], options: [.Int(s.place(id).to_i64()), .Bytes(move schema)] }
+}
+
+/// Collects what is read of shared rows. Answers whether that is more than was known.
+fn Seen.survey(mut s: Seen, nodes: [Node], given: [Given], want: Wanted) -> bool needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let found = dry_run(nodes, given)?
+    let wants = needs_of(nodes[1..], found, want)?
+    let grown = s.read(nodes[0], found[0].fields, wants[0])
+    for i in 1..nodes.len() {
+        if nodes[i] is .Call { args, .. } {
+            for a in args {
+                if a is .Plan { nodes: inner, .. } {
+                    if s.survey(inner, given, needs_within(nodes[i], found[i - 1].fields, wants[i])?)? { grown = true }
+                }
+            }
+        }
+    }
+    grown
+}
+/// The columns that a step needs of the frame within it.
+@inline(never)
+fn needs_within(n: Node, before: [base.Field], want: Wanted) -> Wanted needs { base.Caller } fails { base.Error } {
+    let .Call { name, args, options } = n else { fail garbled() }
+    if name == "join" { About.of(before, args, options, want)?.needs } else { want.clone() }
+}
+@inline(never)
+fn Seen.read(mut s: Seen, source: Node, fields: [base.Field], want: Wanted) -> bool {
+    let .Call { name, options, .. } = source else { return false }
+    if name != "shared" { return false }
+    let .Int(place) = options[0] else { return false }
+    let grown = false
+    for f in fields {
+        if !want.has(f.name) || s.needs[place.to_u64()].has(f.name) { continue }
+        s.needs[place.to_u64()].add(f.name)
+        grown = true
+    }
+    grown
+}
+/// Tells the steps called `share` which columns they have to keep.
+fn with_needs(nodes: [Node], s: Seen) -> Vec<Node> {
+    let out: Vec<Node> = []
+    for n in nodes {
+        let args = args_of(n)
+        for k in 0..args.len() { if args[k] is .Plan { nodes: inner, .. } { args[k] = with_nodes(args[k], with_needs(inner, s)) } }
+        out.push(with_columns_kept(n, move args, s))
+    }
+    out
+}
+@inline(never)
+fn with_columns_kept(n: Node, move args: Vec<Node>, s: Seen) -> Node {
+    if n is .Call { name, options, .. } {
+        if name == "share" { if options[0] is .Int(place) {
+            let names: Vec<str> = []
+            s.needs[place.to_u64()].names.for_each { k, _ => names.push(k.clone()) }
+            names.sort()
+            return with_args(n, [.Column(x.clone()) for x in names])
+        } }
+    }
+    with_args(n, move args)
+}
+
+/// Rows that a later part of the plan reads again: those columns of `fields` that aren't dead.
+struct Shared { place: u64, fields: Vec<base.Field>, dead: Vec<bool>, share: f64, rel: Rel }
+
+@inline(never)
+fn share(mut f: Flow, mut st: Store, options: [base.Literal]) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if st.dry { return }
+    let .Int(place) = options[0] else { fail garbled() }
+    settle(mut f, mut st, ALL)?
+    st.shared.push(Shared { place: place.to_u64(), fields: f.cols.fields.clone(), dead: [op == DEAD for op in f.ops], share: f.share, rel: f.rel.clone() })
+}
+@inline(never)
+fn from_shared(options: [base.Literal], st: Store) -> Flow needs { base.Caller } fails { base.Error } {
+    if options.len() != 2 { fail garbled() }
+    let .Int(place) = options[0] else { fail garbled() }
+    let .Bytes(schema) = options[1] else { fail garbled() }
+    if st.dry {
+        let Schema { fields, .. } = Schema.decode(schema)?
+        return Flow.new(.Nothing, Columns.of(move fields), Rel.none())
+    }
+    for x in st.shared {
+        if x.place != place.to_u64() { continue }
+        let f = Flow.new(.Table, Columns.of(x.fields.clone()), x.rel.clone())
+        for i in 0..x.dead.len() { if x.dead[i] { f.ops[i] = DEAD } }
+        f.share = x.share
+        f.restart()
+        return f
+    }
+    fail base.broken("a plan refers to rows that were not kept")
+}

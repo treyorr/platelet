@@ -82,6 +82,9 @@ def build():
     if sanitize:
         cmd += ["-g", "-fno-omit-frame-pointer", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-shared-libasan"]
         cmd = [arg for arg in cmd if arg != "-Wl,--strip-all"]
+    if os.environ.get("PLATELET_SYMBOLS") == "1":
+        # For profilers, which then name the functions.
+        cmd = [arg for arg in cmd if arg not in ("-Wl,-x", "-Wl,--strip-all")]
     subprocess.run(cmd, env=env, check=True)
 
 

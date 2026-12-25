@@ -13,8 +13,9 @@ const SMALL: u64 = 131072
 /// In a table that keys index directly, the places for each row there may be, and the places that never are too many.
 const SPARSE: u64 = 8
 const NARROW: u64 = 65536
-/// Where only the presence of a key matters, a place is one bit, so there can be more of them for each key.
+/// Where only the presence of a key matters, a place is one bit, so there can be more of them for each key, and for each row that will ask.
 const SCARCE: u64 = 256
+const ASKED: u64 = 8
 
 /// What an index is asked for: the rows of each key, only whether none has two, or only which keys there are.
 @derive(Copy, Eq)
@@ -129,8 +130,8 @@ pub fn Lookup.once<K>(ix: Lookup<K>) -> bool { ix.unique }
 /// The keys of a unit by shard, and where each shard ends.
 struct Dealt<K> { keys: Vec<K>, at: Vec<u32>, ends: Vec<u32> }
 
-/// Builds the index.
-pub fn lookup<K: Key + std.Copy + std.Storable>(s: Hold<K>, sides: [Held<K>], need: Need) -> Lookup<K> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+/// Builds the index. About `asks` keys will be looked up in it.
+pub fn lookup<K: Key + std.Copy + std.Storable>(s: Hold<K>, sides: [Held<K>], need: Need, asks: u64) -> Lookup<K> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
     let begins: Vec<u64> = []
     let rows: u64 = 0
     let keys: u64 = 0
@@ -148,7 +149,7 @@ pub fn lookup<K: Key + std.Copy + std.Storable>(s: Hold<K>, sides: [Held<K>], ne
     if rows >= NONE.to_u64() { fail too_long(rows) }
     let number = s.types.len() == 1 && !(s.types[0].kind() is .Text) && !(s.types[0].kind() is .Float)
     let bare = need is .Known && nulls.len() == 0
-    let direct = number && keys > 0 && high - low < std.num.max(keys * (if bare { SCARCE } else { SPARSE }), NARROW)
+    let direct = number && keys > 0 && high - low < std.num.max(if bare { std.num.max(keys * SCARCE, asks * ASKED) } else { keys * SPARSE }, NARROW)
     let ix = Lookup<K> { rows, unique: true, direct, low: 0, span: 0, shift: 63, seed: base.Caller.seed(), shards: [], bits: [] }
     let count: u64 = 1
     if direct {

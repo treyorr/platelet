@@ -234,8 +234,12 @@ sends the whole plan.
 reads only keys, and to the side of a join that it is about, into the other frame too. Of an `|` that reads both sides, what each branch says
 about one side goes there as well, and the whole stays. Only conditions that can't fail and look at one row alone move, and only over steps
 that look at one row alone or whose answer they can't change. A join with `validate` stops those that would hide rows from the check. So a step
-that would have failed on a row that a later filter leaves out may not fail. This is the one
-rewriting of a plan (`exec/early.blood`), and `explain()` prints its result.
+that would have failed on a row that a later filter leaves out may not fail (`exec/early.blood`).
+
+**What a plan has twice runs once.** `f.join(f.group_by(..).agg(..), on=..)` has `f` in it twice, as a plan holds the steps and not their
+result. After the filters have moved, every beginning of every frame in the plan gets a number, the same only for the same steps. Where one
+comes up again that has a join, a `group_by`, a sort, a `unique` or a `concat` in it, its rows are kept the first time with all columns that anyone reads
+(`exec/shared.blood`). `explain()` prints the plan after both, with `share 1` and `shared 1` where that happened.
 
 **Flows.** Then the steps are applied one after the other to a *flow*: a source, a
 program of expressions, the tests a row must pass, and which expression each column of the frame is. A filter adds a test, a
@@ -357,7 +361,7 @@ cut. If a key has several rows, their numbers lie next to each other in ascendin
 side has: those of the file or frame, times a fixed fraction for each condition. The side with fewer runs first, and if it has lost a fifth
 of its rows or more, its keys become a test for the scan of the other, beside that one's own filters. So a fact table behind a chain of filtered dimensions is
 held only as far as the query needs it, and its other columns are decoded only where a key was found. For integers within 256 places
-for each key, the test is a bitmap. A guess can cost time but never changes the result, and it depends on nothing but the plan and the input. The left
+for each key, or 8 for each row that asks, the test is a bitmap. A guess can cost time but never changes the result, and it depends on nothing but the plan and the input. The left
 side of a left or full join keeps the rows that match nothing, and `validate` looks at all rows, so those stay. A semi or anti
 join whose left side is the larger one is nothing but such a test, and holds none of its rows.
 

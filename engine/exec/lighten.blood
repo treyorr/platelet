@@ -16,14 +16,14 @@ fn lighten(mut f: Flow, mut g: Flow, mut st: Store, j: Joined, args: [Node]) -> 
         if g.settled() || ours.share > MOST { return false }
         if !f.settled() { settle(mut f, mut st, ALL)? }
         let (left, right) = keys_for(mut f, mut g, j, args)?
-        let index = known(f, mut st, left, j.nulls_equal, f.share)?
+        let index = known(f, mut st, left, j.nulls_equal, f.share, theirs.rows)?
         g.tests.push(g.prog.met(index, right, false))
         return false
     }
     if f.settled() || (!only && (how is .Left || theirs.share > MOST)) { return false }
     if !g.settled() { settle(mut g, mut st, ALL)? }
     let (left, right) = keys_for(mut f, mut g, j, args)?
-    let index = known(g, mut st, right, j.nulls_equal, g.share)?
+    let index = known(g, mut st, right, j.nulls_equal, g.share, ours.rows)?
     f.tests.push(f.prog.met(index, left, how is .Anti))
     only
 }
@@ -46,9 +46,9 @@ fn keys_for(mut f: Flow, mut g: Flow, j: Joined, args: [Node]) -> (Vec<Emit>, Ve
     (left, right)
 }
 /// Keeps an index of the keys that a flow has.
-fn known(f: Flow, mut st: Store, keys: [Emit], nulls_equal: bool, share: f64) -> u64 needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+fn known(f: Flow, mut st: Store, keys: [Emit], nulls_equal: bool, share: f64, asks: f64) -> u64 needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let x = Index { types: [k.ty for k in keys], nulls_equal, words: [], texts: [], share }
-    if keys.len() == 1 && !(keys[0].ty.kind() is .Text) { x.words = [hold<u64>(f, st, keys, nulls_equal, .Known)?] } else { x.texts = [hold<base.View>(f, st, keys, nulls_equal, .Known)?] }
+    if keys.len() == 1 && !(keys[0].ty.kind() is .Text) { x.words = [hold<u64>(f, st, keys, nulls_equal, .Known, asks.to_u64())?] } else { x.texts = [hold<base.View>(f, st, keys, nulls_equal, .Known, asks.to_u64())?] }
     st.indexes.push(move x)
     st.indexes.len() - 1
 }

@@ -234,6 +234,7 @@ Rel      rows made of parts of those tables, side by side
 Program  expressions over the columns of an input, each operation once
 early    a plan with its filters moved to where rows come from
 lighten  tests one side of a join for the keys of the other
+arrange  that for a plan and all in it, with marks around what it has twice
 Flow     a source (rows in memory or a File), a program, the tests its rows must pass, and what each column of the frame is made of
 settle   runs a flow and leaves one that reads what came out
 resolve  replaces the parts of an expression that need all rows (aggregates, windows) by columns

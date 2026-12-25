@@ -17,7 +17,7 @@ Polars collects with engine="streaming". The timed region is q() and collect, so
 warm for both. Peak memory is the peak RSS of the process. No time is printed for a query until platelet's result has
 been compared with Polars', and at scale factor 1 Polars' with the answers in the benchmark's repository.
 
-To profile platelet, run one query over and over in one process and attach `sample` to the pid that it prints:
+To profile platelet, build it with PLATELET_SYMBOLS=1, run one query over and over in one process and attach `sample` to the pid that it prints:
 
     lockf -k .cache/bench.lock .venv/bin/python bench/pdsh.py --sf 10 --loop q5 --seconds 30
     sample <pid> 10 -file q5.txt

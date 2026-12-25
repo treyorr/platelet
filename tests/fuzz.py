@@ -260,10 +260,24 @@ class _Generator:
         return (f'f = f.join(r.select(pl.col("{right}").alias("{key}"), pl.col("{payload}").alias("{value}")), '
                 f'left_on="{left}", right_on="{key}", how="{how}")')
 
+    def rejoin(self):
+        """A join with what the same frame comes to, which is run once."""
+        keys = [c for c in self.columns() if self.schema[c] in ("int", "str", "date", "bool")]
+        numbers = self.columns("int")
+        if not keys or not numbers:
+            return "f = f.head(10)"
+        key, name = self.rng.choice(keys), self.name()
+        how = self.rng.choice(["inner", "left", "semi", "anti"])
+        some = f".filter({self.predicate()})" if self.rng.random() < 0.4 else ""
+        aggregate = f'pl.col("{self.rng.choice(numbers)}").{self.rng.choice(["max", "min"])}().alias("{name}")'
+        if how in ("inner", "left"):
+            self.schema[name] = "int"
+        return f'f = f.join(f{some}.group_by("{key}").agg({aggregate}), on="{key}", how="{how}")'
+
     def concat(self):
         return "f = pl.concat([f, f.head(5)])"
 
-    STEPS = [filter, filter, with_columns, with_columns, with_columns, select, group_by, group_by, sort, unique, slice, join, join, concat]
+    STEPS = [filter, filter, with_columns, with_columns, with_columns, select, group_by, group_by, sort, unique, slice, join, join, rejoin, concat]
 
 
 # --- Scans ---------------------------------------------------------------------------------------

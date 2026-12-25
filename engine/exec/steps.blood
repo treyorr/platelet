@@ -55,6 +55,7 @@ fn apply_alone(mut f: Flow, mut st: Store, step: Node, want: Wanted, found: Foun
             if options.len() != 1 { fail garbled() }
             unique(mut f, mut st, args, options)?
         },
+        "share" => share(mut f, mut st, options)?,
         "write_parquet" | "write_csv" => write(mut f, mut st, step)?,
         _ => fail base.unsupported("platelet has no step \"$name\" yet"),
     }
