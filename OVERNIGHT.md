@@ -4,13 +4,13 @@ Work on the roadmap (issue #2), branch `now-roadmap`. Newest state first; the lo
 
 ## State
 
-- Suite: 16965 passed, 13 skipped (macOS). `blood test`: 59 of 59.
+- Suite: 17013 passed, 13 skipped (macOS). `blood test`: 60 of 60.
 - CI: green on macOS arm64, Linux x86-64 and Linux arm64, with fuzzing, sanitizers and the check for old processors.
 - PDS-H: all 22 run unmodified and match Polars at SF 0.01 and SF 1.
 
 ## Next step
 
-File lists and globs, then bytes and file objects (milestone 3). A run of all mutations on this commit is under way.
+The Arrow PyCapsule Interface in full (`__arrow_c_schema__`, `requested_schema`), `_repr_html_`, then the docs site. A run of all mutations on `4d50305` is under way.
 
 ## PDS-H at SF 10
 
@@ -67,3 +67,4 @@ is in use: rough numbers.
 6. What a plan has twice runs once (`engine/exec/shared.blood`), and key bitmaps are sized by the rows that ask. SF 10: time 1.15 to 1.02. `PLATELET_SYMBOLS=1` keeps function names in the build, for profilers.
 7. `153bf83`, `39fcb10`: the keys of a join's left side move into the plan of its right side (q17 0.88, q20 0.63); hashes blanked in the binary, because the x86-64 wheel had grown to 2,207,046 bytes; `n_unique` of groups by a table of pairs (q16 88 to 63 ms); a filtered file that a plan has twice is read once (q22 78 to 59 ms). At SF 10 no query is slower than 1.44 times Polars.
 8. Inputs of less than 2 million rows are cut into smaller units, so that small files keep more processors busy: PDS-H at SF 1 went from 1.20 to 1.04 times Polars, SF 10 from 0.95 to 0.92. docs/benchmarks.md lists all 22 queries at both sizes, losses included; the README says what the 25 queries cover. The only query above 1.5 is q16 at SF 1 (1.81).
+9. `c1cf42f`: the test of many columns measures processor time, because CI's Macs are shared. The next commit: `scan_parquet` and `scan_csv` take lists, wildcards, bytes and open files. 64 files of a million rows each take 0.10 s and 98 MB, one file 47 MB; Polars takes 0.12 s. Fuzzed with files cut at random (6000 checks).
