@@ -294,6 +294,12 @@ fn gather_text(t: Text, heap: [u8]) -> base.Column fails { base.Error } {
     let has_slack = heap.len() >= base.INLINE
     let safe_end = if has_slack { heap.len() - base.INLINE } else { 0 }
     let tail: [u8; 16] = [0; 16]
+    let long: u64 = 0
+    for i in 0..t.rows {
+        let (a, b) = (offset(t.values, i, wide), offset(t.values, i + 1, wide))
+        if b > a && b - a > base.INLINE { long = long.wrapping_add(b - a) }
+    }
+    if long <= last - first { c.heap.reserve_u8(long) }
     let from = first
     for i in 0..t.rows {
         let to = offset(t.values, i + 1, wide)

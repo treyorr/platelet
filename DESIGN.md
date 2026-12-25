@@ -145,7 +145,7 @@ src/platelet/     Python: DataFrame, Expr, errors. Builds plans as bytes; holds 
 csrc/_engine.c    CPython stable ABI: capsules, exceptions, GIL release
 csrc/values.c     Python values in and out of frames
 csrc/shim.c       the few things Blood can't express: slice addresses, the Arrow structs and their release calls
-csrc/memory.c     malloc for large buffers on macOS
+csrc/memory.c     malloc for large buffers
 engine/ffi        exports, handles, the places of a frame's buffers. The only package that may use std.Unsafe
 engine/exec       plans, type rules, optimizer, expression programs, pipelines, explain
 engine/rows       operators that need many rows at once: group tables, join, sort, unique, windows
@@ -161,7 +161,7 @@ so the compiler refuses unsafe code everywhere else. `engine/CONTRACT.md` lists 
 package is called `platelet.csv`, because `csv` is Blood's own.
 
 Blood builds to a static library, and clang links it with the C files into one
-`_engine.abi3.so`. There is one wheel per platform (`cp310-abi3`) and it links nothing but libc. We don't
+`_engine.abi3.so`. There is one wheel per platform (`cp310-abi3`) and it links nothing but libc. It is tested on macOS; the engine also builds on Linux, x86-64 and arm64. We don't
 use ctypes, because it is about seven times slower per call and has to import a module to start.
 
 **Plans travel as calls.** A plan is a list of nodes: a source, then steps. A node is a column, a literal, or a call: a
@@ -178,7 +178,7 @@ Utf8View structs over one data buffer. `pkg/arrow` isn't used: it has no C Data 
 All of it is held as bytes, so a scan can't tell our memory from anyone else's: it takes a `ColumnView`, which is byte
 slices and the bit where the first row is. `ffi` makes those slices from addresses, and holds the owner until the query is
 done. Numbers from Arrow are scanned where they lie. Text is too when it comes as views over one data buffer; text behind
-offsets or in many buffers is gathered into one on the way in.
+offsets or in many buffers is gathered into one on the way in, and only what doesn't fit its view takes room there.
 
 **In flight, there are only four kinds of values.** A batch holds signed integers, dates, times and Booleans as `i64`, unsigned
 integers as `u64`, floats as `f64`, and text as views. Loading widens and storing narrows. So a kernel is written for
@@ -188,7 +188,8 @@ passed along is moved at its own width. Null flags are bitmaps in flight as well
 
 **A lane is a column of a batch that isn't decoded yet:** bytes at rest, dictionary codes, or values in flight, with
 bitmaps of the nulls and of the rows that count. Whoever takes it decides how much to decode. A filter looks at the
-dictionary, a group key stays a code, a sum widens, a frame moves the bytes.
+dictionary, a group key stays a code, a sum widens, a frame moves the bytes. Numbers of 8 bytes and views that lie aligned in
+memory from Arrow are in flight as they lie: if all rows of the batch count, keys, sums and expressions read them there, and no register is filled.
 
 **Shared at rest, slices in flight.** What Python can see is a frame in `ffi`: a list of places, and `Shared` owners of the memory
 that they point to. Each column of a table that we made is an owner, and so is what an Arrow stream brought. Operators never touch
@@ -238,7 +239,8 @@ and are gathered by whichever step reads them next, a batch at a time. Large sor
 after a sort gathers only the columns it tests.
 
 A result that is only picked from tables is written column by column straight to its place, a unit at a time, and not through the
-buffers of a batch. That takes a third off the time of a wide join.
+buffers of a batch. That takes a third off the time of a wide join. If a table lies in blocks of 131,072 rows, as ours do, the number of a row tells its block. Arrow's blocks
+have any length, so that has to hold for all of them, and the last may only be shorter.
 
 A sink is a trait. A source can't be one, because Blood's traits are pure and a source reads files. So every source has
 the same few functions, and `exec` holds a tag and picks the source once per batch and column, which costs nothing
@@ -258,7 +260,7 @@ files get row groups of a whole unit.
 57,000 page faults, which is as much time as the join. macOS keeps what a process has freed, but as memory in use: it stayed at 3.2 GB after the join's result
 was gone, and when memory gets short the kernel compresses that garbage and unpacks it again. So `csrc/memory.c` keeps freed buffers of 128 KiB and more
 itself, up to an eighth of the machine's memory. After a second without a query it tells the kernel that their content is garbage. They no longer count
-as ours then, and the kernel may take them for nothing.
+as ours then, and the kernel may take them for nothing. On Linux, where the kernel takes them at once, a thread of our own does this and ends when nothing is left to do.
 
 What a query has freed may be of no use for the rest of it: small arrays when it wants large ones. Such leftovers once made a group-by with 5M groups
 peak at 525 MiB instead of 390. So a request also gets a buffer one size larger, and when new memory is needed, leftovers are unmapped until all buffers
@@ -290,7 +292,11 @@ reports the rows where it did, and they count only if the row is still selected 
 per value, so there are two kinds of tables whatever the keys. A unit aggregates into its own small table. If its keys turn out mostly
 distinct, or the table gets more groups than an eighth of the unit's rows, the table is given up and the unit's remaining rows are
 partitioned by hash, in runs of 65,536 so that a run fits the cache. Each partition is then merged into a table sized from its row
-count. The choice depends only on the data.
+count. The choice depends only on the data. Text and packed keys stay in the memory of the unit that brought them until the result is written; a merged
+table only says which unit that was.
+
+Whole numbers within a range of 65,536 in a unit's first batch find their group in an array and aren't hashed. The unit goes over to hashing, and puts the groups it has into
+the index, once a key is outside of that range or comes as a dictionary code. Until then the index knows nothing of the array's groups.
 
 Packing several keys is slow, so a unit first numbers the values of each key by itself. The numbers are the digits of a code that finds
 the group in a list, and only a new group is packed. If more than 262,144 codes are possible, the unit packs from there on.

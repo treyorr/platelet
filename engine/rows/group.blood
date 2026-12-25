@@ -52,7 +52,7 @@ fn part_bits(input: u64, target: u64) -> u64 {
 const RUN: u64 = 131072
 struct Rest<K> {
     keys: Vec<K>
-    hashes: Vec<u64>        // precomputed 64-bit key hash, filled by `scatter`
+    hashes: Vec<u64>        // filled by `scatter`; empty for keys that are quick to hash
     heap: Vec<u8>
     key_valid: Vec<u8>      // empty when every key is there
     rows: Vec<u32>          // as in `Groups.first`

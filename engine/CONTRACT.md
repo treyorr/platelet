@@ -28,10 +28,12 @@ Column.sized(ty, rows) -> Column                        zeros or empty strings, 
 Column.append(mut c, l: Lane, mut r: Register)          the rows of a lane that count; r is scratch
 Column.put(mut c, xs: [u64], at: [u32])                 values in flight to rows `at`, narrowed; not text
 Column.put_word(mut c, at, x)                           one value, 8-byte types only
+Column.put_cell(mut c, at, x)                           one value of any type but text, narrowed
 Column.put_text(mut c, at, v: View, from: [u8])         one text, copied out of the heap `from`
 Column.put_view(mut c, at, v: View)                     one text that is in c.heap already
 Column.set_null(mut c, at)                              after the put, once per row
-struct ColumnView { ty, rows, data: [u8], heap: [u8], valid: [u8], shift }       borrowed, ours or foreign
+struct ColumnView { ty, rows, data: [u8], words: [u64], views: [View], heap: [u8], valid: [u8], shift }       borrowed, ours or foreign
+                                                        words, views: data once more, if ffi could make such a slice; else empty
 struct TableView { width, rows: Vec<u64>, cols: Vec<ColumnView> }                columns block by block
 Column.view() -> ColumnView   Table.view() -> TableView
 
@@ -40,6 +42,8 @@ struct Lane { ty, rows, kept, sel: [u64], valid: [u64], held: Held, width, bytes
 enum Held { Plain Words Views Bits Codes }              one column of a batch, not decoded yet
 Lane.load(mut r: Register)                              the rows that count, dense and widened, with null flags
 Lane.load_nulls(mut r)   .load_codes(mut r)   .load_bits(mut r)                 only the null flags; the codes; a Boolean as a bitmap
+Lane.is_direct_words() -> bool   .is_direct_views()     the values of all rows are in l.words or l.views, and the flags in l.valid: no need to load.
+                                                        Whoever then doesn't load must not read the register either
 struct Register { rows, words, views, codes, heap, valid, nulls: bool }          buffers in flight, reused
 Register.new() -> Register   .flags() -> [u64]          flags: empty when nothing is null
 Register.lane(ty) -> Lane                               the values in words or views

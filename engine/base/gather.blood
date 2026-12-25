@@ -30,9 +30,9 @@ priv fn copy_unit(s: TableScan, lanes: [u64], from: u64, n: u64, mut at: Vec<Reg
             let uniform = !near && is_uniform(s.shelves[spot.shelf], spot.column)
             if (near || uniform) && known[spot.shelf] == 0 {
                 find_missing(picks, mut at[spot.shelf])
-                if uniform && !at[spot.shelf].nulls { scan_runs(picks, mut runs[spot.shelf]) }
                 known[spot.shelf] = 1
             }
+            if uniform && !at[spot.shelf].nulls && runs[spot.shelf].len() == 0 { scan_runs(picks, mut runs[spot.shelf]) }
             if !near && !uniform && known[spot.shelf] < 2 {
                 locate(s.shelves[spot.shelf], picks, mut at[spot.shelf])
                 known[spot.shelf] = 2
@@ -134,13 +134,15 @@ priv fn text_bytes(views: [u8]) -> u64 {
 
 /// Whether a column is in one block and has no nulls, so that the numbers of its rows are their places.
 priv fn is_near(s: Shelf, column: u64) -> bool { s.blocks() == 1 && s.starts[1] > 0 && s.column(0, column).valid.len() == 0 && !(s.cols[column].ty is .Boolean) }
-/// Whether a multi-block column has uniform `BLOCK`-sized blocks (except possibly the last) and no nulls.
+/// Whether a column without nulls is in several blocks of `BLOCK` rows, so that a row's number tells its block. Only the last may have fewer.
+/// Blocks from Arrow are as long as whoever made them liked, the last one too.
 priv fn is_uniform(s: Shelf, column: u64) -> bool {
     let blocks = s.blocks()
     if blocks <= 1 || s.cols[column].ty is .Boolean { return false }
     for b in 0..blocks {
         if s.column(b, column).valid.len() > 0 { return false }
-        if b + 1 < blocks && s.starts[b + 1] - s.starts[b] != BLOCK { return false }
+        let rows = s.starts[b + 1] - s.starts[b]
+        if rows > BLOCK || (b + 1 < blocks && rows != BLOCK) { return false }
     }
     true
 }

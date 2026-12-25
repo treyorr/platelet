@@ -6,6 +6,8 @@ const NONE: u32 = 4294967295
 /// A group key. Text keys point into a heap that travels beside them.
 pub trait Key {
     fn hash(k: Self, heap: [u8], seed: base.Seed) -> u64;
+    /// Whether hashing costs more than keeping the 8 bytes it gives.
+    fn slow_hash() -> bool;
     fn same(a: Self, ah: [u8], b: Self, bh: [u8]) -> bool;
     fn same_ref(a: Self, heaps: [Vec<u8>], b: Self, bh: [u8]) -> bool;
     fn tag(k: Self, heap_id: u32) -> Self from {};
@@ -44,6 +46,8 @@ impl Key for u64 {
     @inline(always)
     fn hash(k: u64, heap: [u8], seed: base.Seed) -> u64 { mix(k ^ seed.a, seed.b) }
     @inline(always)
+    fn slow_hash() -> bool { false }
+    @inline(always)
     fn same(a: u64, ah: [u8], b: u64, bh: [u8]) -> bool { a == b }
     @inline(always)
     fn same_ref(a: u64, heaps: [Vec<u8>], b: u64, bh: [u8]) -> bool { a == b }
@@ -70,6 +74,8 @@ impl Key for u64 {
 impl Key for base.View {
     @inline(always)
     fn hash(k: base.View, heap: [u8], seed: base.Seed) -> u64 { base.View.hash(k, heap, seed) }
+    @inline(always)
+    fn slow_hash() -> bool { true }
     @inline(always)
     fn same(a: base.View, ah: [u8], b: base.View, bh: [u8]) -> bool { base.View.same(a, ah, b, bh) }
     @inline(always)
@@ -239,6 +245,17 @@ fn assign_tail_u64(keys: [u64], valid: [u64], from: u64, row: u64, mut g: Groups
     }
 }
 
+/// Goes over from the direct array to hashing, for keys that come in another form than a run of numbers. The slots know nothing of the
+/// groups that the array opened, and the array would never hear of those that are opened from now on.
+fn leave_direct<K: Key + std.Copy>(mut ix: Index, g: Groups<K>) {
+    if ix.direct_mode == 1 {
+        let want: u64 = 1024
+        while want < (g.keys.len() + 1) * 2 { want *= 2 }
+        build_index<K>(mut ix, g, want)
+    }
+    ix.direct_mode = 2
+}
+
 /// Makes room for `more` groups on top of those in `g`.
 fn reserve_index<K: Key + std.Copy>(mut ix: Index, g: Groups<K>, more: u64) {
     let want = if ix.slots.len() == 0 { 1024 } else { ix.slots.len() }
@@ -328,19 +345,20 @@ fn find_ref<K: Key + std.Copy>(key: K, hv: u64, heap_id: u32, src_heap: [u8], he
     id.to_u32()
 }
 
-/// Group ids for a run of keys with precomputed hashes, referencing `heaps[heap_id]` zero-copy.
+/// Group ids for a run of keys, with their hashes unless those are quick to make, referencing `heaps[heap_id]` zero-copy.
 @inline(never)
-fn assign_hashed_ref<K: Key + std.Copy>(keys: [K], hashes: [u64], heap_id: u32, heaps: [Vec<u8>], valid: [u64], row: u64, mut g: Groups<K>, mut ix: Index, mut out: [u32]) requires keys.len == out.len && keys.len == hashes.len {
+fn assign_hashed_ref<K: Key + std.Copy>(keys: [K], hashes: [u64], heap_id: u32, heaps: [Vec<u8>], valid: [u64], row: u64, mut g: Groups<K>, mut ix: Index, mut out: [u32]) requires keys.len == out.len {
     assign_hashed_slots_ref<K>(keys, hashes, heap_id, heaps[heap_id.to_u64()], heaps, valid, row, mut g, mut ix.slots.view_of_mut(), mut out)
 }
 
 @inline(never)
-fn assign_hashed_slots_ref<K: Key + std.Copy>(keys: [K], hashes: [u64], heap_id: u32, src_heap: [u8], heaps: [Vec<u8>], valid: [u64], row: u64, mut g: Groups<K>, mut slots: [u64], mut out: [u32]) requires keys.len == out.len && keys.len == hashes.len && slots.len > 0 {
+fn assign_hashed_slots_ref<K: Key + std.Copy>(keys: [K], hashes: [u64], heap_id: u32, src_heap: [u8], heaps: [Vec<u8>], valid: [u64], row: u64, mut g: Groups<K>, mut slots: [u64], mut out: [u32]) requires keys.len == out.len && slots.len > 0 {
+    let seed = g.seed
     if valid.len() == 0 {
-        for i in 0..keys.len() { out[i] = find_ref<K>(keys[i], hashes[i], heap_id, src_heap, heaps, row.wrapping_add(i), mut g, mut slots) }
+        for i in 0..keys.len() { out[i] = find_ref<K>(keys[i], if Key.slow_hash<K>() { hashes[i] } else { Key.hash<K>(keys[i], src_heap, seed) }, heap_id, src_heap, heaps, row.wrapping_add(i), mut g, mut slots) }
     } else {
         for i in 0..keys.len() {
-            out[i] = if set(valid, i) { find_ref<K>(keys[i], hashes[i], heap_id, src_heap, heaps, row.wrapping_add(i), mut g, mut slots) } else { find_null<K>(row.wrapping_add(i), mut g) }
+            out[i] = if set(valid, i) { find_ref<K>(keys[i], if Key.slow_hash<K>() { hashes[i] } else { Key.hash<K>(keys[i], src_heap, seed) }, heap_id, src_heap, heaps, row.wrapping_add(i), mut g, mut slots) } else { find_null<K>(row.wrapping_add(i), mut g) }
         }
     }
 }
@@ -348,6 +366,7 @@ fn assign_hashed_slots_ref<K: Key + std.Copy>(keys: [K], hashes: [u64], heap_id:
 /// Group ids for dictionary codes, hashing each entry once: `known` maps a code to its group.
 @inline(never)
 fn assign_codes<K: Key + std.Copy>(codes: [u32], dict: [K], heap: [u8], valid: [u64], row: u64, mut known: Vec<u32>, mut g: Groups<K>, mut ix: Index, mut out: [u32]) requires codes.len == out.len {
+    leave_direct<K>(mut ix, g)
     for i in 0..codes.len() {
         if valid.len() != 0 && !set(valid, i) {
             out[i] = find_null<K>(row.wrapping_add(i), mut g)

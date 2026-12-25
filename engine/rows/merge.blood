@@ -40,7 +40,7 @@ fn scatter<K: Key + std.Copy>(move r: Rest<K>, bits: u64, seed: base.Seed) -> (R
     let out = Rest.new<K>(r.values.len())
     if n == 0 { return (out, []) }
     let part: Vec<u16> = Vec.filled(n, 0)
-    let raw_h: Vec<u64> = Vec.filled(n, 0)
+    let hashes: Vec<u64> = Vec.filled(if Key.slow_hash<K>() { n } else { 0 }, 0)
     let at: Vec<u32> = Vec.filled(1u64 << bits, 0)
     for i in 0..n {
         if r.key_valid.len() != 0 && r.key_valid[i] == 0 {
@@ -49,7 +49,7 @@ fn scatter<K: Key + std.Copy>(move r: Rest<K>, bits: u64, seed: base.Seed) -> (R
         } else {
             let h = Key.hash<K>(r.keys[i], r.heap, seed)
             let p = part_of(h, bits)
-            raw_h[i] = h
+            if Key.slow_hash<K>() { hashes[i] = h }
             part[i] = p.to_u16()
             at[p] = at[p].wrapping_add(1)
         }
@@ -58,8 +58,10 @@ fn scatter<K: Key + std.Copy>(move r: Rest<K>, bits: u64, seed: base.Seed) -> (R
     let keys: Vec<K> = Vec.filled(n, Key.blank<K>())
     scatter_by(part, r.keys, at, mut keys.view_of_mut())
     out.keys = move keys
-    out.hashes = Vec.filled(n, 0)
-    scatter_by(part, raw_h, at, mut out.hashes.view_of_mut())
+    if Key.slow_hash<K>() {
+        out.hashes = Vec.filled(n, 0)
+        scatter_by(part, hashes, at, mut out.hashes.view_of_mut())
+    }
     out.heap = move r.heap
     out.rows = Vec.filled(n, 0)
     scatter_by(part, r.rows, at, mut out.rows.view_of_mut())
@@ -181,7 +183,7 @@ fn merge_groups_ref<K: Key + std.Copy>(x: Part<K>, from: [u32], heaps: [Vec<u8>]
 
 fn merge_rows_ref<K: Key + std.Copy>(r: Rest<K>, heap_id: u32, heaps: [Vec<u8>], a: u64, b: u64, cells: [Cell], mut m: Merger, mut g: Groups<K>) {
     let old = g.keys.len()
-    assign_hashed_ref<K>(r.keys.view_of()[a..b], r.hashes.view_of()[a..b], heap_id, heaps, bits_of(r.key_valid, a, b), 0, mut g, mut m.index, mut m.ids.slice_mut(0, b - a))
+    assign_hashed_ref<K>(r.keys.view_of()[a..b], if Key.slow_hash<K>() { r.hashes.view_of()[a..b] } else { r.hashes.view_of() }, heap_id, heaps, bits_of(r.key_valid, a, b), 0, mut g, mut m.index, mut m.ids.slice_mut(0, b - a))
     // `assign` numbered new groups by their place in this step.
     for i in old..g.keys.len() { g.first[i] = r.rows[a + g.first[i].to_u64()] }
     widen<K>(mut g, cells, [])
