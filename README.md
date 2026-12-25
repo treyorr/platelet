@@ -42,12 +42,12 @@ Oslo        2     11.6
 
 | | | | |
 |---|---|--:|--:|
-| **15x less memory** | group a 50M-row Parquet file | pandas 3,132 MiB | **platelet 197 MiB** |
-| **25x faster** | sort 10M rows | pandas 1,067.5 ms | **platelet 41.9 ms** |
-| **4x faster** | filter a sorted column in a 10M-row Parquet file | Polars 6.4 ms | **platelet 1.5 ms** |
-| **23x smaller** | download | Polars 46.6 MB | **platelet 2.0 MB** |
+| **15x less memory** | group a 50M-row Parquet file | pandas 3,127 MiB | **platelet 199 MiB** |
+| **25x faster** | sort 10M rows | pandas 1,082.2 ms | **platelet 42.8 ms** |
+| **5x faster** | filter a sorted column in a 10M-row Parquet file | Polars 6.4 ms | **platelet 1.3 ms** |
+| **24x smaller** | download | Polars 46.6 MB | **platelet 1.9 MB** |
 
-It beats Polars' streaming engine in 23 of 25 queries, and pandas in all 18 that have a pandas version. The memory savings are for queries on files: on data
+It beats Polars' streaming engine in all 25 queries, and pandas in all 18 that have a pandas version. The memory savings are for queries on files: on data
 that is in memory already, platelet often takes more than the others. Measured on an Apple M4. [All results, the method and the caveats](https://github.com/treyorr/platelet/blob/main/docs/benchmarks.md)
 
 The 25 queries are scans, filters, group-bys, single joins and sorts on generated data, one or two tables at a time, on one Apple M4. In the 22 queries

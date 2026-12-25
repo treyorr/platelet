@@ -46,6 +46,7 @@ nav a, .results a { display: flex; align-items: center; min-height: 44px; min-wi
 h1 { position: absolute; left: 0.015em; top: calc(0.8 * var(--u)); font-size: calc(13.4 * var(--u)); letter-spacing: -0.035em; }
 .start { position: absolute; z-index: 1; right: 0; top: calc(10 * var(--u)); width: calc(28 * var(--u)); }
 .lede { font-size: calc(2.67 * var(--u)); white-space: nowrap; }
+.claim { margin-block: calc(0.8 * var(--u)) calc(0.4 * var(--u)); text-wrap: balance; }
 .cells { position: absolute; inset: auto 0 calc(3.5 * var(--u) + 21px); display: flex; align-items: flex-end; }
 .cells > div { position: relative; display: flex; flex-direction: column; align-items: center; text-align: center; }
 .cells .polars { margin-left: calc(3 * var(--u)); }
@@ -85,6 +86,8 @@ h1 { position: absolute; left: 0.015em; top: calc(0.8 * var(--u)); font-size: ca
 .times { display: flex; align-items: baseline; font-size: var(--digits); letter-spacing: -0.035em; }
 .times svg { height: 0.508em; margin-left: 0.005em; fill: currentColor; }
 .words { font-size: calc(3.4 * var(--c)); line-height: 1.08; white-space: nowrap; }
+/* Where platelet's bar is long, the multiple has no room beside it. */
+.long .less { position: static; justify-content: flex-end; margin-top: calc(2 * var(--c)); line-height: 1; }
 .results { margin-top: calc(6 * var(--c)); }
 
 .code { margin-top: var(--gap); }
@@ -97,7 +100,7 @@ h1 { position: absolute; left: 0.015em; top: calc(0.8 * var(--u)); font-size: ca
 .holder { position: absolute; left: calc(-1.935 * var(--r)); top: calc(50% - var(--r)); width: calc(2 * var(--r)); }
 
 /* The longest line is as wide as the page. */
-.features { margin-top: var(--gap); padding: 0; list-style: none; font-size: calc(10.2 * var(--c)); line-height: 1.17; white-space: nowrap; }
+.features { margin-top: var(--gap); padding: 0; list-style: none; font-size: calc(7.8 * var(--c)); line-height: 1.17; white-space: nowrap; }
 .features a { text-decoration-thickness: 0.04em; text-underline-offset: 0.12em; }
 
 /* The ending has the places of the video's last scene, which is 1920 by 1080 units. The crowd comes from beyond the edge of the page. */
@@ -117,6 +120,7 @@ footer { --k: calc(var(--c) / 19.2); --left: max(0px, 50% - 880px); position: re
   h1 { font-size: calc(28 * var(--u)); margin-left: 0.01em; }
   .start { width: auto; margin-top: calc(5 * var(--u)); }
   .lede { font-size: calc(8 * var(--u)); }
+  .claim { margin-block: calc(3 * var(--u)) calc(1 * var(--u)); }
   .cells { margin-top: calc(3 * var(--u)); justify-content: space-between; }  /* the discs curve away from each other, so the boxes may overlap */
   .cells .polars { margin-left: calc(1.1 * var(--u)); }
   .cells .platelet { margin-left: calc(-8 * var(--u)); }
@@ -140,6 +144,7 @@ footer { --k: calc(var(--c) / 19.2); --left: max(0px, 50% - 880px); position: re
   .half .who { flex: none; width: calc(var(--v) * (100% + var(--in)) - var(--in)); }  /* its number stands behind the bar */
   .less { position: static; margin-top: calc(4 * var(--c)); gap: calc(3 * var(--c)); }
   .words { font-size: calc(6.8 * var(--c)); }
+  .long .less { justify-content: flex-start; margin-top: calc(4 * var(--c)); }
 
   .source { margin-top: calc(9 * var(--c)); font-size: calc(3.9 * var(--c)); line-height: 1.7; }
   /* Here it sits on the slip and pulls it up, so that the text has the whole width. Its picture is mirrored at the diagonal, which leaves the light where it was. */

@@ -1,5 +1,5 @@
 import { FAR, settle } from "./crowd.mjs";
-import { LIBRARIES, NAMES, claims, download, importMs, mb } from "./data.mjs";
+import { LIBRARIES, NAMES, claims, download, mb } from "./data.mjs";
 import { UNIT, engrave, grain, rod } from "./engrave.mjs";
 import { escape, highlight } from "./highlight.mjs";
 import { holding, holdingBack, picture, seated, sitting, tiny } from "./poses.mjs";
@@ -7,7 +7,8 @@ import { holding, holdingBack, picture, seated, sitting, tiny } from "./poses.mj
 const GITHUB = "https://github.com/treyorr/platelet";
 const PYPI = "https://pypi.org/project/platelet/";
 const TITLE = "platelet: DataFrames for Python";
-const DESCRIPTION = `DataFrames for Python. Reads like Polars. A ${mb(download.platelet)} download, and no dependencies.`;
+const CLAIM = "On PDS-H at SF 10: faster than Polars, in a third of the memory.";
+const DESCRIPTION = `DataFrames for Python. Reads like Polars. ${CLAIM} A ${mb(download.platelet)} download, and no dependencies.`;
 
 // ---- Cells
 
@@ -56,7 +57,7 @@ const crowd = `<svg class="crowd" viewBox="${-FAR} -150 ${FAR + 700} 1250"><defs
 const ending = `<footer>
   <div class="flow" aria-hidden="true">${crowd}${platelet(picture(holdingBack))}</div>
   <div class="last">
-    <p class="line">It stops <br>the bleeding.</p>
+    <p class="line">Try it on <br>your data.</p>
     ${command}
     <nav aria-label="Links"><a href="/docs/">Docs</a> <a href="${GITHUB}">GitHub</a> <a href="${PYPI}">PyPI</a></nav>
   </div>
@@ -81,7 +82,7 @@ const fit = ({ library, text, share: part }) => {
 };
 
 const race = ({ id, title, task, words, unit, times: n, bars }) => `
-  <section class="race" aria-labelledby="${id}" data-unit="${unit}">
+  <section class="race${bars.at(-1).share > 0.2 ? " long" : ""}" aria-labelledby="${id}" data-unit="${unit}">
     <div class="task"><h2 id="${id}">${title}</h2> <p>${task}</p></div>
     <div class="lanes">${bars.map((bar) => `
       <p class="lane ${fit(bar)}" style="--v:${round(bar.share)}" data-x="${bar.x.toFixed(3)}"><i></i><span class="who">${NAMES[bar.library]}</span> <b>${bar.text}</b></p>`).join("")}
@@ -91,7 +92,7 @@ const race = ({ id, title, task, words, unit, times: n, bars }) => `
 
 // ---- Page
 
-const FEATURES = ["No dependencies.", `Imports in ${importMs.replace(" ", "&nbsp;")}.`, "Arrow in, Arrow out.", `Written in <a href="https://blood-lang.org">Blood</a>.`];
+const FEATURES = ["macOS and Linux.", "No dependencies.", "Streams results to disk.", "Catchable memory limits.", "Reads globs and bytes.", "Zero-copy Arrow.", `Written in <a href="https://blood-lang.org">Blood</a>.`];
 
 const image = ({ d, width, height }, paint) => `url("data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><path ${paint} d="${d}"/></svg>`).replaceAll("%20", " ").replaceAll("%2F", "/").replaceAll("%3D", "=")}")`;
 /** The style sheet with the drawings of the bars filled in. */
@@ -135,6 +136,7 @@ export const page = ({ css, js, code, output }) => `<!doctype html>
     <h1>platelet</h1>
     <div class="start">
       <p class="lede">DataFrames for Python.</p>
+      <p class="claim">${CLAIM}</p>
       ${command}
     </div>
     <p class="small">Download size, to scale.</p>
