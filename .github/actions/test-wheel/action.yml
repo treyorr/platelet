@@ -17,6 +17,8 @@ runs:
         python-version: "3.14"
     - name: Limits and the whole suite, on the newest Python
       shell: bash
+      env:
+        PLATELET_REQUIRE_PDSH: "1" # its queries and data are fetched and made here, and may not be skipped
       run: |
         python -m venv "$RUNNER_TEMP/newest"
         "$RUNNER_TEMP/newest/bin/pip" install -q -r .github/requirements-test.txt "${{ inputs.dist }}"/*.whl
