@@ -155,6 +155,23 @@ def test_explain_shows_what_a_join_reads(pl):
     assert 'join cross  [' in f.join(f.select("x").rename({"x": "y"}), how="cross").explain()
 
 
+def test_filters_move_below_joins(pl):
+    f = pl.from_arrow(pa.table({"k": [1], "a": [1], "b": [1.0]}))
+    g = f.join(f.rename({"a": "c", "b": "d"}).sort("c"), on="k").filter(pl.col("a") > 1, pl.col("d") < 2, pl.col("a") != pl.col("c"))
+    assert g.explain().splitlines() == [
+        "frame: all 3 columns",
+        'filter ("a" > 1)',
+        'join inner on "k" = "k"  [holds all rows]',
+        "    frame: all 3 columns",
+        '    rename "a", "c", "b", "d"',
+        '    filter ("d" < 2)',
+        '    sort "c"  [holds all rows]',
+        'filter ("a" != "c")']
+    # A division by zero must not be met by rows that weren't there before, and validate sees all rows.
+    late = f.join(f, on="k", validate="1:1").filter(pl.col("a") > 1, pl.col("a_right") // pl.col("a") > 1).explain().splitlines()
+    assert late[0].startswith("frame") and late[1].startswith("join") and late[-1].startswith("filter"), late
+
+
 def test_ctrl_c_stops_a_query():
     out = run("""
 import os, signal, threading, time, numpy as np, platelet as pl, pyarrow as pa

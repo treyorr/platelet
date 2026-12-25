@@ -176,6 +176,35 @@ case("join/texts that differ late", lambda pl, f: f.t.join(f.u, on="a", how="lef
 case("join/texts that only together are the same", lambda pl, f: f.t.join(f.u, on=["a", "b"]),
      tables={"t": {"a": ["ab", "a", ""], "b": ["c", "bc", "abc"], "n": [1, 2, 3]}, "u": {"a": ["a", "", "abc"], "b": ["bc", "abc", ""], "w": [1, 2, 3]}})
 
+# Conditions behind a join that move to one of its sides, and some that mustn't.
+LATER = {
+    "left": lambda pl: pl.col("i") > 0,
+    "right": lambda pl: pl.col("w") > 0,
+    "right, null": lambda pl: pl.col("w").is_null(),
+    "key": lambda pl: pl.col("k") > 1,
+    "same name": lambda pl: pl.col("i_right") > 10,
+    "either": lambda pl: ((pl.col("i") > 0) & (pl.col("w") > 1)) | ((pl.col("i") < -5) & (pl.col("w") < 3)),
+    "either, one says nothing": lambda pl: (pl.col("i") > 0) | (pl.col("w") > 1),
+    "both": lambda pl: (pl.col("i") > 0) & (pl.col("w") > 0) & (pl.col("i") > pl.col("i_right")),
+}
+for how in ("inner", "left", "full"):
+    for name, later in LATER.items():
+        frame(f"join {how}/filtered later, {name}", lambda pl, f, how=how, later=later: (
+            f.t.select("id", "k", "i").join(f.r.with_columns(w=pl.col("i") // 10 % 5), on="k", how=how).filter(later(pl))), shapes=("65", "1025"))
+for how in ("semi", "anti"):
+    frame(f"join {how}/filtered later", lambda pl, f, how=how: f.t.select("id", "k").join(f.r, on="k", how=how).filter(pl.col("id") > 9, pl.col("k") < 3))
+frame("join cross/filtered later", lambda pl, f: f.t.select("id", "k").join(f.r, how="cross").filter(pl.col("i") > 10, pl.col("id") > 5, pl.col("k") == pl.col("k_right")))
+frame("filter/moves through other steps", lambda pl, f: (
+    f.t.select("id", "k", "i", "x").sort("i", "id").rename({"i": "k", "k": "i"}).with_columns(y=pl.col("k") + 1, z="i").drop("x").filter(pl.col("z") > 1, pl.col("k") < 5, pl.col("y") > 0)))
+frame("filter/behind a window", lambda pl, f: (
+    f.t.select("id", "i").sort("id").with_columns(before=pl.col("i").shift(1)).sort("id").filter(pl.col("i") > 0)))
+frame("filter/behind a filter that needs all rows", lambda pl, f: (
+    f.t.select("id", "x").sort("id").filter(pl.col("x") > pl.col("x").mean()).filter(pl.col("id") > 9)))
+frame("filter/behind a slice", lambda pl, f: f.t.select("id", "i").sort("id").head(20).filter(pl.col("i") > 0))
+frame("filter/behind a group_by", lambda pl, f: (
+    f.t.group_by("k").agg(pl.col("i").sum(), n=pl.col("i").max()).filter(pl.col("k") > 1, pl.col("n") > 2).sort("k")), shapes=("65", "1025"))
+frame("filter/a join that is filtered twice", lambda pl, f: (
+    f.t.select("id", "k").join(f.r.select("k", "i"), on="k").filter(pl.col("i") > 10).join(f.t.select("id", "j"), on="id").filter(pl.col("j") > 0, pl.col("i") < 14)))
 frame("join semi/a key that is an expression", lambda pl, f: f.t.select("id", "i").join(f.r, left_on=pl.col("i") % 5, right_on=pl.col("k") + 1, how="semi"))
 frame("join full/keys that are expressions", lambda pl, f: f.t.select("id", "i").join(f.r, left_on=pl.col("i") % 5, right_on=pl.col("k") + 1, how="full"))
 frame("join inner/keys that are expressions", lambda pl, f: f.t.select("id", "i").join(f.r, left_on=pl.col("i") % 5, right_on=pl.col("k") + 1))

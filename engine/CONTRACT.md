@@ -232,6 +232,7 @@ The bytes of plans and schemas: `exec/decode.blood`. The names of functions: `ex
 Store    the tables a query holds and the lists of rows picked from them
 Rel      rows made of parts of those tables, side by side
 Program  expressions over the columns of an input, each operation once
+early    a plan with its filters moved to where rows come from
 Flow     a source (rows in memory or a File), a program, the tests its rows must pass, and what each column of the frame is made of
 settle   runs a flow and leaves one that reads what came out
 resolve  replaces the parts of an expression that need all rows (aggregates, windows) by columns

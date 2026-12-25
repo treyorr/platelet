@@ -10,7 +10,8 @@ pub fn explain(plan: [u8], given: [Given]) -> str needs { std.sys.Fs, std.tasks.
 
 // `write_plan` calls itself for each frame within a frame, so it keeps its own locals few, and the lines are made by
 // functions that it doesn't inline. Nesting at its deepest has to fit a small stack, which tests/test_engine.py checks.
-fn write_plan(nodes: [Node], given: [Given], want: Wanted, indent: str, mut out: Vec<str>) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+fn write_plan(written: [Node], given: [Given], want: Wanted, indent: str, mut out: Vec<str>) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let nodes = early(written.to_vec(), given)?
     let found = dry_run(nodes, given)?
     let wants = needs_of(nodes[1..], found, want)?
     write_source(nodes, found[0].fields, wants[0], indent, mut out)?

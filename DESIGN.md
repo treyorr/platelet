@@ -230,7 +230,14 @@ only valid while something later still uses the buffer.
 The answer is the new schema or an error, so checking keeps no state and leaks no handles. `collect()`
 sends the whole plan.
 
-**Flows.** There is no tree that is rewritten until it is good. The steps are applied one after the other to a *flow*: a source, a
+**Filters move first.** Before a plan runs, each part of a filter goes to where its rows come from: above a sort, above a `group_by` if it
+reads only keys, and to the side of a join that it is about, into the other frame too. Of an `|` that reads both sides, what each branch says
+about one side goes there as well, and the whole stays. Only conditions that can't fail and look at one row alone move, and only over steps
+that look at one row alone or whose answer they can't change. A join with `validate` stops those that would hide rows from the check. So a step
+that would have failed on a row that a later filter leaves out may not fail. This is the one
+rewriting of a plan (`exec/early.blood`), and `explain()` prints its result.
+
+**Flows.** Then the steps are applied one after the other to a *flow*: a source, a
 program of expressions, the tests a row must pass, and which expression each column of the frame is. A filter adds a test, a
 projection changes which expressions the columns are, and nothing runs. So filters and projections are pushed into the scan by
 construction, repeated expressions are one operation, and constants fold as they are added. A step that needs all rows runs the

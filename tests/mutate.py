@@ -31,6 +31,12 @@ class Mutation(NamedTuple):
 
 
 MUTATIONS = [
+    Mutation("outer_push", "a filter moves to the side of a join that may have found nothing",
+             "if inner && !j.join.once_right && only_reads(now, theirs)", "if !j.join.once_right && only_reads(now, theirs)"),
+    Mutation("window_push", "a filter moves in front of a step that sees several rows",
+             "if name != \"group_by\" && any_wide(args)? { break }", ""),
+    Mutation("half_or", "one side of an | is taken for all of it",
+             "let .Some(y) = move b else { return .None }", "let .Some(y) = move b else { return .Some(x) }"),
     Mutation("csv_quotes", "a unit of a CSV file doesn't know that it begins within quotes",
              "odd = odd != (q == 2)", ""),
     Mutation("csv_edge", "a CSV row that begins right where a unit does is lost",

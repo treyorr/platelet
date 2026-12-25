@@ -1,0 +1,268 @@
+/// Moves filters to where rows come from, so that no join or sort holds rows that a later filter leaves out.
+///
+/// Only conditions move that can't fail and look at one row alone. What they answer doesn't depend on where they stand, and neither does the
+/// order of the rows that they leave.
+namespace exec
+
+/// The same plan with its filters moved. Frames within it are left as they are: whoever runs them comes here again.
+@inline(never)
+fn early(move nodes: Vec<Node>, given: [Given]) -> Vec<Node> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if !may_move(nodes) { return move nodes }
+    let found = dry_run(nodes, given)?
+    let m = Moves { stay: [[] for _ in nodes], after: [[] for _ in nodes], within: [[] for _ in nodes], any: false }
+    for i in 1..nodes.len() {
+        if nodes[i] is .Call { name, args, .. } {
+            if name != "filter" { continue }
+            for a in args { m.part(nodes, found, i, a)? }
+        }
+    }
+    if !m.any { return move nodes }
+    let out: Vec<Node> = []
+    for i in 0..nodes.len() {
+        let gone = false
+        if nodes[i] is .Call { name, .. } {
+            if name == "filter" {
+                gone = m.stay[i].len() == 0
+                if !gone { out.push(filter_step(m.stay[i])) }
+            } else if m.within[i].len() > 0 { out.push(narrowed(nodes[i], m.within[i])?) }
+            else { out.push(nodes[i].clone()) }
+        }
+        if m.after[i].len() > 0 { out.push(filter_step(m.after[i])) }
+    }
+    out
+}
+fn filter_step(conditions: [Node]) -> Node { .Call { name: "filter", args: conditions.to_vec(), options: [] } }
+
+/// Whether there is a filter behind a step that it may pass.
+fn may_move(nodes: [Node]) -> bool {
+    let some = false
+    for n in nodes {
+        if n is .Call { name, .. } {
+            if name == "filter" && some { return true }
+            some = some || name == "join" || name == "sort" || name == "group_by"
+        }
+    }
+    false
+}
+
+/// By step: the conditions of a filter that stay, those that a filter behind the step gets, and those for the right side of a join.
+struct Moves { stay: Vec<Vec<Node>>, after: Vec<Vec<Node>>, within: Vec<Vec<Node>>, any: bool }
+
+/// Finds a place for each part of the condition `c`, which stands in step `i`.
+fn Moves.part(mut m: Moves, nodes: [Node], found: [Found], i: u64, c: Node) needs { base.Caller } fails { base.Error } {
+    if c is .Call { name, args, .. } {
+        if name == "and" && args.len() == 2 {
+            m.part(nodes, found, i, args[0])?
+            m.part(nodes, found, i, args[1])?
+            return
+        }
+    }
+    if !is_calm(c) || !m.climb(nodes, found, i, c)? { m.stay[i].push(c.clone()) }
+}
+
+/// Takes a condition, which holds for the columns before step `i`, as far up as it gets. Answers whether it has passed a step that is worth it.
+fn Moves.climb(mut m: Moves, nodes: [Node], found: [Found], i: u64, c: Node) -> bool needs { base.Caller } fails { base.Error } {
+    let now = c.clone()
+    let best: Option<(u64, Node)> = .None
+    let k = i - 1
+    while k > 0 {
+        let .Call { name, args, options } = nodes[k] else { break }
+        let worth = name == "sort" || name == "join"
+        // What sees several rows would see fewer.
+        if name != "group_by" && any_wide(args)? { break }
+        match name {
+            "filter" | "drop" | "sort" => (),
+            "rename" => now = replaced(now, olds(options)),
+            "select" | "with_columns" => {
+                let .Some(x) = before_project(now, args, name == "with_columns")? else { break }
+                now = move x
+            },
+            "group_by" => {
+                let .Int(keys) = options[0] else { break }
+                let .Some(x) = before_project(now, args[0..keys.to_u64()], false)? else { break }
+                now = move x
+                worth = true
+            },
+            "join" => {
+                let left = found[k - 1].fields
+                let j = join_of(args, options, left)?
+                let (ours, theirs) = sides_of(j, left)
+                if !(j.join.how is .Some(.Full)) && !j.join.once_left && only_reads(now, ours) {}
+                else {
+                    let inner = j.join.how is .None || j.join.how is .Some(.Inner)
+                    if inner && !j.join.once_right && only_reads(now, theirs) {
+                        m.within[k].push(replaced(now, theirs))
+                        m.any = true
+                        return true
+                    }
+                    // What stays may still say something about one side alone.
+                    if inner && !j.join.once_left { if implied(now, ours) is .Some(x) { if !m.climb(nodes, found, k, x)? { m.put(k - 1, x) } } }
+                    if inner && !j.join.once_right { if implied(now, theirs) is .Some(x) { m.put_within(k, replaced(x, theirs)) } }
+                    break
+                }
+            },
+            _ => break,
+        }
+        k -= 1
+        if worth { best = .Some((k, now.clone())) }
+    }
+    let .Some(b) = best else { return false }
+    m.put(b.0, b.1)
+    true
+}
+fn Moves.put(mut m: Moves, k: u64, c: Node) {
+    m.after[k].push(c.clone())
+    m.any = true
+}
+fn Moves.put_within(mut m: Moves, k: u64, c: Node) {
+    m.within[k].push(c.clone())
+    m.any = true
+}
+
+/// Whether a condition looks at one row alone and has an answer for every row there may be.
+fn is_calm(n: Node) -> bool {
+    match n {
+        .Column(_) | .Value(_) => true,
+        .Plan { .. } => false,
+        .Call { name, args, .. } => {
+            if !never_fails(name) { return false }
+            for a in args { if !is_calm(a) { return false } }
+            true
+        },
+    }
+}
+@inline(never)
+fn never_fails(name: str) -> bool {
+    let role = try { function(name)?.role } catch { base.Error { .. } => Role.Cast }
+    match role {
+        .Compare(_) | .Between | .IsIn | .And | .Or | .Not | .IsNull | .IsNotNull | .IsNan | .FillNull | .Coalesce | .When => true,
+        .Contains | .StartsWith | .EndsWith | .Lower | .Upper | .Strip | .LenChars | .Part(_) => true,
+        _ => false,
+    }
+}
+
+/// Columns with the names that they have after a step and those that they had before it.
+struct Names { now: Vec<str>, old: Vec<str> }
+fn olds(options: [base.Literal]) -> Names {
+    let out = Names { now: [], old: [] }
+    for i in 0..options.len() / 2 {
+        if options[i * 2] is .Text(a) { if options[i * 2 + 1] is .Text(b) {
+            out.old.push(a.clone())
+            out.now.push(b.clone())
+        } }
+    }
+    out
+}
+fn Names.old_of(x: Names, name: str) -> Option<str> {
+    for i in 0..x.now.len() { if x.now[i] == name { return .Some(x.old[i].clone()) } }
+    .None
+}
+/// The columns that a join takes from each side.
+fn sides_of(a: Sides, left: [base.Field]) -> (Names, Names) {
+    let ours = Names { now: [f.name.clone() for f in left], old: [f.name.clone() for f in left] }
+    let first = a.join.fields.len() - a.join.right.len()
+    let theirs = Names { now: [f.name.clone() for f in a.join.fields[first..]], old: [a.right[i].name.clone() for i in a.join.right] }
+    (ours, theirs)
+}
+struct Sides { join: Joined, right: Vec<base.Field> }
+@inline(never)
+fn join_of(args: [Node], options: [base.Literal], left: [base.Field]) -> Sides needs { base.Caller } fails { base.Error } {
+    if args.len() == 0 { fail garbled() }
+    let .Plan { schema, .. } = args[0] else { fail garbled() }
+    let Schema { fields: right, .. } = Schema.decode(schema)?
+    Sides { join: Joined.of(args, options, left, right)?, right: move right }
+}
+
+fn any_wide(args: [Node]) -> bool fails { base.Error } {
+    for a in args { if has_wide(a)? { return true } }
+    false
+}
+
+/// Whether an expression reads columns, and all of them are among these.
+fn only_reads(n: Node, of: Names) -> bool { reads_some(n) && reads_none_but(n, of) }
+fn reads_some(n: Node) -> bool {
+    match n {
+        .Column(_) => true,
+        .Call { args, .. } => {
+            for a in args { if reads_some(a) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+fn reads_none_but(n: Node, of: Names) -> bool {
+    match n {
+        .Column(name) => of.old_of(name) is .Some(_),
+        .Call { args, .. } => {
+            for a in args { if !reads_none_but(a, of) { return false } }
+            true
+        },
+        _ => true,
+    }
+}
+/// The expression over the columns as they were called before.
+fn replaced(n: Node, names: Names) -> Node {
+    match n {
+        .Column(name) => if names.old_of(name) is .Some(x) { .Column(x) } else { n.clone() },
+        .Call { args, .. } => with_args(n, [replaced(a, names) for a in args]),
+        _ => n.clone(),
+    }
+}
+
+/// The condition as it is before a `select` or `with_columns`, if that hands on all columns in it as they are.
+fn before_project(c: Node, args: [Node], more: bool) -> Option<Node> fails { base.Error } {
+    let names = Names { now: [], old: [] }
+    let made = Names { now: [], old: [] }
+    for a in args {
+        if has_wide(a)? || unique_of(a) is .Some(_) { return .None }
+        let name = name_of(a)?
+        if bare_name(a) is .Some(old) {
+            names.now.push(name.clone())
+            names.old.push(move old)
+        } else { made.now.push(name.clone()) }
+    }
+    if more { if reads_any(c, made) { return .None } }
+    else if !reads_none_but(c, names) { return .None }
+    .Some(replaced(c, names))
+}
+fn reads_any(n: Node, of: Names) -> bool {
+    match n {
+        .Column(name) => of.now.contains(name),
+        .Call { args, .. } => {
+            for a in args { if reads_any(a, of) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// What a condition that needs both sides of a join says about the columns `of` one of them: if one of several things has to hold, then
+/// one of what each says about that side.
+fn implied(n: Node, of: Names) -> Option<Node> {
+    if only_reads(n, of) { return .Some(n.clone()) }
+    let .Call { name, args, .. } = n else { return .None }
+    if args.len() != 2 { return .None }
+    if name != "or" && name != "and" { return .None }
+    let a = implied(args[0], of)
+    let b = implied(args[1], of)
+    if name == "and" {
+        if a is .None { return move b }
+        if b is .None { return move a }
+    }
+    let .Some(x) = move a else { return .None }
+    let .Some(y) = move b else { return .None }
+    .Some(call(name, [move x, move y]))
+}
+
+/// A join whose other frame is filtered first.
+@inline(never)
+fn narrowed(n: Node, conditions: [Node]) -> Node fails { base.Error } {
+    let .Call { args, .. } = n else { fail garbled() }
+    let inner = args.clone()
+    if args[0] is .Plan { schema, nodes } {
+        let steps = nodes.clone()
+        steps.push(filter_step(conditions))
+        inner[0] = .Plan { schema: schema.clone(), nodes: move steps }
+    }
+    with_args(n, move inner)
+}

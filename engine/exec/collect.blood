@@ -78,7 +78,8 @@ fn from_given(move g: Given, mut st: Store) -> Flow needs { base.Caller } {
 /// Frames within frames come back here, and a hundred levels have to fit the stack of a thread, which has 512 KiB on macOS. So flows
 /// are kept on the heap, and what `evaluate`, `apply`, `other` and the steps that call it can leave to another function, they do.
 @inline(never)
-fn evaluate(nodes: [Node], mut st: Store, want: Wanted, mut out: Vec<Flow>) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+fn evaluate(written: [Node], mut st: Store, want: Wanted, mut out: Vec<Flow>) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let nodes = early(written.to_vec(), st.frames)?
     let r = Run.of(nodes, mut st, want, mut out)?
     let k = out.len() - 1
     for i in 1..nodes.len() {
