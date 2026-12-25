@@ -113,7 +113,13 @@ pub struct TableCursor {
 
 /// Scans the first `rows` rows of all shelves side by side. There is little to decode, so no units are finer than `Coarse`.
 /// If `valued` isn't empty, it says for which lanes the values matter, and not only which are null.
-pub fn TableScan.of(shelves: [Shelf], spots: [Spot], rows: u64, grain: Grain, valued: [bool]) -> TableScan from { shelves, spots, valued } { TableScan { shelves, spots, valued, total: rows, unit: unit_rows(rows, if grain is .Full { .Full } else { .Coarse }) } }
+pub fn TableScan.of(shelves: [Shelf], spots: [Spot], rows: u64, grain: Grain, valued: [bool]) -> TableScan from { shelves, spots, valued } { TableScan { shelves, spots, valued, total: rows, unit: if grain is .Full { UNIT } else { table_unit(rows) } } }
+/// Rows in memory can be cut anywhere, so even a few thousand can be shared.
+fn table_unit(rows: u64) -> u64 {
+    let n = unit_rows(rows, .Coarse)
+    while n > UNIT / 32 && n * 8 > rows { n /= 2 }
+    n
+}
 pub fn TableScan.units(s: TableScan) -> u64 { (s.total + s.unit - 1) / s.unit }
 pub fn TableScan.rows(s: TableScan, unit: u64) -> u64 { std.num.min(s.unit, s.total - unit * s.unit) }
 pub fn TableScan.cursor(s: TableScan) -> TableCursor {

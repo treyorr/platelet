@@ -290,7 +290,8 @@ measurable. If units fail, the error of the first one in input order is raised, 
 **Units and batches.** The input is cut into fixed *units* of 262,144 rows or fewer: large row groups are cut and small
 ones joined. Smaller inputs get smaller units, down to 32,768 rows, so
 that they still have about eight. In a scan of files that only filters, joins or folds, small units cost next to nothing, and there it is about 32. A group-by has to combine the
-groups of all units: with 32 of them it took up to twice as long for a million rows. Workers take units from an atomic cursor, which keeps the slower efficiency cores busy without making the
+groups of all units: with 32 of them it took up to twice as long for a million rows. Tables in memory can be cut anywhere, so a small one is cut into units of down to
+8,192 rows to get its eight. Workers take units from an atomic cursor, which keeps the slower efficiency cores busy without making the
 fast ones wait. Inside a unit, work runs on *batches* of up to 16,384 rows in buffers each worker reuses, because writing
 10M fresh rows costs two to three times as much as writing the same rows through a reused buffer. A Parquet batch never
 crosses a page, so it is either all dictionary codes or all plain values. What a unit produces is combined in input
@@ -388,6 +389,12 @@ the group in a list, and only a new group is packed. If more than 262,144 codes 
 
 Sums of integers are 128 bits wide, so only a result can overflow. As long as a unit's values are below 2^32, 64 bits are enough for the
 unit, and it adds with those.
+
+**Keys from a joined table** repeat with its rows. A group-by over a join finds the same customer's name, address and nation again for each of their orders.
+If several keys come from one side of a join, or one that is a text, the rows that the join named are grouped first, each once. That gives every row of
+the side a number, which takes the place of those keys. The result picks the keys from the side by a row of each number, so no text is copied either. It is done
+from 65,536 rows on, if the join named each row twice on the mean, or eight times below 1,048,576 rows. Floats are left out because zeros of both signs are one
+key and the group shows the first of its rows. So are left joins with rows that found nothing.
 
 **First-seen order** needs no sort. Every group remembers its first row. Marking those rows in a bitmap makes
 the output position of a group the number of marks before it, and groups inside a partition are already in

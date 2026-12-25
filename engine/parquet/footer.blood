@@ -237,7 +237,8 @@ fn row_group(b: [u8], mut p: u64) -> Group fails { Bad } {
     g
 }
 
-fn chunk(b: [u8], mut p: u64) -> Chunk fails { Bad } {
+fn chunk(b: [u8], mut at: u64) -> Chunk fails { Bad } {
+    let p = at
     let c = Chunk { ty: -1, codec: 0, values: 0, start: 0, end: 0, stats: 0 }
     let len: u64 = 0
     let dict: u64 = 0
@@ -263,5 +264,6 @@ fn chunk(b: [u8], mut p: u64) -> Chunk fails { Bad } {
     }
     if dict > 0 && dict < c.start { c.start = dict }
     c.end = c.start.wrapping_add(len)
+    at = p
     c
 }

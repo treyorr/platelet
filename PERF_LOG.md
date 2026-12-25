@@ -5,8 +5,8 @@ Ratios are platelet / Polars unless a line says otherwise, so above 1 is worse. 
 
 ## State
 
-Blood 0.0.23. Against the engine at the start of the branch (`bench/ab.py`, new time / old time): PDS-H SF 10 time 0.70 and memory 0.84, SF 1 time 0.70 and memory 0.92,
-core suite time 0.99 (products of measured steps).
+Blood 0.0.23. Against the engine at the start of the branch (`bench/ab.py`, new time / old time): PDS-H SF 10 time 0.69 and memory 0.84, SF 1 time 0.68 and memory 0.94,
+core suite time 0.98 (products of measured steps).
 The published comparison with Polars in `docs/benchmarks.md` is still that of 0.1.0 (SF 10 time 0.90, SF 1 time 1.02).
 
 ## How to measure
@@ -131,3 +131,27 @@ New time / old time:
 | PDS-H, SF 10 | 0.859 | 1.00 | 0.988 (q13) | 0.631 (q1) |
 | PDS-H, SF 1 | 0.875 | 0.99 | 0.992 (q14) | 0.666 (q1) |
 | 25 core queries | 0.989 | 1.00 | 1.040 (q8) | 0.935 (spike_polars) |
+
+### Numbers for the keys of joined tables, footers, units of small frames
+
+Kept, three things in one build:
+
+- A `group_by` over a join compared the keys of a side again for each row that names it. Now the named rows of the side are grouped once, and their numbers are the key.
+  A group-by of 10M rows by columns of two joined tables: 14 to 8 ms and 38 to 8 ms with text keys, 152 to 31 and 310 to 142 ms with several numbers
+  (Polars 25 to 420 ms).
+- Parsing a footer kept its position in memory, so every byte waited for the last one. With the position in a register, that of `lineitem` at SF 10 takes 1.55 ms, not 1.95.
+- Tables in memory are cut into units of down to 8,192 rows. A group-by of 200,000 rows with many groups takes 0.78 to 0.86 of the time.
+
+New time / old time:
+
+| | time | peak memory | worst query | best query |
+|---|--:|--:|--:|--:|
+| PDS-H, SF 10 | 0.987 | 1.00 | 1.007 (q14) | 0.946 (q10) |
+| PDS-H, SF 1 | 0.977 | 1.02 | 1.020 (q13) | 0.916 (q10) |
+| 25 core queries | 0.992 | 1.00 | 1.012 (q2) | 0.954 (q8) |
+
+Tried and dropped:
+
+- A varint parser without a loop. It was slower, because nearly all numbers in a footer have one byte and are predicted.
+- Units as small for group-bys over Parquet: q22 took 1.63 times as long at SF 1, and q19 1.10 times.
+- Numbers whenever a side's rows are named twice on the mean. Below a million rows that made q16 1.04 times slower, so it takes eight there.

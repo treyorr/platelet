@@ -1,0 +1,128 @@
+/// Short keys for `group_by`. After a join, many rows of the result name the same row of one side. Keys that come from that side are then compared once for each of its
+/// rows, which gives each group of them a number, and the rows are grouped by the number.
+namespace exec
+
+/// Keys that a number stands for: which of the keys they are, the part that they are from and its columns, and for each number a row of that part.
+struct Brief { keys: Vec<u64>, part: u64, columns: Vec<u64>, rows: Vec<u32> }
+
+/// With fewer rows than this there is nothing to win.
+const BRIEF_FROM: u64 = 65536
+const MANY_ROWS: u64 = 1048576
+/// Lists of rows are marked in this many pieces side by side.
+const MARKERS: u64 = 16
+
+/// Replaces keys by numbers where that is worth it. The numbers are the last of the keys.
+@inline(never)
+fn abridge(mut f: Flow, mut st: Store, mut keys: Vec<Val>) -> Vec<Brief> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let out: Vec<Brief> = []
+    if st.dry || !(f.kind is .Table) || f.rel.rows < BRIEF_FROM { return out }
+    let made: Vec<Val> = []
+    for part in 0..f.rel.parts.len() {
+        let b = Brief { keys: [], part, columns: [], rows: [] }
+        let text = false
+        for i in 0..keys.len() {
+            let lane = f.lane_at(keys[i].op)
+            if lane == DEAD { continue }
+            // Zeros of two signs are one key, and the group shows the first of its rows.
+            if f.rel.cols[lane].shelf != part || keys[i].ty.kind() is .Float || f.prog.ops[keys[i].op].ty != keys[i].ty { continue }
+            text = text || keys[i].ty.kind() is .Text
+            b.keys.push(i)
+            b.columns.push(f.rel.cols[lane].column)
+        }
+        // Numbers are cheap to compare as they are, unless there are several of them and one takes the place of all.
+        if !text && (b.keys.len() < 2 || b.keys.len() < keys.len()) { continue }
+        if number_rows(mut f, mut st, keys, mut b)? is .Some(v) {
+            made.push(move v)
+            out.push(move b)
+        }
+    }
+    if out.len() == 0 { return out }
+    let left: Vec<Val> = []
+    for i in 0..keys.len() {
+        let gone = false
+        for b in out { gone = gone || b.keys.contains(i) }
+        if !gone { left.push(keys[i].clone()) }
+    }
+    for v in move made { left.push(move v) }
+    keys = move left
+    out
+}
+
+/// The number of each row's group by the keys in `b`, if the part has much fewer rows than the frame.
+fn number_rows(mut f: Flow, mut st: Store, keys: [Val], mut b: Brief) -> Option<Val> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let .Some(list) = f.rel.parts[b.part].picked else { return .None }
+    let all = f.rel.parts[b.part].count()
+    let .Some(used) = rows_named(st.picks[list], all) else { return .None }
+    // Rows are gone through twice, which pays off if enough of them share a key, or if there are so many that long keys don't fit the caches.
+    let least: u64 = if f.rel.rows < MANY_ROWS { 8 } else { 2 }
+    if used.len() * least > f.rel.rows { return .None }
+    let part = Part { picked: .Some(st.list(used.clone())), ..f.rel.parts[b.part].clone() }
+    let g = Flow.over(st, Rel { rows: used.len(), parts: [move part], cols: [base.Spot { shelf: 0, column: c } for c in b.columns] })
+    let vals: Vec<Val> = []
+    for i in b.keys { vals.push(g.add_lane(base.Field { name: keys[i].about.clone(), ty: keys[i].ty, note: keys[i].note.clone() }, keys[i].about)) }
+    let at = number(mut g, mut st, vals)?
+    let ids: Vec<u64> = [x.to_u64() for x in st.picks[g.numbers[at].list]]
+    b.rows = [used[x.to_u64()] for x in g.numbers[at].firsts]
+    // The numbers are a column of the part, so the rows of the frame find them by the same list.
+    let c = base.Column.sized(.UInt32, all)
+    c.put(ids, used)
+    let field = base.Field.of("", .UInt32)
+    let numbers = Part { picked: .Some(list), ..st.add(base.Table { fields: [field.clone()], blocks: [base.Block { rows: all, cols: [move c] }] }) }
+    .Some(f.attach(move numbers, 0, field))
+}
+
+/// Which of `n` rows a list names, in ascending order. There is no answer if the list also has rows that are nowhere.
+fn rows_named(list: [u32], n: u64) -> Option<Vec<u32>> needs { std.tasks.Tasks } {
+    let piece = (list.len() + MARKERS - 1) / MARKERS
+    let marks: Vec<Vec<u64>> = [[] for _ in 0..MARKERS]
+    std.tasks.par_for_chunks_mut(mut marks.view_of_mut(), 1) { k, mut m => m[0] = marks_of(list[std.num.min(k * piece, list.len())..std.num.min((k + 1) * piece, list.len())], n) }
+    let out: Vec<u32> = []
+    for w in 0..base.words(n) {
+        let x: u64 = 0
+        for m in marks {
+            if m.len() == 0 { return .None }
+            x |= m[w]
+        }
+        while x != 0 {
+            out.push((w * 64 + x.trailing_zeros()).to_u32())
+            x &= x - 1
+        }
+    }
+    .Some(move out)
+}
+/// Nothing if a row is nowhere.
+@inline(never)
+@overflow(wrap)
+fn marks_of(list: [u32], n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(base.words(n) + 1, 0)
+    for x in list {
+        if x == base.NOWHERE { return [] }
+        out[(x >> 6).to_u64()] |= 1u64 << (x & 63).to_u64()
+    }
+    out
+}
+
+/// The rows of the parts that the numbers in column `at` of the groups stand for, as another part.
+fn Brief.show(b: Brief, f: Flow, mut st: Store, groups: Part, at: u64) -> Part needs { std.tasks.Tasks } {
+    let list: Vec<u32> = []
+    for k in 0..groups.rows.len() {
+        let c = piece_view(st, groups.pieces[k * groups.width + at], groups.rows[k])
+        for i in 0..groups.rows[k] { list.push(b.rows[std.bytes.load_u32_le(c.data, i * 4).to_u64()]) }
+    }
+    Part { picked: .Some(st.list(move list)), ..f.rel.parts[b.part].clone() }
+}
+/// Where the `asked` keys are among the parts of a result, of which the first has those that no number stands for.
+fn key_spots(asked: u64, briefs: [Brief]) -> Vec<base.Spot> {
+    let out: Vec<base.Spot> = []
+    let next: u64 = 0
+    for i in 0..asked {
+        let spot: Option<base.Spot> = .None
+        for b in 0..briefs.len() { for j in 0..briefs[b].keys.len() { if briefs[b].keys[j] == i { spot = .Some(base.Spot { shelf: b + 1, column: briefs[b].columns[j] }) } } }
+        if spot is .None {
+            spot = .Some(base.Spot { shelf: 0, column: next })
+            next += 1
+        }
+        if spot is .Some(x) { out.push(x) }
+    }
+    out
+}

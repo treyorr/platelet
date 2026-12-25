@@ -186,6 +186,7 @@ test "small inputs have small units" {
     assert unit_rows(0, .Coarse) == UNIT / 8
     assert unit_rows(UNIT * 32, .Fine) == UNIT
     assert unit_rows(3000000, .Fine) == 65536
+    assert table_unit(100000) == 8192 && table_unit(200000) == 16384 && table_unit(1000000) == 65536 && table_unit(0) == 8192
 }
 
 test "workers share a scan of borrowed memory" {

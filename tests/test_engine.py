@@ -537,3 +537,53 @@ def test_counting_what_a_join_found(pl, nulls, ty):
         return [*out, pa.table(f.select(v.count()).collect()).to_pydict(), pa.table(f.filter(v.is_not_null()).group_by("g").agg(v.count()).sort("g").collect()).to_pydict()]
 
     assert repr(rows(pl)) == repr(rows(polars))  # NaN isn't equal to itself
+
+
+@pytest.fixture(scope="module")
+def star():
+    """Sales of 90,000 rows that refer to 3,000 shops and 40 makers. Shops with the same name differ in other columns, and some names are null."""
+    rng = np.random.default_rng(8)
+    n = 90_000
+    i = np.arange(3000)
+    return {
+        "sales": pa.table({"shop": rng.integers(0, 3100, n), "maker": pa.array(rng.integers(0, 40, n), mask=rng.random(n) < 0.05), "v": rng.integers(-9, 99, n), "x": rng.random(n), "day": rng.integers(0, 5, n)}),
+        "shops": pa.table({"shop": i, "name": pa.array([f"the shop with the number {k % 700}" for k in i], mask=i % 11 == 0), "city": pa.array([f"c{k % 13}" for k in i]),
+                           "year": i % 7 + 2000, "month": pa.array(i % 12, mask=i % 5 == 0), "size": np.where(i % 2 == 1, 1.5, np.where(i % 3 == 0, -0.0, 0.0)), "open": i % 4 == 0}),
+        "makers": pa.table({"maker": np.arange(40), "brand": [f"brand {k % 9}" for k in range(40)]}),
+    }
+
+
+STAR_KEYS = [["name"], ["city"], ["name", "city"], ["year", "month"], ["name", "day"], ["day", "name", "year"], ["brand"], ["brand", "name", "day", "city"], ["name", "size"], ["city", "open"], ["year", "month", "day"],
+             ["name", "shop"]]
+
+
+@pytest.mark.parametrize("keys", STAR_KEYS, ids="-".join)
+@pytest.mark.parametrize("how", ["inner", "left", "filtered"])
+def test_groups_by_columns_of_joined_tables(pl, star, keys, how):
+    """Keys from one side of a join are compared once for each of its rows. Groups, their order, and what they show are as if nothing was joined."""
+    def rows(x):
+        t = {k: x.from_arrow(v).lazy() for k, v in star.items()}
+        kind = "left" if how == "left" else "inner"
+        order = {"maintain_order": "left"} if x is polars else {}
+        f = t["sales"].join(t["shops"], on="shop", how=kind, **order).join(t["makers"], on="maker", how=kind, **order)
+        if how == "filtered":
+            f = f.filter(x.col("v") != 3)
+        v = x.col("v")
+        out = []
+        for asks in ([v.sum().alias("s"), x.len().alias("n"), v.filter(x.col("day") == 1).count().alias("f")], [v.median().alias("m")], [v.n_unique().alias("u"), x.col("name").first().alias("first"), v.max().alias("top")]):
+            g = pa.table(f.group_by(*keys, maintain_order=True).agg(*asks).collect() if x is polars else f.group_by(*keys).agg(*asks).collect())
+            out.append(repr(g.to_pydict()))
+        g = f.group_by(*keys).agg(v.sum().alias("s")).filter(x.col("s") > 50)
+        g = g.with_columns(maker=x.col("s") % 40).join(t["makers"], on="maker") if "brand" not in keys else g
+        out.append(repr(sorted(map(repr, pa.table(g.collect()).to_pylist()))))
+        return out
+
+    # Which zero Polars shows is an ambiguity, see tests/divergences.py. It has to be the one that comes without a join.
+    signless = lambda parts: [p.replace("-0.0", "0.0") for p in parts]  # noqa: E731
+    got = rows(pl)
+    assert signless(got) == signless(rows(polars))
+    if "size" in keys and how == "inner":
+        t = {k: pl.from_arrow(v).lazy() for k, v in star.items()}
+        joined = pl.from_arrow(pa.table(t["sales"].join(t["shops"], on="shop").join(t["makers"], on="maker").collect())).lazy()
+        want = pa.table(joined.group_by(*keys).agg(pl.col("v").median().alias("m")).collect())
+        assert "-0.0" in got[1] and got[1] == repr(want.to_pydict())

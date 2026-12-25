@@ -236,6 +236,12 @@ MUTATIONS = [
              "if at + n > 64 { bits |= hits[(k >> 6) + 1] << (64 - at) }", ""),
     Mutation("unpack_top", "only half of the packed codes are compared with the size of the dictionary",
              "std.simd.u32x4.max(top, std.simd.u32x4.max(x, y))", "std.simd.u32x4.max(top, x)"),
+    Mutation("brief_float", "a group shows the zero of another row, as its key was compared once for a joined table",
+             "f.rel.cols[lane].shelf != part || keys[i].ty.kind() is .Float ||", "f.rel.cols[lane].shelf != part ||"),
+    Mutation("brief_nowhere", "rows that a left join found nothing for get the key of the last row",
+             "if x == base.NOWHERE { return [] }", "if x == base.NOWHERE { continue }"),
+    Mutation("brief_spots", "keys that a number stands for come out in the wrong columns",
+             "spot = .Some(base.Spot { shelf: b + 1, column: briefs[b].columns[j] })", "spot = .Some(base.Spot { shelf: b + 1, column: briefs[b].columns[0] })"),
     Mutation("rise_forgotten", "groups that were numbered without an index are missing from it",
              "if !(ix.mode is .Hashed) && g.keys.len() > 0 {", "if ix.mode is .Direct && g.keys.len() > 0 {"),
 ]

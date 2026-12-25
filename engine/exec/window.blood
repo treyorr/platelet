@@ -50,10 +50,14 @@ fn Flow.attach(mut f: Flow, move part: Part, column: u64, field: base.Field) -> 
 struct Reduced { fields: Vec<base.Field>, rel: Rel }
 
 /// Computes aggregates, whose arguments are known. Those that aren't running need the rows to be in memory.
-fn reduce_all(mut f: Flow, mut st: Store, keys: [Val], calls: [Node]) -> Reduced needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+fn reduce_all(mut f: Flow, mut st: Store, asked: [Val], calls: [Node]) -> Reduced needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let shown = Tally.new(asked)
+    shown.show_keys()
+    let out = Reduced { fields: shown.fields.clone(), rel: Rel.none() }
+    let keys = asked.to_vec()
+    let briefs = abridge(mut f, mut st, mut keys)?
     let t = Tally.new(keys)
     t.show_keys()
-    let out = Reduced { fields: t.fields.clone(), rel: Rel.none() }
     let later: Vec<u64> = []
     for i in 0..calls.len() {
         if is_running(calls[i])? {
@@ -78,15 +82,19 @@ fn reduce_all(mut f: Flow, mut st: Store, keys: [Val], calls: [Node]) -> Reduced
     } else { st.add(group_stage(f, st, t)?) }
     out.rel.rows = first.count()
     let k = keys.len()
-    out.rel.cols = [base.Spot { shelf: 0, column: i } for i in 0..k]
+    out.rel.cols = key_spots(asked.len(), briefs)
     out.rel.parts.push(move first)
+    for i in 0..briefs.len() {
+        let part = briefs[i].show(f, mut st, out.rel.parts[0], k - briefs.len() + i)
+        out.rel.parts.push(move part)
+    }
     for i in 0..calls.len() {
         if !later.contains(i) {
             out.rel.cols.push(base.Spot { shelf: 0, column: k })
             k += 1
             continue
         }
-        let made = late(mut f, mut st, keys, calls[i], out.fields[keys.len() + i])?
+        let made = late(mut f, mut st, keys, calls[i], out.fields[asked.len() + i])?
         let part = st.add(move made)
         out.rel.cols.push(base.Spot { shelf: out.rel.parts.len(), column: 0 })
         out.rel.parts.push(move part)
