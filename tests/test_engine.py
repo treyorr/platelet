@@ -266,13 +266,18 @@ def test_wrong_arguments(pl, call, error):
 
 
 def test_work_grows_with_the_number_of_columns_and_not_its_square(pl):
-    n = 40_000
-    f = pl.from_arrow(pa.table({f"column {i}": [i] for i in range(n)}))
-    start = time.perf_counter()
-    assert len(f.filter(*(pl.col(f"column {i}") >= 0 for i in range(0, n, 4))).collect().schema) == n
-    out = f.group_by("column 7").agg(*(pl.col(f"column {i}").sum() for i in range(8, n)))
-    assert pa.table(out)[f"column {n - 1}"].to_pylist() == [n - 1]
-    assert time.perf_counter() - start < 5  # about 0.2
+    def work(n):
+        f = pl.from_arrow(pa.table({f"column {i}": [i] for i in range(n)}))
+        # The processor's time, because other tests run beside this one.
+        start = time.process_time()
+        assert len(f.filter(*(pl.col(f"column {i}") >= 0 for i in range(0, n, 4))).collect().schema) == n
+        out = f.group_by("column 7").agg(*(pl.col(f"column {i}").sum() for i in range(8, n)))
+        assert pa.table(out)[f"column {n - 1}"].to_pylist() == [n - 1]
+        return time.process_time() - start
+
+    # Four times as many columns take four times as long, and 16 times if work grew with the square.
+    few, many = (min(work(n) for _ in range(3)) for n in (10_000, 40_000))
+    assert many < 8 * few
 
 
 @pytest.mark.parametrize("page", [1, 999, 300_000, 1 << 40])

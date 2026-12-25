@@ -6,6 +6,7 @@ LD_PRELOAD=$(clang -print-file-name=libclang_rt.asan-x86_64.so).
 """
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -41,6 +42,12 @@ def _has_lld(cc):
     return os.path.isabs(found) or shutil.which(found) is not None
 
 
+def _drop_hashes(library):
+    """Blanks the hashes in the names of functions that Blood prints when a check fails. The names stay, and 80 KB of the wheel go."""
+    names = re.compile(rb"(?<=#)[0-9a-f]{64}(?=#)|(?<=#)[0-9a-f]{12}(?=\0)")
+    library.write_bytes(names.sub(lambda found: b"0" * len(found[0]), library.read_bytes()))
+
+
 def build():
     machine = os.uname().machine
     if sys.platform == "darwin" and machine == "arm64":
@@ -62,6 +69,7 @@ def build():
     subprocess.run(
         [blood, "build", "platelet.ffi", *(["--asan"] if sanitize else []), "--emit", "staticlib", "--emit-header", str(work / "platelet_ffi.h"), "-o", str(work / "libplatelet.a")],
         cwd=ROOT / "engine", env=env, check=True)
+    _drop_hashes(work / "libplatelet.a")
     # memory.c replaces malloc, and the sanitizer has to see every block, so it is left out of a sanitized build.
     names = ("_engine.c", "values.c", "shim.c") if sanitize else ("_engine.c", "values.c", "shim.c", "memory.c")
     c_sources = [str(ROOT / "csrc" / name) for name in names]
