@@ -4,13 +4,13 @@ Work on the roadmap (issue #2), branch `now-roadmap`. Newest state first; the lo
 
 ## State
 
-- Suite: 17013 passed, 13 skipped (macOS). `blood test`: 60 of 60.
+- Suite: 17024 passed, 13 skipped (macOS). `blood test`: 60 of 60.
 - CI: green on macOS arm64, Linux x86-64 and Linux arm64, with fuzzing, sanitizers and the check for old processors.
 - PDS-H: all 22 run unmodified and match Polars at SF 0.01 and SF 1.
 
 ## Next step
 
-The Arrow PyCapsule Interface in full (`__arrow_c_schema__`, `requested_schema`), `_repr_html_`, then the docs site. A run of all mutations on `4d50305` is under way.
+Everything under "Now" has landed; CI for the last commits is to be confirmed. Next: `sink_parquet` and `sink_csv`, then `memory_limit`.
 
 ## PDS-H at SF 10
 
@@ -51,6 +51,10 @@ is in use: rough numbers.
   can't be imported without it.
 - The Linux x86-64 wheel is close to the 2.2 MB limit: see the log for its size. Compressing it with zopfli would save 4% more.
 
+- Until a release has Linux wheels, `docs/start.md` and `docs/lambda.md` say that 0.1.0a1 on PyPI is for macOS only. Take both sentences
+  out with that release. PyPI also has an empty `0.0.1a0`, which pip installs on Linux when no version is asked for: consider yanking it.
+- The docs pages are built by `site/build.mjs` into `dist/docs/`. Nothing deploys them; the README links to https://platelet.dev/docs/.
+
 ## Known gaps
 
 - Two memory tests in `tests/test_sharing.py` measure nothing on Linux.
@@ -68,3 +72,4 @@ is in use: rough numbers.
 7. `153bf83`, `39fcb10`: the keys of a join's left side move into the plan of its right side (q17 0.88, q20 0.63); hashes blanked in the binary, because the x86-64 wheel had grown to 2,207,046 bytes; `n_unique` of groups by a table of pairs (q16 88 to 63 ms); a filtered file that a plan has twice is read once (q22 78 to 59 ms). At SF 10 no query is slower than 1.44 times Polars.
 8. Inputs of less than 2 million rows are cut into smaller units, so that small files keep more processors busy: PDS-H at SF 1 went from 1.20 to 1.04 times Polars, SF 10 from 0.95 to 0.92. docs/benchmarks.md lists all 22 queries at both sizes, losses included; the README says what the 25 queries cover. The only query above 1.5 is q16 at SF 1 (1.81).
 9. `c1cf42f`: the test of many columns measures processor time, because CI's Macs are shared. The next commit: `scan_parquet` and `scan_csv` take lists, wildcards, bytes and open files. 64 files of a million rows each take 0.10 s and 98 MB, one file 47 MB; Polars takes 0.12 s. Fuzzed with files cut at random (6000 checks).
+10. `__arrow_c_schema__` and arrays of structs, so DuckDB and others read frames without pyarrow, both ways; `_repr_html_`; docs site at `/docs/` (start, API from the docstrings, Lambda, databases), whose examples run in the suite. The run of all 58 mutations on `4d50305` caught 57; `deaf_index` has a test now.
