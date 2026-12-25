@@ -68,13 +68,26 @@ fn Joined.needs(j: Joined, args: [Node], right: [base.Field], want: Wanted) -> W
 }
 
 @inline(never)
-fn join(mut f: Flow, mut st: Store, args: [Node], options: [base.Literal], want: Wanted) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+fn join(mut f: Flow, mut st: Store, args: [Node], options: [base.Literal], want: Wanted, links: Links) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let a = About.of(f.cols.fields, args, options, want)?
     let g: Vec<Flow> = []
+    if st.take_ready(links.ready, mut g) {
+        if lighten(mut f, mut g[0], mut st, a.join, args)? { return f.numbers.clear() }
+        return meet(mut f, mut g[0], mut st, a.join, args, want)?
+    }
     let early: Option<Vec<Node>> = if st.dry { .None } else { ahead(mut f, mut st, a.join, args)? }
     if early is .Some(steps) { evaluate(steps, mut st, a.needs, mut g)? } else { other(args[0], mut st, a.needs, mut g)? }
+    if !st.dry && links.left.len() + links.right.len() > 0 { look_ahead(mut f, mut g[0], mut st, a.join, links)? }
     if !st.dry && early is .None { if lighten(mut f, mut g[0], mut st, a.join, args)? { return f.numbers.clear() } }
     meet(mut f, mut g[0], mut st, a.join, args, want)?
+}
+/// Tests both sides for the keys of later joins, if this one would hold the left one, the larger, or its result would have most of its rows.
+@inline(never)
+fn look_ahead(mut f: Flow, mut g: Flow, mut st: Store, j: Joined, links: Links) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if !(j.how is .Some(.Inner)) && links.left.len() == 0 { return }
+    if f.guess(st)?.rows < g.guess(st)?.rows { return }
+    if !f.settled() { foresee(mut f, mut st, links.left)? }
+    if !g.settled() { foresee(mut g, mut st, links.right)? }
 }
 /// A join, and what it needs of the other frame.
 struct About { join: Joined, needs: Wanted }

@@ -409,3 +409,77 @@ def test_keys_that_ascend_in_each_batch_of_a_lone_unit(pl):
     k = np.arange(32_768) % 16_384
     got = pa.table(pl.from_arrow(pa.table({"k": k})).group_by("k").agg(pl.len().alias("n")).collect())
     assert got["k"].to_pylist() == list(range(16_384)) and set(got["n"].to_pylist()) == {2}
+
+
+@pytest.fixture(scope="module")
+def snowflake(tmp_path_factory):
+    """Lines that refer to suppliers and to orders, which refer to nations and customers. Some keys are null or refer to nothing."""
+    d = tmp_path_factory.mktemp("snowflake")
+    rng = np.random.default_rng(5)
+    n = 60_000
+    maybe = lambda k, m: pa.array(k, mask=rng.random(m) < 0.02)  # noqa: E731
+    tables = {
+        "lines": pa.table({"line": np.arange(n), "supp": maybe(rng.integers(0, 2100, n), n), "ord": maybe(rng.integers(0, 7000, n), n), "q": rng.integers(0, 50, n)}),
+        "suppliers": pa.table({"s_id": pa.array([None, None, *range(2000), 7, 8]), "s_nat": maybe(rng.integers(0, 27, 2004), 2004), "s_x": rng.integers(0, 9, 2004)}),
+        "orders": pa.table({"o_id": np.arange(6000), "o_cust": maybe(rng.integers(0, 500, 6000), 6000), "q": rng.integers(0, 50, 6000)}),
+        "customers": pa.table({"c_id": np.arange(480), "c_nat": maybe(rng.integers(0, 27, 480), 480)}),
+        "nations": pa.table({"n_id": pa.array([None, *range(25), 3]), "name": [f"nation {i % 9}" for i in range(27)], "region": [i % 5 for i in range(27)]}),
+    }
+    for name, t in tables.items():
+        pq.write_table(t, d / f"{name}.parquet", row_group_size=20_000)
+    return d
+
+
+def some_nations(x, t):
+    return t("nations").filter(x.col("name") == "nation 3")
+
+
+SNOWFLAKES = {
+    "a dimension of a dimension": lambda x, t: t("lines").join(t("suppliers"), left_on="supp", right_on="s_id").join(some_nations(x, t), left_on="s_nat", right_on="n_id"),
+    "a second dimension": lambda x, t: t("lines").join(t("suppliers"), left_on="supp", right_on="s_id").join(
+        t("orders").filter(x.col("q") == 7), left_on="ord", right_on="o_id"),
+    "three deep": lambda x, t: t("lines").join(t("orders"), left_on="ord", right_on="o_id").join(t("customers"), left_on="o_cust", right_on="c_id").join(
+        some_nations(x, t), left_on="c_nat", right_on="n_id"),
+    "semi": lambda x, t: t("lines").join(t("suppliers"), left_on="supp", right_on="s_id").join(some_nations(x, t), left_on="s_nat", right_on="n_id", how="semi"),
+    "anti": lambda x, t: t("lines").join(t("suppliers"), left_on="supp", right_on="s_id").join(some_nations(x, t), left_on="s_nat", right_on="n_id", how="anti"),
+    "left": lambda x, t: t("lines").join(t("suppliers"), left_on="supp", right_on="s_id").join(some_nations(x, t), left_on="s_nat", right_on="n_id", how="left"),
+    "left first": lambda x, t: t("lines").join(t("suppliers"), left_on="supp", right_on="s_id", how="left").join(some_nations(x, t), left_on="s_nat", right_on="n_id"),
+    "full first": lambda x, t: t("lines").join(t("suppliers"), left_on="supp", right_on="s_id", how="full").join(some_nations(x, t), left_on="s_nat", right_on="n_id"),
+    "nulls are equal": lambda x, t: t("lines").join(t("suppliers"), left_on="supp", right_on="s_id", nulls_equal=True).join(
+        t("nations").filter(x.col("region") == 0), left_on="s_nat", right_on="n_id", nulls_equal=True),
+    "renamed": lambda x, t: t("lines").join(t("suppliers"), left_on="supp", right_on="s_id").rename({"s_nat": "z"}).with_columns(s_nat=x.col("line") % 25, y=x.col("z")).drop("z")
+        .join(some_nations(x, t), left_on="y", right_on="n_id"),
+    "the same name on both sides": lambda x, t: t("lines").join(t("orders"), left_on="ord", right_on="o_id").join(
+        t("nations").filter(x.col("region") == 2), left_on="q_right", right_on="n_id"),
+    "a computed key": lambda x, t: t("lines").join(t("suppliers"), left_on="supp", right_on="s_id").with_columns(s_nat=x.col("s_nat") + 1).join(
+        some_nations(x, t), left_on="s_nat", right_on="n_id"),
+    "a window between": lambda x, t: t("lines").join(t("suppliers"), left_on="supp", right_on="s_id").with_columns(w=x.col("q").sum().over("s_nat")).join(
+        some_nations(x, t), left_on="s_nat", right_on="n_id"),
+    "a slice between": lambda x, t: t("lines").join(t("suppliers"), left_on="supp", right_on="s_id").sort("line", "s_x").head(5000).join(some_nations(x, t), left_on="s_nat", right_on="n_id"),
+    "groups between": lambda x, t: t("lines").join(t("suppliers"), left_on="supp", right_on="s_id").group_by("s_nat").agg(x.col("q").sum()).join(
+        some_nations(x, t), left_on="s_nat", right_on="n_id"),
+    "a sort between": lambda x, t: t("lines").join(t("suppliers"), left_on="supp", right_on="s_id").sort("q", "s_x").join(some_nations(x, t), left_on="s_nat", right_on="n_id"),
+    "kept for later": lambda x, t: (lambda f: f.join(some_nations(x, t), left_on="s_nat", right_on="n_id").join(
+        f.group_by("s_x").agg(x.col("line").count().alias("n")), on="s_x"))(t("lines").join(t("suppliers"), left_on="supp", right_on="s_id")),
+    "the same frame twice": lambda x, t: t("lines").join(t("suppliers"), left_on="supp", right_on="s_id").join(some_nations(x, t), left_on="s_nat", right_on="n_id").join(
+        t("orders"), left_on="ord", right_on="o_id").join(t("customers"), left_on="o_cust", right_on="c_id").join(some_nations(x, t), left_on="c_nat", right_on="n_id", suffix="_c"),
+    "more rows on the right": lambda x, t: t("suppliers").join(t("lines"), left_on="s_id", right_on="supp").join(some_nations(x, t), left_on="s_nat", right_on="n_id"),
+}
+
+
+@pytest.mark.parametrize("name", SNOWFLAKES)
+@pytest.mark.parametrize("source", ["files", "memory"])
+def test_later_joins_leave_rows_out_of_earlier_ones(pl, snowflake, name, source):
+    """What a later join would drop anyway isn't held, and nothing else is missing. The left side keeps its order."""
+    def rows(x):
+        read = x.scan_parquet if source == "files" else (lambda path: x.read_parquet(path).lazy())
+        return pa.table(SNOWFLAKES[name](x, lambda t: read(snowflake / f"{t}.parquet")).collect())
+
+    got, want = rows(pl), rows(polars)
+    assert 0 < len(want) == len(got) and got.column_names == want.column_names
+    if name not in ("a sort between", "groups between", "more rows on the right"):
+        lines = got["line"].drop_null().to_pylist()
+        assert lines == sorted(lines)
+    key = lambda row: [(v is None, v) for v in row]  # noqa: E731
+    mine, theirs = (sorted(zip(*(c.to_pylist() for c in t.columns)), key=key) for t in (got, want))
+    assert mine == theirs

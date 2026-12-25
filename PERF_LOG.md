@@ -84,3 +84,16 @@ in common. Now a unit whose keys ascend needs no hash table, and units with key 
 | 25 core queries, none of which has such keys | 0.997 | 1.00 |
 
 Group-bys with shuffled keys, 1M and 3M rows with 10 to 3M groups: 1.006 from files, 1.009 in memory.
+
+### Later joins leave rows out of earlier ones
+
+Kept. q21 joined all 38M late lines with the suppliers before the nation left 4% of those. The key of each join is now followed back to the
+frame that it is from, and a small, filtered side of a later join runs first and tests that frame. New time / old time:
+
+| | time | peak memory |
+|---|--:|--:|
+| q21, SF 10 | 0.888 | 0.39 (1,368 to 535 MiB) |
+| q11, SF 10 | 0.702 | 0.26 (392 to 102 MiB) |
+| q7, SF 10 | 0.977 | 1.13 (269 to 303 MiB) |
+| PDS-H, SF 10 | 0.979 | 0.91 |
+| PDS-H, SF 1 | 0.979 | 0.98 |

@@ -1,0 +1,135 @@
+/// Lets a join that comes later leave rows out of a side that an earlier one would hold.
+///
+/// In `lines.join(suppliers, ..).join(nations.filter(..), ..)` the nations say which suppliers matter, and those which lines, but the first join knows
+/// nothing of that and holds all lines. So the key of each join is followed back to the frame that it is from. If that one is large and the later join's
+/// other side is small and has lost many of its rows, that side runs first and its keys become a test of the frame, as in `lighten`. Rows that fail it would
+/// be gone after the later join, which still runs, and the others keep their order.
+namespace exec
+
+/// A later join that may test a frame. `key` is what it looks up, in the columns that the frame has, and `ready` where its own other side is kept
+/// when it has run.
+struct Link { ready: u64, plan: Node, needs: Vec<str>, key: Node, their: Node, nulls_equal: bool, inner: Vec<Link> }
+/// The links to what comes in from the left of a join and to its other side.
+struct Links { left: Vec<Link>, right: Vec<Link>, ready: u64 }
+fn Links.none() -> Links { Links { left: [], right: [], ready: DEAD } }
+
+/// The other side of a join, which has run before its turn.
+struct Ready { id: u64, flow: Flow }
+
+/// Follows the keys of all joins of a plan back. `first` is the number of the plan's source among those of `Ready`.
+@inline(never)
+fn links_of(nodes: [Node], found: [Found], wants: [Wanted], first: u64) -> Vec<Links> needs { base.Caller } fails { base.Error } {
+    let out: Vec<Links> = [Links.none() for _ in nodes]
+    for k in 0..nodes.len() - 1 {
+        let j = nodes.len() - 1 - k
+        out[j].ready = first + j
+        if link_of(nodes, found, wants, j, out[j])? is .Some(x) {
+            let (at, left, link) = move x
+            if left { out[at].left.push(move link) } else { out[at].right.push(move link) }
+        }
+    }
+    out
+}
+/// Where the key of join `j` is from: the join, whether that has it on its left, and the link.
+@inline(never)
+fn link_of(nodes: [Node], found: [Found], wants: [Wanted], j: u64, own: Links) -> Option<(u64, bool, Link)> needs { base.Caller } fails { base.Error } {
+    let .Call { name, args, options } = nodes[j] else { return .None }
+    if name != "join" { return .None }
+    let a = About.of(found[j - 1].fields, args, options, wants[j])?
+    if a.join.keys != 1 || a.join.once_left || a.join.once_right || !(a.join.how is .Some(.Inner) || a.join.how is .Some(.Semi)) { return .None }
+    let .Plan { nodes: steps, schema } = args[0] else { return .None }
+    if is_dear(steps) || !(args[1] is .Column(_)) { return .None }
+    let .Some(x) = traced(nodes, found, j, args[1])? else { return .None }
+    let Schema { fields, .. } = Schema.decode(schema)?
+    let needs: Vec<str> = [f.name.clone() for f in fields if a.needs.has(f.name)]
+    .Some((x.0, x.1, Link { ready: own.ready, plan: args[0].clone(), needs: move needs, key: x.2.clone(), their: args[2].clone(), nulls_equal: a.join.nulls_equal, inner: own.right.clone() }))
+}
+/// The first join before step `i` that has a column on its left, or the one whose other side it is from, and what it is called there.
+fn traced(nodes: [Node], found: [Found], i: u64, c: Node) -> Option<(u64, bool, Node)> needs { base.Caller } fails { base.Error } {
+    let now = c.clone()
+    let best: Option<(u64, bool, Node)> = .None
+    let k = i - 1
+    while k > 0 {
+        let .Call { name, args, options } = nodes[k] else { break }
+        // What sees several rows would see fewer.
+        if name != "group_by" && any_wide(args)? { break }
+        match name {
+            "filter" | "drop" | "sort" => (),
+            "rename" => now = replaced(now, olds(options)),
+            "select" | "with_columns" => {
+                let .Some(x) = before_project(now, args, name == "with_columns")? else { break }
+                now = move x
+            },
+            "group_by" => {
+                let .Int(keys) = options[0] else { break }
+                let .Some(x) = before_project(now, args[0..keys.to_u64()], false)? else { break }
+                now = move x
+            },
+            "join" => {
+                let left = found[k - 1].fields
+                let s = join_of(args, options, left)?
+                if s.join.once_left || s.join.once_right || s.join.how is .Some(.Full) { break }
+                let (ours, theirs) = sides_of(s, left)
+                if only_reads(now, ours) { best = .Some((k, true, now.clone())) }
+                else {
+                    if s.join.how is .Some(.Inner) && only_reads(now, theirs) { return .Some((k, false, replaced(now, theirs))) }
+                    break
+                }
+            },
+            _ => break,
+        }
+        k -= 1
+    }
+    best
+}
+
+/// So many times as many rows must a frame have as the one that tests it once had.
+const MUCH: f64 = 8.0
+
+/// Tests a frame that hasn't run for the keys of later joins.
+@inline(never)
+fn foresee(mut f: Flow, mut st: Store, links: [Link]) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    for i in 0..links.len() { if !f.settled() && have_run(links[i].plan, st) { foresee_one(mut f, mut st, links[i])? } }
+}
+@inline(never)
+fn foresee_one(mut f: Flow, mut st: Store, l: Link) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let g: Vec<Flow> = []
+    let needs = Wanted.new(false)
+    for n in l.needs { needs.add(n) }
+    other(l.plan, mut st, needs, mut g)?
+    foresee(mut g[0], mut st, l.inner)?
+    test_by(mut f, mut g[0], mut st, l)?
+    for x in move g { st.ready.push(Ready { id: l.ready, flow: move x }) }
+}
+/// Whether all that a plan shares with others has been kept.
+fn have_run(plan: Node, st: Store) -> bool {
+    let .Plan { nodes, .. } = plan else { return false }
+    let .Call { name, options, .. } = nodes[0] else { return false }
+    if name != "shared" { return true }
+    if options[0] is .Int(place) { for x in st.shared { if x.place == place.to_u64() { return true } } }
+    false
+}
+@inline(never)
+fn test_by(mut f: Flow, mut g: Flow, mut st: Store, l: Link) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let ours = f.guess(st)?
+    let theirs = g.guess(st)?
+    if theirs.share > MOST || theirs.rows / theirs.share * MUCH > ours.rows { return }
+    if !g.settled() { settle(mut g, mut st, ALL)? }
+    let v = lower(mut f, l.key)?
+    let x = typed(mut f.prog, v)?
+    let w = lower(mut g, l.their)?
+    let y = typed(mut g.prog, w)?
+    let ty = key_type(x, y)?
+    ask(g, mut f, mut st, [Emit { op: y.op, ty }], [Emit { op: x.op, ty }], l.nulls_equal, ours.rows, false)?
+}
+/// Adds the other side of a join to `out`, if it has run. Its flow must not be on the stack of `join`, see `evaluate`.
+@inline(never)
+fn Store.take_ready(mut st: Store, id: u64, mut out: Vec<Flow>) -> bool {
+    for i in 0..st.ready.len() {
+        if st.ready[i].id != id { continue }
+        let Ready { flow, .. } = st.ready.remove(i) catch { std.NotFound { .. } => return false }
+        out.push(move flow)
+        return true
+    }
+    false
+}

@@ -415,6 +415,12 @@ keeps its keys as a bitmap at once if that takes less room than the numbers. A g
 side of a left or full join keeps the rows that match nothing, and `validate` looks at all rows, so those stay. A semi or anti
 join whose left side is the larger one is nothing but such a test, and holds none of its rows.
 
+**Later joins are asked, too.** In `lines.join(suppliers, ..).join(nations.filter(..), ..)` the filter says which suppliers matter, and those which lines, but
+the first join sees neither and would hold all lines. So before a plan runs, the key of each inner or semi join is followed back through the steps before it to the
+frame that it is from. If that frame is still to be read and has at least eight times as many rows as the later join's other side ever had, that side runs
+first. If it has lost a fifth of its rows, its keys become a test of the frame. The later join still runs. The rows left out are those that
+it would have dropped, so nothing in the result changes. A window, a slice, `validate` or a full join in between ends the search.
+
 What comes out is a list of row numbers for each side, and no column is touched until a step reads it. A left join in which every row finds
 at most one has no list for the left. The lists' length is counted before they are allocated, so a join with more rows
 than a `u32` can number fails with `UnsupportedError` at once. When joins follow each other, the lists of the earlier ones are
