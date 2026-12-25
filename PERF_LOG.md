@@ -39,7 +39,28 @@ Commit `358088a`, one round of five runs (`bench/pdsh.py`). Warm medians in ms, 
 | q22 | 46.9 | 35.9 | 0.77 | 404 | 200 | 0.50 | 9.3 | 5.5 | 0.59 | 203 | 115 | 0.57 |
 | **geomean** | | | **0.62** | | | **0.31** | | | **0.70** | | | **0.47** |
 
+### Streaming sinks against Polars
+
+`bench/sinks.py`, lineitem at SF 1 into a RAM disk, since the SSD throttles and hides the engine. Medians in ms, one round.
+
+| | Polars | platelet | time | memory | file MiB Polars | platelet |
+|---|--:|--:|--:|--:|--:|--:|
+| parquet_copy_zstd | 298 | 270 | 0.91 | 0.71 | 160 | 146 |
+| parquet_copy_snappy | 212 | 207 | 0.98 | 0.65 | 223 | 207 |
+| parquet_copy_lz4 | 221 | 240 | 1.09 | 0.74 | 232 | 214 |
+| parquet_copy_uncompressed | 158 | 171 | 1.08 | 0.66 | 435 | 391 |
+| parquet_numbers | 103 | 84 | 0.81 | 0.50 | 74 | 68 |
+| parquet_filter | 77 | 60 | 0.78 | 0.67 | 27 | 23 |
+| parquet_join | 114 | 87 | 0.77 | 0.95 | 50 | 42 |
+| parquet_group | 42 | 24 | 0.57 | 0.38 | 10.4 | 8.6 |
+| csv_copy | 305 | 316 | 1.04 | 0.35 | 717 | 717 |
+| csv_numbers | 105 | 96 | 0.91 | 0.34 | 238 | 238 |
+| csv_filter | 96 | 89 | 0.93 | 0.37 | 138 | 138 |
+| **geomean** | | | **0.88** | **0.54** | | |
+
 ## How to measure
+
+- `bench/sinks.py polars NAME --dir DIR` compares two builds, or one and Polars, on writing files. It checks that they hold the same rows before it times them.
 
 - `bench/ab.py` compares two builds of platelet, which is steadier than a comparison with Polars. Two copies of one build differ by 0.5% on the mean of
   the 22 queries and by up to 6% on one query, so a smaller difference on one query means nothing.
@@ -185,3 +206,20 @@ Tried and dropped:
 - A varint parser without a loop. It was slower, because nearly all numbers in a footer have one byte and are predicted.
 - Units as small for group-bys over Parquet: q22 took 1.63 times as long at SF 1, and q19 1.10 times.
 - Numbers whenever a side's rows are named twice on the mean. Below a million rows that made q16 1.04 times slower, so it takes eight there.
+
+### Sinks: a task for each column, writes at offsets, encoders for numbers
+
+At the start of this step platelet was 1.07 to 1.60 times as slow as Polars on Parquet sinks: a row group was encoded by one worker, and one thread wrote the file,
+at 1.1 GB/s. Two to four threads that write at offsets reach 2.0 to 2.6 GB/s on this SSD.
+
+| step | time, new / old | what |
+|---|--:|---|
+| columns as tasks, writes at offsets | 0.91 | peak memory 0.68; the bytes of the file still don't depend on the timing |
+| kernels for ranges, dictionaries, codes and levels | 0.88 | same files |
+| columns freed as they are encoded, bounded backlog | 1.00 | peak memory 0.91; csv_copy 906 to 372 MiB |
+| own zstd encoder for pages of numbers | 0.74 to 0.90 on the zstd cases | files 3 to 6% smaller, but 4 to 8% larger for sorted keys of a join or group |
+
+Read back by Polars and platelet, the new files take as long as the old ones or less.
+
+Tried and dropped: pages of 128 KiB in place of 1 MiB, so that they stay in the L2 cache (no difference); a match finder of our own for text, twice (at best 0.285
+of the size at 370 MB/s, where std has 0.274 at 421).

@@ -515,6 +515,11 @@ values isn't tried further. Types are Parquet's logical ones, and Arrow's schema
 of time zones. Least and greatest values are left out for a column with NaN, about which readers disagree, or with text of more than 128
 bytes; zeros are widened to -0.0 and 0.0. Blood's brotli only decompresses, so we don't write it.
 
+Pages of numbers have a zstd encoder of our own, `engine/zstd/pack.blood`. What repeats in them begins where a number begins, or in the middle of one: a whole
+number seen before, its lower half, or the upper bytes of the number just before. So it looks at an eighth or a fourth of the places that a general encoder looks at,
+and runs at 600 to 900 MB/s where std's runs at 320 to 390, mostly with smaller files. Text and dictionary codes go through std's encoder,
+which a finder of our own for text didn't beat. Frames carry no checksum, as Parquet asks for none.
+
 CSV looks as Polars writes it, with quotes only where a value would be read as something else without them. Durations have
 no form there, in Polars neither. Times in a zone other than UTC wait for the time zone database.
 

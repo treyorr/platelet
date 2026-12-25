@@ -107,3 +107,60 @@ test "a wrong size, a wrong checksum and bytes after the end are refused" {
     more.push_byte(0)
     assert !(try { unpack(more, 5000, mut s, mut out)?; true } catch { Unfit {} => false })
 }
+
+test "pages of numbers come out as they went in, from both decoders" {
+    let s = Scratch.new()
+    let k = Packer.new()
+    let z = std.compress.zstd.DecompressScratch.new()
+    for kind in 0..8 {
+        for n in [0u64, 1, 23, 24, 25, 60, 200, 4000, 65_791, 65_792, 131_072, 131_080, 400_003] {
+            let data = sample(kind, n, kind * 31 + n)
+            for width in [4u64, 8] {
+                for at in [0u64, 8, 13, 131_073] {
+                    let frame: Vec<u8> = [1, 2, 3]
+                    pack(data, at, width, mut k, mut frame)
+                    assert frame.len() < 3 + n + 20 + n / 10_000
+                    let out: Vec<u8> = Vec.zeroed_u8(n + SLACK)
+                    let mine = if n == 0 { true } else { try { unpack(frame[3..frame.len()], n, mut s, mut out)?; true } catch { Unfit {} => false } }
+                    assert mine
+                    assert n == 0 || out[0..n].eq(data)
+                    let good: Vec<u8> = []
+                    let fine = try { std.compress.zstd.decompress_with_scratch_into(frame[3..frame.len()], n, mut z, mut good)? == n } catch { _ => false }
+                    assert fine && good[0..n].eq(data)
+                }
+            }
+        }
+    }
+}
+
+test "numbers get smaller by what they have in common" {
+    let k = Packer.new()
+    for (kind, most) in [(1u64, 200u64), (2, 640), (3, 2)] {
+        let data = sample(kind, 400_000, 5)
+        let frame: Vec<u8> = []
+        pack(data, 0, 8, mut k, mut frame)
+        assert frame.len() * 1000 < data.len() * most
+    }
+}
+
+test "codes of every shape are read back" {
+    // From one symbol that has nearly everything to all that are as frequent, for the tables of both kinds.
+    let s = Scratch.new()
+    let k = Packer.new()
+    for seed in 0..600 {
+        let n = 24 + mix(seed) % 9000
+        let kinds = 1 + mix(seed + 1) % 256
+        let steep = mix(seed + 2) % 40
+        let data: Vec<u8> = []
+        for i in 0..n {
+            let r = mix(seed * 100_003 + i)
+            let rare = (r >> 32) % (1 + steep) == 0
+            data.push_byte(((if rare { r % kinds } else { r % (1 + kinds / 16) }) & 255).to_u8())
+        }
+        let frame: Vec<u8> = []
+        pack(data, seed % 9, if seed % 2 == 0 { 8 } else { 4 }, mut k, mut frame)
+        let out: Vec<u8> = Vec.zeroed_u8(n + SLACK)
+        let mine = try { unpack(frame, n, mut s, mut out)?; true } catch { Unfit {} => false }
+        assert mine && out[0..n].eq(data)
+    }
+}

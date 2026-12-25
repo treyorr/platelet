@@ -67,6 +67,25 @@ def test_every_size(tmp_path, rows):
     }), tmp_path / "x.parquet")
 
 
+@pytest.mark.parametrize("seed", range(24))
+def test_numbers_of_every_shape(tmp_path, seed):
+    """Pages of numbers have a zstd encoder of our own, so libzstd has to read what it makes."""
+    rng = np.random.default_rng(seed)
+    rows = [1, 5, 30, 1000, 20_000, 70_000, 200_000, 300_000][seed % 8]
+    columns = {}
+    for i, kind in enumerate(["i4", "i8", "f4", "f8", "u4", "u8"]):
+        high = int(rng.choice([2, 300, 70_000, 2**31 - 1]))
+        whole = rng.integers(0, high, rows)
+        shape = [
+            whole, np.sort(whole), rng.random(rows) * high, np.round(rng.random(rows) * high, 2), np.arange(rows) * 3, rng.normal(0, 1, rows) * high / 9,
+            np.repeat(whole, 50)[:rows], np.tile(whole[:97], rows // 97 + 1)[:rows], np.where(rng.random(rows) < 0.01, whole, 7),
+        ][(seed + i * 2) % 9]
+        with np.errstate(all="ignore"):
+            values = np.asarray(shape).astype(kind)
+        columns[kind] = pa.array(values, mask=rng.random(rows) < rng.choice([0, 0.1, 0.9]))
+    check_parquet(pa.table(columns), tmp_path / "x.parquet")
+
+
 def test_statistics(tmp_path):
     nan, inf = float("nan"), float("inf")
     columns = {

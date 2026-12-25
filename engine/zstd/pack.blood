@@ -1,0 +1,746 @@
+/// Compresses pages of numbers into zstd frames. Where matches begin is known beforehand: numbers next to each other share their upper bytes, and what repeats is a whole
+/// number or its lower half, with the upper bytes of the one before. So `find` looks there and nowhere else, which is an eighth or a fourth of the places. The rest is the
+/// format's: a Huffman code for the literals and three FSE codes for the sequences. For text and codes the general encoder is better.
+namespace zstd
+
+/// The most bytes of a block, and the places of a hash table.
+const PLACES: u64 = 65536
+const PLACE_BITS: u64 = 16
+
+/// A match of `len` bytes behind `lit` literals. `off` says how far back it is, as the format counts: 1 to 3 are the last three distances, and others are 3 more than they are.
+@derive(Copy)
+struct Seq { lit: u32, len: u32, off: u32 }
+@derive(Copy)
+struct Reps { a: u64, b: u64, c: u64 }
+
+pub struct Packer {
+    far: Vec<u32>          // where a number was
+    low: Vec<u32>          // where the lower half of one was
+    lits: Vec<u8>
+    seqs: Vec<Seq>
+    codes: Vec<u32>        // of each sequence: literal length, match length and offset, a byte each
+    body: Vec<u8>
+    lens: Vec<u32>         // of the Huffman codes, with the code from bit 8 on
+    norm: Vec<i64>
+    spots: Vec<u8>
+    next: Vec<u16>         // three state tables of 512
+    steps: Vec<Step>       // three times 64
+}
+pub fn Packer.new() -> Packer {
+    Packer { far: [], low: [], lits: [], seqs: [], codes: [], body: [], lens: [], norm: [], spots: [], next: [], steps: [] }
+}
+fn Packer.ready(mut s: Packer) {
+    if s.lits.len() == 0 {
+        s.lits = Vec.zeroed_u8(MOST + 64)
+        s.seqs = Vec.filled(MOST / 3 + 16, Seq { lit: 0, len: 0, off: 0 })
+        s.codes = Vec.filled(MOST / 3 + 16, 0)
+        // The worst sequences take eleven bytes for three.
+        s.body = Vec.zeroed_u8(MOST * 5 + 4096)
+        s.lens = Vec.filled(256, 0)
+        s.norm = Vec.filled(256, 0)
+        s.spots = Vec.filled(512, 0)
+        s.next = Vec.filled(1536, 0)
+        s.steps = Vec.filled(192, Step { bits: 0, find: 0 })
+    }
+    s.far = Vec.filled(PLACES, 0)
+    s.low = Vec.filled(PLACES, 0)
+}
+
+/// How many bytes from `a` on are those from `b` on, up to `end`.
+@inline(always)
+@overflow(wrap)
+fn alike(src: [u8], a: u64, b: u64, end: u64) -> u64 {
+    let n: u64 = 0
+    while a + n + 8 <= end {
+        let x = std.bytes.load_u64_le(src, a + n) ^ std.bytes.load_u64_le(src, b + n)
+        if x != 0 { return n + (x.trailing_zeros() >> 3) }
+        n += 8
+    }
+    while a + n < end && src[a + n] == src[b + n] { n += 1 }
+    n
+}
+
+/// Where the sequences of a block go, and how many there are.
+@derive(Copy)
+struct Found { seqs: u64, lits: u64, anchor: u64 }
+
+/// Adds the literals from the anchor to `start` and a match of `len` bytes `d` back.
+@inline(always)
+@overflow(wrap)
+fn add(src: [u8], start: u64, d: u64, len: u64, mut f: Found, mut r: Reps, mut lits: [u8], mut seqs: [Seq]) {
+    let ll = start - f.anchor
+    // `src` has at least 16 bytes behind every match's start.
+    let i: u64 = 0
+    while i < ll { copy16(src, f.anchor + i, mut lits, f.lits + i); i += 16 }
+    let off = d + 3
+    if ll != 0 {
+        if d == r.a { off = 1 }
+        else if d == r.b { off = 2; r.b = r.a; r.a = d }
+        else {
+            if d == r.c { off = 3 }
+            r.c = r.b; r.b = r.a; r.a = d
+        }
+    } else {
+        if d == r.b { off = 1; r.b = r.a; r.a = d }
+        else {
+            if d == r.c { off = 2 } else if d == r.a - 1 { off = 3 }
+            r.c = r.b; r.b = r.a; r.a = d
+        }
+    }
+    seqs[f.seqs] = Seq { lit: ll.to_u32(), len: len.to_u32(), off: off.to_u32() }
+    f.seqs += 1
+    f.lits += ll
+    f.anchor = start + len
+}
+
+@inline(always)
+@overflow(wrap)
+fn place(x: u64) -> u64 { (x * 0x9E3779B185EBCA87) >> (64 - PLACE_BITS) }
+
+/// Matches in the block `src[from..to]` of numbers of `width` bytes, eight or four, one of which begins at `src[start]`.
+@inline(always)
+@overflow(wrap)
+fn find(src: [u8], from: u64, start: u64, to: u64, width: u64, mut far: [u32], mut low: [u32], mut r: Reps, mut lits: [u8], mut seqs: [Seq]) -> Found requires far.len == 65536 requires low.len == 65536 {
+    let f = Found { seqs: 0, lits: 0, anchor: from }
+    let cut = 64 - 8 * width
+    let p = start
+    while p + 24 <= to {
+        let v = std.bytes.load_u64_le(src, p) << cut
+        // How many of the upper bytes are those of the number before.
+        let m: u64 = if p >= width { std.num.min((v ^ (std.bytes.load_u64_le(src, p - width) << cut)).leading_zeros() >> 3, width) } else { 0 }
+        let h = place(v) & 65535
+        let c = far[h].to_u64()
+        far[h] = p.to_u32()
+        if m == width { add(src, p, width, width + alike(src, p + width, p, to), mut f, mut r, mut lits, mut seqs) }
+        else {
+            let same = c < p && std.bytes.load_u64_le(src, c) << cut == v
+            let more: u64 = if same { alike(src, p + width, c + width, to) } else { 0 }
+            // What a match far back costs is about its distance and a byte and a half. One in the number before costs next to nothing.
+            if same && ((width == 8 && m <= 4) || more >= 3) { add(src, p, p - c, width + more, mut f, mut r, mut lits, mut seqs) }
+            else {
+                if m <= 3 && (width == 8 || same) {
+                    let e = c
+                    if width == 8 {
+                        let g = place(v << 32) & 65535
+                        e = low[g].to_u64()
+                        low[g] = p.to_u32()
+                    }
+                    let k: u64 = if e < p { ((std.bytes.load_u64_le(src, e) << cut) ^ v).trailing_zeros() >> 3 } else { 0 }
+                    let k = if width == 4 { 4 } else { k }
+                    if k >= 4 {
+                        // The upper bytes of the number before may be the same too.
+                        let d = p - e
+                        let at = p
+                        while at > f.anchor && at > d && src[at - 1] == src[at - 1 - d] { at -= 1 }
+                        if 8 * (p - at + k) > 76 - d.leading_zeros() + (if m == 3 { 16 } else { 0 }) { add(src, at, d, p - at + k, mut f, mut r, mut lits, mut seqs) }
+                    }
+                }
+                if f.anchor <= p {
+                    if m < 3 {
+                        p += width * (1 + ((p - f.anchor) >> 11))
+                        continue
+                    }
+                    add(src, p + width - m, width, m, mut f, mut r, mut lits, mut seqs)
+                }
+            }
+        }
+        // The match may end within a number, whose upper bytes may be those of the one before.
+        let part = (f.anchor - start) & (width - 1)
+        p = f.anchor - part
+        if part != 0 {
+            if p + 24 > to { break }
+            // The first number has none before it, but may have matched what is in front of it.
+            let up: u64 = if p >= width { ((std.bytes.load_u64_le(src, p) ^ std.bytes.load_u64_le(src, p - width)) << cut).leading_zeros() >> 3 } else { 0 }
+            let next = std.num.max(f.anchor, p + width - std.num.min(up, width))
+            if next + 3 <= p + width { add(src, next, width, p + width - next, mut f, mut r, mut lits, mut seqs) }
+            p += width
+        }
+    }
+    f
+}
+@inline(never)
+fn find_eights(src: [u8], from: u64, start: u64, to: u64, mut far: [u32], mut low: [u32], mut r: Reps, mut lits: [u8], mut seqs: [Seq]) -> Found requires far.len == 65536 requires low.len == 65536 { find(src, from, start, to, 8, mut far, mut low, mut r, mut lits, mut seqs) }
+@inline(never)
+fn find_fours(src: [u8], from: u64, start: u64, to: u64, mut far: [u32], mut low: [u32], mut r: Reps, mut lits: [u8], mut seqs: [Seq]) -> Found requires far.len == 65536 requires low.len == 65536 { find(src, from, start, to, 4, mut far, mut low, mut r, mut lits, mut seqs) }
+
+/// Bits, the first lowest. What was put in is stored by `flush`, of up to 56 bits at once.
+@derive(Copy)
+struct Bits { word: u64, have: u64, at: u64 }
+@inline(always)
+@overflow(wrap)
+fn put(mut b: Bits, x: u64, n: u64) {
+    b.word |= x << (b.have & 63)
+    b.have += n
+}
+@inline(always)
+@overflow(wrap)
+fn flush(mut b: Bits, mut to: [u8]) {
+    std.bytes.store_u64_le_slice(mut to, b.at, b.word)
+    b.at += b.have >> 3
+    b.word = b.word >> (b.have & 56)
+    b.have = b.have & 7
+}
+/// Ends a stream that is read backwards with a one, and answers where it ends.
+fn close(mut b: Bits, mut to: [u8]) -> u64 {
+    put(mut b, 1, 1)
+    flush(mut b, mut to)
+    b.at + (if b.have > 0 { 1 } else { 0 })
+}
+
+/// How often each byte occurs.
+@inline(never)
+@overflow(wrap)
+fn tally(xs: [u8]) -> [u32; 256] {
+    // Four counts for each, since equal bytes tend to follow each other and an addition has to wait for the last one to the same place.
+    let t: [u32; 1024] = [0; 1024]
+    let n = xs.len() / 4 * 4
+    let i: u64 = 0
+    while i < n {
+        t[xs[i].to_u64()] += 1
+        t[256 + xs[i + 1].to_u64()] += 1
+        t[512 + xs[i + 2].to_u64()] += 1
+        t[768 + xs[i + 3].to_u64()] += 1
+        i += 4
+    }
+    for k in n..xs.len() { t[xs[k].to_u64()] += 1 }
+    let out: [u32; 256] = [0; 256]
+    for k in 0..256 { out[k] = t[k] + t[256 + k] + t[512 + k] + t[768 + k] }
+    out
+}
+
+/// The most bits of a literal's code.
+const LONGEST: u64 = 11
+
+/// Huffman codes for `counts`, of which two at least aren't zero: `lens[s]` gets the length and the code. Answers the length of the longest.
+@overflow(wrap)
+fn huffman(counts: [u32; 256], mut lens: [u32]) -> u64 {
+    // Symbols by count, ascending.
+    let order: [u16; 256] = [0; 256]
+    let n: u64 = 0
+    let begin: [u32; 34] = [0; 34]
+    for s in 0..256 { if counts[s] > 0 { begin[(33 - counts[s].leading_zeros().to_u64()) & 63] += 1 } }
+    for k in 1..34 { begin[k] += begin[k - 1] }
+    let first = begin
+    for s in 0..256 {
+        if counts[s] == 0 { continue }
+        let k = (32 - counts[s].leading_zeros().to_u64()) & 63
+        // Within a power of two they are put in order by insertion.
+        let low = begin[k].to_u64()
+        begin[k] += 1
+        n += 1
+        while low > first[k].to_u64() && counts[order[low - 1].to_u64()] > counts[s] { order[low] = order[low - 1]; low -= 1 }
+        order[low] = s.to_u16()
+    }
+    // The two lightest join, again and again. Joined ones come in ascending order too, so there are two queues.
+    let weight: [u32; 512] = [0; 512]
+    let up: [u16; 512] = [0; 512]
+    for i in 0..n { weight[i] = counts[order[i].to_u64()] }
+    let leaf: u64 = 0
+    let node = n
+    let end = n
+    while end < 2 * n - 1 {
+        let sum: u32 = 0
+        for _ in 0..2 {
+            let one = if leaf < n && (node == end || weight[leaf] <= weight[node]) { leaf += 1; leaf - 1 } else { node += 1; node - 1 }
+            sum += weight[one]
+            up[one] = end.to_u16()
+        }
+        weight[end] = sum
+        end += 1
+    }
+    let depth: [u8; 512] = [0; 512]
+    let i = end - 1
+    while i > 0 { i -= 1; depth[i] = depth[up[i].to_u64()] + 1 }
+    // Too long codes are cut, and others grow until all fit again. `over` counts in units of the shortest share.
+    let whole: u64 = 1 << LONGEST
+    let used: u64 = 0
+    for i in 0..n {
+        if depth[i].to_u64() > LONGEST { depth[i] = LONGEST.to_u8() }
+        used += whole >> depth[i].to_u64()
+    }
+    let k: u64 = 0
+    while used > whole {
+        // The rarest symbol whose code can still grow loses the least.
+        while depth[k].to_u64() == LONGEST { k += 1 }
+        used -= whole >> (depth[k].to_u64() + 1)
+        depth[k] += 1
+    }
+    // What is left over goes to the most frequent ones that it is enough for.
+    let j = n
+    while used < whole && j > 0 {
+        j -= 1
+        while depth[j] > 1 && used + (whole >> depth[j].to_u64()) <= whole { used += whole >> depth[j].to_u64(); depth[j] -= 1 }
+    }
+    let longest: u64 = 0
+    for i in 0..n { longest = std.num.max(longest, depth[i].to_u64()) }
+    // Codes count up from the longest ones, and by symbol within a length.
+    for s in 0..256 { lens[s] = 0 }
+    for i in 0..n { lens[order[i].to_u64()] = depth[i].to_u32() }
+    let have: [u32; 16] = [0; 16]
+    for i in 0..n { have[depth[i].to_u64() & 15] += 1 }
+    let codes: [u32; 16] = [0; 16]
+    let code: u32 = 0
+    let len = longest
+    while len > 0 {
+        codes[len & 15] = code
+        code = (code + have[len & 15]) >> 1
+        len -= 1
+    }
+    for s in 0..256 {
+        let l = lens[s].to_u64() & 15
+        if l == 0 { continue }
+        lens[s] = l.to_u32() | (codes[l] << 8)
+        codes[l] += 1
+    }
+    longest
+}
+
+/// Appends one Huffman stream for `xs` at `at`, and answers where it ends.
+@inline(never)
+@overflow(wrap)
+fn huff_stream(xs: [u8], lens: [u32], mut to: [u8], at: u64) -> u64 requires lens.len == 256 {
+    let b = Bits { word: 0, have: 0, at }
+    let i = xs.len()
+    // Four codes take 44 bits at most, with seven that may be left from before.
+    while i >= 4 {
+        let w = lens[xs[i - 1].to_u64()]; let x = lens[xs[i - 2].to_u64()]; let y = lens[xs[i - 3].to_u64()]; let z = lens[xs[i - 4].to_u64()]
+        put(mut b, (w >> 8).to_u64(), (w & 15).to_u64())
+        put(mut b, (x >> 8).to_u64(), (x & 15).to_u64())
+        put(mut b, (y >> 8).to_u64(), (y & 15).to_u64())
+        put(mut b, (z >> 8).to_u64(), (z & 15).to_u64())
+        flush(mut b, mut to)
+        i -= 4
+    }
+    while i > 0 {
+        let w = lens[xs[i - 1].to_u64()]
+        put(mut b, (w >> 8).to_u64(), (w & 15).to_u64())
+        flush(mut b, mut to)
+        i -= 1
+    }
+    close(mut b, mut to)
+}
+
+/// The state of an FSE code before and after a symbol: how many bits it gives, and where the next one is.
+@derive(Copy)
+struct Step { bits: u32, find: i32 }
+
+/// Shares `size` among the counts, at least one each. `n` symbols, and `total` the sum of their counts.
+@overflow(wrap)
+fn share(counts: [u32], n: u64, total: u64, log: u64, mut norm: [i64]) {
+    let size: u64 = 1 << log
+    let left = size.to_i64()
+    let top: u64 = 0
+    for s in 0..n {
+        let c = counts[s].to_u64()
+        let k = if c == 0 { 0 } else { std.num.max((c * size + total / 2) / total, 1) }
+        norm[s] = k.to_i64()
+        left -= k.to_i64()
+        if counts[s] > counts[top] { top = s }
+    }
+    // The largest one hardly notices what rounding left, unless there are many small ones.
+    while left < 0 {
+        let most: u64 = 0
+        for s in 0..n { if norm[s] > norm[most] { most = s } }
+        let take = std.num.min(0 - left, std.num.max((norm[most] - 1) / 4, 1))
+        norm[most] -= take
+        left += take
+    }
+    norm[top] += left
+}
+
+/// Builds the code of the shares `norm[..n]`, which `build` makes the table for reading of.
+@overflow(wrap)
+fn plan(norm: [i64], n: u64, log: u64, mut spots: [u8], mut next: [u16], mut steps: [Step]) {
+    let size: u64 = 1 << log
+    let start: [u32; 65] = [0; 65]
+    let high = size
+    for s in 0..n {
+        let k: u64 = if norm[s] == -1 { 1 } else { norm[s].to_u64() }
+        if norm[s] == -1 {
+            high -= 1
+            spots[high & 511] = s.to_u8()
+        }
+        start[s + 1] = start[s] + k.to_u32()
+    }
+    let step = (size >> 1) + (size >> 3) + 3
+    let at: u64 = 0
+    for s in 0..n {
+        let k = norm[s]
+        while k > 0 {
+            spots[at & 511] = s.to_u8()
+            at = (at + step) & (size - 1)
+            while at >= high { at = (at + step) & (size - 1) }
+            k -= 1
+        }
+    }
+    let fill = start
+    for i in 0..size {
+        let s = spots[i & 511].to_u64() & 63
+        next[fill[s].to_u64()] = (size + i).to_u16()
+        fill[s] += 1
+    }
+    for s in 0..n {
+        let k = (start[s + 1] - start[s]).to_u64()
+        if k == 0 { continue }
+        let out = if k == 1 { log } else { log - (63 - (k - 1).leading_zeros()) }
+        steps[s] = Step { bits: ((out << 16) - (k << out)).to_u32(), find: start[s].to_i32() - k.to_i32() }
+    }
+}
+@inline(always)
+@overflow(wrap)
+fn first_state(next: [u16], step: Step) -> u64 {
+    let out = (step.bits.to_u64() + (1 << 15)) >> 16
+    let x = (out << 16) - step.bits.to_u64()
+    next[((x >> (out & 63)).to_i64() + step.find.to_i64()).to_u64()].to_u64()
+}
+@inline(always)
+@overflow(wrap)
+fn move_state(next: [u16], step: Step, mut state: u64, mut b: Bits) {
+    let out = (state + step.bits.to_u64()) >> 16
+    put(mut b, state & mask(out), out)
+    state = next[((state >> (out & 63)).to_i64() + step.find.to_i64()).to_u64()].to_u64()
+}
+
+/// Writes shares as `read_counts` reads them, and answers where they end.
+@overflow(wrap)
+fn write_counts(norm: [i64], n: u64, log: u64, mut to: [u8], at: u64) -> u64 {
+    let b = Bits { word: log - 5, have: 4, at }
+    let left: i64 = (1 << log.to_i64()) + 1
+    let half: i64 = 1 << log.to_i64()
+    let nb = log + 1
+    let s: u64 = 0
+    let zero = false
+    while s < n && left > 1 {
+        if zero {
+            let from = s
+            while norm[s] == 0 { s += 1 }
+            while s >= from + 3 { put(mut b, 3, 2); flush(mut b, mut to); from += 3 }
+            put(mut b, s - from, 2)
+        }
+        let c = norm[s]
+        s += 1
+        let max = 2 * half - 1 - left
+        left -= if c < 0 { 0 - c } else { c }
+        c += 1
+        zero = c == 1
+        if c >= half { c += max }
+        put(mut b, c.to_u64(), if c < max { nb - 1 } else { nb })
+        flush(mut b, mut to)
+        while left < half { nb -= 1; half = half >> 1 }
+    }
+    b.at + (if b.have > 0 { 1 } else { 0 })
+}
+
+/// Writes the lengths of the Huffman codes, and answers where they end, or zero if there is no way to.
+@overflow(wrap)
+fn write_lengths(mut s: Packer, longest: u64, at: u64) -> u64 {
+    let last: u64 = 255
+    while s.lens[last] == 0 { last -= 1 }
+    // A weight is higher the shorter the code. The last one follows from the others.
+    let weights: [u8; 256] = [0; 256]
+    let counts: [u32; 16] = [0; 16]
+    for i in 0..last {
+        let l = (s.lens[i] & 15).to_u64()
+        let w = if l == 0 { 0 } else { longest + 1 - l }
+        weights[i] = w.to_u8()
+        counts[w & 15] += 1
+    }
+    let top: u64 = 0
+    let kinds: u64 = 0
+    for w in 0..13 { if counts[w] > 0 { top = w; kinds += 1 } }
+    let plain = 1 + (last + 1) / 2
+    if kinds > 1 && last > 2 {
+        let log: u64 = std.num.min(std.num.max(66 - last.leading_zeros() - 3, 5), 6)
+        share(counts[0..16], top + 1, last, log, mut s.norm)
+        plan(s.norm, top + 1, log, mut s.spots, mut s.next, mut s.steps)
+        let end = write_counts(s.norm, top + 1, log, mut s.body, at + 1)
+        // Two states take turns, from the end.
+        let b = Bits { word: 0, have: 0, at: end }
+        let i = last
+        let one = first_state(s.next, s.steps[weights[i - 1].to_u64()])
+        let two = first_state(s.next, s.steps[weights[i - 2].to_u64()])
+        i -= 2
+        while i > 0 {
+            i -= 1
+            move_state(s.next, s.steps[weights[i].to_u64()], mut one, mut b)
+            flush(mut b, mut s.body)
+            let other = one
+            one = two
+            two = other
+        }
+        // The state that has the first weight is read first.
+        put(mut b, one & mask(log), log)
+        put(mut b, two & mask(log), log)
+        end = close(mut b, mut s.body)
+        if end - at - 1 < 128 && (end - at < plain || last > 128) {
+            s.body[at] = (end - at - 1).to_u8()
+            return end
+        }
+    }
+    if last > 128 { return 0 }
+    s.body[at] = (127 + last).to_u8()
+    for i in 0..(last + 1) / 2 { s.body[at + 1 + i] = (weights[2 * i] << 4) | (if 2 * i + 1 < last { weights[2 * i + 1] } else { 0 }) }
+    at + plain
+}
+
+/// Writes `n` literals at the start of the body, and answers where they end.
+@overflow(wrap)
+fn write_literals(mut s: Packer, n: u64) -> u64 {
+    if n >= 64 {
+        let counts = tally(s.lits.view_of()[0..n])
+        let most: u32 = 0
+        for c in counts { most = std.num.max(most, c) }
+        if most.to_u64() == n {
+            let end = write_size(mut s.body, 1, n)
+            s.body[end] = s.lits[0]
+            return end + 1
+        }
+        // Nothing to win if all bytes are about as frequent.
+        if most.to_u64() > (n >> 7) + 4 {
+            let longest = huffman(counts, mut s.lens)
+            let bits: u64 = 0
+            for i in 0..256 { bits += counts[i].to_u64() * (s.lens[i] & 15).to_u64() }
+            if bits / 8 + 32 + n / 32 < n {
+                let head: u64 = if n < 1024 { 3 } else if n < 16384 { 4 } else { 5 }
+                let at = write_lengths(mut s, longest, head)
+                if at > 0 {
+                    let part = (n + 3) / 4
+                    let end = at + 6
+                    for k in 0..4 {
+                        let from = end
+                        end = huff_stream(s.lits.view_of()[k * part..std.num.min(k * part + part, n)], s.lens.view_of()[0..256], mut s.body, end)
+                        if k < 3 { std.bytes.store_u16_le_slice(mut s.body, at + 2 * k, (end - from).to_u16()) }
+                    }
+                    let size = end - head
+                    if size + n / 32 < n && (head > 3 || size < 1024) && (head > 4 || size < 16384) {
+                        let wide: u64 = if head == 3 { 10 } else if head == 4 { 14 } else { 18 }
+                        let h = 2 | ((head - 2) << 2) | (n << 4) | (size << (4 + wide))
+                        for i in 0..head { s.body[i] = (h >> (8 * i)).to_u8() }
+                        return end
+                    }
+                }
+            }
+        }
+    }
+    let at = write_size(mut s.body, 0, n)
+    std.slice.copy_bytes(mut s.body.items.slice_mut(at, at + n), s.lits.view_of()[0..n])
+    at + n
+}
+/// The head of literals that are stored as they are, or as one byte.
+@overflow(wrap)
+fn write_size(mut to: Vec<u8>, kind: u64, n: u64) -> u64 {
+    if n < 32 { to[0] = (kind | (n << 3)).to_u8(); return 1 }
+    let long = n >= 4096
+    let h = kind | (if long { 12 } else { 4 }) | (n << 4)
+    to[0] = h.to_u8()
+    to[1] = (h >> 8).to_u8()
+    if long { to[2] = (h >> 16).to_u8(); return 3 }
+    2
+}
+
+const LL_CODE: [u8; 64] = codes64()
+const ML_CODE: [u8; 128] = codes128()
+fn codes64() -> [u8; 64] {
+    let t: [u8; 64] = [0; 64]
+    for i in 0..64 { for c in 0..36 { if LL_BASE[c] <= i { t[i] = c.to_u8() } } }
+    t
+}
+fn codes128() -> [u8; 128] {
+    let t: [u8; 128] = [0; 128]
+    for i in 0..128 { for c in 0..53 { if ML_BASE[c] <= i + 3 { t[i] = c.to_u8() } } }
+    t
+}
+
+/// 256 times the logarithm of a small number.
+const LOGS: [u16; 513] = logs()
+@overflow(wrap)
+fn logs() -> [u16; 513] {
+    let t: [u16; 513] = [0; 513]
+    for i in 1u64..513 {
+        let whole: u64 = 63 - i.leading_zeros()
+        // The number between one and two, with 30 bits behind the point, is squared for each bit of the logarithm.
+        let x: u64 = (i << 30) >> whole
+        let bits: u64 = 0
+        for _ in 0..8 {
+            x = (x * x) >> 30
+            bits = bits * 2
+            if x >= (2 << 30) { bits += 1; x = x >> 1 }
+        }
+        t[i] = (whole * 256 + bits).to_u16()
+    }
+    t
+}
+/// About how many bits the counts take with these shares of `1 << log`, or very many if one has no share.
+@overflow(wrap)
+fn cost(counts: [u32], n: u64, norm: [i64], log: u64) -> u64 {
+    let sum: u64 = 0
+    for s in 0..n {
+        if counts[s] == 0 { continue }
+        if norm[s] == 0 { return 1 << 60 }
+        let k: u64 = if norm[s] < 0 { 1 } else { norm[s].to_u64() }
+        sum += counts[s].to_u64() * (log * 256 - LOGS[k].to_u64())
+    }
+    sum >> 8
+}
+
+/// Chooses a code for one of the three parts of sequences (as `read_table` counts them), writes its table at `at` and says how and where it ends.
+@overflow(wrap)
+fn write_table(mut s: Packer, which: u64, counts: [u32], total: u64, at: u64) -> (u64, u64) {
+    let n: u64 = 0
+    let kinds: u64 = 0
+    let last: u64 = 0
+    for c in 0..counts.len() { if counts[c] > 0 { n = c + 1; kinds += 1; last = c } }
+    let from = which * 512
+    let base = which * 64
+    if kinds == 1 {
+        // A code without bits: every state is the first.
+        s.next[from] = 1
+        s.next[from + 1] = 1
+        s.steps[base + last] = Step { bits: 0, find: 0 }
+        s.body[at] = last.to_u8()
+        return (1, at + 1)
+    }
+    let usual: u64 = if which == 0 { 36 } else if which == 1 { 53 } else { 29 }
+    let usual_log: u64 = if which == 2 { 5 } else { 6 }
+    let shares: [i64] = if which == 0 { LL_NORM } else if which == 1 { ML_NORM } else { OF_NORM }
+    let usual_cost: u64 = if n > usual { 1 << 60 } else { cost(counts, n, shares, usual_log) }
+    if total >= 32 {
+        let most: u64 = if which == 2 { 8 } else { 9 }
+        let need = 64 - (n - 1).leading_zeros()
+        let log = std.num.min(std.num.max(std.num.max(62 - (total - 1).leading_zeros(), 5), need + 1), most)
+        share(counts, n, total, log, mut s.norm)
+        let end = write_counts(s.norm, n, log, mut s.body, at)
+        if cost(counts, n, s.norm, log) + (end - at) * 8 < usual_cost {
+            plan(s.norm, n, log, mut s.spots, mut s.next[from..from + 512], mut s.steps[base..base + 64])
+            return (2, end)
+        }
+    }
+    if usual_cost >= (1 << 60) { return (3, at) }
+    for i in 0..usual { s.norm[i] = shares[i] }
+    plan(s.norm, usual, usual_log, mut s.spots, mut s.next[from..from + 512], mut s.steps[base..base + 64])
+    (0, at)
+}
+
+@inline(always)
+@overflow(wrap)
+fn log2(x: u64) -> u64 { 63 - x.leading_zeros() }
+
+/// Writes `n` sequences at `at`, and answers where they end, or zero if they can't be written.
+@overflow(wrap)
+fn write_sequences(mut s: Packer, n: u64, at: u64) -> u64 {
+    let p = at
+    if n < 128 { s.body[p] = n.to_u8(); p += 1 }
+    else if n < 0x7f00 { s.body[p] = ((n >> 8) + 128).to_u8(); s.body[p + 1] = n.to_u8(); p += 2 }
+    else { s.body[p] = 255; std.bytes.store_u16_le_slice(mut s.body, p + 1, (n - 0x7f00).to_u16()); p += 3 }
+    if n == 0 { return p }
+    let ls: [u32; 64] = [0; 64]
+    let ms: [u32; 64] = [0; 64]
+    let os: [u32; 64] = [0; 64]
+    count_codes(s.seqs.view_of()[0..n], mut s.codes.slice_mut(0, n), mut ls, mut ms, mut os)
+    let modes = p
+    p += 1
+    let (lm, a) = write_table(mut s, 0, ls[0..36], n, p)
+    let (om, b) = write_table(mut s, 2, os[0..32], n, a)
+    let (mm, c) = write_table(mut s, 1, ms[0..53], n, b)
+    if lm == 3 || om == 3 || mm == 3 { return 0 }
+    s.body[modes] = ((lm << 6) | (om << 4) | (mm << 2)).to_u8()
+    let logs: [u64; 3] = [0; 3]
+    let bits = Bits { word: 0, have: 0, at: c }
+    let states = put_sequences(s.seqs.view_of()[0..n], s.codes.view_of()[0..n], s.next, s.steps, mut bits, mut s.body)
+    // A state has its table's size on top, which says how many bits it takes.
+    put(mut bits, states[1] & mask(log2(states[1] | 1)), log2(states[1] | 1))
+    put(mut bits, states[2] & mask(log2(states[2] | 1)), log2(states[2] | 1))
+    flush(mut bits, mut s.body)
+    put(mut bits, states[0] & mask(log2(states[0] | 1)), log2(states[0] | 1))
+    close(mut bits, mut s.body)
+}
+@inline(never)
+@overflow(wrap)
+fn count_codes(seqs: [Seq], mut codes: [u32], mut ls: [u32; 64], mut ms: [u32; 64], mut os: [u32; 64]) {
+    for i in 0..seqs.len() {
+        let q = seqs[i]
+        let l = q.lit.to_u64()
+        let m = q.len.to_u64() - 3
+        let lc = if l < 64 { LL_CODE[l].to_u64() } else { log2(l) + 19 }
+        let mc = if m < 128 { ML_CODE[m].to_u64() } else { log2(m) + 36 }
+        let oc = log2(q.off.to_u64())
+        ls[lc & 63] += 1
+        ms[mc & 63] += 1
+        os[oc & 63] += 1
+        codes[i] = (lc | (mc << 8) | (oc << 16)).to_u32()
+    }
+}
+@inline(never)
+@overflow(wrap)
+fn put_sequences(seqs: [Seq], codes: [u32], next: [u16], steps: [Step], mut bits: Bits, mut to: [u8]) -> [u64; 3] {
+    let nl = next[0..512]; let nm = next[512..1024]; let no = next[1024..1536]
+    let tl = steps[0..64]; let tm = steps[64..128]; let ts = steps[128..192]
+    let i = seqs.len() - 1
+    let b = bits
+    let c = codes[i].to_u64()
+    let sl = first_state(nl, tl[c & 63])
+    let sm = first_state(nm, tm[(c >> 8) & 63])
+    let so = first_state(no, ts[(c >> 16) & 63])
+    loop {
+        let q = seqs[i]
+        let lb = LL_BITS[c & 63]
+        let mb = ML_BITS[(c >> 8) & 63]
+        let ob = (c >> 16) & 63
+        put(mut b, q.lit.to_u64() & mask(lb), lb)
+        put(mut b, (q.len.to_u64() - 3) & mask(mb), mb)
+        if lb + mb > 16 { flush(mut b, mut to) }
+        put(mut b, q.off.to_u64() & mask(ob), ob)
+        flush(mut b, mut to)
+        if i == 0 { break }
+        i -= 1
+        c = codes[i].to_u64()
+        move_state(no, ts[(c >> 16) & 63], mut so, mut b)
+        move_state(nm, tm[(c >> 8) & 63], mut sm, mut b)
+        move_state(nl, tl[c & 63], mut sl, mut b)
+        flush(mut b, mut to)
+    }
+    bits = b
+    [sl, sm, so]
+}
+
+/// Appends `src` to `out` as one frame. From `src[at]` on it has numbers of `width` bytes, which is eight or four.
+@overflow(wrap)
+pub fn pack(src: [u8], at: u64, width: u64, mut s: Packer, mut out: Vec<u8>) {
+    let n = src.len()
+    s.ready()
+    out.push_bytes([0x28, 0xb5, 0x2f, 0xfd])
+    let form: u64 = if n < 256 { 0 } else if n < 65792 { 1 } else if n < 0x1_0000_0000 { 2 } else { 3 }
+    out.push(((form << 6) | 32).to_u8())
+    let shown = if form == 1 { n - 256 } else { n }
+    for i in 0..(1u64 << form) { out.push(((shown >> (8 * i)) & 255).to_u8()) }
+    let r = Reps { a: 1, b: 4, c: 8 }
+    let from: u64 = 0
+    loop {
+        // Blocks are cut between two numbers.
+        let to = std.num.min(from + MOST, n)
+        if to < n && to > at { to -= (to - at) & 7 }
+        let last: u64 = if to == n { 1 } else { 0 }
+        let before = r
+        let size = pack_block(src, from, std.num.max(from, at), to, width, mut s, mut r)
+        let kept = size == 0 || size >= to - from
+        let h = if kept { last | ((to - from) << 3) } else { last | 4 | (size << 3) }
+        out.push_bytes([(h & 255).to_u8(), ((h >> 8) & 255).to_u8(), (h >> 16).to_u8()])
+        if kept {
+            // Readers don't see the distances of a block that is stored as it is.
+            r = before
+            out.push_bytes(src[from..to])
+        } else { out.push_bytes(s.body.view_of()[0..size]) }
+        from = to
+        if last == 1 { return }
+    }
+}
+/// Compresses one block into the body, and answers how long it is there, or zero if that can't be.
+fn pack_block(src: [u8], from: u64, start: u64, to: u64, width: u64, mut s: Packer, mut r: Reps) -> u64 {
+    if to - from < 24 || start >= to { return 0 }
+    let f = if width == 8 { find_eights(src, from, start, to, mut s.far.items.slice_mut(0, PLACES), mut s.low.items.slice_mut(0, PLACES), mut r, mut s.lits, mut s.seqs) }
+        else { find_fours(src, from, start, to, mut s.far.items.slice_mut(0, PLACES), mut s.low.items.slice_mut(0, PLACES), mut r, mut s.lits, mut s.seqs) }
+    let rest = to - f.anchor
+    std.slice.copy_bytes(mut s.lits.items.slice_mut(f.lits, f.lits + rest), src[f.anchor..to])
+    let mid = write_literals(mut s, f.lits + rest)
+    write_sequences(mut s, f.seqs, mid)
+}

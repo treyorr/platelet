@@ -21,9 +21,11 @@ pub fn Codec.of(name: str) -> Codec fails { base.Error } {
     }
 }
 
-struct Deflater { zstd: std.compress.zstd.CompressScratch, gzip: std.compress.deflate.CompressScratch, snappy: snappy.CompressScratch, lz4: lz4.CompressScratch }
-fn Deflater.new() -> Deflater { Deflater { zstd: std.compress.zstd.CompressScratch.new(), gzip: std.compress.deflate.CompressScratch.new(), snappy: snappy.CompressScratch.new(), lz4: lz4.CompressScratch.new() } }
-fn deflate(mut z: Deflater, codec: Codec, src: [u8], mut out: Vec<u8>) fails { base.Error } {
+struct Deflater { zstd: std.compress.zstd.CompressScratch, numbers: zstd.Packer, gzip: std.compress.deflate.CompressScratch, snappy: snappy.CompressScratch, lz4: lz4.CompressScratch }
+fn Deflater.new() -> Deflater { Deflater { zstd: std.compress.zstd.CompressScratch.new(), numbers: zstd.Packer.new(), gzip: std.compress.deflate.CompressScratch.new(), snappy: snappy.CompressScratch.new(), lz4: lz4.CompressScratch.new() } }
+/// If `width` isn't zero, there are numbers of so many bytes from `src[at]` on.
+fn deflate(mut z: Deflater, codec: Codec, src: [u8], at: u64, width: u64, mut out: Vec<u8>) fails { base.Error } {
+    if codec is .Zstd && width > 0 { return zstd.pack(src, at, width, mut z.numbers, mut out) }
     let _ = match codec {
         .Zstd => std.compress.zstd.compress_with_scratch_into(src, mut z.zstd, mut out),
         .Gzip => std.compress.gzip.compress_with_scratch_into(src, mut z.gzip, mut out),
@@ -103,10 +105,11 @@ fn Encoder.pages(mut e: Encoder, c: Whole, mut out: Vec<u8>) -> Written fails { 
     }
     let from = out.len()
     let width = plain_width(c.ty)
+    let packs = if text || c.ty is .Boolean { 0 } else { width }
     if w.codes {
         e.page.clear()
         for i in 0..e.entries.len() { e.put_plain(c, e.entries[i].to_u64(), e.entries[i].to_u64() + 1) }
-        w.raw += e.finish_page(e.entries.len(), .Dictionary, mut out)?
+        w.raw += e.finish_page(e.entries.len(), .Dictionary, 0, packs, mut out)?
     }
     w.data = out.len() - from
     let bits = code_bits(e.entries.len())
@@ -126,11 +129,12 @@ fn Encoder.pages(mut e: Encoder, c: Whole, mut out: Vec<u8>) -> Written fails { 
         }
         e.page.clear()
         e.put_levels(c.nulls > 0, row, end)
+        let at = e.page.len()
         if w.codes {
             e.page.push(bits.to_u8())
             write_codes(e.codes.view_of()[value..last], bits, mut e.page)
         } else { e.put_plain(c, value, last) }
-        w.raw += e.finish_page(end - row, if w.codes { .Codes } else { .Plain }, mut out)?
+        w.raw += e.finish_page(end - row, if w.codes { .Codes } else { .Plain }, at, if w.codes { 0 } else { packs }, mut out)?
         row = end
         value = last
     }
@@ -273,11 +277,11 @@ fn Encoder.put_levels(mut e: Encoder, nulls: bool, from: u64, to: u64) {
 
 @derive(Copy)
 enum Body { Plain, Codes, Dictionary }
-/// Compresses the page and appends it with its head. Answers how long both are without compression.
-fn Encoder.finish_page(mut e: Encoder, values: u64, kind: Body, mut out: Vec<u8>) -> u64 fails { base.Error } {
+/// Compresses the page, which has numbers of `width` bytes from byte `at` on unless that is zero, and appends it with its head. Answers how long both are without compression.
+fn Encoder.finish_page(mut e: Encoder, values: u64, kind: Body, at: u64, width: u64, mut out: Vec<u8>) -> u64 fails { base.Error } {
     if e.page.len() > MAX_PAGE { fail base.unsupported("${STEP} rows with more than 1 GiB of text can't be written to Parquet yet") }
     e.small.clear()
-    if !(e.codec is .None) { deflate(mut e.deflater, e.codec, e.page, mut e.small)? }
+    if !(e.codec is .None) { deflate(mut e.deflater, e.codec, e.page, at, width, mut e.small)? }
     let body = if e.codec is .None { e.page.view_of() } else { e.small.view_of() }
     let t = Thrift.new()
     let dictionary = kind is .Dictionary

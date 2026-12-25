@@ -1,2 +1,2 @@
-/// Decompresses the zstd frames that Parquet files are made of. No other package's types: bytes in, bytes out.
+/// Decompresses the zstd frames that Parquet files are made of, and makes those of pages of numbers. No other package's types: bytes in, bytes out.
 Package { name: "zstd" }
