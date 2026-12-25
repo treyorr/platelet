@@ -4,13 +4,13 @@ Work on the roadmap (issue #2), branch `now-roadmap`. Newest state first; the lo
 
 ## State
 
-- Suite: 17024 passed, 13 skipped (macOS). `blood test`: 60 of 60.
+- Suite: 17029 passed, 13 skipped (macOS). `blood test`: 60 of 60.
 - CI: green on macOS arm64, Linux x86-64 and Linux arm64, with fuzzing, sanitizers and the check for old processors.
 - PDS-H: all 22 run unmodified and match Polars at SF 0.01 and SF 1.
 
 ## Next step
 
-Everything under "Now" has landed; CI for the last commits is to be confirmed. Next: `sink_parquet` and `sink_csv`, then `memory_limit`.
+`memory_limit` with a `MemoryLimitError` that can be caught, and memory that goes back between queries.
 
 ## PDS-H at SF 10
 
@@ -73,3 +73,4 @@ is in use: rough numbers.
 8. Inputs of less than 2 million rows are cut into smaller units, so that small files keep more processors busy: PDS-H at SF 1 went from 1.20 to 1.04 times Polars, SF 10 from 0.95 to 0.92. docs/benchmarks.md lists all 22 queries at both sizes, losses included; the README says what the 25 queries cover. The only query above 1.5 is q16 at SF 1 (1.81).
 9. `c1cf42f`: the test of many columns measures processor time, because CI's Macs are shared. The next commit: `scan_parquet` and `scan_csv` take lists, wildcards, bytes and open files. 64 files of a million rows each take 0.10 s and 98 MB, one file 47 MB; Polars takes 0.12 s. Fuzzed with files cut at random (6000 checks).
 10. `__arrow_c_schema__` and arrays of structs, so DuckDB and others read frames without pyarrow, both ways; `_repr_html_`; docs site at `/docs/` (start, API from the docstrings, Lambda, databases), whose examples run in the suite. The run of all 58 mutations on `4d50305` caught 57; `deaf_index` has a test now.
+11. Streaming sinks: writing lineitem at SF 10 (1.8 GB) again takes 850 MB at most instead of 2,340 (Polars: 1,300) and 4.8 to 7.9 s as before (Polars 5.4 to 5.8); a tenth of it as CSV 237 MB instead of 794 (Polars: 960). The peak stays at 1,000 MB for 2.5 GB of output. CI is green for everything under "Now": macOS, both Linuxes, sanitizers, fuzzing, site.
