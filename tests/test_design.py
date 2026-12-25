@@ -23,7 +23,7 @@ SURFACE = {
         Boolean Int8 Int16 Int32 Int64 UInt8 UInt16 UInt32 UInt64 Float32 Float64 String Date Datetime Duration
         PlateletError ColumnNotFoundError TypeMismatchError DuplicateColumnError OverflowError CastError ParseError EngineError""",
     "frame": """select with_columns filter group_by join sort unique head tail slice drop rename collect explain schema
-        columns to_dict rows item to_numpy write_parquet write_csv lazy __arrow_c_stream__""",
+        columns to_dict rows item to_numpy write_parquet write_csv lazy __arrow_c_stream__ __arrow_c_schema__ _repr_html_""",
     "expr": """not_ alias cast sum mean min max count len n_unique unique filter std var median quantile first last is_null is_not_null is_nan
         is_in is_between fill_null fill_nan abs round clip over shift cum_sum rank str dt""",
     "group_by": "agg len",
@@ -98,6 +98,21 @@ def test_a_missing_file_is_reported_at_the_call(pl):
     for scan in (pl.scan_parquet, pl.scan_csv):
         with pytest.raises(FileNotFoundError, match="no such file.parquet"):
             scan("no such file.parquet")
+
+
+def test_html(pl):
+    import xml.etree.ElementTree as xml
+
+    f = pl.DataFrame({"n": [1, None], "<b>&": ["<script>", "é"], "x": [1.5, 2.0]})
+    for shown in (f, f.filter(pl.col("n") > 0), pl.DataFrame({}), pl.DataFrame({"a": []}), pl.DataFrame({f"c{i}": range(1000) for i in range(100)}), pl.DataFrame({f"c{i}": [i] for i in range(100)}).select("*")):
+        xml.fromstring(shown._repr_html_())  # it closes what it opens, and escapes the rest
+    table = xml.fromstring(f._repr_html_()).find("table")
+    assert ["".join(c.itertext()) for c in table.iter("tr")] == ["n<b>&x", "Int64StringFloat64", "1<script>1.5", "nullé2.0"]
+    assert [c.get("style") for c in table.find("tbody/tr")] == [None, "text-align:left", None]
+    lazy = f.filter(pl.col("n") > 0)._repr_html_()
+    assert "not collected" in lazy and "filter" in lazy and "<pre>" in lazy
+    wide = xml.fromstring(pl.DataFrame({f"c{i}": range(1000) for i in range(100)})._repr_html_())
+    assert len(wide.findall(".//tbody/tr")) == 11 and len(wide.findall(".//th")) == 13 and "1,000 rows x 100 columns" in wide.find("small").text
 
 
 def test_repr_and_explain_never_run_the_query(pl):

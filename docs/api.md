@@ -6,7 +6,7 @@ It is the parts of the Polars API that analytical queries are made of, under the
 `to_dict` `rows` `item` `to_numpy` `write_parquet` `write_csv`
 
 **Input** `DataFrame(dict)` `scan_parquet` `scan_csv` `read_parquet` `read_csv` `from_arrow` (a table of any library that hands out Arrow streams, such as
-pyarrow and Polars)
+pyarrow, Polars and DuckDB)
 
 `scan_parquet` and `scan_csv` take a path, a path with wildcards (`"logs/**/*.parquet"`), the bytes of a file, an open file, or a list of these. Many files are
 read one after another as if they were one, a piece at a time, and need the same columns.
@@ -21,7 +21,8 @@ read one after another as if they were one, a piece at a time, and need the same
 ## Frames are plans
 
 There is one kind of frame. It is a plan until its data is needed: by `collect()`, by `rows()` or `to_dict()`, by writing a file, or by any library that
-reads Arrow streams, such as `pyarrow.table(frame)`. Files are read in pieces, and only the columns and row groups that a query needs.
+reads Arrow streams, such as `pyarrow.table(frame)`, `polars.from_arrow(frame)` and `duckdb.sql("select * from frame")`. They share the memory of the frame, and
+none of them needs pyarrow for it. Files are read in pieces, and only the columns and row groups that a query needs.
 
 ```python
 import platelet as pl

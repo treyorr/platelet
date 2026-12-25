@@ -54,6 +54,8 @@ int plc_stream(uint64_t frame, struct ArrowArrayStream *out);
 
 /* An Arrow schema from `Schema.encode` in engine/exec/decode.blood. Answers 0, or an errno code. */
 int plc_schema(const char *bytes, struct ArrowSchema *out);
+/* A stream of one array, which moves into it with its schema. Answers 0, or an errno code. */
+int plc_batch(struct ArrowSchema *schema, struct ArrowArray *array, struct ArrowArrayStream *out);
 /* Bytes per value of a type at rest, by its number. */
 int plc_width(int type);
 

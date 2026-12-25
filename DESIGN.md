@@ -34,7 +34,12 @@ About 60 names. One spelling each, using the Polars name where Polars has one.
 **Frames.** `pl.DataFrame` is the only frame class. `pl.LazyFrame` is another name for it, since code written for Polars has it in annotations. Methods return a new frame and check names and types
 at once. Work happens on `collect()`, and when data leaves the library: `to_dict`, `rows`, `item`,
 `to_numpy`, `len()`, `__arrow_c_stream__`, `write_*`. `collect()` returns a `DataFrame` that holds its
-data. `repr` never runs a query: it shows data for a collected frame, and the schema and plan otherwise.
+data. `repr` never runs a query: it shows data for a collected frame, and the schema and plan otherwise. So does a notebook,
+as a table.
+
+**Arrow.** Frames speak the PyCapsule interface, so any library that does too can read them, and nobody needs pyarrow for it.
+`__arrow_c_schema__` answers without running the query. `__arrow_c_stream__` hands over the frame's memory in the types it has: a
+`requested_schema` is a wish, which consumers must be able to live without, and only one of another width is an error.
 
 ```
 select  with_columns  filter  group_by(...).agg  group_by(...).len  join  sort  unique  head  tail  slice

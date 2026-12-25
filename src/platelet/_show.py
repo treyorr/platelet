@@ -85,33 +85,60 @@ def expression(node: bytes) -> str:
 
 def frame(f) -> str:
     """The rows of a collected frame, or what is known without running the query."""
-    schema = f.schema
     if f._data is None:
-        lines = ["platelet.DataFrame, not collected"]
-        lines += [f"  {_short(n, 40)}: {t}" for n, t in list(schema.items())[:40]]
-        if len(schema) > 40:
-            lines.append(f"  and {len(schema) - 40} more columns")
-        return "\n".join([*lines, "plan:", *("  " + line for line in f.explain().splitlines())])
-    height = len(f)
-    text = f"platelet.DataFrame: {height:,} {'row' if height == 1 else 'rows'} x {len(schema)} {'column' if len(schema) == 1 else 'columns'}"
+        names, plan = _known(f)
+        return "\n".join(["platelet.DataFrame, not collected", *(f"  {_short(n, 40)}: {t}" if t else f"  {n}" for n, t in names), "plan:", *("  " + line for line in plan)])
+    size, columns = _table(f)
+    if not columns:
+        return size
+    for c in columns:
+        wide = max(map(len, c[1:]))
+        c[1:] = [x.rjust(wide) if c[0] else x.ljust(wide) for x in c[1:]]
+    lines = ["  ".join(row).rstrip() for row in zip(*(c[1:] for c in columns))]
+    lines.insert(2, "  ".join("-" * len(c[1]) for c in columns))
+    return "\n".join([size, *lines])
+
+
+def html(f) -> str:
+    """The same for a notebook, as a table without styles of its own, so that it looks like the notebook's others."""
+    from html import escape
+
+    if f._data is None:
+        names, plan = _known(f)
+        rows = "".join(f"<tr><td>{escape(_short(n, 40))}</td><td>{escape(str(t))}</td></tr>" for n, t in names)
+        return f"<div><small>platelet.DataFrame, not collected</small><table class='dataframe'><tbody>{rows}</tbody></table><pre>{escape(chr(10).join(plan))}</pre></div>"
+    size, columns = _table(f)
+    sides = ["" if right else ' style="text-align:left"' for right, *_ in columns]
+    head, types, *rows = (
+        "<tr>" + "".join(f"<{tag}{side}>{escape(c)}</{tag}>" for side, c in zip(sides, cells)) + "</tr>"
+        for tag, cells in zip(["th", *["td"] * (ROWS + 2)], zip(*(c[1:] for c in columns)))
+    ) if columns else ("", "")
+    return f"<div><small>{size}</small><table class='dataframe'><thead>{head}{types}</thead><tbody>{''.join(rows)}</tbody></table></div>"
+
+
+def _known(f):
+    """The columns and the plan of a frame that isn't collected."""
+    names = list(f.schema.items())
+    return names[:40] + [(f"and {len(names) - 40} more columns", "")] * (len(names) > 40), f.explain().splitlines()
+
+
+def _table(f):
+    """How large a frame is, and its first and last columns: whether one is set to the right, its name, its type and its first and last values."""
+    schema, height = f.schema, len(f)
+    size = f"platelet.DataFrame: {height:,} {'row' if height == 1 else 'rows'} x {len(schema)} {'column' if len(schema) == 1 else 'columns'}"
     names = list(schema)
     shown = names if len(names) <= COLUMNS else names[: COLUMNS // 2] + names[-COLUMNS // 2 :]
     if not shown:
-        return text
+        return size, []
     cut = height > ROWS
     parts = [f._values(0, ROWS // 2, shown), f._values(height - ROWS // 2, ROWS // 2, shown)] if cut else [f._values(0, height, shown)]
     columns = []
     for i, name in enumerate(shown):
         cells = [_cell(v) for v in parts[0][i]] + (["..."] + [_cell(v) for v in parts[1][i]] if cut else [])
-        right = str(schema[name]).startswith(("Int", "UInt", "Float"))
-        cells = [_short(name, WIDTH), _short(str(schema[name]), WIDTH), *cells]
-        wide = max(map(len, cells))
-        columns.append([c.rjust(wide) if right else c.ljust(wide) for c in cells])
+        columns.append([str(schema[name]).startswith(("Int", "UInt", "Float")), _short(name, WIDTH), _short(str(schema[name]), WIDTH), *cells])
     if len(shown) < len(names):
-        columns.insert(COLUMNS // 2, ["..."] * len(columns[0]))
-    lines = ["  ".join(row).rstrip() for row in zip(*columns)]
-    lines.insert(2, "  ".join("-" * len(c[0]) for c in columns))
-    return "\n".join([text, *lines])
+        columns.insert(COLUMNS // 2, [False, *["..."] * (len(columns[0]) - 1)])
+    return size, columns
 
 
 def _cell(v) -> str:

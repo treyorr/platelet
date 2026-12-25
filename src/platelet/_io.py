@@ -9,7 +9,7 @@ from os.path import exists, isdir
 from . import _engine, _plan
 from ._args import a_flag, a_separator, a_text, flat, refuse
 from ._errors import UnsupportedError
-from ._frame import DataFrame, path_of
+from ._frame import DataFrame, from_capsule, path_of
 from ._types import UInt8, encode_schema
 
 TYPE_CHECKING = False
@@ -85,6 +85,6 @@ read_parquet, read_csv = scan_parquet, scan_csv
 
 def from_arrow(data: Any) -> DataFrame:
     """A frame over the memory of anything that speaks Arrow: a table of pyarrow, Polars, pandas or DuckDB."""
-    if not hasattr(data, "__arrow_c_stream__"):
+    if not hasattr(data, "__arrow_c_stream__") and not hasattr(data, "__arrow_c_array__"):
         raise refuse("from_arrow", "a table with the method __arrow_c_stream__", data)
-    return DataFrame._of(_engine.from_arrow(data.__arrow_c_stream__()))
+    return DataFrame._of(from_capsule(data))

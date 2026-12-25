@@ -247,7 +247,9 @@ Stage    the operations one run needs, in order   Machine   one worker's buffers
 ```
 scan(source: bytes) -> bytes   check(schema: bytes, step: bytes) -> bytes   collect(plan: bytes) -> Frame
 from_arrow(capsule) -> Frame                            takes an "arrow_array_stream" capsule
-from_lists(schema: bytes, columns: list, rows: int) -> Frame                     columns are lists, or bytes of values
+from_batch(schema, array) -> Frame                      takes the capsules of __arrow_c_array__
+arrow_schema(schema: bytes) -> capsule                  width(capsule) -> int       the columns of an "arrow_schema" capsule
+from_lists(schema: bytes, columns: list, rows: int) -> Frame                     columns are lists, or bytes of values, which stay where they are
 explain(plan: bytes) -> str
 Frame.handle: int   Frame.schema() -> bytes   Frame.stream() -> capsule   len(Frame)
 Frame.values(column, from, n) -> list                   dates, times and durations are whole numbers, both ways

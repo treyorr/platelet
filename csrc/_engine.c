@@ -30,6 +30,7 @@ static Bytes view(PyObject *o) {
 }
 
 static PyTypeObject *FrameType;
+#define NOT_YET "a column has a type that platelet can't hand over yet; look at .schema"
 
 /* Raises platelet._errors.<class>, or Python's own ValueError. */
 static void raise(const char *class, PyObject *text) {
@@ -147,13 +148,39 @@ static void end_stream(PyObject *capsule) {
     free(s);
 }
 
+static void end_schema(PyObject *capsule) {
+    struct ArrowSchema *s = PyCapsule_GetPointer(capsule, "arrow_schema");
+    if (s->release) s->release(s);
+    free(s);
+}
+
+/* From `Schema.encode`. */
+static PyObject *arrow_schema(PyObject *Py_UNUSED(module), PyObject *bytes) {
+    char *from = PyBytes_AsString(bytes);
+    struct ArrowSchema *s = from ? calloc(1, sizeof *s) : NULL;
+    if (!s) return from ? PyErr_NoMemory() : NULL;
+    int rc = plc_schema(from, s);
+    if (rc) {
+        free(s);
+        if (rc == ENOMEM) return PyErr_NoMemory();
+        raise("UnsupportedError", PyUnicode_FromString(NOT_YET));
+        return NULL;
+    }
+    PyObject *capsule = PyCapsule_New(s, "arrow_schema", end_schema);
+    if (!capsule) {
+        s->release(s);
+        free(s);
+    }
+    return capsule;
+}
+
 static PyObject *frame_stream(PyObject *self, PyObject *Py_UNUSED(none)) {
     struct ArrowArrayStream *s = calloc(1, sizeof *s);
     if (!s) return PyErr_NoMemory();
     int rc = plc_stream(((Frame *)self)->handle, s);
     if (rc) {
         free(s);
-        if (rc == ENOTSUP) raise("UnsupportedError", PyUnicode_FromString("a column has a type that platelet can't hand over yet; look at .schema"));
+        if (rc == ENOTSUP) raise("UnsupportedError", PyUnicode_FromString(NOT_YET));
         else raise("EngineError", PyUnicode_FromString("too many frames and exported batches are alive (65,535 at most)"));
         return NULL;
     }
@@ -258,6 +285,27 @@ static PyObject *import(struct ArrowArrayStream stream) {
     return wrap(handle, &r);
 }
 
+/* How many columns the capsule of a schema has. */
+static PyObject *width(PyObject *Py_UNUSED(module), PyObject *capsule) {
+    struct ArrowSchema *s = PyCapsule_GetPointer(capsule, "arrow_schema");
+    if (!s) return NULL;
+    if (!s->release) return PyErr_SetString(PyExc_ValueError, "this Arrow schema was used already"), NULL;
+    return PyLong_FromLongLong(strcmp(s->format, "+s") ? -1 : (long long)s->n_children);
+}
+
+/* A stream of the one batch that `__arrow_c_array__` gives. */
+static PyObject *from_batch(PyObject *Py_UNUSED(module), PyObject *args) {
+    PyObject *type, *array;
+    if (!PyArg_ParseTuple(args, "OO", &type, &array)) return NULL;
+    struct ArrowSchema *s = PyCapsule_GetPointer(type, "arrow_schema");
+    struct ArrowArray *a = s ? PyCapsule_GetPointer(array, "arrow_array") : NULL;
+    if (!a) return NULL;
+    if (!s->release || !a->release) return PyErr_SetString(PyExc_ValueError, "this Arrow array was used already"), NULL;
+    struct ArrowArrayStream stream;
+    if (plc_batch(s, a, &stream)) return PyErr_NoMemory();
+    return import(stream);
+}
+
 static PyObject *from_arrow(PyObject *Py_UNUSED(module), PyObject *capsule) {
     struct ArrowArrayStream *from = PyCapsule_GetPointer(capsule, "arrow_array_stream");
     if (!from) return NULL;
@@ -284,6 +332,9 @@ static PyMethodDef methods[] = {
     {"explain", explain, METH_VARARGS, "explain(plan) -> how it would run, as text"},
     {"collect", collect, METH_VARARGS, "collect(plan) -> Frame"},
     {"from_arrow", from_arrow, METH_O, "from_arrow(capsule) -> Frame over the memory of an Arrow C stream"},
+    {"from_batch", from_batch, METH_VARARGS, "from_batch(schema, array) -> Frame over the memory of an Arrow array of structs"},
+    {"arrow_schema", arrow_schema, METH_O, "arrow_schema(schema) -> an Arrow C schema capsule"},
+    {"width", width, METH_O, "width(capsule) -> the number of columns that an Arrow C schema has, or -1"},
     {"from_lists", from_lists, METH_VARARGS, "from_lists(schema, columns, rows) -> Frame of lists, or of bytes that hold a column's values"},
     {0}};
 
