@@ -8,31 +8,49 @@ pub fn explain(plan: [u8], given: [Given]) -> str needs { std.sys.Fs, std.tasks.
     std.text.join(out, "\n")
 }
 
+// `write_plan` calls itself for each frame within a frame, so it keeps its own locals few, and the lines are made by
+// functions that it doesn't inline. Nesting at its deepest has to fit a small stack, which tests/test_engine.py checks.
 fn write_plan(nodes: [Node], given: [Given], want: Wanted, indent: str, mut out: Vec<str>) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let found = dry_run(nodes, given)?
     let wants = needs_of(nodes[1..], found, want)?
-    let read: Vec<str> = [f.name.clone() for f in found[0].fields if wants[0].has(f.name)]
-    let source = if nodes[0] is .Call { name, .. } { if name == "frame" { "frame" } else { "$name ${base.show_path(file_of(nodes[0])?.path)}" } } else { "" }
-    out.push("$indent$source: ${if read.len() == found[0].fields.len() { "all" } else { "${read.len()} of" }} ${found[0].fields.len()} columns${if read.len() < found[0].fields.len() && read.len() > 0 { " (${std.text.join(read, ", ")})" } else { "" }}")
+    write_source(nodes, found[0].fields, wants[0], indent, mut out)?
     for k in 1..nodes.len() {
         let .Call { name, args, options } = nodes[k] else { continue }
         if name == "join" {
-            let a = About.of(found[k - 1].fields, args, options, wants[k])?
-            out.push("$indent${a.join.shown(args, options)}  [holds all rows]")
-            if args[0] is .Plan { nodes: inner, .. } { write_plan(inner, given, a.needs, "$indent    ", mut out)? }
+            let needs = write_join(found[k - 1].fields, args, options, wants[k], indent, mut out)?
+            if args[0] is .Plan { nodes: inner, .. } { write_plan(inner, given, needs, "$indent    ", mut out)? }
             continue
         }
-        let list: Vec<str> = []
-        let keys: u64 = if name == "group_by" && options.len() == 1 { if options[0] is .Int(k) { k.to_u64() } else { 0 } } else { 0 }
-        for i in 0..args.len() {
-            if args[i] is .Plan { .. } { continue }
-            list.push(if name == "group_by" && i == keys { "-> ${show_node(args[i])}" } else { show_node(args[i]) })
-        }
-        if name == "slice" || name == "tail" || name == "rename" { for o in options { list.push(shown_literal(o)) } }
-        let holds = if name == "sort" || name == "unique" || name == "concat" || found[k].held { "  [holds all rows]" } else if name == "group_by" { "  [holds one row per group]" } else { "" }
-        out.push("$indent$name ${std.text.join(list, ", ")}$holds")
+        write_step(name, args, options, found[k].held, indent, mut out)
         for a in args { if a is .Plan { nodes: inner, .. } { write_plan(inner, given, wants[k], "$indent    ", mut out)? } }
     }
+}
+/// The line of the source: how many of its columns are read.
+@inline(never)
+fn write_source(nodes: [Node], fields: [base.Field], want: Wanted, indent: str, mut out: Vec<str>) fails { base.Error } {
+    let read: Vec<str> = [f.name.clone() for f in fields if want.has(f.name)]
+    let source = if nodes[0] is .Call { name, .. } { if name == "frame" { "frame" } else { "$name ${base.show_path(file_of(nodes[0])?.path)}" } } else { "" }
+    out.push("$indent$source: ${if read.len() == fields.len() { "all" } else { "${read.len()} of" }} ${fields.len()} columns${if read.len() < fields.len() && read.len() > 0 { " (${std.text.join(read, ", ")})" } else { "" }}")
+}
+/// The line of a join, and what it needs of its right side.
+@inline(never)
+fn write_join(fields: [base.Field], args: [Node], options: [base.Literal], want: Wanted, indent: str, mut out: Vec<str>) -> Wanted needs { base.Caller } fails { base.Error } {
+    let a = About.of(fields, args, options, want)?
+    out.push("$indent${a.join.shown(args, options)}  [holds all rows]")
+    a.needs
+}
+/// The line of any other step.
+@inline(never)
+fn write_step(name: str, args: [Node], options: [base.Literal], held: bool, indent: str, mut out: Vec<str>) {
+    let list: Vec<str> = []
+    let keys: u64 = if name == "group_by" && options.len() == 1 { if options[0] is .Int(k) { k.to_u64() } else { 0 } } else { 0 }
+    for i in 0..args.len() {
+        if args[i] is .Plan { .. } { continue }
+        list.push(if name == "group_by" && i == keys { "-> ${show_node(args[i])}" } else { show_node(args[i]) })
+    }
+    if name == "slice" || name == "tail" || name == "rename" { for o in options { list.push(shown_literal(o)) } }
+    let holds = if name == "sort" || name == "unique" || name == "concat" || held { "  [holds all rows]" } else if name == "group_by" { "  [holds one row per group]" } else { "" }
+    out.push("$indent$name ${std.text.join(list, ", ")}$holds")
 }
 fn Joined.shown(j: Joined, args: [Node], options: [base.Literal]) -> str {
     let how = if options[0] is .Text(x) { x.clone() } else { "" }
