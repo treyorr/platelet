@@ -170,7 +170,7 @@ fn key_type(a: Val, b: Val) -> base.Type fails { base.Error } {
 
 priv fn hold<K: rows.Key + std.Copy + std.Storable>(f: Flow, st: Store, keys: [Emit], nulls_equal: bool, need: rows.Need, asks: u64) -> rows.Lookup<K> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let types: Vec<base.Type> = [k.ty for k in keys]
-    with_input<rows.Lookup<K>>(f, st, keys) { g, s => try {
+    with_input<rows.Lookup<K>>(f, st, keys, false) { g, s => try {
         let sink = rows.Hold.new<K>(types, nulls_equal)
         rows.lookup<K>(sink, run<rows.HoldWorker<K>, rows.Held<K>, rows.Hold<K>>(g, s, sink, 0, s.units())?, need, asks)?
     } }?
@@ -183,7 +183,7 @@ priv fn find_pairs<K: rows.Key + std.Copy + std.Storable>(f: Flow, g: Flow, st: 
     let ix = hold<K>(g, st, right, j.nulls_equal, if j.once_right { .Once } else if how is .Semi || how is .Anti { .Known } else { .Rows }, f.rel.rows)?
     if j.once_right && !ix.once() { fail repeated("right", args[1 + j.keys..], j.validate) }
     let index: Vec<rows.Lookup<K>> = [move ix]
-    let parts = with_input<Vec<rows.Met>>(f, st, left) { p, s => try {
+    let parts = with_input<Vec<rows.Met>>(f, st, left, false) { p, s => try {
         let sink = rows.Probe<K> { types: [k.ty for k in left], nulls_equal: j.nulls_equal, how, index }
         run<rows.ProbeWorker, rows.Met, rows.Probe<K>>(p, s, sink, 0, s.units())?
     } }?

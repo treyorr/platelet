@@ -277,13 +277,14 @@ the same few functions, and `exec` holds a tag and picks the source once per bat
 measurable. If units fail, the error of the first one in input order is raised, whatever the timing.
 
 **Units and batches.** The input is cut into fixed *units* of 262,144 rows or fewer: large row groups are cut and small
-ones joined. Workers take units from an atomic cursor, which keeps the slower efficiency cores busy without making the
+ones joined. An input of less than 2 million rows gets smaller units, down to 32,768 rows, so that it still has about eight to sixteen. 32 of them made reading
+Parquet faster yet, but took group-bys of a million rows in memory up to twice as long, because the groups of all units have to be combined. Workers take units from an atomic cursor, which keeps the slower efficiency cores busy without making the
 fast ones wait. Inside a unit, work runs on *batches* of up to 16,384 rows in buffers each worker reuses, because writing
 10M fresh rows costs two to three times as much as writing the same rows through a reused buffer. A Parquet batch never
 crosses a page, so it is either all dictionary codes or all plain values. What a unit produces is combined in input
 order, so results, float sums included, don't depend on threads.
 
-**Results come in blocks of 131,072 rows**, half a unit, at the same rows in every column that is computed from the same table. Parquet
+**Results come in blocks of 131,072 rows**, half a large unit, at the same rows in every column that is computed from the same table. Parquet
 files get row groups of a whole unit.
 
 **Freed memory stays for the next query.** The result of a join of 10M rows with ten columns is a gigabyte, and writing to that much new memory takes

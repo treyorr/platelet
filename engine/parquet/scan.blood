@@ -25,21 +25,24 @@ pub fn Scan.close(move s: Scan) needs { std.sys.Fs } { if s.fd >= 0 { base.close
 pub fn Scan.fields(s: Scan) -> Vec<base.Field> { [c.field.clone() for c in s.footer.columns] }
 
 /// Chooses the columns to read, which lanes are then numbered by, and cuts units. None of the columns is `Other`.
-pub fn Scan.project(mut s: Scan, columns: [u64], bounds: [base.Bound]) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+pub fn Scan.project(mut s: Scan, columns: [u64], bounds: [base.Bound], full: bool) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     s.columns = columns.to_vec()
     s.rows = [if s.skips(g, bounds) { 0 } else { g.rows } for g in s.footer.groups]
     s.pages = [Pages { data: [], dict: .None } for _ in columns]
     s.pages_at = Vec.filled(s.footer.groups.len(), 0)
+    let total: u64 = 0
+    for n in s.rows { total += n }
+    let unit = if full { base.UNIT } else { base.unit_rows(total) }
     // Only a group that is cut has to be read from the middle.
-    let large: Vec<u64> = [g for g in 0..s.footer.groups.len() if s.rows[g] > base.UNIT]
+    let large: Vec<u64> = [g for g in 0..s.footer.groups.len() if s.rows[g] > unit]
     for k in 0..large.len() { s.pages_at[large[k]] = (k + 1) * columns.len() }
     let q = base.Queue.of(large.len() * columns.len())
     // Reading the headers of a chunk takes less time than starting a thread.
     let listed = base.in_order(std.tasks.run_workers(std.num.min(q.width(), 1 + q.n / 6)) { _ => list_worker(s, large, q) })?
     Vec.append_move(mut s.pages, move listed)
     let edges: Vec<Vec<u64>> = [[] for _ in s.footer.groups]
-    for g in large { edges[g] = page_edges(s.pages.view_of()[s.pages_at[g]..s.pages_at[g] + columns.len()], s.footer.groups[g].rows) }
-    s.units = base.cut(s.rows, edges)
+    for g in large { edges[g] = page_edges(s.pages.view_of()[s.pages_at[g]..s.pages_at[g] + columns.len()], s.footer.groups[g].rows, unit) }
+    s.units = base.cut(s.rows, edges, unit)
 }
 
 /// Whether no row of the group can satisfy all bounds.

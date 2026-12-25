@@ -3,6 +3,13 @@ namespace base
 
 /// The most rows in a unit, whose edges depend only on the input.
 pub const UNIT: u64 = 262144
+/// Rows that a unit should have at most in an input of `rows`, so that a small one still gives work to several processors. Each unit costs
+/// something too, above all in a group-by, which has to combine the groups of all.
+pub fn unit_rows(rows: u64) -> u64 {
+    let n = UNIT
+    while n > UNIT / 8 && n * 8 > rows { n /= 2 }
+    n
+}
 /// The most rows in a block that the engine makes. Units are a multiple, so that the blocks of columns that are computed at different times
 /// have the same edges.
 pub const BLOCK: u64 = 131072
@@ -11,13 +18,13 @@ pub const BLOCK: u64 = 131072
 @derive(Copy, Eq)
 pub struct Unit { pub group: u64, pub from: u64, pub rows: u64 }
 
-/// Cuts groups of these many rows into units: small ones share a unit, and ones above `UNIT` rows are cut at the rows
+/// Cuts groups of these many rows into units: small ones share a unit of up to `most`, and larger ones are cut at the rows
 /// `edges` gives for each, which ascend. The rest behind the last edge may share a unit too.
-pub fn cut(groups: [u64], edges: [Vec<u64>]) -> Vec<Unit> {
+pub fn cut(groups: [u64], edges: [Vec<u64>], most: u64) -> Vec<Unit> {
     let out: Vec<Unit> = []
     let u = Unit { group: 0, from: 0, rows: 0 }
     for g in 0..groups.len() {
-        if u.rows > 0 && u.rows + groups[g] > UNIT {
+        if u.rows > 0 && u.rows + groups[g] > most {
             out.push(u)
             u.rows = 0
         }
@@ -33,12 +40,12 @@ pub fn cut(groups: [u64], edges: [Vec<u64>]) -> Vec<Unit> {
 }
 
 /// The edges of a group that can be cut anywhere.
-pub fn even_edges(rows: u64) -> Vec<u64> {
+pub fn even_edges(rows: u64, most: u64) -> Vec<u64> {
     let out: Vec<u64> = []
-    let at = UNIT
+    let at = most
     while at < rows {
         out.push(at)
-        at += UNIT
+        at += most
     }
     out
 }
@@ -87,7 +94,7 @@ fn Shelf.column(s: Shelf, block: u64, i: u64) -> ColumnView from { s } { s.cols[
 @derive(Copy, Eq)
 pub struct Spot { pub shelf: u64, pub column: u64 }
 
-pub struct TableScan { shelves: [Shelf], spots: Vec<Spot>, total: u64 }
+pub struct TableScan { shelves: [Shelf], spots: Vec<Spot>, total: u64, unit: u64 }
 /// Where one worker is in the scan.
 pub struct TableCursor {
     at: u64                 // the batch's first row
@@ -100,15 +107,15 @@ pub struct TableCursor {
 }
 
 /// Scans the first `rows` rows of all shelves side by side.
-pub fn TableScan.of(shelves: [Shelf], move spots: Vec<Spot>, rows: u64) -> TableScan from { shelves } { TableScan { shelves, spots: move spots, total: rows } }
-pub fn TableScan.units(s: TableScan) -> u64 { (s.total + UNIT - 1) / UNIT }
-pub fn TableScan.rows(s: TableScan, unit: u64) -> u64 { std.num.min(UNIT, s.total - unit * UNIT) }
+pub fn TableScan.of(shelves: [Shelf], move spots: Vec<Spot>, rows: u64, full: bool) -> TableScan from { shelves } { TableScan { shelves, spots: move spots, total: rows, unit: if full { UNIT } else { unit_rows(rows) } } }
+pub fn TableScan.units(s: TableScan) -> u64 { (s.total + s.unit - 1) / s.unit }
+pub fn TableScan.rows(s: TableScan, unit: u64) -> u64 { std.num.min(s.unit, s.total - unit * s.unit) }
 pub fn TableScan.cursor(s: TableScan) -> TableCursor {
     TableCursor { at: 0, rows: 0, left: 0, blocks: [0u64 for _ in s.shelves], from: [Register.new() for _ in s.shelves], ready: [false for _ in s.shelves], parts: [Register.new() for _ in s.spots] }
 }
 
 pub fn TableCursor.open(mut c: TableCursor, s: TableScan, unit: u64) {
-    c.at = unit * UNIT
+    c.at = unit * s.unit
     c.rows = 0
     c.left = s.rows(unit)
     for i in 0..s.shelves.len() { if !s.shelves[i].picked { c.blocks[i] = s.shelves[i].block(c.at) } }

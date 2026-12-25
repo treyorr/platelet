@@ -22,29 +22,29 @@ fn even(page: u64, rows: u64) -> Vec<u64> {
 
 test "a group is cut where pages end" {
     let pages = chunk_of(even(20000, 1000000), 8)
-    assert page_edges([pages.clone()], 1000000) == [260000u64, 520000, 780000]
+    assert page_edges([pages.clone()], 1000000, base.UNIT) == [260000u64, 520000, 780000]
     let narrow = chunk_of(even(10000, 1000000), 1)
-    assert page_edges([pages, narrow], 1000000) == [260000u64, 520000, 780000]
+    assert page_edges([pages, narrow], 1000000, base.UNIT) == [260000u64, 520000, 780000]
 }
 
 test "a large page is never split, whatever lies beside it" {
     let big = chunk_of([3000000], 8)
-    assert page_edges([big.clone()], 3000000).len() == 0
-    assert page_edges([big, chunk_of(even(20000, 3000000), 8)], 3000000).len() == 0
+    assert page_edges([big.clone()], 3000000, base.UNIT).len() == 0
+    assert page_edges([big, chunk_of(even(20000, 3000000), 8)], 3000000, base.UNIT).len() == 0
     // The last page is cut nowhere either.
-    assert page_edges([chunk_of([100, 3000000, 900000], 8)], 3900100) == [3000100u64]
+    assert page_edges([chunk_of([100, 3000000, 900000], 8)], 3900100, base.UNIT) == [3000100u64]
 }
 
 test "pages that take few bytes may be split" {
     let runs = Pages { data: [Page { row: 0, at: 0, raw: 50 }], dict: .None }
-    assert page_edges([runs], 1000000) == [262144u64, 524288, 786432]
-    assert page_edges([], 600000) == [262144u64, 524288]
+    assert page_edges([runs], 1000000, base.UNIT) == [262144u64, 524288, 786432]
+    assert page_edges([], 600000, base.UNIT) == [262144u64, 524288]
 }
 
 test "pages that never line up still leave units of a fair size" {
     let rows: u64 = 4000000
     let cols = [chunk_of(even(116508, rows), 8), chunk_of(even(45815, rows), 8), chunk_of(even(209715, rows), 8)]
-    let edges = page_edges(cols, rows)
+    let edges = page_edges(cols, rows, base.UNIT)
     assert edges.len() >= 8
     let from: u64 = 0
     for e in edges {
@@ -61,7 +61,7 @@ test "a unit never has more rows than fit 32 bits" {
     let rows: u64 = 10000000000
     let pages: Vec<u64> = even(MOST, rows)
     let from: u64 = 0
-    for e in page_edges([chunk_of(pages, 8), chunk_of([7, rows - 7], 8)], rows) {
+    for e in page_edges([chunk_of(pages, 8), chunk_of([7, rows - 7], 8)], rows, base.UNIT) {
         assert e - from <= MOST
         from = e
     }

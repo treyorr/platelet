@@ -53,5 +53,5 @@ fn write(mut f: Flow, mut st: Store, step: Node) needs { std.sys.Fs, std.tasks.T
 }
 /// What the sink makes of the rows, a unit at a time.
 fn parts<W, P, S: base.Sink<W, P>>(f: Flow, st: Store, outs: [Emit], sink: S) -> Vec<P> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    with_input<Vec<P>>(f, st, outs) { g, s => try { run<W, P, S>(g, s, sink, 0, s.units())? } }?
+    with_input<Vec<P>>(f, st, outs, true) { g, s => try { run<W, P, S>(g, s, sink, 0, s.units())? } }?
 }

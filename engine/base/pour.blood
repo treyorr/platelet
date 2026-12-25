@@ -7,7 +7,7 @@ pub fn pour<W, P, S: Sink<W, P>>(t: TableView, sink: S) -> Vec<P> needs { std.ta
     let shelves: Vec<Shelf> = [Shelf.of(l, t.width, t.cols, false, [])]
     let rows: u64 = 0
     for r in t.rows { rows += r }
-    let s = TableScan.of(shelves, [Spot { shelf: 0, column: i } for i in 0..t.width], rows)
+    let s = TableScan.of(shelves, [Spot { shelf: 0, column: i } for i in 0..t.width], rows, true)
     let units = Queue.of(s.units())
     in_order(std.tasks.run_workers(units.width()) { _ => pour_worker<W, P, S>(s, sink, units) })?
 }

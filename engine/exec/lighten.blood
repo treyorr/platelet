@@ -115,7 +115,7 @@ fn Flow.guess(mut f: Flow, st: Store) -> Size needs { std.sys.Fs, std.tasks.Task
     if f.had == 0 {
         let whole = Flow.new(f.kind, Columns.of([]), Rel.none())
         whole.file = f.file.clone()
-        f.had = with_input<u64>(whole, st, []) { _, s => .Ok(s.total()) }?
+        f.had = with_input<u64>(whole, st, [], false) { _, s => .Ok(s.total()) }?
     }
     let share = f.chances(st)
     Size { rows: f.had.to_f64() * share, share: f.share * share }

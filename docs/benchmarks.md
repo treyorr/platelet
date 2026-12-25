@@ -2,9 +2,8 @@
 
 platelet is faster than Polars in 23 of 25 queries, and faster than pandas in all 18 that have a pandas version.
 
-The 25 queries are scans, filters, group-bys, single joins and sorts on generated data, one or two tables at a time, on one Apple M4. They don't cover
-queries that join many tables, as TPC-H and PDS-H do. There platelet is behind Polars today, and work on it is under way. Nothing here was measured
-on Linux.
+The 25 queries are scans, filters, group-bys, single joins and sorts on generated data, one or two tables at a time, on one Apple M4. Queries that
+join many tables have [a section of their own](#pds-h-queries-that-join-many-tables), where platelet and Polars are about even. Nothing here was measured on Linux.
 
 Against pandas 3.1.2 and Polars 2.2.0 with its streaming engine, on an Apple M4 with 10 cores and 16 GB, macOS 27, Python 3.13, 10 threads each. A time is the
 median of 25 warm runs, five in each of five fresh processes that took turns, one process at a time. Memory is the most that the process ever held, its input
@@ -52,6 +51,46 @@ included. The pandas queries are the fastest spelling we found for each, and sev
 - Polars computes the median in q6 outside its streaming engine.
 - It is one machine and one kind of data. The queries q1 to q10 and the joins are modelled on [db-benchmark](https://github.com/duckdblabs/db-benchmark).
 
+## PDS-H: queries that join many tables
+
+The 22 queries of the [Polars Decision Support benchmark](https://github.com/pola-rs/polars-benchmark), which derives from TPC-H, run on platelet as Polars'
+repository has them, with `platelet` imported for `polars`. Every result is compared with that of Polars, and at scale factor 1 with the published answers.
+
+A ratio is platelet divided by Polars, so **more than 1 means that platelet is slower or takes more memory**. Scale factor 1 is 0.25 GB of Parquet, 10 is 2.6 GB.
+Memory is for scale factor 10. The last line has sums, and the geometric means of the ratios.
+
+| | Polars, SF 1 | platelet | ratio | Polars, SF 10 | platelet | ratio | Polars, peak | platelet, peak | ratio |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| q1 | 41.2 ms | 39.3 ms | 0.95 | 389 ms | 347 ms | 0.89 | 1,315 MiB | 179 MiB | 0.14 |
+| q2 | 6.0 ms | 5.5 ms | 0.91 | 38 ms | 37 ms | 0.97 | 397 MiB | 140 MiB | 0.35 |
+| q3 | 26.5 ms | 27.7 ms | **1.04** | 246 ms | 215 ms | 0.87 | 899 MiB | 247 MiB | 0.27 |
+| q4 | 12.7 ms | 14.9 ms | **1.17** | 111 ms | 117 ms | **1.05** | 815 MiB | 185 MiB | 0.23 |
+| q5 | 26.5 ms | 30.9 ms | **1.16** | 286 ms | 264 ms | 0.92 | 955 MiB | 334 MiB | 0.35 |
+| q6 | 17.0 ms | 14.1 ms | 0.83 | 154 ms | 120 ms | 0.78 | 754 MiB | 134 MiB | 0.18 |
+| q7 | 28.9 ms | 31.5 ms | **1.09** | 309 ms | 268 ms | 0.87 | 947 MiB | 328 MiB | 0.35 |
+| q8 | 33.6 ms | 33.0 ms | 0.98 | 343 ms | 288 ms | 0.84 | 1,121 MiB | 219 MiB | 0.20 |
+| q9 | 41.1 ms | 50.1 ms | **1.22** | 421 ms | 449 ms | **1.07** | 1,147 MiB | 751 MiB | 0.65 |
+| q10 | 40.5 ms | 51.5 ms | **1.27** | 334 ms | 303 ms | 0.91 | 1,260 MiB | 913 MiB | 0.72 |
+| q11 | 6.7 ms | 5.8 ms | 0.86 | 46 ms | 39 ms | 0.84 | 727 MiB | 558 MiB | 0.77 |
+| q12 | 13.2 ms | 14.8 ms | **1.12** | 107 ms | 107 ms | 1.00 | 720 MiB | 165 MiB | 0.23 |
+| q13 | 29.7 ms | 33.8 ms | **1.14** | 288 ms | 289 ms | 1.00 | 1,244 MiB | 952 MiB | 0.77 |
+| q14 | 23.4 ms | 21.4 ms | 0.92 | 217 ms | 174 ms | 0.80 | 874 MiB | 296 MiB | 0.34 |
+| q15 | 17.7 ms | 16.8 ms | 0.95 | 202 ms | 186 ms | 0.92 | 957 MiB | 292 MiB | 0.31 |
+| q16 | 7.7 ms | 13.9 ms | **1.81** | 44 ms | 55 ms | **1.23** | 409 MiB | 249 MiB | 0.61 |
+| q17 | 17.9 ms | 15.8 ms | 0.88 | 152 ms | 130 ms | 0.86 | 822 MiB | 147 MiB | 0.18 |
+| q18 | 32.2 ms | 35.5 ms | **1.10** | 359 ms | 389 ms | **1.08** | 1,720 MiB | 1,274 MiB | 0.74 |
+| q19 | 24.9 ms | 27.4 ms | **1.10** | 215 ms | 207 ms | 0.96 | 828 MiB | 167 MiB | 0.20 |
+| q20 | 24.6 ms | 16.9 ms | 0.69 | 273 ms | 164 ms | 0.60 | 1,333 MiB | 183 MiB | 0.14 |
+| q21 | 36.0 ms | 38.2 ms | **1.06** | 469 ms | 384 ms | 0.82 | 1,365 MiB | 1,420 MiB | **1.04** |
+| q22 | 9.5 ms | 10.9 ms | **1.15** | 49 ms | 54 ms | **1.11** | 408 MiB | 210 MiB | 0.51 |
+| all | 518 ms | 550 ms | **1.04** | 5,054 ms | 4,586 ms | 0.92 | | | 0.35 |
+
+- At scale factor 10, platelet is faster in 15 of 22 queries, and takes about a third of the memory. At scale factor 1 it is faster in 9 of 22.
+- q16 at scale factor 1 is the worst: it takes platelet 1.8 times as long. It groups by three texts, counts different values and sorts by texts.
+- q21 is the one query for which platelet takes more memory than Polars.
+- Same machine and versions as above. Medians of 12 warm runs, four in each of three fresh processes. The time includes the scan, and the files are in the page cache.
+- These aren't TPC-H results, and can't be compared with any: the data and the rules differ.
+
 ## Size and import
 
 | | pandas | Polars | platelet |
@@ -71,3 +110,10 @@ python bench/run.py
 
 It takes about ten minutes. No time is printed until the results have been compared. The numbers above are from [bench/results.json](../bench/results.json), and
 [bench/cases.py](../bench/cases.py) has every query.
+
+```
+python bench/pdsh.py --sf 10
+```
+
+This one downloads the queries of PDS-H and generates the data the first time, which needs `tpchgen-cli`. Its numbers above are from
+[bench/pdsh-sf1.json](../bench/pdsh-sf1.json) and [bench/pdsh-sf10.json](../bench/pdsh-sf10.json).
