@@ -55,8 +55,8 @@ test "selection kernels agree with a plain loop" {
 }
 
 fn units_of(groups: [u64]) -> Vec<(u64, u64, u64)> {
-    let edges: Vec<Vec<u64>> = [even_edges(n) for n in groups]
-    [(u.group, u.from, u.rows) for u in cut(groups, edges)]
+    let edges: Vec<Vec<u64>> = [even_edges(n, UNIT) for n in groups]
+    [(u.group, u.from, u.rows) for u in cut(groups, edges, UNIT)]
 }
 
 test "units cut large row groups and join small ones" {
@@ -103,7 +103,7 @@ fn one_block(c: ColumnView) -> TableView from { c } { TableView { width: 1, rows
 fn listed(t: TableView, ty: Type) -> Vec<str> {
     let layout = Layout.of(t.rows)
     let shelves = [Shelf.of(layout, 1, t.cols, false, NONE)]
-    let s = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], shelves[0].starts[t.rows.len()])
+    let s = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], shelves[0].starts[t.rows.len()], false)
     let c = s.cursor()
     let r = Register.new()
     let out: Vec<str> = []
@@ -144,7 +144,7 @@ test "columns are passed along with and without a filter" {
         let t = one_block(c.view())
         let layout = Layout.of(t.rows)
         let shelves = [Shelf.of(layout, 1, t.cols, false, NONE)]
-        let scan = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], 300)
+        let scan = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], 300, false)
         let w = scan.cursor()
         w.open(scan, 0)
         assert w.next(scan) == 300
@@ -179,8 +179,15 @@ fn sum_worker(s: TableScan, q: Queue) -> Lot<u64> needs { Caller } {
     out
 }
 
+test "small inputs have small units" {
+    assert unit_rows(UNIT * 8) == UNIT
+    assert unit_rows(UNIT * 8 - 1) == UNIT / 2
+    assert unit_rows(1000000) == 65536
+    assert unit_rows(0) == UNIT / 8
+}
+
 test "workers share a scan of borrowed memory" {
-    let n = UNIT * 3 + 5
+    let n = UNIT * 8 + 5
     let bytes: Vec<u8> = Vec.zeroed_u8(n * 4)
     for i in 0..n { std.bytes.store_u32_le(mut bytes.items, i * 4, i.to_u32()) }
     let v = ColumnView { ty: .UInt32, rows: n, data: bytes, words: [], views: [], heap: [], valid: [], shift: 0 }
@@ -188,10 +195,10 @@ test "workers share a scan of borrowed memory" {
         let t = one_block(v)
         let layout = Layout.of(t.rows)
         let shelves = [Shelf.of(layout, 1, t.cols, false, NONE)]
-        let s = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], n)
+        let s = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], n, false)
         let q = Queue.of(s.units())
         let parts = in_order(std.tasks.run_workers(q.width()) { _ => sum_worker(s, q) })?
-        assert parts.len() == 4
+        assert parts.len() == 9
         assert parts[0] == UNIT * (UNIT - 1) / 2   // in the order of the units
         let total: u64 = 0
         for p in parts { total += p }
@@ -231,7 +238,7 @@ test "rows are picked from several blocks" {
             let picks: Vec<u32> = [99, 0, NOWHERE, 1, 7, 99, if one { 50 } else { 100 }]
             let layout = Layout.of(t.rows)
             let shelves = [Shelf.of(layout, 1, t.cols, true, picks)]
-            let s = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], picks.len())
+            let s = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], picks.len(), false)
             let c = s.cursor()
             let r = Register.new()
             c.open(s, 0)
@@ -264,4 +271,16 @@ test "nobody waits for what a trapped worker had taken" {
         }
         assert rest == 1
     }
+}
+
+test "a line gives in order what comes in any" {
+    let l = Line.new<str>()
+    l.waiting.push((1, "b"))
+    assert l.take() is .None && !l.full(1, 2) && l.full(2, 2)
+    l.waiting.push((2, "c"))
+    assert l.full(0, 2)
+    l.waiting.push((0, "a"))
+    let all = ""
+    while l.take() is .Some(x) { all.push(x) }
+    assert all == "abc" && l.next == 3 && !l.full(3, 1)
 }

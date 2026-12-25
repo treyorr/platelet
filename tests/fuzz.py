@@ -39,6 +39,13 @@ class Program:
     tables: dict = field(hash=False)
     approx: frozenset
     layout: dict | None = field(default=None, hash=False)  # write_table options, or {} for Polars' own writer
+    cuts: tuple[float, ...] = ()  # where a file ends and the next begins, as shares of the rows
+    held: bool = False  # the files are bytes in memory
+
+    def files(self):
+        t = self.tables["t"]
+        edges = [0, *(int(c * t.num_rows) for c in self.cuts), t.num_rows]
+        return [t.slice(a, b - a) for a, b in zip(edges, edges[1:])]
 
     def source(self):
         return "\n".join(("f = t", *self.steps))
@@ -52,8 +59,11 @@ class Program:
             if self.layout is None:
                 scope |= {"t": f.t, "r": f.r}
             else:
-                write(self.tables["t"], f.tmp / "t.parquet", self.layout)
-                scope["t"] = pl.scan_parquet(f.tmp / "t.parquet")
+                paths = [f.tmp / f"{i}.parquet" for i in range(len(self.cuts) + 1)]
+                for path, part in zip(paths, self.files()):
+                    write(part, path, self.layout)
+                files = [path.read_bytes() for path in paths] if self.held else paths
+                scope["t"] = pl.scan_parquet(files if self.cuts else files[0])
             exec(scope_steps, scope)
             return scope["f"]
 
@@ -260,10 +270,24 @@ class _Generator:
         return (f'f = f.join(r.select(pl.col("{right}").alias("{key}"), pl.col("{payload}").alias("{value}")), '
                 f'left_on="{left}", right_on="{key}", how="{how}")')
 
+    def rejoin(self):
+        """A join with what the same frame comes to, which is run once."""
+        keys = [c for c in self.columns() if self.schema[c] in ("int", "str", "date", "bool")]
+        numbers = self.columns("int")
+        if not keys or not numbers:
+            return "f = f.head(10)"
+        key, name = self.rng.choice(keys), self.name()
+        how = self.rng.choice(["inner", "left", "semi", "anti"])
+        some = f".filter({self.predicate()})" if self.rng.random() < 0.4 else ""
+        aggregate = f'pl.col("{self.rng.choice(numbers)}").{self.rng.choice(["max", "min"])}().alias("{name}")'
+        if how in ("inner", "left"):
+            self.schema[name] = "int"
+        return f'f = f.join(f{some}.group_by("{key}").agg({aggregate}), on="{key}", how="{how}")'
+
     def concat(self):
         return "f = pl.concat([f, f.head(5)])"
 
-    STEPS = [filter, filter, with_columns, with_columns, with_columns, select, group_by, group_by, sort, unique, slice, join, join, concat]
+    STEPS = [filter, filter, with_columns, with_columns, with_columns, select, group_by, group_by, sort, unique, slice, join, join, rejoin, concat]
 
 
 # --- Scans ---------------------------------------------------------------------------------------
@@ -300,7 +324,7 @@ class _ScanGenerator:
             "use_dictionary": rng.choice([True, True, False, ["k"], ["i", "f"]]),
             "dictionary_pagesize_limit": rng.choice([1, 200, 5000, 2**20]),
         }
-        return Program(seed, tuple(steps), {"t": table}, frozenset({"mean_n", "mean_x"}), layout)
+        return Program(seed, tuple(steps), {"t": table}, frozenset({"mean_n", "mean_x"}), layout, tuple(sorted(rng.random() for _ in range(rng.choice([0, 0, 1, 2, 9])))), rng.random() < 0.2)
 
     def column(self, name, kind, rows):
         rng = self.rng
@@ -389,6 +413,8 @@ def shrink(program, still_fails, seconds=15):
 
 
 def _smaller(program):
+    for i in range(len(program.cuts)):
+        yield replace(program, cuts=program.cuts[:i] + program.cuts[i + 1:])
     for i in range(len(program.steps)):
         yield replace(program, steps=program.steps[:i] + program.steps[i + 1:])
     for name, table in program.tables.items():
@@ -402,10 +428,11 @@ def _smaller(program):
 def script(program) -> str:
     if program.layout is not None:
         table = program.tables["t"]
+        files = f"  # cut at {program.cuts}, {'in memory' if program.held else 'on disk'}"
         types = ", ".join(f"{c!r}: pa.{table[c].type}()".replace("pa.double", "pa.float64") for c in table.column_names)
         save = f"pq.write_table(t, 't.parquet', **{program.layout!r})" if program.layout else "pl.from_arrow(t).write_parquet('t.parquet')"
         return (f"import polars as pl  # or platelet\nimport pyarrow as pa, pyarrow.parquet as pq\n\nnan, inf = float('nan'), float('inf')\n"
-                f"t = pa.table({table.to_pydict()!r}, schema=pa.schema({{{types}}}))\n{save}\nt = pl.scan_parquet('t.parquet')\n"
+                f"t = pa.table({table.to_pydict()!r}, schema=pa.schema({{{types}}}))\n{save}{files}\nt = pl.scan_parquet('t.parquet')\n"
                 f"{program.source()}\nprint(f.collect())")
     data = "\n".join(
         f"{name} = pl.DataFrame({table.to_pydict()!r}, schema={{{', '.join(f'{c!r}: pl.{_dtype(table[c].type)}' for c in table.column_names)}}})"

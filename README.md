@@ -6,7 +6,11 @@ A small, fast DataFrame library for Python. It has the core of the Polars API, a
 uv add platelet        # or: pip install platelet
 ```
 
-**Alpha.** macOS 15 or later on Apple silicon, Python 3.10 or later.
+**Alpha.** Python 3.10 or later, on:
+
+- macOS 15 or later on Apple silicon.
+- Linux with glibc 2.28 or later, on x86-64 (x86-64-v3: Intel Haswell, AMD Excavator or newer) and arm64 (ARMv8.2 with dot product). On an older
+  processor the import says what is missing. There is no build for musl, as in Alpine.
 
 ```python
 import platelet as pl
@@ -38,13 +42,18 @@ Oslo        2     11.6
 
 | | | | |
 |---|---|--:|--:|
-| **15x less memory** | group a 50M-row Parquet file | pandas 3,132 MiB | **platelet 197 MiB** |
-| **25x faster** | sort 10M rows | pandas 1,067.5 ms | **platelet 41.9 ms** |
-| **4x faster** | filter a sorted column in a 10M-row Parquet file | Polars 6.4 ms | **platelet 1.5 ms** |
-| **23x smaller** | download | Polars 46.6 MB | **platelet 2.0 MB** |
+| **15x less memory** | group a 50M-row Parquet file | pandas 3,127 MiB | **platelet 199 MiB** |
+| **25x faster** | sort 10M rows | pandas 1,082.2 ms | **platelet 42.8 ms** |
+| **5x faster** | filter a sorted column in a 10M-row Parquet file | Polars 6.4 ms | **platelet 1.3 ms** |
+| **24x smaller** | download | Polars 46.6 MB | **platelet 1.9 MB** |
 
-It beats Polars' streaming engine in 23 of 25 queries, and pandas in all 18 that have a pandas version. The memory savings are for queries on files: on data
+It beats Polars' streaming engine in all 25 queries, and pandas in all 18 that have a pandas version. The memory savings are for queries on files: on data
 that is in memory already, platelet often takes more than the others. Measured on an Apple M4. [All results, the method and the caveats](https://github.com/treyorr/platelet/blob/main/docs/benchmarks.md)
+
+The 25 queries are scans, filters, group-bys, single joins and sorts on generated data, one or two tables at a time, on one Apple M4. In the 22 queries
+of PDS-H, which join up to eight tables, the two are about even: on 2.6 GB of Parquet platelet takes 0.90 times as long as Polars in the geometric mean and
+0.35 times the memory, and is slower in 5 queries. On 0.25 GB it takes 1.02 times as long and is slower in 13, by up to 1.3 times. [Every result is
+listed](https://github.com/treyorr/platelet/blob/main/docs/benchmarks.md#pds-h-queries-that-join-many-tables), losses included.
 
 ## What you get
 
@@ -56,8 +65,8 @@ that is in memory already, platelet often takes more than the others. Measured o
 
 ## Not yet
 
-Linux, Windows, nested types, cloud storage and spilling to disk. Joins, sorts and large group-bys must fit in memory; use Polars when they don't.
+Windows, nested types, cloud storage and spilling to disk. Joins, sorts and large group-bys must fit in memory; use Polars when they don't.
 
 ## More
 
-[API, differences from Polars and limits](https://github.com/treyorr/platelet/blob/main/docs/api.md) · [Benchmarks](https://github.com/treyorr/platelet/blob/main/docs/benchmarks.md) · [Design](https://github.com/treyorr/platelet/blob/main/DESIGN.md) · [Contributing](https://github.com/treyorr/platelet/blob/main/CONTRIBUTING.md) · MIT license
+[Docs](https://platelet.dev/docs/) · [For coding agents](https://platelet.dev/llms.txt) · [API, differences from Polars and limits](https://github.com/treyorr/platelet/blob/main/docs/api.md) · [Benchmarks](https://github.com/treyorr/platelet/blob/main/docs/benchmarks.md) · [Design](https://github.com/treyorr/platelet/blob/main/DESIGN.md) · [Contributing](https://github.com/treyorr/platelet/blob/main/CONTRIBUTING.md) · MIT license

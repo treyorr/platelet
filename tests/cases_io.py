@@ -215,6 +215,7 @@ def csv_error(name, content, *says, at="collect", **options):
 
 ONES = "a,b\n" + "1,x\n" * 200
 csv_error("leading zeros after the samples", ONES + "007,x\n", "row 202", '"a"', "007", diverges="csv-leading-zeros")
+csv_error("a carriage return between a quoted value and the next", 'a,b\n1,x\n"x"\r,2\n', "row 3", "quote", diverges="csv-misplaced-quotes")
 csv_error("text after a quoted value", 'a,b\n1,x\n"x"y"z",2\n', "row 3", "quote", diverges="csv-misplaced-quotes")
 csv_error("quotes that hide a newline", 'a,b\n5" pipe,1\nq,2\n6" pipe,3\n', "row 2", "quote", polars="ComputeError")
 csv_error("quote never closed", 'a,b\nx,1\n"y', "row 3", "quote", polars="ComputeError")

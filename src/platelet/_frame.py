@@ -8,6 +8,7 @@ from struct import unpack_from
 from . import _engine, _plan
 from ._args import a_flag, a_separator, a_length, a_text, an_int, flat, named, refuse, selected
 from ._errors import UnsupportedError
+from ._expr import make
 from ._types import NAMES, DataType, Datetime, type_at
 
 TYPE_CHECKING = False
@@ -38,8 +39,8 @@ class DataFrame:
 
     def __init__(self, data: Mapping[str, Iterable[Any]] | Any = None, schema: Mapping[str, DataType] | None = None) -> None:
         """A frame of `{"name": values}`, or of anything that speaks Arrow. `schema` gives types that aren't to be inferred."""
-        if data is not None and hasattr(data, "__arrow_c_stream__") and schema is None:
-            made = _engine.from_arrow(data.__arrow_c_stream__())
+        if schema is None and (hasattr(data, "__arrow_c_stream__") or hasattr(data, "__arrow_c_array__")):
+            made = from_capsule(data)
         else:
             if data is not None and not hasattr(data, "items"):
                 raise refuse("DataFrame", 'a dict such as {"name": [1, 2]}', data, polars=hasattr(type(data), "__iter__"))
@@ -175,8 +176,15 @@ class DataFrame:
         return self if self._data is not None else DataFrame._of(_engine.collect(_plan.many(self._steps)))
 
     def __arrow_c_stream__(self, requested_schema: object = None) -> object:
-        """The data as an Arrow C stream, for `pa.table(frame)`, `polars.from_arrow(frame)` and others."""
+        """The data as an Arrow C stream, for `pa.table(frame)`, `polars.from_arrow(frame)` and others. It has the types of the frame,
+        whatever `requested_schema` asks for, and shares the frame's memory."""
+        if requested_schema is not None and (n := _engine.width(requested_schema)) != len(self.schema):
+            raise ValueError(f"the requested schema has {max(n, 0)} columns, and the frame {len(self.schema)}")
         return self.collect()._data.stream()
+
+    def __arrow_c_schema__(self) -> object:
+        """The names and types of the columns as an Arrow C schema. Reads no data."""
+        return _engine.arrow_schema(self._schema)
 
     def _values(self, start: int, count: int, names=None) -> list[list]:
         """Python values, column by column."""
@@ -235,14 +243,16 @@ class DataFrame:
         return numpy.stack(columns, axis=1) if columns else numpy.empty((len(f), 0))
 
     def write_parquet(self, path: str | os.PathLike[str], *, compression: str = "zstd") -> None:
-        """Run the query and write the result to a Parquet file."""
+        """Run the query and write the result to a Parquet file, a row group at a time, so that the result doesn't have to fit in memory."""
         if a_text("compression", compression) not in (names := ("zstd", "snappy", "gzip", "lz4", "uncompressed", "brotli")):
             raise ValueError(f"compression must be one of {', '.join(names)}, not {compression!r}")
         self._write("write_parquet", [path_of("write_parquet", path), compression])
 
     def write_csv(self, path: str | os.PathLike[str], *, separator: str = ",", include_header: bool = True) -> None:
-        """Run the query and write the result to a CSV file."""
+        """Run the query and write the result to a CSV file, piece by piece, so that the result doesn't have to fit in memory."""
         self._write("write_csv", [path_of("write_csv", path), a_separator(separator), a_flag("include_header", include_header)])
+
+    sink_parquet, sink_csv = write_parquet, write_csv
 
     def _write(self, name, options):
         _engine.collect(_plan.many(self._then(name, options=options)._steps))
@@ -251,6 +261,12 @@ class DataFrame:
         from ._show import frame
 
         return frame(self)
+
+    def _repr_html_(self) -> str:
+        """What a notebook shows. Like `repr`, it never runs a query."""
+        from ._show import html
+
+        return html(self)
 
 
 class GroupBy:
@@ -266,11 +282,17 @@ class GroupBy:
         """One row for each group: the keys, then these aggregates."""
         return self._frame._then("group_by", [*self._keys, *map(selected, flat(aggs)), *named(named_aggs)], [len(self._keys)])
 
+    def len(self, name: str | None = None) -> DataFrame:
+        """One row for each group: the keys, then the number of its rows, in a column called `name` or "len"."""
+        count = make(_plan.call("len"))
+        return self.agg(count if name is None else count.alias(name))
+
     def __repr__(self) -> str:
         return "<platelet.GroupBy: call .agg(...) for one row for each group>"
 
 
 DataFrame.__module__ = "platelet"
+LazyFrame = DataFrame  # for annotations in code written for Polars
 
 
 def _value(v):
@@ -294,6 +316,13 @@ def _flags(what, given, n):
             raise ValueError(f"{what} has {len(given)} values for {n} keys")
         return [a_flag(what, x) for x in given]
     return [a_flag(what, given)] * n
+
+
+def from_capsule(data):
+    """The engine's frame over the memory of anything that speaks Arrow."""
+    if hasattr(data, "__arrow_c_stream__"):
+        return _engine.from_arrow(data.__arrow_c_stream__())
+    return _engine.from_batch(*data.__arrow_c_array__())
 
 
 def path_of(what, source) -> bytes:

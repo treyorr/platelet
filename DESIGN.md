@@ -25,21 +25,26 @@ What is still open in Polars 2.2.0, and what we do instead:
 | `max` skips NaN although NaN compares greater than infinity | NaN is the largest float, everywhere |
 | `median()` and `quantile(0.5)` disagree | Both interpolate linearly |
 | Some aggregations silently leave the streaming engine | `explain()` prints the plan that runs, and marks steps that hold all rows |
-| 46.6 MB download, 155 MB installed, about 80 ms to import | 2.0 MB, 4.1 MB, about 2 ms |
+| 46.6 MB download, 155 MB installed, about 80 ms to import | 1.9 MB, 4.1 MB, about 2 ms |
 
 ## 2. The Python surface
 
 About 60 names. One spelling each, using the Polars name where Polars has one.
 
-**Frames.** `pl.DataFrame` is the only frame class. Methods return a new frame and check names and types
+**Frames.** `pl.DataFrame` is the only frame class. `pl.LazyFrame` is another name for it, since code written for Polars has it in annotations. Methods return a new frame and check names and types
 at once. Work happens on `collect()`, and when data leaves the library: `to_dict`, `rows`, `item`,
 `to_numpy`, `len()`, `__arrow_c_stream__`, `write_*`. `collect()` returns a `DataFrame` that holds its
-data. `repr` never runs a query: it shows data for a collected frame, and the schema and plan otherwise.
+data. `repr` never runs a query: it shows data for a collected frame, and the schema and plan otherwise. So does a notebook,
+as a table.
+
+**Arrow.** Frames speak the PyCapsule interface, so any library that does too can read them, and nobody needs pyarrow for it.
+`__arrow_c_schema__` answers without running the query. `__arrow_c_stream__` hands over the frame's memory in the types it has: a
+`requested_schema` is a wish, which consumers must be able to live without, and only one of another width is an error.
 
 ```
-select  with_columns  filter  group_by(...).agg  join  sort  unique  head  tail  slice
+select  with_columns  filter  group_by(...).agg  group_by(...).len  join  sort  unique  head  tail  slice
 drop  rename  collect  explain  schema  columns  to_dict  rows  item  to_numpy
-write_parquet  write_csv
+write_parquet  write_csv  sink_parquet  sink_csv
 ```
 
 **Input.** `read_parquet`, `read_csv`, `from_arrow` (any object with an Arrow PyCapsule method) and
@@ -47,10 +52,16 @@ write_parquet  write_csv
 projections, filters and limits into the scan. `scan_parquet` and `scan_csv` are the same functions
 under their Polars names, so Polars lazy code runs unchanged. `lazy()` returns the frame itself.
 
-**Expressions.** `col lit when len concat coalesce`, operators `+ - * / // % == != < <= > >= & | ~`, and:
+A source is a path, a path with wildcards, the bytes of a file, an open file, or a list of these. Many files are one table: they must have
+the same columns, though not in the same order, and a column of CSV files gets the type that holds what any of them shows. Files that
+don't fit are a `ParseError` that names both. Paths with wildcards are sorted as text. There is no network: `boto3` and the like fetch
+bytes, and we read them where they are.
+
+**Expressions.** `col lit when len concat coalesce`, `sum mean min max` of a column's name, operators `+ - * / // % == != < <= > >= & | ~`
+(`not_` is `~`), and:
 
 ```
-alias cast  sum mean min max count len n_unique std var median quantile first last
+alias cast  filter unique  sum mean min max count len n_unique std var median quantile first last
 is_null is_not_null is_nan is_in is_between fill_null fill_nan abs round clip
 over shift cum_sum rank
 str: contains starts_with ends_with replace replace_all slice to_lowercase to_uppercase strip_chars len_chars to_date
@@ -136,7 +147,7 @@ last one means a bug in platelet and says so. A file that can't be opened or rea
 number and file name. An argument of a wrong Python type is a `TypeError`, unless Polars takes it, and then an
 `UnsupportedError`. Text with half a surrogate pair is a `ValueError`.
 
-`collect()` compares the file's columns with those `scan_parquet` saw, and raises `ParseError` if they changed.
+`collect()` compares the files' columns with those `scan_parquet` saw, and raises `ParseError` if they changed.
 
 ## 5. Layers
 
@@ -161,8 +172,21 @@ so the compiler refuses unsafe code everywhere else. `engine/CONTRACT.md` lists 
 package is called `platelet.csv`, because `csv` is Blood's own.
 
 Blood builds to a static library, and clang links it with the C files into one
-`_engine.abi3.so`. There is one wheel per platform (`cp310-abi3`) and it links nothing but libc. It is tested on macOS; the engine also builds on Linux, x86-64 and arm64. We don't
+`_engine.abi3.so`. There is one wheel per platform (`cp310-abi3`) and it links nothing but libc. We don't
 use ctypes, because it is about seven times slower per call and has to import a module to start.
+
+**Platforms.** macOS 15 on arm64, and Linux with glibc 2.28 on x86-64 and arm64. CI builds each wheel and runs the whole suite on it. The Linux
+wheels are built in `manylinux_2_28` containers, since that sets the oldest glibc, and linked with LLD, which makes them smaller than GNU ld does.
+`tests/guard.py` holds what a release must keep: a wheel of at most 2.2 MB, an import that adds little to starting Python (about 2 ms on a
+laptop; the limit is 10 ms on Linux and 25 ms on macOS, whose CI runners vary), and no library but the system's C library. Nothing is measured for speed on Linux yet.
+
+**Old processors.** Blood compiles for x86-64-v3, and on Linux arm64 for ARMv8.2 with dot product. An older processor would end Python with
+"Illegal instruction", so the import asks first and raises `ImportError`. The C files are built for the baseline of the architecture and the engine
+has no constructors, so nothing runs a newer instruction before that. CI tries it with QEMU on processors that lack the features. Rosetta, which
+runs x86-64 containers on a Mac, has AVX2 and BMI2 but leaves them out of CPUID, so it is recognised by name.
+
+**Sanitizers.** `PLATELET_SANITIZE=1` builds the engine and the C files with AddressSanitizer, and the C files with UndefinedBehaviorSanitizer.
+It leaves out all of `memory.c` but three stubs, since the sanitizer has to see every block. So `memory.c` is the one file no sanitizer looks at.
 
 **Plans travel as calls.** A plan is a list of nodes: a source, then steps. A node is a column, a literal, or a call: a
 name, a list of argument nodes and a list of literal options. Functions, aggregates and steps all look like this
@@ -216,7 +240,19 @@ only valid while something later still uses the buffer.
 The answer is the new schema or an error, so checking keeps no state and leaks no handles. `collect()`
 sends the whole plan.
 
-**Flows.** There is no tree that is rewritten until it is good. The steps are applied one after the other to a *flow*: a source, a
+**Filters move first.** Before a plan runs, each part of a filter goes to where its rows come from: above a sort, above a `group_by` if it
+reads only keys, and to the side of a join that it is about, into the other frame too. Of an `|` that reads both sides, what each branch says
+about one side goes there as well, and the whole stays. Only conditions that can't fail and look at one row alone move, and only over steps
+that look at one row alone or whose answer they can't change. A join with `validate` stops those that would hide rows from the check. So a step
+that would have failed on a row that a later filter leaves out may not fail (`exec/early.blood`).
+
+**What a plan has twice runs once.** `f.join(f.group_by(..).agg(..), on=..)` has `f` in it twice, as a plan holds the steps and not their
+result. After the filters have moved, every beginning of every frame in the plan gets a number, the same only for the same steps. Where one
+comes up again that has a join, a `group_by`, a sort, a `unique` or a `concat` in it, its rows are kept the first time with all columns that anyone reads
+(`exec/shared.blood`). So are the rows of a file after a filter, but only if a guess says that they come to 4 million values or fewer. If there are
+more, the file is read again, because holding them might take more memory than the rest of the query. `explain()` prints the plan after both, with `share 1` and `shared 1` where that happened.
+
+**Flows.** Then the steps are applied one after the other to a *flow*: a source, a
 program of expressions, the tests a row must pass, and which expression each column of the frame is. A filter adds a test, a
 projection changes which expressions the columns are, and nothing runs. So filters and projections are pushed into the scan by
 construction, repeated expressions are one operation, and constants fold as they are added. A step that needs all rows runs the
@@ -234,6 +270,10 @@ expression keep what needs room in functions of its own, and a level costs about
 and the rules are written once. `collect()` too first applies the steps dry, then goes back over them to see which columns
 each needs, and then runs them without the others. `explain()` prints what the dry run did.
 
+**`filter` and `unique` of an expression** change how many values there are, which no kernel does. So `filter` is allowed only inside an
+aggregate, and becomes a `when` before anything runs: aggregates skip its nulls. `n_unique` counts null, so there the one null too many is
+taken off. `unique` must be the whole `select`, and is then a step.
+
 **Rows are picked, not moved.** A sort leaves a list of row numbers, and so does a join for each side. The columns stay where they are
 and are gathered by whichever step reads them next, a batch at a time. Large sorts make an exception (below). A column that no one reads costs nothing, and a filter
 after a sort gathers only the columns it tests.
@@ -247,13 +287,14 @@ the same few functions, and `exec` holds a tag and picks the source once per bat
 measurable. If units fail, the error of the first one in input order is raised, whatever the timing.
 
 **Units and batches.** The input is cut into fixed *units* of 262,144 rows or fewer: large row groups are cut and small
-ones joined. Workers take units from an atomic cursor, which keeps the slower efficiency cores busy without making the
+ones joined. An input of less than 2 million rows gets smaller units, down to 32,768 rows, so that it still has about eight to sixteen. 32 of them made reading
+Parquet faster yet, but took group-bys of a million rows in memory up to twice as long, because the groups of all units have to be combined. Workers take units from an atomic cursor, which keeps the slower efficiency cores busy without making the
 fast ones wait. Inside a unit, work runs on *batches* of up to 16,384 rows in buffers each worker reuses, because writing
 10M fresh rows costs two to three times as much as writing the same rows through a reused buffer. A Parquet batch never
 crosses a page, so it is either all dictionary codes or all plain values. What a unit produces is combined in input
 order, so results, float sums included, don't depend on threads.
 
-**Results come in blocks of 131,072 rows**, half a unit, at the same rows in every column that is computed from the same table. Parquet
+**Results come in blocks of 131,072 rows**, half a large unit, at the same rows in every column that is computed from the same table. Parquet
 files get row groups of a whole unit.
 
 **Freed memory stays for the next query.** The result of a join of 10M rows with ten columns is a gigabyte, and writing to that much new memory takes
@@ -261,6 +302,11 @@ files get row groups of a whole unit.
 was gone, and when memory gets short the kernel compresses that garbage and unpacks it again. So `csrc/memory.c` keeps freed buffers of 128 KiB and more
 itself, up to an eighth of the machine's memory. After a second without a query it tells the kernel that their content is garbage. They no longer count
 as ours then, and the kernel may take them for nothing. On Linux, where the kernel takes them at once, a thread of our own does this and ends when nothing is left to do.
+It then also has glibc give back what is left of small blocks; the allocator of macOS doesn't do so when asked. A server may never be idle for a
+second, so a block that nobody wanted for ten goes back even while queries run.
+
+After a fork, pages that existed before are the child's too, and macOS ignores the advice about them without saying so: one `subprocess.run` after a large
+query, and its memory stayed ours for good. So a block from before a fork gets new pages in place of the advice.
 
 What a query has freed may be of no use for the rest of it: small arrays when it wants large ones. Such leftovers once made a group-by with 5M groups
 peak at 525 MiB instead of 390. So a request also gets a buffer one size larger, and when new memory is needed, leftovers are unmapped until all buffers
@@ -284,6 +330,10 @@ decompressed without asking. Queries on other threads can't be interrupted, as P
 **Filters.** Comparisons of a column with a constant, and `&`, `|` and `~` of those, test the column where it lies: a dictionary
 once per entry, numbers at their own width. They go first and leave a bitmap. Other tests are computed for the rows left. Columns are
 compacted once, after the last test, and only then loaded.
+
+Any other test that reads one column, such as `contains`, is also done once per entry of a dictionary, if there are fewer entries than rows left in
+the batch: the machine computes with the entries, and a null behind them, in place of rows. If the test fails for an entry, the rows are tested
+after all, because a filter before may have dropped all that have it.
 
 **Expressions** compile to a short program over batch registers. An operation that can fail
 reports the rows where it did, and they count only if the row is still selected and `when/then` chose that branch.
@@ -310,7 +360,7 @@ ascending order, so the output is filled in parallel, one chunk at a time.
 
 **Sort.** Every key becomes a number whose unsigned order is the order asked for, nulls and descending included, and as many as fit
 share a word. The rows are cut into ranges of about equal count by their first word, at values found in a sample taken at fixed places,
-and each range is radix-sorted by one worker. Rows that tie are ordered by the words after it, and last by position. Text gives
+and each range is radix-sorted by one worker. A range has 32,768 rows, and down to 2,048 when there are few in all. Rows that tie are ordered by the words after it, and last by position. Text gives
 its first eight bytes, and only ties look at the rest. When there are more rows than the cache holds, up to eight columns of fixed width
 move along with the keys, because gathering them afterwards would read memory at random. A step that keeps only some of the rows
 turns that off.
@@ -321,12 +371,27 @@ the rows: the numbers are a list of picked rows into it. A shift is a list of pi
 (ranks by value within it) and bring the results home. Medians, quantiles and counts of different values can't be kept in a group
 table as rows come by, so `group_by` uses the same numbers for them, and holds the rows in memory.
 
+**Different values** are pairs of a group's number and a value; texts and floats are numbered first. The pairs are split into partitions, and
+a table of each, small enough for the cache, keeps the first of equal ones. Groups that follow each other share a partition, which then
+counts them alone. If one group has more than a sixteenth of the rows, the hash of the pair decides instead, so that a large group is
+split too.
+
 **Unique** numbers groups the same way, and keeps the first or last row of each. The rows that stay are a picked list in input order.
 
 **Join.** The right side is indexed and the left one looks its keys up, whichever is larger: that gives the order for free, and is
 faster than Polars asked for the same order. Integer keys that lie close together, as ids do, index a table directly. Others are
 hashed with the seed. An index of more than 131,072 keys is cut into shards that fit the cache, built side by side; the left side isn't
 cut. If a key has several rows, their numbers lie next to each other in ascending order.
+
+**Rows that can't match are never held.** If a side is still to be read or filtered when a join comes, the engine guesses how many rows each
+side has: those of the file or frame, times a fixed fraction for each condition. The side with fewer runs first, and if it has lost a fifth
+of its rows or more, its keys become a test for the scan of the other, beside that one's own filters. So a fact table behind a chain of filtered dimensions is
+held only as far as the query needs it, and its other columns are decoded only where a key was found. If the right
+side is a plan with joins or groups of its own, the test becomes a filter at that plan's end and moves as any other does, so a `group_by` there never sees rows
+whose groups no one asks for. Of several keys, one that alone tells more than half of the rows is tested first. For integers within 256 places
+for each key, or 8 for each row that asks, the test is a bitmap. A guess can cost time but never changes the result, and it depends on nothing but the plan and the input. The left
+side of a left or full join keeps the rows that match nothing, and `validate` looks at all rows, so those stay. A semi or anti
+join whose left side is the larger one is nothing but such a test, and holds none of its rows.
 
 What comes out is a list of row numbers for each side, and no column is touched until a step reads it. A left join in which every row finds
 at most one has no list for the left. The lists' length is counted before they are allocated, so a join with more rows
@@ -335,6 +400,18 @@ than a `u32` can number fails with `UnsupportedError` at once.
 **Out of core.** Scans, filters, projections and low-cardinality aggregates run in memory that doesn't grow with
 the input. High-cardinality group-by, join builds and sort hold their data, and `explain()` says so. We
 don't spill to disk yet; Polars does.
+
+**The memory limit.** `set_memory_limit` is for a process that must survive a query that is too large. `memory.c` knows the bytes of all large buffers in use.
+Workers compare them with the limit where they ask about Ctrl-C, before each batch, and a query that is over unwinds in the same way, with a
+`MemoryLimitError`. An allocation itself never fails because of the limit: in Blood that would be a trap, which leaks. Columns and tables are allocated
+whole, but their pages only become memory when a batch writes to them, so a query mostly stops before it has what it asked for. In the
+22 PDS-H queries, under 33 limits each at scale factor 1 and 16 at 10, it was over by at most 130 MB, and usually by 10 to 30. Afterwards nothing was left.
+
+The limit is for the process and not for a query, because the memory that kills a process is all of it. Frames that are alive count. If several
+queries run when it is exceeded, only the one that notices first gives up; the others go on with what it frees. Memory kept for the next query makes
+way for the limit too. Not counted are blocks below 128 KiB, of which a query on 10 threads may have 200 MB, and what others allocated, like
+the arrays of NumPy that a frame shares. Counting the process as the system does would include these, but that is slower to ask and would stop queries for
+what other libraries do. A sanitized build has no limit.
 
 ## 8. Files
 
@@ -368,12 +445,19 @@ checked, and a value whose quotes hide a separator or a newline is an error.
 First a batch's fields are found, then the columns that the query needs are parsed, one after the other. Text isn't copied
 but points into the bytes read.
 
-**Writing.** A sink encodes each unit in the worker that has it, and a last step writes the parts in order. Until then the
-whole encoded file is in memory. It is written beside its target and renamed, so a failure leaves no half-written file and
+**Many files.** Units go on from one file to the next, so nothing after the scan knows how many files there are. All footers and samples are
+read before the query runs, side by side. Up to 64 files stay open; if there are more, each worker opens the one it reads and closes it when it goes
+on, since a process may have only 256 files open on macOS. A worker that goes on keeps its buffers, and numbers dictionaries on, because
+a filter remembers what it found in one. A file in memory is a frame with one `UInt8` column, which holds on to Python's object; the plan has its handle.
+
+**Writing.** A sink encodes each unit in the worker that has it, and whoever has the unit that is next writes it, and goes on with
+those behind it that are done. So a file larger than memory can be written, by `write_*` and `sink_*` alike, which are the same functions, and
+its bytes don't depend on the timing. A worker that is ahead of the others by twice their number waits before it begins another
+unit. The file is written beside its target and renamed, so a failure leaves no half-written file and
 an old one stays as it was, and a query may write to the file it reads. The file is created before the query runs, so that
 a bad path fails first.
 
-A Parquet row group is one unit. Units that a filter left with fewer than 65,536 rows are joined first. A column gets a
+A Parquet row group is one unit. Units that a filter left with fewer than 65,536 rows are joined first, by whoever brings the last of them. A column gets a
 dictionary if that takes less room than its values, up to 65,536 entries; one that shows more than 4,096 in its first 16,384
 values isn't tried further. Types are Parquet's logical ones, and Arrow's schema in the footer adds durations and the names
 of time zones. Least and greatest values are left out for a column with NaN, about which readers disagree, or with text of more than 128

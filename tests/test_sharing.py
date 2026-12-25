@@ -156,6 +156,69 @@ print(used() - start)
         assert int(run(code)) < 60
 
 
+def test_the_schema_without_the_data(pl, tmp_path):
+    t = pa.table({"a": pa.array([1], pa.int16()), "é": ["x"], "t": pa.array([0], pa.timestamp("us", "Asia/Tokyo")), "d": pa.array([0], pa.duration("us"))})
+    f = pl.from_arrow(t)
+    want = pa.schema([("a", pa.int16()), ("é", pa.string_view()), ("t", pa.timestamp("us", "Asia/Tokyo")), ("d", pa.duration("us"))])
+    assert pa.schema(f) == want == pa.table(f).schema
+    # A frame that can't run has a schema all the same.
+    f.select("a").write_parquet(tmp_path / "gone.parquet")
+    g = pl.scan_parquet(tmp_path / "gone.parquet").with_columns(b=pl.col("a") / 2)
+    (tmp_path / "gone.parquet").unlink()
+    assert pa.schema(g) == pa.schema([("a", pa.int16()), ("b", pa.float64())])
+    with pytest.raises(pl.UnsupportedError, match="look at .schema"):
+        pl.from_arrow(pa.table({"l": [[1]]})).__arrow_c_schema__()
+
+
+def test_a_requested_schema(pl):
+    f = pl.from_arrow(pa.table({"a": [1, 2], "s": ["x", None]}))
+    asked = pa.schema([("a", pa.int32()), ("s", pa.large_string())])
+    assert pa.table(f, schema=asked).to_pydict() == {"a": [1, 2], "s": ["x", None]}
+    assert f.__arrow_c_stream__(asked.__arrow_c_schema__()) is not None
+    for wrong in (pa.schema([("a", pa.int64())]), pa.int64()):
+        with pytest.raises(ValueError, match="requested schema has"):
+            f.__arrow_c_stream__(wrong.__arrow_c_schema__())
+    with pytest.raises(ValueError):
+        f.__arrow_c_stream__(pa.table({"a": [1]}).__arrow_c_stream__())
+
+
+def test_an_array_of_structs_is_a_table(pl):
+    class Batch:
+        """What has only the method for one array."""
+
+        def __init__(self, array):
+            self.array = array
+
+        def __arrow_c_array__(self, requested_schema=None):
+            return self.array.__arrow_c_array__(requested_schema)
+
+    whole = pa.StructArray.from_arrays([pa.array([1, 2, 3]), pa.array(["a", None, "long enough for a heap"])], ["n", "s"])
+    want = [{"n": 1, "s": "a"}, {"n": 2, "s": None}, {"n": 3, "s": "long enough for a heap"}]
+    for make in (pl.from_arrow, pl.DataFrame):
+        assert make(Batch(whole)).rows(named=True) == want
+        assert make(Batch(whole.slice(1))).rows(named=True) == want[1:]
+        assert make(Batch(pa.record_batch({"n": [1]}))).to_dict() == {"n": [1]}
+    with pytest.raises(pl.UnsupportedError, match="null as a whole"):
+        pl.from_arrow(Batch(pa.array([{"n": 1}, None])))
+    with pytest.raises(pl.UnsupportedError, match="a single column"):
+        pl.from_arrow(Batch(pa.array([1])))
+
+    class Twice:
+        def __init__(self):
+            self.capsules = whole.__arrow_c_array__()
+
+        def __arrow_c_array__(self):
+            return self.capsules
+
+    twice = Twice()
+    f = pl.from_arrow(twice)
+    with pytest.raises(ValueError, match="used already"):
+        pl.from_arrow(twice)
+    del twice
+    gc.collect()
+    assert f.rows(named=True) == want
+
+
 def test_threads_that_drop_what_they_share(pl):
     t = table(300_000)
     f = pl.from_arrow(t)

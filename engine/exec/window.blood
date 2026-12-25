@@ -2,8 +2,9 @@
 /// for rows in memory. Results are columns beside the ones that are there.
 namespace exec
 
-/// The groups that rows are in by some keys, which are operations: the list of the store that has their numbers, and where each would begin.
-struct Numbering { keys: Vec<u64>, list: u64, starts: Vec<u32> }
+/// The groups that rows are in by some keys, which are operations: the lists of the store that have their numbers and the first row of each, and
+/// where each would begin.
+struct Numbering { keys: Vec<u64>, list: u64, firsts: Vec<u32>, starts: Vec<u32> }
 
 /// Numbers the groups by these keys, once.
 fn number(mut f: Flow, mut st: Store, keys: [Val]) -> u64 needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
@@ -11,12 +12,12 @@ fn number(mut f: Flow, mut st: Store, keys: [Val]) -> u64 needs { std.sys.Fs, st
     for i in 0..f.numbers.len() { if f.numbers[i].keys == ops { return i } }
     let outs: Vec<Emit> = [Emit { op: k.op, ty: k.ty } for k in keys]
     let made = if one_word(keys) { numbered<u64>(f, st, outs)? } else { numbered<base.View>(f, st, outs)? }
-    let rows.Ids { ids, starts } = move made
-    f.numbers.push(Numbering { keys: move ops, list: st.list(move ids), starts: move starts })
+    let rows.Ids { ids, firsts, starts } = move made
+    f.numbers.push(Numbering { keys: move ops, list: st.list(move ids), firsts: move firsts, starts: move starts })
     f.numbers.len() - 1
 }
 fn numbered<K: rows.Key + std.Copy + std.Storable>(f: Flow, st: Store, outs: [Emit]) -> rows.Ids needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    with_input<rows.Ids>(f, st, outs) { g, s => try {
+    with_input<rows.Ids>(f, st, outs, false) { g, s => try {
         let sink = rows.Number.new<K>(outs.len(), f.rel.rows)
         let parts = run<rows.NumberWorker<K>, rows.Numbered<K>, rows.Number<K>>(g, s, sink, 0, s.units())?
         rows.number<K>(sink, parts)?
@@ -30,7 +31,7 @@ fn grouping(f: Flow, st: Store, at: Option<u64>) -> rows.Grouping from { f, st }
 
 /// The keys of a sort, and lanes that go along.
 fn pile(f: Flow, st: Store, by: [rows.By], outs: [Emit]) -> Vec<rows.Stack> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    with_input<Vec<rows.Stack>>(f, st, outs) { g, s => try {
+    with_input<Vec<rows.Stack>>(f, st, outs, false) { g, s => try {
         let sink = rows.Pile { by: by.to_vec() }
         let out: Vec<rows.Stack> = []
         for part in move run<rows.PileWorker, Vec<rows.Stack>, rows.Pile>(g, s, sink, 0, s.units())? { for x in move part { out.push(move x) } }
@@ -64,7 +65,17 @@ fn reduce_all(mut f: Flow, mut st: Store, keys: [Val], calls: [Node]) -> Reduced
         }
     }
     if st.dry { return out }
-    let first = st.add(group_stage(f, st, t)?)
+    // If nothing is computed as rows come by, all rows are numbered anyway, and the first one of each group has its keys. Zeros of two signs are
+    // one key, so a float isn't just what the first row has.
+    let by_number = keys.len() > 0 && later.len() == calls.len() && calls.len() > 0
+    for k in keys { by_number = by_number && !(k.ty.kind() is .Float) }
+    let first = if by_number {
+        let at = number(mut f, mut st, keys)?
+        let rows = f.numbers[at].firsts.clone()
+        let g = f.clone()
+        g.rel.pick(mut st, move rows)
+        st.add(keep(g, st, [Emit { op: k.op, ty: k.ty } for k in keys], t.fields, ALL)?)
+    } else { st.add(group_stage(f, st, t)?) }
     out.rel.rows = first.count()
     let k = keys.len()
     out.rel.cols = [base.Spot { shelf: 0, column: i } for i in 0..k]
@@ -115,22 +126,13 @@ fn late(mut f: Flow, mut st: Store, keys: [Val], n: Node, field: base.Field) -> 
     let stacks = pile(f, st, [by], [e, e])?
     base.Table { fields: [field.clone()], blocks: rows.quantile(share_of(n)?, by, field.ty, grouping(f, st, at), stacks)? }
 }
-/// Groups by the value too, and then counts the groups that each group fell into.
+/// Texts and floats are numbered first, because equal ones can have different bits.
 fn count_different(mut f: Flow, mut st: Store, keys: [Val], v: Val, field: base.Field) -> base.Table needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    let all: Vec<Val> = keys.to_vec()
-    all.push(v.clone())
-    let t = Tally.new(all)
-    for i in 0..keys.len() { t.out(keys[i].about, keys[i].ty, keys[i].note, .Key(i)) }
-    let part = st.add(group_stage(f, st, t)?)
-    let owner = st.tables.len() - 1
-    let g = Flow.over(st, Rel.of(move part))
-    let again: Vec<Val> = []
-    for i in 0..keys.len() { again.push(g.add_lane(t.fields[i], keys[i].about)) }
-    let c = Tally.new(again)
-    c.add(mut g.prog, .Len, "n_unique", nothing(), 0)?
-    let made = group_stage(g, st, c)?
-    st.tables[owner] = base.Table { fields: t.fields.clone(), blocks: [] }
-    base.Table { fields: [field.clone()], blocks: move made.blocks }
+    let at: Option<u64> = if keys.len() == 0 { .None } else { .Some(number(mut f, mut st, keys)?) }
+    let stacks: Vec<rows.Stack> = []
+    let list: u64 = 0
+    if v.ty.kind() is .Text || v.ty.kind() is .Float { list = f.numbers[number(mut f, mut st, [v.clone()])?].list } else { stacks = pile(f, st, [], [Emit { op: v.op, ty: v.ty }])? }
+    base.Table { fields: [field.clone()], blocks: rows.different(grouping(f, st, at), stacks, st.picks[list])? }
 }
 
 /// Computes these windows, each of them `over` something or a function that looks at other rows by itself.
@@ -291,7 +293,7 @@ fn unique(mut f: Flow, mut st: Store, args: [Node], options: [base.Literal]) nee
     f.numbers = []
 }
 fn different<K: rows.Key + std.Copy + std.Storable>(f: Flow, st: Store, outs: [Emit], stays: rows.Stays) -> Vec<u32> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    with_input<Vec<u32>>(f, st, outs) { g, s => try {
+    with_input<Vec<u32>>(f, st, outs, false) { g, s => try {
         let sink = rows.Number.new<K>(outs.len(), f.rel.rows)
         let parts = run<rows.NumberWorker<K>, rows.Numbered<K>, rows.Number<K>>(g, s, sink, 0, s.units())?
         rows.distinct<K>(sink, parts, stays)?

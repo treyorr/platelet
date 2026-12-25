@@ -112,6 +112,10 @@ class Expr:
     def __invert__(self) -> Expr:
         return self._then("not")
 
+    def not_(self) -> Expr:
+        """The opposite of a Boolean, as `~` gives."""
+        return self._then("not")
+
     def __bool__(self) -> bool:
         raise TypeError(
             "an expression is neither true nor false until a query runs\n"
@@ -142,6 +146,14 @@ class Expr:
     def len(self) -> Expr:
         """How many values there are, nulls included."""
         return self._then("len")
+
+    def filter(self, *predicates: Any) -> Expr:
+        """The values where every predicate is true, for an aggregate: `pl.col("a").filter(pl.col("b") > 0).sum()`."""
+        return self._then("filter", _all("filter", predicates))
+
+    def unique(self) -> Expr:
+        """The different values, in the order they first appear. It has to be all of a `select`."""
+        return self._then("unique")
 
     def n_unique(self) -> Expr:
         """How many different values there are. Null is one of them."""
@@ -264,6 +276,17 @@ def make(node: bytes) -> Expr:
     return e
 
 
+def _all(what: str, conditions) -> bytes:
+    """One condition that holds where all of these do."""
+    nodes = [value(c) for c in flat(conditions)]
+    if not nodes:
+        raise TypeError(f"{what} takes at least one condition")
+    node = nodes[0]
+    for other in nodes[1:]:
+        node = _plan.call("and", (node, other))
+    return node
+
+
 def refuse_choice(what: str, ours: str, got: str, theirs=()) -> Exception:
     from ._errors import UnsupportedError
 
@@ -366,13 +389,7 @@ class When:
     __slots__ = ("_condition", "_before")
 
     def __init__(self, conditions, before=()) -> None:
-        nodes = [value(c) for c in flat(conditions)]
-        if not nodes:
-            raise TypeError("when takes at least one condition")
-        node = nodes[0]
-        for other in nodes[1:]:
-            node = _plan.call("and", (node, other))
-        self._condition, self._before = node, before
+        self._condition, self._before = _all("when", conditions), before
 
     def then(self, value: Any) -> Then:
         """The value where the condition holds. A string is a value, not a column."""

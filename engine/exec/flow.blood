@@ -8,6 +8,8 @@ struct Flow {
     file: File                       // if `kind` is one of a file
     rel: Rel                         // rows in memory
     width: u64
+    had: u64                         // rows of the source, if they were counted
+    share: f64                       // a guess at how many of the rows that it once had it still has
     cols: Columns
     ops: Vec<u64>
     prog: Program
@@ -22,7 +24,7 @@ const ALL: u64 = 18446744073709551615
 
 fn Flow.new(kind: Kind, move cols: Columns, move rel: Rel) -> Flow needs { base.Caller } {
     let f = Flow {
-        kind, file: File.none(), rel: move rel, width: cols.fields.len(), cols: move cols, ops: [], prog: Program.new(), tests: [], numbers: [], made: []
+        kind, file: File.none(), rel: move rel, width: cols.fields.len(), had: 0, share: 1.0, cols: move cols, ops: [], prog: Program.new(), tests: [], numbers: [], made: []
         done: std.SecureMap.with_key<str, u64>(base.Caller.seed().key()), outside: .None
     }
     f.all_lanes()
@@ -56,24 +58,22 @@ fn Flow.lane_at(f: Flow, op: u64) -> u64 { if f.prog.ops[op].act is .Lane(x) { x
 /// Whether all rows are in memory, so that every column has all of them.
 fn Flow.settled(f: Flow) -> bool { f.kind is .Nothing || (f.kind is .Table && f.tests.len() == 0) }
 
-/// Opens the source and runs `work` on it.
-fn with_input<T>(f: Flow, st: Store, outs: [Emit], work: (Stage, Input) -> Result<T, base.Error>) -> T needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+/// Opens the source and runs `work` on it. Units are to be `full` where each makes a block or a row group, and otherwise as many as suit the input.
+fn with_input<T>(f: Flow, st: Store, outs: [Emit], full: bool, work: (Stage, Input) -> Result<T, base.Error>) -> T needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let g = Stage.of(f.prog, f.tests, outs)
     if f.kind is .Parquet || f.kind is .Csv {
-        let file = f.file.open()?
+        let sources = f.file.open(st)?
         let done = try {
-            if (Schema { grouped: false, fields: file.fields() }).encode() != f.file.schema {
-                fail base.Error { class: "ParseError", text: "${base.show_path(f.file.path)} changed after it was scanned: its columns are different now\n  scan it again" }
+            let files = Files.read(f.file, sources)?
+            if (Schema { grouped: false, fields: files.fields(0) }).encode() != f.file.schema {
+                let (what, them) = if sources.len() == 1 { (f.file.shown(), "it was scanned: its columns are different now\n  scan it again") } else { ("the files", "they were scanned: their columns are different now\n  scan them again") }
+                fail base.Error { class: "ParseError", text: "$what changed after $them" }
             }
-            if f.kind is .Csv { file.csv.project(g.columns) } else { file.parquet.project(g.columns, g.filter.bounds)? }
-            let Opened { parquet, csv } = move file
-            let s = Input { kind: f.kind, parquet: move parquet, csv: move csv, table: base.TableScan.of([], [], 0) }
-            let r = work(g, s)
-            let Input { parquet: a, csv: b, .. } = move s
-            file = Opened { parquet: move a, csv: move b }
-            (move r)?
+            files.project(g.columns, g.filter.bounds, full)?
+            let s = Input { indexes: st.indexes, kind: f.kind, files: move files, table: base.TableScan.of([], [], 0, full) }
+            work(g, s)?
         }
-        file.shut()
+        close_all(sources)
         return (move done)?
     }
     let layouts: Vec<base.Layout> = [base.Layout.of(p.rows) for p in f.rel.parts]
@@ -85,7 +85,7 @@ fn with_input<T>(f: Flow, st: Store, outs: [Emit], work: (Stage, Input) -> Resul
     }
     let views: Vec<base.ColumnView> = [piece_view(st, x.0, x.1) for x in all]
     let shelves: Vec<base.Shelf> = [base.Shelf.of(layouts[i], f.rel.parts[i].width, views.view_of()[ends[i]..ends[i + 1]], f.rel.parts[i].picked is .Some(_), picks_of(st, f.rel.parts[i])) for i in 0..layouts.len()]
-    let s = Input { kind: .Table, table: base.TableScan.of(shelves, [f.rel.cols[c] for c in g.columns], f.rel.rows), parquet: parquet.Scan.none(), csv: platelet.csv.Scan.none() }
+    let s = Input { indexes: st.indexes, kind: .Table, table: base.TableScan.of(shelves, [f.rel.cols[c] for c in g.columns], f.rel.rows, full), files: Files.none([]) }
     work(g, s)?
 }
 
@@ -99,7 +99,7 @@ fn keep(f: Flow, st: Store, outs: [Emit], fields: Vec<base.Field>, limit: u64) -
     check_types(fields)?
     let plain = f.kind is .Table && f.tests.len() == 0
     for e in outs { plain = plain && f.prog.ops[e.op].act is .Lane(_) && f.prog.ops[e.op].ty == e.ty }
-    let blocks = with_input<Vec<base.Block>>(f, st, outs) { g, s => try {
+    let blocks = with_input<Vec<base.Block>>(f, st, outs, f.kind is .Table && f.tests.len() == 0) { g, s => try {
         if plain {
             let lanes: Vec<u64> = [if g.prog.ops[e.op].act is .Lane(x) { g.place[x] } else { 0 } for e in outs]
             if move s.table.save(lanes, limit)? is .Some(done) { return .Ok(move done) }
@@ -108,7 +108,7 @@ fn keep(f: Flow, st: Store, outs: [Emit], fields: Vec<base.Field>, limit: u64) -
         let out: Vec<base.Block> = []
         let from: u64 = 0
         // Without a condition every row counts, so it is known how many units it takes.
-        let step = if limit == ALL { s.units() } else if f.tests.len() == 0 { limit / base.UNIT + 1 } else { std.tasks.Tasks.width() }
+        let step = if limit == ALL { s.units() } else if f.tests.len() == 0 { limit / (base.UNIT / 8) + 1 } else { std.tasks.Tasks.width() }
         let left = limit
         while from < s.units() && left > 0 {
             let to = std.num.min(s.units(), from + step)
@@ -141,6 +141,7 @@ fn settle(mut f: Flow, mut st: Store, limit: u64) needs { std.sys.Fs, std.tasks.
             let t = keep(f, st, f.emits(live), f.fields(live), limit)?
             let n: u64 = 0
             for b in t.blocks { n += b.rows }
+            f.share *= if f.kind is .Table { std.num.min(n.to_f64() / std.num.max(f.rel.rows, 1).to_f64(), 1.0) } else if f.had > 0 { std.num.min(n.to_f64() / f.had.to_f64(), 1.0) } else { f.chances(st) }
             f.rel = Rel.of(st.add(move t))
             // Rows without columns still count.
             f.rel.rows = n
@@ -172,6 +173,7 @@ fn lay(mut f: Flow, mut st: Store, all: [u64], fresh: [u64]) needs { std.sys.Fs,
 fn Flow.restart(mut f: Flow) needs { base.Caller } {
     f.prog = Program.new()
     f.tests = []
+    f.had = 0
     f.numbers = []
     f.forget()
     f.all_lanes()

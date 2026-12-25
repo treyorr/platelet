@@ -3,9 +3,12 @@ namespace exec
 
 /// `frames` come from outside, and `given` are the columns of all of them. `picks` are lists of rows, as `base.Shelf` takes them. A store for plans that are only
 /// checked stays empty, and `held` says whether an expression needed all rows in memory.
-struct Store { dry: bool, held: bool, frames: [Given], given: [base.ColumnView], tables: Vec<base.Table>, picks: Vec<Vec<u32>> }
+struct Store { dry: bool, held: bool, frames: [Given], given: [base.ColumnView], tables: Vec<base.Table>, picks: Vec<Vec<u32>>, indexes: Vec<Index>, shared: Vec<Shared> }
+/// Which keys a side of a join has, or the row of each: by words, or by texts. The other list is empty. `share` guesses how many of the keys
+/// that there may be it has.
+struct Index { types: Vec<base.Type>, nulls_equal: bool, words: Vec<rows.Lookup<u64>>, texts: Vec<rows.Lookup<base.View>>, share: f64 }
 
-fn Store.new(dry: bool, frames: [Given], given: [base.ColumnView]) -> Store from { frames, given } { Store { dry, held: false, frames, given, tables: [], picks: [[]] } }
+fn Store.new(dry: bool, frames: [Given], given: [base.ColumnView]) -> Store from { frames, given } { Store { dry, held: false, frames, given, tables: [], picks: [[]], indexes: [], shared: [] } }
 
 pub const GIVEN: u64 = 18446744073709551615
 

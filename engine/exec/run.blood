@@ -28,6 +28,7 @@ fn select(g: Stage, s: Input, mut c: Cursor, mut m: Machine) needs { std.sys.Fs 
     }
     for t in 0..g.tests.len() {
         if m.kept == 0 { return }
+        if by_entry(g, s, t, mut c, mut m)? { continue }
         compute(g, s, g.needs[t], mut c, mut m)?
         let i = g.tests[t]
         no_bad(g, s, c, m, i)?
@@ -45,7 +46,7 @@ fn run_unit<W, P, S: base.Sink<W, P>>(g: Stage, s: Input, sink: S, unit: u64, mu
     let rows = s.rows(unit)
     let seen: u64 = 0
     let hits: u64 = 0
-    c.open(s, unit)
+    c.open(s, unit)?
     base.Sink.open<S>(sink, mut w)
     loop {
         if base.Caller.stopped() { fail base.stopped() }
@@ -73,6 +74,7 @@ fn worker<W, P, S: base.Sink<W, P>>(g: Stage, s: Input, sink: S, first: u64, uni
     let m = g.machine()
     let w = base.Sink.start<S>(sink)
     while units.take() is .Some(i) { out.put(units, i, try run_unit<W, P, S>(g, s, sink, first + i, mut c, mut m, mut w)) }
+    c.leave()
     out
 }
 

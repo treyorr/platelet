@@ -1,0 +1,162 @@
+# Databases
+
+platelet has no SQL and no database connectors. Data moves through [the Arrow PyCapsule interface](https://arrow.apache.org/docs/format/CDataInterface/PyCapsuleInterface.html),
+or as Python values from an ordinary driver.
+
+## DuckDB
+
+DuckDB can read a platelet frame like a table. A frame in a local variable is found by its name. Neither side needs pyarrow.
+
+```python
+import duckdb
+import platelet as pl
+
+sales = pl.DataFrame({
+    "store": ["north", "south", "north"],
+    "units": [3, 5, 4],
+})
+
+duckdb.sql("""
+    select store, sum(units)::bigint as units
+    from sales
+    group by store
+    order by store
+""").fetchall()
+```
+
+```
+[('north', 7), ('south', 5)]
+```
+
+`register` gives a frame a name on a connection:
+
+```python
+con = duckdb.connect()
+con.register("big_sales", sales.filter(pl.col("units") > 3))
+
+con.sql("select store, units from big_sales order by units").fetchall()
+```
+
+```
+[('north', 4), ('south', 5)]
+```
+
+A lazy frame runs when DuckDB reads it. The data passes as Arrow: platelet hands over its memory without a copy.
+
+`pl.from_arrow` takes a DuckDB relation:
+
+```python
+totals = pl.from_arrow(con.sql("""
+    select store, sum(units)::bigint as units
+    from sales
+    group by store
+    order by store
+"""))
+
+totals.filter(pl.col("units") > 5).collect()
+```
+
+```
+platelet.DataFrame: 1 row x 2 columns
+store   units
+String  Int64
+------  -----
+north       7
+```
+
+The `::bigint` cast matters. DuckDB's `sum` of integers is a `HUGEINT`, which arrives as a `Decimal`, and platelet has no `Decimal` yet. Cast other decimal
+columns to `double` or `bigint` in the query too.
+
+## sqlite3 and other DB-API drivers
+
+A DB-API cursor gives column names in `description` and rows from `fetchall()`. Turn the rows into columns.
+
+```python
+import sqlite3
+
+db = sqlite3.connect(":memory:")
+db.execute("create table items (name text, price real)")
+db.executemany(
+    "insert into items values (?, ?)",
+    [("tea", 4.5), ("coffee", 7.0)],
+)
+
+cursor = db.execute("select name, price from items order by name")
+names = [column[0] for column in cursor.description]
+rows = cursor.fetchall()
+
+columns = {name: [row[i] for row in rows] for i, name in enumerate(names)}
+pl.DataFrame(columns)
+```
+
+```
+platelet.DataFrame: 2 rows x 2 columns
+name      price
+String  Float64
+------  -------
+coffee      7.0
+tea         4.5
+```
+
+platelet infers each type from the values. A column with no values has nothing to infer from, so a query that can return no rows, or only nulls,
+needs a `schema`:
+
+```python
+cursor = db.execute("select name, price from items where price > 100")
+rows = cursor.fetchall()
+
+pl.DataFrame(
+    {name: [row[i] for row in rows] for i, name in enumerate(names)},
+    schema={"name": pl.String, "price": pl.Float64},
+)
+```
+
+```
+platelet.DataFrame: 0 rows x 2 columns
+name      price
+String  Float64
+------  -------
+```
+
+To write a frame, pass its rows to `executemany`:
+
+```python
+cheap = pl.DataFrame({"name": ["water"], "price": [1.0]})
+db.executemany("insert into items values (?, ?)", cheap.rows())
+
+db.execute("select count(*) from items").fetchone()
+```
+
+```
+(3,)
+```
+
+## ADBC
+
+[ADBC](https://arrow.apache.org/adbc/) drivers move Arrow data, so no Python object is made for each value. A cursor's `fetch_arrow()` hands
+a result to `pl.from_arrow`, and `adbc_ingest` takes a frame.
+
+This example needs `adbc-driver-sqlite` and `adbc-driver-manager`. It was checked with version 1.13.0 and without pyarrow. It is not part of platelet's tests.
+
+<!-- not run: needs adbc-driver-sqlite and adbc-driver-manager -->
+```python
+import adbc_driver_sqlite.dbapi
+import platelet as pl
+
+items = pl.DataFrame({"name": ["tea", "coffee"], "price": [4.5, 7.0]})
+
+with adbc_driver_sqlite.dbapi.connect() as connection:
+    with connection.cursor() as cursor:
+        cursor.adbc_ingest("items", items, mode="create")
+        cursor.execute("select * from items where price > 5")
+        dear = pl.from_arrow(cursor.fetch_arrow())
+```
+
+For other databases, see the list of drivers in the ADBC documentation.
+
+## Other Arrow libraries
+
+`pl.from_arrow` takes anything with the method `__arrow_c_stream__`, such as a table of pyarrow or a Polars frame. A pandas 2.2 or later
+frame has it too, and needs pyarrow for it.
+
+The other way round, `pyarrow.table(frame)` and `polars.from_arrow(frame)` read a platelet frame.

@@ -15,7 +15,7 @@ priv shareable extern service C {
     fn listens(call: u64) -> i32 = "plc_listens"
 }
 
-/// Whoever made a call. `call` is zero for one that is too short to be stopped.
+/// Whoever made a call, a `Call` in `csrc/shim.h`. It is zero for one that is too short to be stopped.
 layer Calling(call: u64): base.Caller needs { C } {
     fn seed() -> base.Seed { base.Seed.of(C.seed()) }
     fn stopped() -> bool { call != 0 && C.stopped(call) != 0 }
@@ -33,12 +33,18 @@ fn refuse(to: u64, e: base.Error) -> i32 needs { C } {
     FAILED
 }
 
-/// The schema of the file that a source node names.
+/// The schema of the files that a source node names.
 @export("pl_scan")
 pub fn scan(source: [u8], to: u64) -> i32 {
-    provide { C, Calling(0), std.sys.SystemFs } {
+    provide { C, Calling(0), std.Unsafe, std.sys.SystemFs, std.tasks.PoolTasks } {
         try {
-            let s = exec.scan(source)?
+            let handles = exec.frames_of(source)?
+            let held = Vec.new_linear<Shared<Mutex<Frame>>>()
+            let (given, places) = hold(handles, mut held)
+            let cols: Vec<base.ColumnView> = [column_at(p) for p in places]
+            let made = try exec.scan(source, given, cols)
+            Vec.drain_with(move held) { move f => drop_frame(move f) }
+            let s = (move made)?
             C.reply(to, s.encode())
             OK
         } catch { e => refuse(to, e) }

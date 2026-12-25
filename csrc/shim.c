@@ -240,6 +240,44 @@ int plc_stream(uint64_t frame, struct ArrowArrayStream *out) {
     return rc;
 }
 
+/* --- A stream of one array that someone else made --- */
+
+typedef struct {
+    struct ArrowSchema schema;
+    struct ArrowArray array;
+} One;
+
+static int one_schema(struct ArrowArrayStream *s, struct ArrowSchema *out) {
+    One *o = s->private_data;
+    *out = o->schema;
+    o->schema.release = NULL;
+    return out->release ? 0 : EINVAL;
+}
+static int one_next(struct ArrowArrayStream *s, struct ArrowArray *out) {
+    One *o = s->private_data;
+    *out = o->array;
+    o->array.release = NULL;
+    return 0;
+}
+static const char *one_error(struct ArrowArrayStream *s) { return (void)s, NULL; }
+static void one_release(struct ArrowArrayStream *s) {
+    One *o = s->private_data;
+    if (o->schema.release) o->schema.release(&o->schema);
+    if (o->array.release) o->array.release(&o->array);
+    free(o);
+    s->release = NULL;
+}
+
+int plc_batch(struct ArrowSchema *schema, struct ArrowArray *array, struct ArrowArrayStream *out) {
+    One *o = malloc(sizeof *o);
+    if (!o) return ENOMEM;
+    *o = (One){*schema, *array};
+    schema->release = NULL;
+    array->release = NULL;
+    *out = (struct ArrowArrayStream){one_schema, one_next, one_error, one_release, o};
+    return 0;
+}
+
 /* --- Import: the whole stream, flattened into pieces of one column each. --- */
 
 typedef struct {
@@ -408,6 +446,15 @@ static void refuse(uint64_t to, const char *class, const char *text) {
     plc_reply(to, (const uint8_t *)line, n < (int)sizeof line ? (size_t)n : sizeof line - 1);
 }
 
+/* A producer may leave the count open. */
+static int has_null_rows(const struct ArrowArray *a) {
+    const uint8_t *valid = a->n_buffers > 0 ? a->buffers[0] : NULL;
+    if (a->null_count >= 0 || !valid) return a->null_count > 0;
+    for (int64_t i = a->offset; i < a->offset + a->length; i++)
+        if (!(valid[i >> 3] >> (i & 7) & 1)) return 1;
+    return 0;
+}
+
 /* Reads the stream to its end and releases it. Answers an Import, or zero with the error in `to`. */
 uint64_t plc_import(uint64_t stream, uint64_t to) {
     struct ArrowArrayStream *s = (struct ArrowArrayStream *)(uintptr_t)stream;
@@ -430,7 +477,7 @@ uint64_t plc_import(uint64_t stream, uint64_t to) {
         rc = s->get_next(s, a);
         if (rc || !a->release) break;
         h->n++;
-        if (a->null_count > 0) text = "a table from Arrow has rows that are null as a whole";
+        if (has_null_rows(a)) text = "a table from Arrow has rows that are null as a whole";
     }
     if (rc && h && rc != ENOMEM) text = s->get_last_error(s);
     if (!rc && !text) rc = describe(h);

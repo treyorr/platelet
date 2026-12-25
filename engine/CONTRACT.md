@@ -84,7 +84,7 @@ const BLOCK = 131072                                    the most rows in a block
 cut(groups: [u64], edges: [Vec<u64>]) -> Vec<Unit>      rows of each group, and where to cut those above UNIT
 even_edges(rows) -> Vec<u64>                            every UNIT rows
 struct Seed { a, b }   Seed.of(raw: u64) -> Seed        for hashes of user data; .key() -> std.crypto.SipKey for std.SecureMap
-service Caller { seed() -> Seed  stopped() -> bool  listens() -> bool }          ask stopped() before every batch
+service Caller { seed() -> Seed  stopped() -> bool  listens() -> bool }          ask stopped() before every batch: Ctrl-C, the memory limit
 layer Alone(raw)                                        a Caller for tests
 Queue.of(n) -> Queue   .take() -> Option<u64> needs C   .width() -> u64 needs T          numbers for workers; how many to start
 Lot.new<T>() -> Lot<T>   .put(q: Queue, i, move r: Result<T, Error>)             what one worker made
@@ -232,6 +232,9 @@ The bytes of plans and schemas: `exec/decode.blood`. The names of functions: `ex
 Store    the tables a query holds and the lists of rows picked from them
 Rel      rows made of parts of those tables, side by side
 Program  expressions over the columns of an input, each operation once
+early    a plan with its filters moved to where rows come from
+lighten  tests one side of a join for the keys of the other
+arrange  that for a plan and all in it, with marks around what it has twice
 Flow     a source (rows in memory or a File), a program, the tests its rows must pass, and what each column of the frame is made of
 settle   runs a flow and leaves one that reads what came out
 resolve  replaces the parts of an expression that need all rows (aggregates, windows) by columns
@@ -244,7 +247,9 @@ Stage    the operations one run needs, in order   Machine   one worker's buffers
 ```
 scan(source: bytes) -> bytes   check(schema: bytes, step: bytes) -> bytes   collect(plan: bytes) -> Frame
 from_arrow(capsule) -> Frame                            takes an "arrow_array_stream" capsule
-from_lists(schema: bytes, columns: list, rows: int) -> Frame                     columns are lists, or bytes of values
+from_batch(schema, array) -> Frame                      takes the capsules of __arrow_c_array__
+arrow_schema(schema: bytes) -> capsule                  width(capsule) -> int       the columns of an "arrow_schema" capsule
+from_lists(schema: bytes, columns: list, rows: int) -> Frame                     columns are lists, or bytes of values, which stay where they are
 explain(plan: bytes) -> str
 Frame.handle: int   Frame.schema() -> bytes   Frame.stream() -> capsule   len(Frame)
 Frame.values(column, from, n) -> list                   dates, times and durations are whole numbers, both ways
@@ -256,7 +261,8 @@ What Python writes and `exec/functions.blood` answers. Arguments are nodes; what
 `x..` repeats. A name that isn't built yet fails with `UnsupportedError`.
 
 ```
-sources   scan_parquet(; path)   frame(; handle)   scan_csv(; path, separator, has_header, null_values.. )
+sources   scan_parquet(files.. )   frame(; handle)   scan_csv(files.. ; separator, has_header, null_values.. )      a file is a path as Bytes, or
+          the handle of a frame of one UInt8 column that has its bytes
 
 steps     filter(predicate..)                 select(expr..)                 with_columns(expr..)
           group_by(key.., aggregate..; number of keys)
@@ -279,6 +285,7 @@ missing   is_null(x)   is_not_null(x)   is_nan(x)   fill_null(x, y)   fill_nan(x
 choice    when(condition, value, .., otherwise)     as many pairs as there are branches; otherwise is a null value if absent
 type      cast(x; type name, strict, time zone or empty)
 reduce    len()   count sum mean min max n_unique median first last (x)   std var (x; ddof)   quantile(x; q)
+many      filter(x, condition)     only inside an aggregate   unique(x)     only as all of a select
 window    over(x, key..)   shift(x, fill or null; n)   cum_sum(x)   rank(x; method, descending)
 text      str.contains(x; pattern, literal)   str.starts_with str.ends_with (x; text)
           str.replace str.replace_all (x; pattern, value, literal)   str.slice(x; offset, length or null)

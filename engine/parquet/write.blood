@@ -34,64 +34,116 @@ impl base.Sink<WriteWorker, Vec<Part>> for Write {
     }
 }
 
-/// Writes the parts to a file, and puts it in its place.
-pub fn Write.finish(s: Write, move file: base.NewFile, move parts: Vec<Vec<Part>>) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    let all: Vec<Part> = []
-    for p in move parts { Vec.append_move(mut all, move p) }
-    let done = try s.write(file, move all)
-    match move done {
-        .Ok(_) => file.place()?,
-        .Err(e) => {
-            file.drop()
-            fail move e
-        },
-    }
-}
-
 /// What the footer says about a row group, and where it begins in the file.
 struct Placed { at: u64, rows: u64, len: u64, columns: Vec<Written> }
 
-fn Write.write(s: Write, file: base.NewFile, move parts: Vec<Part>) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    let magic = "PAR1"
-    file.write(std.bytes.of_str(magic))?
-    let at: u64 = 4
-    let groups: Vec<Placed> = []
-    let small: Vec<base.Block> = []
-    for p in move parts {
-        match move p {
-            .Rows(b) => small.push(move b),
-            .Group { rows, bytes, columns } => {
-                s.write_small(file, std.mem.take(mut small), mut at, mut groups)?
-                file.write(bytes)?
-                groups.push(Placed { at, rows, len: bytes.len(), columns: move columns })
-                at += bytes.len()
-            },
-        }
-        if base.Caller.stopped() { fail base.stopped() }
-    }
-    s.write_small(file, move small, mut at, mut groups)?
-    let foot = s.footer(groups)
-    file.write(foot)?
-    let tail = std.bytes.Bytes.new()
-    tail.push_u32_le(foot.len().to_u32())
-    tail.push_str(magic)
-    file.write(tail)?
-}
+/// Row groups in their order, of which some are blocks still.
+struct Front { units: base.Line<Vec<Part>>, small: Vec<base.Block>, rows: u64, groups: u64 }
+enum Job { Encode(Vec<base.Block>), Place(Vec<Part>) }
 
 /// Joins small blocks that follow each other to row groups of the usual size.
-fn Write.write_small(s: Write, file: base.NewFile, move blocks: Vec<base.Block>, mut at: u64, mut groups: Vec<Placed>) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    if blocks.len() == 0 { return }
-    let t = base.Table { fields: s.fields.clone(), blocks: move blocks }
-    let all = Write { fields: s.fields.clone(), codec: s.codec, seed: s.seed, least: 0, keep: base.Keep { types: s.keep.types.clone(), most: base.UNIT } }
-    for made in move base.pour<WriteWorker, Vec<Part>, Write>(t.view(), all)? {
-        for p in move made {
-            if move p is .Group { rows, bytes, columns } {
-                file.write(bytes)?
-                groups.push(Placed { at, rows, len: bytes.len(), columns: move columns })
-                at += bytes.len()
-            }
+fn Front.join(mut f: Front, mut jobs: Vec<(u64, Job)>) {
+    if f.small.len() == 0 { return }
+    jobs.push((f.groups, .Encode(std.mem.take(mut f.small))))
+    f.groups += 1
+    f.rows = 0
+}
+fn Front.add(mut f: Front, move parts: Vec<Part>, mut jobs: Vec<(u64, Job)>) {
+    for p in move parts {
+        match move p {
+            .Rows(b) => {
+                if f.rows + b.rows > base.UNIT { f.join(mut jobs) }
+                f.rows += b.rows
+                f.small.push(move b)
+            },
+            .Group { rows, bytes, columns } => {
+                f.join(mut jobs)
+                jobs.push((f.groups, .Place([.Group { rows, bytes: move bytes, columns: move columns }])))
+                f.groups += 1
+            },
         }
     }
+}
+
+/// Writes the row groups while the rest is still being made, and puts the file in its place. Whoever has one calls `finish`. First the units get
+/// in line, which decides what is joined to which row group. Then whoever brought a row group encodes it, and the row groups get in line.
+pub linear struct Press { file: base.NewFile, fields: Vec<base.Field>, joined: Write, door: std.sync.Channel<(u64, Vec<Part>)>, front: std.sync.Mutex<Front>, groups: base.Turns<Vec<Part>>, placed: std.sync.Channel<Placed>, end: Atomic<u64>, room: u64 }
+pub fn Press.new(move file: base.NewFile, s: Write) -> Press needs { std.tasks.Tasks } {
+    Press {
+        file: move file, fields: s.fields.clone(), joined: Write { fields: s.fields.clone(), codec: s.codec, seed: s.seed, least: 0, keep: base.Keep { types: s.keep.types.clone(), most: base.UNIT } },
+        door: std.sync.Channel.unbounded<(u64, Vec<Part>)>(), front: std.sync.Mutex.new(Front { units: base.Line.new<Vec<Part>>(), small: [], rows: 0, groups: 0 }), groups: base.Turns.new<Vec<Part>>(), placed: std.sync.Channel.unbounded<Placed>(), end: Atomic.new(0u64),
+        room: 2 * std.tasks.Tasks.width(),
+    }
+}
+pub fn Press.full(d: Press, i: u64) -> bool { d.groups.full(0, d.room) || d.front.with { mut f => f.units.full(i, d.room) } }
+pub fn Press.give(d: Press, i: u64, move p: Vec<Part>) needs { std.sys.Fs, base.Caller } fails { base.Error } {
+    let _ = d.door.send((i, move p))
+    let jobs = d.front.with { mut f =>
+        let jobs: Vec<(u64, Job)> = []
+        f.units.enter(d.door)
+        while f.units.take() is .Some(parts) { f.add(move parts, mut jobs) }
+        move jobs
+    }
+    d.work(move jobs)?
+}
+fn Press.work(d: Press, move jobs: Vec<(u64, Job)>) needs { std.sys.Fs, base.Caller } fails { base.Error } {
+    for j in move jobs {
+        let (k, job) = move j
+        let made = match move job {
+            .Place(parts) => move parts,
+            .Encode(blocks) => d.encode(move blocks)?,
+        }
+        if !d.groups.put(k, move made) { continue }
+        while d.groups.next() is .Some(parts) { for p in move parts { d.place(move p)? } }
+    }
+}
+@inline(never)
+fn Press.encode(d: Press, move blocks: Vec<base.Block>) -> Vec<Part> needs { base.Caller } fails { base.Error } {
+    let t = base.Table { fields: d.fields.clone(), blocks: move blocks }
+    let out: Vec<Part> = []
+    for made in move base.pour_here<WriteWorker, Vec<Part>, Write>(t.view(), d.joined)? { Vec.append_move(mut out, move made) }
+    out
+}
+/// Only whoever serves the line of row groups calls this, so no two write at once.
+fn Press.place(d: Press, move p: Part) needs { std.sys.Fs } fails { base.Error } {
+    let .Group { rows, bytes, columns } = move p else { return }
+    let at = d.end.load(.Relaxed)
+    if at == 0 {
+        d.file.write(std.bytes.of_str("PAR1"))?
+        at = 4
+    }
+    d.file.write(bytes)?
+    let len = bytes.len()
+    d.end.store(at + len, .Relaxed)
+    let _ = d.placed.send(Placed { at, rows, len, columns: move columns })
+}
+
+/// `done` says how it went. After a failure nothing is left of the file.
+pub fn Press.finish(move d: Press, s: Write, move done: Result<(), base.Error>) needs { std.sys.Fs, base.Caller } fails { base.Error } {
+    let end: Result<(), base.Error> = match move done { .Ok(_) => try d.write_rest(s), .Err(e) => .Err(move e) }
+    let Press { file, door, front, groups, placed, .. } = move d
+    door.release()
+    let _ = std.sync.Mutex.into_inner(move front)
+    groups.end()
+    placed.release()
+    file.settle(move end)?
+}
+fn Press.write_rest(d: Press, s: Write) needs { std.sys.Fs, base.Caller } fails { base.Error } {
+    let jobs = d.front.with { mut f =>
+        let jobs: Vec<(u64, Job)> = []
+        f.join(mut jobs)
+        move jobs
+    }
+    d.work(move jobs)?
+    let groups: Vec<Placed> = []
+    let _ = d.placed.drain(mut groups)
+    if groups.len() == 0 { d.file.write(std.bytes.of_str("PAR1"))? }
+    let foot = s.footer(groups)
+    d.file.write(foot)?
+    let tail = std.bytes.Bytes.new()
+    tail.push_u32_le(foot.len().to_u32())
+    tail.push_str("PAR1")
+    d.file.write(tail)?
 }
 
 fn Write.footer(s: Write, groups: [Placed]) -> Vec<u8> {

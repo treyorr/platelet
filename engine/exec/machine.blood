@@ -14,6 +14,7 @@ struct Stage {
     filter: Filter
     tests: Vec<u64>             // Booleans that have to hold as well
     needs: Vec<Vec<u64>>        // by test: the operations to run for it, in order
+    alone: Vec<Option<u64>>     // by test: the lane it reads, if it is one
     outs: Vec<Emit>             // what the sink gets
     rest: Vec<u64>              // the operations to run for that
 }
@@ -34,9 +35,10 @@ fn Stage.of(prog: Program, tests: [u64], outs: [Emit]) -> Stage {
     }
     let (filter, slow) = Filter.of(prog, tests, place)
     let needs: Vec<Vec<u64>> = [steps(prog, [t]) for t in slow]
+    let alone: Vec<Option<u64>> = [only_lane(prog, ops, place) for ops in needs]
     let made: Vec<u64> = [e.op for e in outs if !raw(prog, e)]
     let rest = steps(prog, made)
-    Stage { prog: prog.clone(), columns: move columns, place: move place, filter: move filter, tests: move slow, needs: move needs, outs: outs.to_vec(), rest: move rest }
+    Stage { prog: prog.clone(), columns: move columns, place: move place, filter: move filter, tests: move slow, needs: move needs, alone: move alone, outs: outs.to_vec(), rest: move rest }
 }
 fn steps(prog: Program, roots: [u64]) -> Vec<u64> {
     let used: Vec<bool> = prog.reach(roots)
@@ -55,14 +57,18 @@ struct Machine {
     sel: Vec<u64>               // which ones; all are if there are as many
     masks: Vec<u64>
     verdicts: Vec<Verdicts>
+    answers: Vec<Answers>       // by test
+    entries: Entries
     scratch: base.Register
+    seeker: rows.Seeker
 }
 fn Stage.machine(g: Stage) -> Machine {
     let deep: u64 = 1
     for ops in g.filter.all { deep = std.num.max(deep, ops.len()) }
     Machine {
         slots: [Slot { r: base.Register.new(), bad: scalar.Bad.new(), turn: 0 } for _ in g.prog.ops], loaded: [false for _ in g.columns], turn: 0, rows: 0, kept: 0
-        sel: Vec.filled(base.words(base.BATCH) + 1, 0), masks: Vec.filled(deep * base.words(base.BATCH), 0), verdicts: [Verdicts { dict: 0, table: [] } for _ in g.filter.leaves], scratch: base.Register.new()
+        sel: Vec.filled(base.words(base.BATCH) + 1, 0), masks: Vec.filled(deep * base.words(base.BATCH), 0), verdicts: [Verdicts { dict: 0, table: [] } for _ in g.filter.leaves]
+        answers: [Answers { dict: 0, table: [] } for _ in g.tests], entries: Entries.new(), scratch: base.Register.new(), seeker: rows.Seeker.new()
     }
 }
 fn Machine.begin(mut m: Machine, rows: u64) {
@@ -89,7 +95,9 @@ fn compute(g: Stage, s: Input, ops: [u64], mut c: Cursor, mut m: Machine) needs 
         if g.prog.ops[i].act is .Lane(x) { load(g, s, g.place[x], mut c, mut m)? }
         let r = std.mem.replace(mut m.slots[i].r, base.Register.new())
         let bad = std.mem.replace(mut m.slots[i].bad, scalar.Bad.new())
-        let done = try fill(g, s, c, m, i, mut r, mut bad)
+        let seeker = std.mem.replace(mut m.seeker, rows.Seeker.new())
+        let done = try fill(g, s, c, m, i, mut r, mut bad, mut seeker)
+        m.seeker = move seeker
         m.slots[i].r = move r
         m.slots[i].bad = move bad
         m.slots[i].turn = m.turn
@@ -97,12 +105,12 @@ fn compute(g: Stage, s: Input, ops: [u64], mut c: Cursor, mut m: Machine) needs 
     }
 }
 
-fn fill(g: Stage, s: Input, c: Cursor, m: Machine, i: u64, mut r: base.Register, mut bad: scalar.Bad) fails { base.Error } {
+fn fill(g: Stage, s: Input, c: Cursor, m: Machine, i: u64, mut r: base.Register, mut bad: scalar.Bad, mut seeker: rows.Seeker) fails { base.Error } {
     let n = m.kept
     bad.clear(n)
     match g.prog.ops[i].act {
         .Lane(x) => {
-            let l = base.Lane { sel: m.chosen(), kept: n, ..c.lane(s, g.place[x]) }
+            let l = base.Lane { sel: m.chosen(), kept: n, ..lane_in(s, c, m, g.place[x]) }
             if l.is_direct_words() || l.is_direct_views() { return }
             if l.ty is .Boolean { l.load_bits(mut r) } else { l.load(mut r) }
         },
@@ -118,8 +126,46 @@ fn fill(g: Stage, s: Input, c: Cursor, m: Machine, i: u64, mut r: base.Register,
                 scalar.choose_bad(list, of, n, mut bad)
             } else { for a in args { bad.join(bad_rows(m, a), n) } }
         },
+        .Seek { index, keys } => {
+            for k in keys { no_bad(g, s, c, m, k.op)? }
+            let lanes: Vec<base.Lane> = [loaded(g, s, c, m, k) for k in keys]
+            s.indexes[index].seek(lanes, n, mut seeker, mut r.codes)
+            r.rows = n
+            r.nulls = false
+        },
+        .Met { row, lost } => {
+            base.grow(mut r.words, base.words(base.BATCH) + 1, 0)
+            r.rows = n
+            r.nulls = false
+            mark_met(m.slots[row].r.codes.view_of()[0..n], lost, mut r.words)
+        },
     }
 }
+@inline(never)
+@overflow(wrap)
+fn mark_met(found: [u32], lost: bool, mut out: [u64]) {
+    for w in 0..base.words(found.len()) {
+        let m: u64 = 0
+        let at = w * 64
+        for k in 0..std.num.min(found.len() - at, 64u64) { m |= (if (found[at + k] == base.NOWHERE) == lost { 1u64 } else { 0u64 }) << k }
+        out[w] = m
+    }
+}
+/// The rows of a batch of keys.
+fn Index.seek(x: Index, lanes: [base.Lane], n: u64, mut w: rows.Seeker, mut out: Vec<u32>) {
+    if x.words.len() > 0 { rows.seek_rows<u64>(x.words[0], x.types, x.nulls_equal, lanes, n, mut w, mut out) }
+    else { rows.seek_rows<base.View>(x.texts[0], x.types, x.nulls_equal, lanes, n, mut w, mut out) }
+}
+/// The values of an operation that has run, as a column of the type `e.ty`.
+fn loaded(g: Stage, s: Input, c: Cursor, m: Machine, e: Emit) -> base.Lane from { s, c, m } {
+    if g.prog.ops[e.op].act is .Lane(_) {
+        let own = source_lane(g, s, c, m, e.op)
+        if own.is_direct_words() || own.is_direct_views() { return base.Lane { ty: e.ty, ..own } }
+        if !(e.ty is .Boolean) { return base.Lane { heap: own.heap, ..m.slots[e.op].r.lane(e.ty) } }
+    }
+    if e.ty is .Boolean { m.slots[e.op].r.bits() } else { m.slots[e.op].r.lane(e.ty) }
+}
+
 fn bad_rows(m: Machine, a: u64) -> [u64] from { m } { m.slots[a].bad.bits.view_of()[0..if m.slots[a].bad.any { base.words(m.kept) } else { 0 }] }
 
 /// `n` rows of one value. The buffers keep it from batch to batch, except for Booleans.
@@ -166,7 +212,7 @@ fn argument(g: Stage, s: Input, c: Cursor, m: Machine, i: u64, seen: base.Type) 
 }
 /// The rows that count of the source's lane behind operation `i`.
 fn source_lane(g: Stage, s: Input, c: Cursor, m: Machine, i: u64) -> base.Lane from { s, c, m } {
-    base.Lane { sel: m.chosen(), kept: m.kept, ..c.lane(s, if g.prog.ops[i].act is .Lane(x) { g.place[x] } else { 0 }) }
+    base.Lane { sel: m.chosen(), kept: m.kept, ..lane_in(s, c, m, if g.prog.ops[i].act is .Lane(x) { g.place[x] } else { 0 }) }
 }
 fn heap_of(g: Stage, s: Input, c: Cursor, i: u64) -> [u8] from { s, c } { c.lane(s, if g.prog.ops[i].act is .Lane(x) { g.place[x] } else { 0 }).heap }
 

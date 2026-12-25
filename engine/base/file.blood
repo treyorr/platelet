@@ -16,19 +16,35 @@ pub fn close_file(fd: i32) needs { std.sys.Fs } {
     let _ = try { std.sys.Fs.close(std.os.from_raw(fd))?; true } catch { std.sys.IoError { .. } => false }
 }
 
+/// What a file is read from: one that the system has open under a number, or bytes in memory.
+@derive(Copy)
+pub struct Source { pub fd: i32, pub bytes: [u8] }
+/// The numbers of a source that is bytes, and of one that has to be opened first.
+pub const MEMORY: i32 = -2
+pub const CLOSED: i32 = -1
+pub fn Source.closed() -> Source from {} { Source { fd: CLOSED, bytes: [] } }
+pub fn Source.of(bytes: [u8]) -> Source from { bytes } { Source { fd: MEMORY, bytes } }
+
 /// Fails for what can be opened and not read. A directory has a size too on Linux, and would pass for a damaged file.
-pub fn file_size(fd: i32) -> u64 needs { std.sys.Fs } fails { Refused } {
+pub fn file_size(s: Source) -> u64 needs { std.sys.Fs } fails { Refused } {
+    if s.fd == MEMORY { return s.bytes.len() }
     let probe = std.bytes.Bytes.new()
-    let _ = read_file(fd, 0, 1, mut probe)?
-    let file = std.os.from_raw(fd)
+    let _ = read_file(s, 0, 1, mut probe)?
+    let file = std.os.from_raw(s.fd)
     let size = try std.sys.Fs.size(file)
     let _ = std.os.into_raw(move file)
     match size { .Ok(n) => n, .Err(e) => fail Refused { errno: errno_of(e.kind) } }
 }
 
 /// Appends `n` bytes of the file from byte `at` on. Answers how many there were, which is less only at its end.
-pub fn read_file(fd: i32, at: u64, n: u64, mut to: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Refused } {
-    let file = std.os.from_raw(fd)
+pub fn read_file(s: Source, at: u64, n: u64, mut to: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Refused } {
+    if s.fd == MEMORY {
+        let from = std.num.min(at, s.bytes.len())
+        let end = from + std.num.min(n, s.bytes.len() - from)
+        to.push_bytes(s.bytes[from..end])
+        return end - from
+    }
+    let file = std.os.from_raw(s.fd)
     let read = try std.sys.Fs.read_at(file, at, n, mut to)
     let _ = std.os.into_raw(move file)
     match read { .Ok(got) => got, .Err(e) => fail Refused { errno: errno_of(e.kind) } }
@@ -85,4 +101,14 @@ pub fn NewFile.place(move f: NewFile) needs { std.sys.Fs } fails { Error } {
 pub fn NewFile.drop(move f: NewFile) needs { std.sys.Fs } {
     let NewFile { file, .. } = move f
     std.sys.AtomicFile.abort(move file)
+}
+/// Places the file if all went well, and else drops it and passes the failure on.
+pub fn NewFile.settle(move f: NewFile, move done: Result<(), Error>) needs { std.sys.Fs } fails { Error } {
+    match move done {
+        .Ok(_) => f.place()?,
+        .Err(e) => {
+            f.drop()
+            fail move e
+        },
+    }
 }

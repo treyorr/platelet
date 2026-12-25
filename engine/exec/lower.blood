@@ -369,6 +369,7 @@ fn lower_call(mut p: Program, g: Function, vals: Vec<Val>, options: [base.Litera
             if g.role is .IsNull { null } else { negated(mut p, null) }
         },
         .IsIn => is_in(mut p, vals[0], options)?,
+        .Among => among(mut p, vals, options)?,
         .FillNull => {
             let both = unify(mut p, vals, shown)?
             let null = kernel(mut p, "is_null", shown, .IsNull, [typed(mut p, vals[0])?], .Boolean, "")
@@ -407,6 +408,8 @@ fn lower_call(mut p: Program, g: Function, vals: Vec<Val>, options: [base.Litera
             args.push(all[all.len() - 1].clone())
             choose(mut p, shown, args)
         },
+        .Filter => fail base.unsupported("filter() changes how many values there are, and can only stand inside an aggregate\n  filter the frame, or aggregate: pl.col(\"a\").filter(...).sum()"),
+        .Unique => fail base.unsupported("unique() changes how many values there are, and can only stand alone in select()\n  for whole rows: .unique(\"a\")"),
         _ => lower_one(mut p, g, vals, options)?,
     }
 }
@@ -552,6 +555,15 @@ fn lower_text(mut p: Program, g: Function, v: Val, options: [base.Literal]) -> V
     }
 }
 
+/// The options are the number of the index, and those of the types in which it has its keys.
+fn among(mut p: Program, vals: [Val], options: [base.Literal]) -> Val fails { base.Error } {
+    let numbers: Vec<u64> = [if o is .Int(x) { x.to_u64() } else { 0 } for o in options]
+    if numbers.len() != vals.len() + 1 { fail garbled() }
+    let keys: Vec<Emit> = []
+    for i in 0..vals.len() { keys.push(Emit { op: typed(mut p, vals[i])?.op, ty: base.TYPES[numbers[i + 1]] }) }
+    Val { op: p.met(numbers[0], keys, false), ty: .Boolean, note: "", lit: .None, about: vals[0].about.clone(), plain: false }
+}
+
 fn is_in(mut p: Program, x: Val, options: [base.Literal]) -> Val fails { base.Error } {
     let v = typed(mut p, x)?
     let words: Vec<u64> = []
@@ -647,7 +659,11 @@ fn write_literal(l: base.Literal, mut out: str) {
         .Date(x) => out.push("d$x,"),
         .Datetime { us, zone } => out.push("m$us,$zone,"),
         .Duration(x) => out.push("s$x,"),
-        .Bytes(x) => out.push("y${x.len()},"),
+        .Bytes(x) => {
+            out.push("y")
+            for b in x { out.push("$b,") }
+            out.push(";")
+        },
         .Other(x) => out.push("o$x,"),
     }
 }

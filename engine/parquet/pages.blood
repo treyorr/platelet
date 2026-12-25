@@ -16,14 +16,14 @@ struct Page { row: u64, at: u64, raw: u64 }
 struct Pages { data: Vec<Page>, dict: Option<(PageHead, u64)> }
 
 /// Reads all page headers of a chunk of `rows` rows.
-fn list_pages(mut w: Window, fd: i32, c: Chunk, rows: u64) -> Pages needs { std.sys.Fs } fails { Bad } {
+fn list_pages(mut w: Window, src: base.Source, c: Chunk, rows: u64) -> Pages needs { std.sys.Fs } fails { Bad } {
     if c.values != rows { fail .Rows }
     let out = Pages { data: [], dict: .None }
     let head = NO_HEAD
     let at = c.start
     let row: u64 = 0
     while row < rows {
-        let body = head_at(mut w, fd, at, c.end, PEEK, mut head)?
+        let body = head_at(mut w, src, at, c.end, PEEK, mut head)?
         if head.kind == PAGE_DICT {
             if out.dict is .Some(_) { fail .Page }
             out.dict = .Some((head, body))
@@ -72,20 +72,20 @@ fn spots(chunks: [Pages]) -> Vec<Spot> {
     out
 }
 
-/// Where to cut a group of `rows` rows into units. A cut inside a page makes two units decompress it, so cuts go where
+/// Where to cut a group of `rows` rows into units of about `unit`. A cut inside a page makes two units decompress it, so cuts go where
 /// pages end. Pages of different columns need not end together, and some writers never let them. Then a cut may split
 /// pages that are small beside what the unit reads anyway; where there is no such place, the unit grows.
-fn page_edges(chunks: [Pages], rows: u64) -> Vec<u64> {
+fn page_edges(chunks: [Pages], rows: u64, unit: u64) -> Vec<u64> {
     let all = spots(chunks)
     let out: Vec<u64> = []
-    if all.len() == 0 { return base.even_edges(rows) }
+    if all.len() == 0 { return base.even_edges(rows, unit) }
     let from: u64 = 0       // where the unit starts
     let read: u64 = 0       // `before` there
     let i: u64 = 0          // the first spot after it
-    while rows - from > base.UNIT {
-        let end = from + base.UNIT
+    while rows - from > unit {
+        let end = from + unit
         let best: Option<Spot> = .None
-        while i < all.len() && all[i].row <= from + base.UNIT / 2 { i += 1 }
+        while i < all.len() && all[i].row <= from + unit / 2 { i += 1 }
         let k = i
         while k < all.len() && all[k].row <= end {
             let s = all[k]

@@ -26,11 +26,43 @@ ENOUGH = 10  # failures, after which a run stops
 class Mutation(NamedTuple):
     name: str
     bug: str
-    old: str  # must occur exactly once in the engine; any run of whitespace matches any other
+    old: str  # must occur exactly once in the engine or csrc; any run of whitespace matches any other
     new: str
 
 
 MUTATIONS = [
+    Mutation("outer_push", "a filter moves to the side of a join that may have found nothing",
+             "if inner && !j.join.once_right && only_reads(now, theirs)", "if !j.join.once_right && only_reads(now, theirs)"),
+    Mutation("window_push", "a filter moves in front of a step that sees several rows",
+             "if name != \"group_by\" && any_wide(args)? { break }", ""),
+    Mutation("full_reduced", "a full join loses the rows of a side that match nothing",
+             "if how is .Full || j.once_left || j.once_right || (f.settled()", "if j.once_left || j.once_right || (f.settled()"),
+    Mutation("once_reduced", "validate doesn't see the keys that match nothing",
+             "j.once_left || j.once_right || (f.settled()", "(f.settled()"),
+    Mutation("anti_met", "an anti join keeps the rows that match",
+             "others[x.from..x.to].to_vec(), lost)", "others[x.from..x.to].to_vec(), false)"),
+    Mutation("bit_nulls", "a null finds the key whose number its slot holds",
+             "if valid.len() > 0 { for i in 0..out.len() { if !set(valid, i) { out[i] = LOST } } }", ""),
+    Mutation("shared_bytes", "two files are the same if their names are as long",
+             'for b in x { out.push("$b,") }', 'out.push("${x.len()}")'),
+    Mutation("shared_needs", "rows that are shared have only the columns that their first user reads",
+             "while seen.survey(marked, given, Wanted.new(true))? { marked = with_needs(marked, seen) }", ""),
+    Mutation("full_ahead", "a full join loses the rows of a right side with steps of its own that match nothing",
+             "if how is .Full || j.once_left || j.once_right || any_wide(args[1..])? { return .None }", "if any_wide(args[1..])? { return .None }"),
+    Mutation("pair_ids", "equal values of two groups count for the first only",
+             "if ids[at] == id && words[at] == word", "if words[at] == word"),
+    Mutation("pair_nulls", "null isn't a value of its own in a count of different ones",
+             "seen[i >> 6] |= 1u64 << (i & 63)\n                counts[i] += 1", "seen[i >> 6] |= 1u64 << (i & 63)"),
+    Mutation("pair_firsts", "groups have the keys of the last unit that has them",
+             "for i in m.firsts { out.firsts.push(row + i) }", "for i in m.firsts { out.firsts.push(i) }"),
+    Mutation("next_dict", "what a filter knows of a dictionary holds for the next file too",
+             "readers[i].dicts = c.readers[i].dicts", "readers[i].dicts = 0"),
+    Mutation("next_columns", "every file has its columns where the first one has them",
+             "s.parquet[k].project([s.to[k][c] for c in columns], bounds)", "s.parquet[k].project(columns, bounds)"),
+    Mutation("next_open", "a worker leaves the files open that it has read",
+             "if c.own != base.CLOSED { base.close_file(c.own) }", ""),
+    Mutation("half_or", "one side of an | is taken for all of it",
+             "let .Some(y) = move b else { return .None }", "let .Some(y) = move b else { return .Some(x) }"),
     Mutation("csv_quotes", "a unit of a CSV file doesn't know that it begins within quotes",
              "odd = odd != (q == 2)", ""),
     Mutation("csv_edge", "a CSV row that begins right where a unit does is lost",
@@ -40,11 +72,15 @@ MUTATIONS = [
     Mutation("nan_stats", "the statistics of a written column hide that it has NaN",
              "if c.ty.kind() is .Float { for i in 0..k", "if false { for i in 0..k"),
     Mutation("small_groups", "blocks that wait to be joined are written after the row group that follows them",
-             "s.write_small(file, std.mem.take(mut small), mut at, mut groups)?", ""),
+             ".Group { rows, bytes, columns } => {\n                f.join(mut jobs)", ".Group { rows, bytes, columns } => {"),
+    Mutation("out_of_turn", "row groups are written as they are done, and not in their order",
+             "if l.waiting[k].0 != l.next { continue }", ""),
+    Mutation("hoarded", "what is written waits in memory until all of it is there",
+             "let mine = false\n        if !l.served { for w in l.waiting { mine = mine || w.0 == l.next } }", "let mine = i == 40"),
     Mutation("null_mask", "filters keep rows whose value is null",
              "if x.valid.len() != 0 { bits &= x.valid[w] }", ""),
     Mutation("unit_order", "units are merged in reverse",
-             "all.sort_by { a, b => a.0.cmp(b.0) }", "all.reverse()"),
+             "let to = all[i].0", "let to = all.len() - 1 - all[i].0"),
     Mutation("spill_first", "groups of a spilled unit get the wrong first row",
              "for i in old..g.keys.len() { g.first[i] = r.rows[a + g.first[i].to_u64()] }", ""),
     Mutation("unit_from", "every unit of a large row group starts at the same row",
@@ -56,7 +92,8 @@ MUTATIONS = [
     Mutation("long_block", "a row's number tells its block although the last one is longer than the others",
              "if rows > BLOCK || (b + 1 < blocks && rows != BLOCK)", "if b + 1 < blocks && rows != BLOCK"),
     Mutation("empty_register", "a key that is widened is read from a register that nobody filled",
-             "if own.is_direct_words() || own.is_direct_views() { return base.Lane { ty: e.ty, ..own } }", ""),
+             "// `fill` leaves such a lane where it is.\n        let own = source_lane(g, s, c, m, e.op)\n        if own.is_direct_words() || own.is_direct_views() { return base.Lane { ty: e.ty, ..own } }",
+             "let own = source_lane(g, s, c, m, e.op)"),
     Mutation("old_digits", "codes of several keys keep their digits when there is more room for one",
              "code += left % k.digits[c].cap * unit", "code += left % caps[c] * unit"),
     Mutation("late_pack", "groups that were found by code are lost when keys have to be packed",
@@ -134,6 +171,24 @@ MUTATIONS = [
              "copy_rows(parts[u].left.view_of()[skip..skip + n], begins[u], mut out[j..j + n])", "copy_rows(parts[u].left.view_of()[skip..skip + n], 0, mut out[j..j + n])"),
     Mutation("gather_null", "rows that a join found nothing for get the values of the first row",
              "r.nulls = !all_there(picks)", "r.nulls = false"),
+    Mutation("forked_pages", "after a fork, memory goes back in name only",
+             "if (!shared || mmap(", "if (1 || mmap("),
+    Mutation("never_stale", "memory that a busy process doesn't need stays for good",
+             "t - slots[*from - 1].freed < STALE", "1"),
+    Mutation("kept_over", "memory that is kept doesn't make way for the limit",
+             "if (allowed < most) most = allowed;", "(void)allowed;"),
+    Mutation("gives_up_once", "only the first query that is over the limit stops",
+             "atomic_compare_exchange_strong(&gives_up, &self, 0);", "(void)self;"),
+    Mutation("limit_unseen", "a query over the limit goes on",
+             "in_use <= limit || ", "1 || "),
+    Mutation("entry_null", "a null doesn't pass a test that is done by entry",
+             "(m.masks[w] & l.valid[w]) | (null & ~l.valid[w])", "m.masks[w] & l.valid[w]"),
+    Mutation("entry_stale", "a dictionary's answers are taken for the next one",
+             "if m.answers[t].dict != dict {", "if m.answers[t].dict == 0 {"),
+    Mutation("entry_fails", "a value that a test fails for just does not pass",
+             "if done.is_err() || m.slots[i].bad.any { return [] }", "if done.is_err() { return [] }"),
+    Mutation("entry_two", "a test of two columns is done by the entries of one",
+             "if found.is_some() || prog.ops[i].ty is .Boolean { return .None }", "if prog.ops[i].ty is .Boolean { return .None }"),
 ]
 
 
@@ -141,9 +196,10 @@ class Unplantable(Exception):
     pass
 
 
-def locate(engine: Path, mutation: Mutation) -> tuple[Path, re.Match]:
+def locate(tree: Path, mutation: Mutation) -> tuple[Path, re.Match]:
     pattern = re.compile(r"\s+".join(map(re.escape, mutation.old.split())))
-    sources = [p for p in sorted(engine.rglob("*.blood")) if p.is_file() and not p.name.endswith("_tests.blood")]
+    engine = [p for p in sorted((tree / "engine").rglob("*.blood")) if p.is_file() and not p.name.endswith("_tests.blood")]
+    sources = engine + sorted((tree / "csrc").glob("*.c"))
     found = [(path, match) for path in sources for match in pattern.finditer(path.read_text())]
     if len(found) != 1:
         raise Unplantable(f"its code occurs {len(found)} times in the engine, not once: {' '.join(mutation.old.split())[:90]}")
@@ -162,7 +218,7 @@ def build(tree: Path, name: str, mutation: Mutation | None) -> Path:
         else:
             shutil.copy(source, copy / part)
     if mutation:
-        path, match = locate(copy / "engine", mutation)
+        path, match = locate(copy, mutation)
         text = path.read_text()
         path.write_text(text[:match.start()] + mutation.new + text[match.end():])
     done = subprocess.run([sys.executable, "build_engine.py"], cwd=copy, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -210,7 +266,7 @@ def main():
     unplantable = {}
     for m in mutations:
         try:
-            locate(args.tree / "engine", m)
+            locate(args.tree, m)
         except Unplantable as e:
             unplantable[m.name] = str(e)
             print(f"{m.name:12} CAN'T BE PLANTED: {e}")

@@ -1,0 +1,72 @@
+# Builds the wheels and the sdist and tests each wheel. ci.yml and release.yml both call it, so that what is released is
+# built and tested as every push is. The artifacts are dist-<platform>.
+name: wheels
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  wheel:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {platform: macos-arm64, runner: macos-15, processes: 3}
+          # The four processors of this runner are two cores with two threads each. With four processes, a test that
+          # limits the time 40,000 columns take, 0.2 s on a laptop, took over its 5 s; so two.
+          - {platform: linux-x86_64, runner: ubuntu-24.04, processes: 2, arch: x86_64}
+          - {platform: linux-aarch64, runner: ubuntu-24.04-arm, processes: 4, arch: aarch64}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: runner.os == 'macOS'
+        with:
+          python-version: "3.10"
+      - name: Build the sdist and a wheel
+        if: runner.os == 'macOS'
+        run: |
+          python -m venv "$RUNNER_TEMP/build"
+          "$RUNNER_TEMP/build/bin/pip" install -q build==1.6.1
+          "$RUNNER_TEMP/build/bin/python" -m build -o "$RUNNER_TEMP/built" .
+          mkdir dist && cp "$RUNNER_TEMP"/built/*.whl dist/
+
+      # In a manylinux container, for the glibc floor. The script also tries the wheel there.
+      - name: Build the sdist and a wheel
+        if: runner.os == 'Linux'
+        run: |
+          mkdir dist
+          docker run --rm -v "$PWD:/src:ro" -v "$HOME/.blood-pinned:/blood:ro" -v "$PWD/dist:/out" \
+            "quay.io/pypa/manylinux_2_28_${{ matrix.arch }}" sh /src/.github/scripts/linux-wheel.sh
+          # One sdist is enough: they are all made of the same files.
+          if [ "${{ matrix.arch }}" != x86_64 ]; then sudo rm dist/*.tar.gz; fi
+
+      # Two tests in tests/test_sharing.py measure the peak and the idle memory of a process with calls that only macOS
+      # has. On Linux they pass without measuring anything: test_what_a_query_frees_does_not_add_up and
+      # test_replacing_a_column_over_and_over_keeps_one. Only the macOS job checks them.
+      - uses: ./.github/actions/test-wheel
+        with:
+          dist: dist
+          processes: ${{ matrix.processes }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Linux'
+        with:
+          name: dist-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'macOS'
+        with:
+          name: dist-${{ matrix.platform }}
+          path: dist/*.whl
+          if-no-files-found: error

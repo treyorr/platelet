@@ -30,6 +30,7 @@ static Bytes view(PyObject *o) {
 }
 
 static PyTypeObject *FrameType;
+#define NOT_YET "a column has a type that platelet can't hand over yet; look at .schema"
 
 /* Raises platelet._errors.<class>, or Python's own ValueError. */
 static void raise(const char *class, PyObject *text) {
@@ -101,11 +102,24 @@ static uint64_t me(void) { return (uint64_t)(uintptr_t)pthread_self(); }
 
 int plc_listens(uint64_t call) { return ((Call *)(uintptr_t)call)->caller == me(); }
 
+/* The query that gives up because all of them together went over the limit. The others go on, with the memory that it frees. */
+static _Atomic uint64_t gives_up;
+
+static int over_limit(Call *c) {
+    size_t in_use = plc_in_use(), limit = plc_limit();
+    uint64_t nobody = 0;
+    if (in_use <= limit || !atomic_compare_exchange_strong(&gives_up, &nobody, TO(c))) return 0;
+    c->in_use = in_use;
+    c->limit = limit;
+    atomic_store(&c->stop, 1);
+    return 1;
+}
+
 /* Python runs signal handlers on its main thread only, and that is waiting for the query. So it looks after them here,
  * every now and then. If a handler raises, the exception stays pending and the query stops. */
 int plc_stopped(uint64_t call) {
     Call *c = (Call *)(uintptr_t)call;
-    if (atomic_load_explicit(&c->stop, memory_order_relaxed)) return 1;
+    if (atomic_load_explicit(&c->stop, memory_order_relaxed) || over_limit(c)) return 1;
     if (c->caller != me()) return 0;
     uint64_t t = now();
     if (t - c->looked < NAP) return 0;
@@ -147,13 +161,39 @@ static void end_stream(PyObject *capsule) {
     free(s);
 }
 
+static void end_schema(PyObject *capsule) {
+    struct ArrowSchema *s = PyCapsule_GetPointer(capsule, "arrow_schema");
+    if (s->release) s->release(s);
+    free(s);
+}
+
+/* From `Schema.encode`. */
+static PyObject *arrow_schema(PyObject *Py_UNUSED(module), PyObject *bytes) {
+    char *from = PyBytes_AsString(bytes);
+    struct ArrowSchema *s = from ? calloc(1, sizeof *s) : NULL;
+    if (!s) return from ? PyErr_NoMemory() : NULL;
+    int rc = plc_schema(from, s);
+    if (rc) {
+        free(s);
+        if (rc == ENOMEM) return PyErr_NoMemory();
+        raise("UnsupportedError", PyUnicode_FromString(NOT_YET));
+        return NULL;
+    }
+    PyObject *capsule = PyCapsule_New(s, "arrow_schema", end_schema);
+    if (!capsule) {
+        s->release(s);
+        free(s);
+    }
+    return capsule;
+}
+
 static PyObject *frame_stream(PyObject *self, PyObject *Py_UNUSED(none)) {
     struct ArrowArrayStream *s = calloc(1, sizeof *s);
     if (!s) return PyErr_NoMemory();
     int rc = plc_stream(((Frame *)self)->handle, s);
     if (rc) {
         free(s);
-        if (rc == ENOTSUP) raise("UnsupportedError", PyUnicode_FromString("a column has a type that platelet can't hand over yet; look at .schema"));
+        if (rc == ENOTSUP) raise("UnsupportedError", PyUnicode_FromString(NOT_YET));
         else raise("EngineError", PyUnicode_FromString("too many frames and exported batches are alive (65,535 at most)"));
         return NULL;
     }
@@ -237,13 +277,18 @@ static PyObject *collect(PyObject *Py_UNUSED(module), PyObject *args) {
     if (!PyArg_ParseTuple(args, "S", &arg)) return NULL;
     Bytes plan = view(arg);
     Reply r = {0};
-    Call call = {.looked = now(), .caller = me()};
+    Call call = {.looked = now(), .caller = is_main_thread() ? me() : 0};
     call.thread = PyEval_SaveThread();
-    uint64_t handle = pl_collect(BYTES(plan), is_main_thread() ? TO(&call) : 0, TO(&r));
+    uint64_t handle = pl_collect(BYTES(plan), TO(&call), TO(&r));
+    if (call.stop && handle) pl_frame_free(handle);
+    uint64_t self = TO(&call);
+    atomic_compare_exchange_strong(&gives_up, &self, 0);
     PyEval_RestoreThread(call.thread);
-    if (call.stop) { /* the handler's exception is pending */
-        if (handle) pl_frame_free(handle);
+    if (call.stop) {
         free(r.data);
+        if (!PyErr_Occurred()) /* what a signal handler raised */
+            raise("MemoryLimitError", PyUnicode_FromFormat("%zu MB were in use when the query stopped, and the limit is %zu MB\n"
+                "  this counts all frames that are alive; see set_memory_limit", call.in_use / 1000000, call.limit / 1000000));
         return NULL;
     }
     return wrap(handle, &r);
@@ -256,6 +301,27 @@ static PyObject *import(struct ArrowArrayStream stream) {
     handle = pl_from_arrow(TO(&stream), TO(&r));
     Py_END_ALLOW_THREADS
     return wrap(handle, &r);
+}
+
+/* How many columns the capsule of a schema has. */
+static PyObject *width(PyObject *Py_UNUSED(module), PyObject *capsule) {
+    struct ArrowSchema *s = PyCapsule_GetPointer(capsule, "arrow_schema");
+    if (!s) return NULL;
+    if (!s->release) return PyErr_SetString(PyExc_ValueError, "this Arrow schema was used already"), NULL;
+    return PyLong_FromLongLong(strcmp(s->format, "+s") ? -1 : (long long)s->n_children);
+}
+
+/* A stream of the one batch that `__arrow_c_array__` gives. */
+static PyObject *from_batch(PyObject *Py_UNUSED(module), PyObject *args) {
+    PyObject *type, *array;
+    if (!PyArg_ParseTuple(args, "OO", &type, &array)) return NULL;
+    struct ArrowSchema *s = PyCapsule_GetPointer(type, "arrow_schema");
+    struct ArrowArray *a = s ? PyCapsule_GetPointer(array, "arrow_array") : NULL;
+    if (!a) return NULL;
+    if (!s->release || !a->release) return PyErr_SetString(PyExc_ValueError, "this Arrow array was used already"), NULL;
+    struct ArrowArrayStream stream;
+    if (plc_batch(s, a, &stream)) return PyErr_NoMemory();
+    return import(stream);
 }
 
 static PyObject *from_arrow(PyObject *Py_UNUSED(module), PyObject *capsule) {
@@ -278,13 +344,31 @@ static PyObject *from_lists(PyObject *Py_UNUSED(module), PyObject *args) {
     return import(stream);
 }
 
+/* The limit for large buffers in bytes, or none. */
+static PyObject *set_limit(PyObject *Py_UNUSED(module), PyObject *bytes) {
+    size_t n = bytes == Py_None ? SIZE_MAX : PyLong_AsSize_t(bytes);
+    if (PyErr_Occurred()) return NULL;
+    int done;
+    Py_BEGIN_ALLOW_THREADS
+    done = plc_set_limit(n);
+    Py_END_ALLOW_THREADS
+    return PyBool_FromLong(done);
+}
+
+static PyObject *in_use(PyObject *Py_UNUSED(module), PyObject *Py_UNUSED(none)) { return PyLong_FromSize_t(plc_in_use()); }
+
 static PyMethodDef methods[] = {
     {"scan", scan, METH_VARARGS, "scan(source) -> the schema of the file that a source node names"},
     {"check", check, METH_VARARGS, "check(schema, step) -> the schema after the step"},
     {"explain", explain, METH_VARARGS, "explain(plan) -> how it would run, as text"},
     {"collect", collect, METH_VARARGS, "collect(plan) -> Frame"},
     {"from_arrow", from_arrow, METH_O, "from_arrow(capsule) -> Frame over the memory of an Arrow C stream"},
+    {"from_batch", from_batch, METH_VARARGS, "from_batch(schema, array) -> Frame over the memory of an Arrow array of structs"},
+    {"arrow_schema", arrow_schema, METH_O, "arrow_schema(schema) -> an Arrow C schema capsule"},
+    {"width", width, METH_O, "width(capsule) -> the number of columns that an Arrow C schema has, or -1"},
     {"from_lists", from_lists, METH_VARARGS, "from_lists(schema, columns, rows) -> Frame of lists, or of bytes that hold a column's values"},
+    {"set_limit", set_limit, METH_O, "set_limit(bytes or None) -> whether this build can have a limit for large buffers"},
+    {"in_use", in_use, METH_NOARGS, "in_use() -> the bytes of all large buffers that the engine and the glue hold"},
     {0}};
 
 /* The seed of all hashes. Results don't depend on it; PLATELET_HASH_SEED fixes it for tests of that. */
@@ -301,6 +385,76 @@ static int exec_module(PyObject *module) {
     return PyModule_AddType(module, FrameType);
 }
 
+/* --- The processor --- */
+
+/* Blood compiles the engine for more than the oldest processor of its architecture, and on an older one the first such instruction would
+ * end Python with "Illegal instruction". So the import asks first. Nothing that runs before has such an instruction: the C files are built
+ * for the baseline, and the engine has no constructors. */
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#define CHECKS_CPU
+/* Adds `name` to the list if the processor lacks it. The names are those of /proc/cpuinfo. */
+static void need(char *missing, int has, const char *name) {
+    if (has) return;
+    if (*missing) strcat(missing, ", ");
+    strcat(missing, name);
+}
+#if defined(__x86_64__)
+#include <cpuid.h>
+#define NEEDS "an x86-64-v3 processor (Intel Haswell, AMD Excavator or newer)"
+/* Rosetta, which runs x86-64 containers on a Mac, has AVX2 and BMI2 since macOS 15 but doesn't say so in CPUID. It says who it is in
+ * the processor's name, and XCR0 says that it keeps the wide registers. */
+static int is_rosetta(void) {
+    unsigned a, b, c, d, name[4] = {0};
+    if (!__get_cpuid(0x80000002, &a, &b, &c, &d)) return 0;
+    name[0] = a, name[1] = b, name[2] = c;
+    return !strncmp((const char *)name, "VirtualApple", 12);
+}
+/* All that x86-64-v3 adds to the baseline. */
+static void find_missing(char *missing) {
+    unsigned a = 0, b = 0, c1 = 0, b7 = 0, c81 = 0, d = 0, xcr0 = 0, high = 0;
+    __get_cpuid(1, &a, &b, &c1, &d);
+    __get_cpuid_count(7, 0, &a, &b7, &b, &d);
+    __get_cpuid(0x80000001, &a, &b, &c81, &d);
+    if (c1 >> 27 & 1) __asm__("xgetbv" : "=a"(xcr0), "=d"(high) : "c"(0)); /* does the system save the wide registers? */
+    int hidden = (xcr0 & 6) == 6 && is_rosetta(); /* avx, avx2 and bmi2 are there, whatever CPUID says */
+    need(missing, c1 & 1, "pni");
+    need(missing, c1 >> 9 & 1, "ssse3");
+    need(missing, c1 >> 13 & 1, "cx16");
+    need(missing, c1 >> 19 & 1, "sse4_1");
+    need(missing, c1 >> 20 & 1, "sse4_2");
+    need(missing, c1 >> 23 & 1, "popcnt");
+    need(missing, c81 & 1, "lahf_lm");
+    need(missing, hidden || (c1 >> 28 & 1 && (xcr0 & 6) == 6), "avx");
+    need(missing, hidden || (b7 >> 5 & 1), "avx2");
+    need(missing, b7 >> 3 & 1, "bmi1");
+    need(missing, hidden || (b7 >> 8 & 1), "bmi2");
+    need(missing, c1 >> 12 & 1, "fma");
+    need(missing, c1 >> 29 & 1, "f16c");
+    need(missing, c81 >> 5 & 1, "abm");
+    need(missing, c1 >> 22 & 1, "movbe");
+    need(missing, c1 >> 27 & 1, "xsave");
+}
+#else
+#include <sys/auxv.h>
+#define NEEDS "an ARMv8.2 processor with dot product (Cortex-A55, Cortex-A75, Neoverse N1 or newer)"
+static void find_missing(char *missing) {
+    unsigned long has = getauxval(AT_HWCAP);
+    need(missing, (has & HWCAP_ATOMICS) != 0, "atomics");
+    need(missing, (has & HWCAP_ASIMDDP) != 0, "asimddp");
+}
+#endif
+#endif
+
 static PyModuleDef_Slot slots[] = {{Py_mod_exec, exec_module}, {0, NULL}};
 static struct PyModuleDef module = {PyModuleDef_HEAD_INIT, .m_name = "_engine", .m_methods = methods, .m_slots = slots};
-PyMODINIT_FUNC PyInit__engine(void) { return PyModuleDef_Init(&module); }
+PyMODINIT_FUNC PyInit__engine(void) {
+#ifdef CHECKS_CPU
+    char missing[200] = "";
+    find_missing(missing);
+    if (*missing) {
+        PyErr_Format(PyExc_ImportError, "platelet needs " NEEDS ". This one lacks: %s", missing);
+        return NULL;
+    }
+#endif
+    return PyModuleDef_Init(&module);
+}

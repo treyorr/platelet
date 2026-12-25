@@ -1,0 +1,156 @@
+/// Counts the different values of each group. Pairs of group and value are split into partitions, and a table of each keeps the first of
+/// equal pairs.
+namespace rows
+
+/// The pairs of group and value of a unit, by partition, and the groups that have a null.
+struct PairList { ids: Vec<u32>, words: Vec<u64>, ends: Vec<u32>, nulls: Vec<u32> }
+/// Which partition a pair is in. Groups that follow each other are in the same one, so that nobody else counts them. If there are too few
+/// for that, or one is large, the hash of the pair decides, and every partition counts all groups.
+@derive(Copy)
+struct PairPlan { parts: u64, scale: u64, whole: bool, seed: base.Seed }
+/// Rows of a partition: its table stays in the cache.
+const PAIRS: u64 = 16384
+/// So many groups may be counted in each partition.
+const FEW_GROUPS: u64 = 4096
+@inline(always)
+@overflow(wrap)
+fn pair_hash(id: u32, word: u64, seed: base.Seed) -> u64 { mix(word ^ seed.a, seed.b ^ (id.to_u64() * 0x9E3779B97F4A7C15)) }
+@inline(always)
+@overflow(wrap)
+fn PairPlan.part(d: PairPlan, start: u32) -> u64 { (start.to_u64() * d.scale) >> 32 }
+
+/// How many different values each group has, with null as one of them. A value is what a row of the only key of `stacks` has, or its number in
+/// `numbers` if there are any.
+pub fn different(g: Grouping, stacks: [Stack], numbers: [u32]) -> Vec<base.Block> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let counts: Vec<u64> = Vec.filled(g.count(), 0)
+    if g.rows > 0 {
+        let largest: u64 = 0
+        for i in 0..g.count() {
+            let (a, b) = g.span(i)
+            largest = std.num.max(largest, b - a)
+        }
+        let parts = std.num.clamp(g.rows / PAIRS, 1, 1024)
+        let d = PairPlan { parts, scale: (parts << 32) / g.rows, whole: g.starts.len() > 0 && largest * 16 <= g.rows, seed: base.Caller.seed() }
+        let starts = if numbers.len() > 0 { [std.num.min(u * base.UNIT, g.rows) for u in 0..units_of(g.rows) + 1] } else { starts_of(stacks) }
+        let units = base.Queue.of(starts.len() - 1)
+        let lists = base.in_order(std.tasks.run_workers(units.width()) { _ => pair_lists(g, d, stacks, numbers, starts, units) })?
+        let q = base.Queue.of(parts)
+        let made = base.in_order(std.tasks.run_workers(q.width()) { _ => pairs_worker(g, d, lists, q) })?
+        let at: u64 = 0
+        for p in 0..parts {
+            if d.whole {
+                for i in 0..made[p].len() { counts[at + i] = made[p][i].to_u64() }
+                at += made[p].len()
+            } else if g.count() <= FEW_GROUPS { for i in 0..made[p].len() { counts[i] += made[p][i].to_u64() } }
+            else { for id in made[p] { counts[id.to_u64()] += 1 } }
+        }
+        let seen: Vec<u64> = Vec.filled(base.words(g.count()), 0)
+        for u in lists {
+            for id in u.nulls {
+                let i = id.to_u64()
+                if set(seen, i) { continue }
+                seen[i >> 6] |= 1u64 << (i & 63)
+                counts[i] += 1
+            }
+        }
+    }
+    let out: Vec<base.Block> = []
+    let from: u64 = 0
+    while from < counts.len() {
+        let n = std.num.min(base.BLOCK, counts.len() - from)
+        let c = base.Column.sized(.Int64, n)
+        let at: Vec<u32> = [i.to_u32() for i in 0..n]
+        c.put(counts.view_of()[from..from + n], at)
+        out.push(base.Block { rows: n, cols: [move c] })
+        from += n
+    }
+    out
+}
+/// The first group of a partition.
+fn first_of(g: Grouping, d: PairPlan, p: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = g.count()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if d.part(g.starts[mid]) >= p { hi = mid } else { lo = mid + 1 }
+    }
+    lo
+}
+fn pair_lists(g: Grouping, d: PairPlan, stacks: [Stack], numbers: [u32], from: [u64], q: base.Queue) -> base.Lot<PairList> needs { base.Caller } {
+    let out = base.Lot.new<PairList>()
+    let part: Vec<u32> = []
+    while q.take() is .Some(u) {
+        let first = from[u]
+        let n = from[u + 1] - first
+        base.grow(mut part, n, 0)
+        let ids = if g.ids.len() > 0 { g.ids[first..first + n].to_vec() } else { Vec.filled(n, 0) }
+        let words = if numbers.len() > 0 { [x.to_u64() for x in numbers[first..first + n]] } else { stacks[u].keys[0].words.view_of()[0..n].to_vec() }
+        let x = PairList { ids: Vec.filled(n, 0), words: Vec.filled(n, 0), ends: [], nulls: [] }
+        if d.whole { for i in 0..n { part[i] = d.part(g.starts[ids[i].to_u64()]).to_u32() } }
+        else { for i in 0..n { part[i] = (((pair_hash(ids[i], words[i], d.seed) >> 32) * d.parts) >> 32).to_u32() } }
+        if numbers.len() == 0 && stacks[u].keys[0].valid.len() > 0 {
+            for i in 0..n {
+                if stacks[u].keys[0].valid[i] != 0 { continue }
+                part[i] = NONE
+                if x.nulls.len() == 0 || x.nulls[x.nulls.len() - 1] != ids[i] { x.nulls.push(ids[i]) }
+            }
+        }
+        let next: Vec<u32> = Vec.filled(d.parts, 0)
+        for i in 0..n { if part[i] != NONE { next[part[i].to_u64()] = next[part[i].to_u64()].wrapping_add(1) } }
+        x.ends = starts(mut next)
+        for i in 0..n {
+            if part[i] == NONE { continue }
+            let p = part[i].to_u64()
+            let k = next[p].to_u64()
+            next[p] = next[p].wrapping_add(1)
+            x.ids[k] = ids[i]
+            x.words[k] = words[i]
+        }
+        out.put(q, u, .Ok(move x))
+    }
+    out
+}
+/// What a partition has: a count for each of its groups, or of all if they are few, and otherwise the group of each pair.
+fn pairs_worker(g: Grouping, d: PairPlan, lists: [PairList], q: base.Queue) -> base.Lot<Vec<u32>> needs { base.Caller } {
+    let out = base.Lot.new<Vec<u32>>()
+    let ids: Vec<u32> = []
+    let words: Vec<u64> = []
+    while q.take() is .Some(p) {
+        let n: u64 = 0
+        for u in lists {
+            let (a, b) = range(u.ends, p)
+            n += b - a
+        }
+        let slots: u64 = 16
+        while slots < n * 2 { slots *= 2 }
+        base.grow(mut ids, slots, NONE)
+        base.grow(mut words, slots, 0)
+        for i in 0..slots { ids[i] = NONE }
+        let first = if d.whole { first_of(g, d, p) } else { 0 }
+        let names = !d.whole && g.count() > FEW_GROUPS
+        let found: Vec<u32> = if names { [] } else { Vec.filled((if d.whole { first_of(g, d, p + 1) } else { g.count() }) - first, 0) }
+        for u in lists {
+            let (a, b) = range(u.ends, p)
+            for i in a..b {
+                if !fresh_pair(mut ids, mut words, slots - 1, u.ids[i], u.words[i], d.seed) { continue }
+                if names { found.push(u.ids[i]) } else {
+                    let k = u.ids[i].to_u64() - first
+                    found[k] = found[k].wrapping_add(1)
+                }
+            }
+        }
+        out.put(q, p, .Ok(move found))
+    }
+    out
+}
+@inline(always)
+fn fresh_pair(mut ids: [u32], mut words: [u64], mask: u64, id: u32, word: u64, seed: base.Seed) -> bool {
+    let at = pair_hash(id, word, seed) & mask
+    while ids[at] != NONE {
+        if ids[at] == id && words[at] == word { return false }
+        at = (at + 1) & mask
+    }
+    ids[at] = id
+    words[at] = word
+    true
+}

@@ -220,3 +220,12 @@ error("cast/text to date, two-digit year", lambda pl, f: f.t.select(pl.col("a").
       at="collect", tables={"t": {"a": ["24-02-29"]}}, diverges="date-inference")
 error("cast/text to date", lambda pl, f: f.t.select(pl.col("a").str.to_date("%Y-%m-%d")), "CastError", '"a"', '"x"',
       at="collect", polars="InvalidOperationError", tables={"t": {"a": ["2024-01-01", "x"]}})
+
+# --- filter and unique as expressions ------------------------------------------------------------
+
+for name, query, says in (
+    ("filter alone", lambda pl, f: f.t.select(pl.col("units").filter(pl.col("open"))), "aggregate"),
+    ("filter within an expression", lambda pl, f: f.t.select((pl.col("units").filter(pl.col("open")) * pl.col("units")).sum()), "filter last"),
+    ("unique beside a column", lambda pl, f: f.t.select(pl.col("units").unique(), pl.col("store").first()), "select()"),
+):
+    error(f"changes the length/{name}", query, "UnsupportedError", says, tables=SALES, diverges="no-lists")

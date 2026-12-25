@@ -106,7 +106,7 @@ DIVERGENCES = {
         "the first rows often don't show what a column holds",
     ),
     "csv-misplaced-quotes": Divergence(
-        'the CSV value "x"y"z" is read as xyz, and ""x"" as x',
+        'the CSV value "x"y"z" is read as xyz, ""x"" as x, and "x" as x with a carriage return between it and the comma',
         "ParseError",
         "it isn't CSV, and may be a sign that rows are torn",
     ),

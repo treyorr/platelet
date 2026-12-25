@@ -1,0 +1,91 @@
+/// Tests of one column that comes with a dictionary, such as `contains` on a category: each entry is tested once, and a row gets
+/// the answer of its entry. `Filter` does the same for comparisons with a constant.
+namespace exec
+
+/// A test's answers for every entry of one dictionary, one byte each, and at the end the one for null. There are none if the test
+/// fails for an entry: perhaps no row that counts has it.
+struct Answers { dict: u64, table: Vec<u8> }
+
+/// The values that a machine computes with in place of a batch: the entries of a dictionary, and a null.
+struct Entries { on: bool, words: Vec<u64>, views: Vec<base.View>, valid: Vec<u64> }
+fn Entries.new() -> Entries { Entries { on: false, words: [], views: [], valid: [] } }
+
+/// The lane that these operations read, if it is one and nothing but its values matters.
+fn only_lane(prog: Program, ops: [u64], place: [u64]) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in ops {
+        match prog.ops[i].act {
+            .Lane(x) => {
+                if found.is_some() || prog.ops[i].ty is .Boolean { return .None }
+                found = .Some(place[x])
+            },
+            .Seek { .. } | .Met { .. } => return .None,
+            _ => (),
+        }
+    }
+    found
+}
+
+/// The source's lane, or the entries that take its place.
+fn lane_in(s: Input, c: Cursor, m: Machine, lane: u64) -> base.Lane from { s, c, m } {
+    let l = c.lane(s, lane)
+    if !m.entries.on { return l }
+    base.Lane {
+        rows: m.rows, kept: m.rows, sel: m.sel.view_of()[0..0], valid: m.entries.valid, held: if l.ty.kind() is .Text { .Views } else { .Words }, width: 0
+        words: m.entries.words, views: m.entries.views, dict: 0, ..l
+    }
+}
+
+/// Narrows the rows that count to those that pass test `t`, if it can be done by entry.
+fn by_entry(g: Stage, s: Input, t: u64, mut c: Cursor, mut m: Machine) -> bool needs { std.sys.Fs } fails { base.Error } {
+    let .Some(x) = g.alone[t] else { return false }
+    load(g, s, x, mut c, mut m)?
+    let dict = c.lane(s, x).dict
+    if !(c.lane(s, x).held is .Codes) { return false }
+    if m.answers[t].dict != dict {
+        // With more entries than rows it would be more work, not less.
+        if std.num.max(c.lane(s, x).words.len(), c.lane(s, x).views.len()) >= m.kept { return false }
+        let table = judge_entries(g, s, t, x, mut c, mut m)
+        m.answers[t] = Answers { dict, table: move table }
+    }
+    if m.answers[t].table.len() == 0 { return false }
+    let nw = base.words(m.rows)
+    let l = c.lane(s, x)
+    test_codes(l.codes, m.answers[t].table, mut m.masks.slice_mut(0, nw))
+    if l.valid.len() != 0 {
+        let null = if m.answers[t].table[m.answers[t].table.len() - 1] != 0 { std.u64.MAX } else { 0 }
+        for w in 0..nw { m.masks[w] = (m.masks[w] & l.valid[w]) | (null & ~l.valid[w]) }
+    }
+    for w in 0..nw { m.sel[w] &= m.masks[w] }
+    let kept = base.count_bits(m.sel.view_of()[0..nw])
+    if kept != m.kept {
+        m.kept = kept
+        m.turn += 1
+    }
+    true
+}
+
+/// Runs the test on the entries, in the registers that it has for rows.
+fn judge_entries(g: Stage, s: Input, t: u64, x: u64, mut c: Cursor, mut m: Machine) -> Vec<u8> needs { std.sys.Fs } {
+    let l = c.lane(s, x)
+    let words: Vec<u64> = l.words.to_vec()
+    let views: Vec<base.View> = l.views.to_vec()
+    let n = std.num.max(words.len(), views.len())
+    if l.ty.kind() is .Text { views.push(base.NO_VIEW) } else { words.push(0) }
+    let valid: Vec<u64> = [base.low_bits(n - std.num.min(n, w * 64)) for w in 0..base.words(n + 1)]
+    m.entries = Entries { on: true, words: move words, views: move views, valid: move valid }
+    let (rows, kept) = (m.rows, m.kept)
+    m.rows = n + 1
+    m.kept = n + 1
+    m.turn += 1
+    let done = try compute(g, s, g.needs[t], mut c, mut m)
+    m.entries = Entries.new()
+    m.rows = rows
+    m.kept = kept
+    m.turn += 1
+    let i = g.tests[t]
+    if done.is_err() || m.slots[i].bad.any { return [] }
+    let words = m.slots[i].r.words.view_of()
+    let flags = m.slots[i].r.flags()
+    [if base.has(words, k) && base.has(flags, k) { 1u8 } else { 0u8 } for k in 0..n + 1]
+}

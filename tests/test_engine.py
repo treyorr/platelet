@@ -11,6 +11,7 @@ from operator import or_
 from pathlib import Path
 
 import numpy as np
+import polars
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
@@ -155,6 +156,67 @@ def test_explain_shows_what_a_join_reads(pl):
     assert 'join cross  [' in f.join(f.select("x").rename({"x": "y"}), how="cross").explain()
 
 
+def test_filters_move_below_joins(pl):
+    f = pl.from_arrow(pa.table({"k": [1], "a": [1], "b": [1.0]}))
+    g = f.join(f.rename({"a": "c", "b": "d"}).sort("c"), on="k").filter(pl.col("a") > 1, pl.col("d") < 2, pl.col("a") != pl.col("c"))
+    assert g.explain().splitlines() == [
+        "frame: all 3 columns",
+        'filter ("a" > 1)',
+        'join inner on "k" = "k"  [holds all rows]',
+        "    frame: all 3 columns",
+        '    rename "a", "c", "b", "d"',
+        '    filter ("d" < 2)',
+        '    sort "c"  [holds all rows]',
+        'filter ("a" != "c")']
+    # A division by zero must not be met by rows that weren't there before, and validate sees all rows.
+    late = f.join(f, on="k", validate="1:1").filter(pl.col("a") > 1, pl.col("a_right") // pl.col("a") > 1).explain().splitlines()
+    assert late[0].startswith("frame") and late[1].startswith("join") and late[-1].startswith("filter"), late
+
+
+def test_what_a_plan_has_in_common_runs_once(pl, tmp_path):
+    f = pl.from_arrow(pa.table({"k": [1, 1, 2], "a": [1, 2, 3], "b": [4, 5, 6], "c": [7, 8, 9]}))
+    g = f.sort("a").with_columns(d=pl.col("b") + 1)
+    q = g.group_by("k").agg(pl.col("a").max()).join(g.filter(pl.col("d") > 0).select("k", "d"), on="k")
+    assert q.explain().splitlines() == [
+        "frame: 3 of 4 columns (k, a, b)",
+        'sort "a"  [holds all rows]',
+        'with_columns ("b" + 1) as d',
+        "share 1  [holds all rows]",
+        'group_by "k", -> "a".max()  [holds one row per group]',
+        'join inner on "k" = "k"  [holds all rows]',
+        "    shared 1: 2 of 5 columns (k, d)",
+        '    filter ("d" > 0)',
+        '    select "k", "d"']
+    assert q.rows() == [(1, 2, 5), (1, 2, 6), (2, 3, 7)]
+    # Files whose names are as long as each other aren't the same.
+    for name, value in (("x", 1), ("y", 2)):
+        pq.write_table(pa.table({"v": [value]}), tmp_path / f"{name}.parquet")
+    x, y = (pl.scan_parquet(tmp_path / f"{name}.parquet").sort("v") for name in "xy")
+    assert pl.concat([x, y, x]).rows() == [(1,), (2,), (1,)]
+
+
+@pytest.mark.parametrize("n", [1000, 5_000_000])
+def test_a_filtered_file_is_kept_if_few_rows_are_left(pl, tmp_path, n):
+    k = np.arange(n)
+    pq.write_table(pa.table({"k": k, "a": k % 7, "b": k % 5, "c": k % 3}), tmp_path / "t.parquet")
+    few = pl.scan_parquet(tmp_path / "t.parquet").filter(pl.col("a") > 2)
+    q = few.group_by("b").agg(pl.col("a").max(), pl.len()).join(few.filter(pl.col("c") == 1).group_by("b").agg(d=pl.col("k").sum()), on="b").sort("b")
+    assert "share 1  [holds all rows if they are few]" in q.explain() and "    shared 1: 3 of 4 columns (k, b, c)" in q.explain()
+    left = k % 7 > 2
+    assert q.rows() == [(b, 6, int((left & (k % 5 == b)).sum()), int(k[left & (k % 5 == b) & (k % 3 == 1)].sum())) for b in range(5)]
+
+
+def test_validate_sees_rows_that_match_nothing(pl):
+    few = pl.from_arrow(pa.table({"k": [1, 2, 3, 4], "a": [1, 1, 1, 9]})).filter(pl.col("a") > 8)
+    twice = pl.from_arrow(pa.table({"k": [4, 5, 5, 6, 7, 8], "b": [1, 1, 1, 1, 1, 1]})).filter(pl.col("b") > 0)
+    for how in ("inner", "left"):
+        assert few.join(twice, on="k", how=how).rows() == [(4, 9, 1)]
+        with pytest.raises(pl.PlateletError, match="on the right have the same"):
+            few.join(twice, on="k", how=how, validate="m:1").collect()
+        with pytest.raises(pl.PlateletError, match="on the left have the same"):
+            twice.join(few, on="k", how=how, validate="1:m").collect()
+
+
 def test_ctrl_c_stops_a_query():
     out = run("""
 import os, signal, threading, time, numpy as np, platelet as pl, pyarrow as pa
@@ -216,13 +278,18 @@ def test_wrong_arguments(pl, call, error):
 
 
 def test_work_grows_with_the_number_of_columns_and_not_its_square(pl):
-    n = 40_000
-    f = pl.from_arrow(pa.table({f"column {i}": [i] for i in range(n)}))
-    start = time.perf_counter()
-    assert len(f.filter(*(pl.col(f"column {i}") >= 0 for i in range(0, n, 4))).collect().schema) == n
-    out = f.group_by("column 7").agg(*(pl.col(f"column {i}").sum() for i in range(8, n)))
-    assert pa.table(out)[f"column {n - 1}"].to_pylist() == [n - 1]
-    assert time.perf_counter() - start < 5  # about 0.2
+    def work(n):
+        f = pl.from_arrow(pa.table({f"column {i}": [i] for i in range(n)}))
+        # The processor's time, because other tests run beside this one.
+        start = time.process_time()
+        assert len(f.filter(*(pl.col(f"column {i}") >= 0 for i in range(0, n, 4))).collect().schema) == n
+        out = f.group_by("column 7").agg(*(pl.col(f"column {i}").sum() for i in range(8, n)))
+        assert pa.table(out)[f"column {n - 1}"].to_pylist() == [n - 1]
+        return time.process_time() - start
+
+    # 8 times as many columns take 8 times as long, or 17 where they no longer fit the caches, and 64 if work grew with the square.
+    few, many = (min(work(n) for _ in range(3)) for n in (5_000, 40_000))
+    assert many < 32 * few
 
 
 @pytest.mark.parametrize("page", [1, 999, 300_000, 1 << 40])
@@ -235,3 +302,27 @@ def test_groups_larger_than_a_unit_with_pages_of_any_size(pl, tmp_path, page):
     want = t.filter(pc.not_equal(t["k"], 3))
     got = pa.table(pl.scan_parquet(path).filter(pl.col("k") != 3).collect())
     assert got.cast(want.schema).combine_chunks().equals(want.combine_chunks())
+
+
+@pytest.mark.parametrize("groups", ["one", "few", "many", "one of many is large", "no keys"])
+def test_different_values_of_groups(pl, groups):
+    n = 700_000
+    r = np.random.default_rng(6)
+    keys = {"one": lambda: np.zeros(n, int), "few": lambda: r.integers(0, 20, n), "many": lambda: r.integers(0, 90_000, n), "no keys": lambda: np.zeros(n, int),
+            "one of many is large": lambda: np.where(r.random(n) < .5, 7, r.integers(0, 90_000, n))}[groups]()
+    floats = np.array([0.0, -0.0, np.nan, -np.nan, 1.5, -1.5])[r.integers(0, 6, n)]
+    t = pa.table({
+        "k": pa.array(keys, mask=keys == 3), "l": pa.array([None if k % 5 == 4 else f"group {k % 11}" for k in keys.tolist()]),
+        "i": pa.array(r.integers(-9, 9, n) * 2**59, mask=r.random(n) < .1), "large": r.integers(0, 2**62, n) // 2**44, "x": pa.array(floats, mask=r.random(n) < .1),
+        "s": pa.array([f"text {x}, long enough for a heap" if x > 5 else str(x) for x in r.integers(0, 40, n).tolist()]), "b": r.random(n) < .5,
+    })
+    values = ["i", "large", "x", "s", "b"]
+    by = [] if groups == "no keys" else ["k", "l"]
+    f, g = pl.from_arrow(t), polars.from_arrow(t)
+    # Alone, and beside something that is computed as rows come by.
+    for more in ([], ["i"]):
+        mine = [pl.col(c).n_unique() for c in values] + [pl.col(c).count().alias("n") for c in more]
+        theirs = [polars.col(c).n_unique().cast(polars.Int64) for c in values] + [polars.col(c).count().cast(polars.Int64).alias("n") for c in more]
+        got = pa.table((f.group_by(*by).agg(*mine) if by else f.select(*mine)).collect())
+        want = (g.group_by(*by, maintain_order=True).agg(*theirs) if by else g.select(*theirs)).to_arrow()
+        assert got.cast(want.schema).combine_chunks().equals(want.combine_chunks())

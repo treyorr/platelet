@@ -37,6 +37,10 @@ class UnsupportedError(PlateletError, NotImplementedError):
     """Valid, but beyond what this version of platelet can do. Also a `NotImplementedError`."""
 
 
+class MemoryLimitError(PlateletError, MemoryError):
+    """A query that stopped because of `set_memory_limit`. Also a `MemoryError`."""
+
+
 class EngineError(PlateletError):
     """A bug in platelet."""
 

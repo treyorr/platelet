@@ -9,12 +9,14 @@ enum Role {
     Add, Subtract, Multiply, Divide, FloorDivide, Modulo
     Negate, Abs, Round, Clip
     Compare(base.Compare), Between, IsIn
+    Among                           // whether an index of the store has the keys; only the engine writes it, see lighten.blood
     And, Or, Not
     IsNull, IsNotNull, IsNan, FillNull, FillNan, Coalesce, When
     Contains, StartsWith, EndsWith, Replace, ReplaceAll, Slice, Lower, Upper, Strip, LenChars, ToDate
     Part(scalar.Part), Truncate
     Rows, Reduce(Reduce)
     Over, Shift, CumSum, Rank
+    Filter, Unique                  // where.blood
 }
 @derive(Copy, Eq)
 enum Reduce { Sum, Count, Len, Mean, Min, Max, First, Last, Var, Std, Median, Quantile, Unique }
@@ -44,6 +46,7 @@ fn function(name: str) -> Function fails { base.Error } {
         "ge" => (.Compare(.Ge), 2, 0, ">="),
         "is_between" => (.Between, 3, 1, "is_between"),
         "is_in" => (.IsIn, 1, 0, "is_in"),
+        "among" => (.Among, 1, 0, "among"),
         "and" => (.And, 2, 0, "&"),
         "or" => (.Or, 2, 0, "|"),
         "not" => (.Not, 1, 0, "~"),
@@ -84,13 +87,15 @@ fn function(name: str) -> Function fails { base.Error } {
         "median" => (.Reduce(.Median), 1, 0, "median"),
         "quantile" => (.Reduce(.Quantile), 1, 1, "quantile"),
         "n_unique" => (.Reduce(.Unique), 1, 0, "n_unique"),
+        "filter" => (.Filter, 2, 0, "filter"),
+        "unique" => (.Unique, 1, 0, "unique"),
         "over" => (.Over, 2, 0, "over"),
         "shift" => (.Shift, 2, 1, "shift"),
         "cum_sum" => (.CumSum, 1, 0, "cum_sum"),
         "rank" => (.Rank, 1, 2, "rank"),
         _ => fail base.unsupported("platelet can't compute \"$name\" yet"),
     }
-    let more = role is .Coalesce || role is .When || role is .Over
+    let more = role is .Coalesce || role is .When || role is .Over || role is .Among
     Function { role, args, more, options, shown }
 }
 
@@ -99,7 +104,7 @@ fn called(name: str, args: [Node], options: [base.Literal]) -> Function fails { 
     let f = function(name)?
     if f.role is .Rows && args.len() == 1 { return Function { role: .Reduce(.Len), args: 1, more: false, options: 0, shown: "len" } }
     if args.len() < f.args || (args.len() > f.args && !f.more) { fail garbled() }
-    if options.len() != f.options && !(f.role is .IsIn) { fail garbled() }
+    if options.len() != f.options && !(f.role is .IsIn || f.role is .Among) { fail garbled() }
     if f.role is .When && args.len() % 2 == 0 { fail garbled() }
     f
 }

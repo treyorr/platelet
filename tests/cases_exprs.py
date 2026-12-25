@@ -456,3 +456,35 @@ for name, values in PARTIAL.items():
     case(f"partial overflow/group_by, {name}", lambda pl, f: f.t.group_by("g").agg(pl.col("a").sum()), tables={"t": both})
     case(f"partial overflow/from Parquet, {name}", lambda pl, f, w=write: pl.scan_parquet(w()).group_by("g").agg(pl.col("a").sum()), tables={})
 case("literal/broadcasts", lambda pl, f: f.t.select("id", pl.lit("x").alias("b"), pl.lit(dt.date(2024, 1, 1)).alias("c")), shapes=FEW_SHAPES)
+
+# --- filter in an aggregate, and unique ----------------------------------------------------------
+
+FILTERED = {name: AGGREGATES[name] for name in ("sum", "mean", "median", "std", "min", "max", "count", "len", "n_unique")}
+for agg, of in FILTERED.items():
+    more = difference(agg, "i")
+    for name in ("i", "s") if agg in COUNTS or agg in ("min", "max") else ("i",):
+        def filtered(pl, of=of, name=name):
+            return of(pl.col(name).filter(pl.col("j") > 0)).alias("z")
+
+        approx = F64 if agg in ("std", "mean") else {}
+        case(f"filtered/{agg} of {name}", lambda pl, f, e=filtered: f.t.select(e(pl)), approx=approx, **more, shapes=SHAPES)
+        case(f"filtered/{agg} of {name} by group", lambda pl, f, e=filtered: f.t.group_by("k").agg(e(pl)), approx=approx, **more, shapes=SHAPES)
+case("filtered/over", lambda pl, f: f.t.select("id", z=pl.col("i").filter(pl.col("b")).sum().over("k")), shapes=FEW_SHAPES)
+case("filtered/several predicates", lambda pl, f: f.t.group_by("k").agg(pl.col("i").filter(pl.col("b"), pl.col("j") < 2).sum()), shapes=FEW_SHAPES)
+case("filtered/a function after it", lambda pl, f: f.t.group_by("k").agg((pl.col("i").filter(pl.col("j") > 0).abs() + 1).max()), shapes=FEW_SHAPES)
+case("filtered/by an aggregate", lambda pl, f: f.t.group_by("k").agg(pl.col("i").filter(pl.col("i") > pl.col("i").mean()).min()), shapes=FEW_SHAPES)
+case("filtered/overflow where it is left out", lambda pl, f: f.t.select((pl.col("a") + 1).filter(pl.col("a") < MAX).sum()), tables={"t": {"a": [MAX, 1]}})
+case("unique/of a column", lambda pl, f: f.t.select(pl.col("k").unique()).sort("k"), shapes=SHAPES)
+case("unique/of an expression", lambda pl, f: f.t.select((pl.col("i") % 5).unique().alias("z")).sort("z"), shapes=FEW_SHAPES)
+case("unique/then a join", lambda pl, f: f.t.select(pl.col("k").unique()).join(f.r, on="k").sort("k", "i"), shapes=FEW_SHAPES)
+case("unique/that no one reads", lambda pl, f: f.t.select(pl.col("k").unique()).select(pl.len()), diverges="counts-are-int64", expect=retyped(len=pa.int64()), shapes=FEW_SHAPES)
+
+# --- Shortcuts -----------------------------------------------------------------------------------
+
+for name in ("sum", "mean", "min", "max"):
+    case(f"shortcut/{name}", lambda pl, f, n=name: f.t.select(getattr(pl, n)("i")), shapes=FEW_SHAPES)
+    case(f"shortcut/{name} by group", lambda pl, f, n=name: f.t.group_by("k").agg(getattr(pl, n)("i")), shapes=FEW_SHAPES)
+case("shortcut/in arithmetic", lambda pl, f: f.t.select((pl.sum("i") / pl.max("j")).alias("z")), shapes=FEW_SHAPES)
+case("col/as an attribute", lambda pl, f: f.t.select(pl.col.i, pl.col.s, (pl.col.i + pl.col.j).alias("z")), shapes=FEW_SHAPES)
+case("not_/of a column", lambda pl, f: f.t.select(pl.col("b").not_()), shapes=FEW_SHAPES)
+case("not_/of text that contains", lambda pl, f: f.t.filter(pl.col("s").str.contains("a.*b").not_()), shapes=FEW_SHAPES)

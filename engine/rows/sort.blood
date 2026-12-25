@@ -187,8 +187,9 @@ fn Plan.words(p: Plan, s: Stack, ids: [u32], from: u64, mut out: [u64]) {
     for f in p.fields { add_field(f, p.by[f.key], s.keys[f.key], from, mut out) }
 }
 
-/// Rows in a range that is sorted at once.
+/// Rows in a range that is sorted at once. A small input has smaller ranges, so that more processors have something to do.
 const RANGE: u64 = 32768
+const SMALL_RANGE: u64 = 2048
 const MAX_RANGES: u64 = 1024
 
 /// Rows in order: their numbers, and those of their columns that were carried along.
@@ -241,7 +242,7 @@ fn ids_of(ids: [u32], starts: [u64], u: u64) -> [u32] from { ids } { if ids.len(
 /// Words that cut the rows into ranges of about the same size, from a sample at fixed places.
 fn splitters(p: Plan, stacks: [Stack], ids: [u32], starts: [u64]) -> Vec<u64> {
     let total = starts[stacks.len()]
-    let ranges = std.num.min(total / RANGE, MAX_RANGES)
+    let ranges = std.num.min(total / std.num.clamp(total / 32, SMALL_RANGE, RANGE), MAX_RANGES)
     if ranges < 2 { return [] }
     let step = std.num.max(total / (ranges * 32), 1)
     let sample: Vec<u64> = []

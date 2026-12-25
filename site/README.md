@@ -1,6 +1,6 @@
 # platelet.dev
 
-One static page. `build.mjs` fills the template in `src/page.mjs` and writes `dist/`. The page makes no requests to other sites. Without JavaScript it shows the same content.
+A landing page and the docs. `build.mjs` fills the template in `src/page.mjs` and writes `dist/`. No page makes requests to other sites. Without JavaScript they show the same content, without the search and the buttons.
 
 ```
 npm ci
@@ -8,7 +8,13 @@ npm run build      # writes dist/
 npm run preview    # serves it at http://127.0.0.1:4173
 ```
 
-**Numbers** come from `../bench/results.json`, and `src/data.mjs` formats them. The build stops if a number on the page differs from the tables in `../docs/benchmarks.md`. Every row of the benchmarks shows pandas, Polars and platelet; its multiple is against Polars, rounded down, and to a tenth if it is below 3. Import times are shown to a tenth of a millisecond, and the docs round them to whole ones.
+**The docs** at `/docs/` are the Markdown files of `../docs`, which read well on GitHub too. [VitePress](https://vitepress.dev) makes the pages; `.vitepress/` has its configuration, colours and the button that copies a page. `npm run docs` serves them while you write, without the files for agents. A new file needs a line in `PAGES` of `src/manual.mjs`. `reference.md` is written by `python docs/reference.py` from the docstrings, and `tests/test_readme.py` checks that it is current and runs the examples of the others.
+
+**For agents**, the build writes each page as Markdown (`/docs/api/` is `/docs/api.md` too), and `/llms.txt` and `/llms-full.txt`. Their rules are `../docs/agents.md`, whose examples and table of replacements are tested. The button on the landing page copies `PROMPT` in `src/page.mjs`.
+
+**The build stops** at a dead link or anchor in any page or file for agents, and if the search doesn't know a page.
+
+**Numbers** come from `../bench/results.json`, and for PDS-H from `../bench/pdsh-sf10.json`, and `src/data.mjs` formats them. The build stops if a number on the page differs from the tables in `../docs/benchmarks.md`. The multiples are against Polars, rounded down, and to a tenth if they are below 3. PDS-H has no pandas version. Import times are shown to a tenth of a millisecond, and the docs round them to whole ones.
 
 **The example** is `src/example.py`. After changing it, or the engine, run `npm run example`: it runs the code on the built engine, as the Python prompt does, and saves the output. `src/highlight.mjs` colours the code at build time.
 
@@ -27,4 +33,4 @@ The build draws the first frame of everything, so the page is complete without t
 
 **To deploy**, upload `dist/` to any static host, at the root of the domain. The build reads files outside this directory, so it needs the whole repository. It needs Node 22.18 or later, which runs TypeScript as it is.
 
-The fonts are Gloock and Commit Mono, both under the SIL Open Font License, cut down by the build to the characters that the page shows. If the script shows new text, set it with `textContent = "..."`, because that is where the build looks for it. Their licenses are published beside them in `dist/fonts/`.
+The fonts are Gloock and Commit Mono, and Inter in the docs, all under the SIL Open Font License. For the landing page, the build cuts them down to the characters that it shows. If the script shows new text, set it with `textContent = "..."`, because that is where the build looks for it. Their licenses are published beside them in `dist/fonts/`.

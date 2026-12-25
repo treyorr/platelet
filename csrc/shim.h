@@ -45,15 +45,23 @@ typedef struct {
 typedef struct {
     void *thread;  /* the PyThreadState that let go of the GIL */
     uint64_t looked; /* when signals were looked after last, in nanoseconds */
-    uint64_t caller; /* the thread */
+    uint64_t caller; /* Python's main thread if the query was called there, or else 0 */
     _Atomic int stop;
+    size_t in_use, limit; /* if it stopped because it went over the limit, these two in bytes */
 } Call;
+
+/* What memory.c knows of large buffers, in bytes. A limit of SIZE_MAX is none. Setting one answers 0 if this build can't have it. */
+size_t plc_in_use(void);
+size_t plc_limit(void);
+int plc_set_limit(size_t bytes);
 
 /* Streams a frame, one batch per block, without copying. Answers 0, or an errno code. */
 int plc_stream(uint64_t frame, struct ArrowArrayStream *out);
 
 /* An Arrow schema from `Schema.encode` in engine/exec/decode.blood. Answers 0, or an errno code. */
 int plc_schema(const char *bytes, struct ArrowSchema *out);
+/* A stream of one array, which moves into it with its schema. Answers 0, or an errno code. */
+int plc_batch(struct ArrowSchema *schema, struct ArrowArray *array, struct ArrowArrayStream *out);
 /* Bytes per value of a type at rest, by its number. */
 int plc_width(int type);
 

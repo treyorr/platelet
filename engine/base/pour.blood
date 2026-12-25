@@ -5,11 +5,25 @@ namespace base
 pub fn pour<W, P, S: Sink<W, P>>(t: TableView, sink: S) -> Vec<P> needs { std.tasks.Tasks, Caller } fails { Error } {
     let l = Layout.of(t.rows)
     let shelves: Vec<Shelf> = [Shelf.of(l, t.width, t.cols, false, [])]
-    let rows: u64 = 0
-    for r in t.rows { rows += r }
-    let s = TableScan.of(shelves, [Spot { shelf: 0, column: i } for i in 0..t.width], rows)
+    let s = TableScan.of(shelves, [Spot { shelf: 0, column: i } for i in 0..t.width], total(t), true)
     let units = Queue.of(s.units())
     in_order(std.tasks.run_workers(units.width()) { _ => pour_worker<W, P, S>(s, sink, units) })?
+}
+/// The same without other workers, for one of them.
+pub fn pour_here<W, P, S: Sink<W, P>>(t: TableView, sink: S) -> Vec<P> needs { Caller } fails { Error } {
+    let l = Layout.of(t.rows)
+    let shelves: Vec<Shelf> = [Shelf.of(l, t.width, t.cols, false, [])]
+    let s = TableScan.of(shelves, [Spot { shelf: 0, column: i } for i in 0..t.width], total(t), true)
+    let c = s.cursor()
+    let w = Sink.start<S>(sink)
+    let out: Vec<P> = []
+    for i in 0..s.units() { out.push(pour_unit<W, P, S>(s, sink, i, mut c, mut w)?) }
+    out
+}
+fn total(t: TableView) -> u64 {
+    let rows: u64 = 0
+    for r in t.rows { rows += r }
+    rows
 }
 fn pour_worker<W, P, S: Sink<W, P>>(s: TableScan, sink: S, units: Queue) -> Lot<P> needs { Caller } {
     let out = Lot.new<P>()

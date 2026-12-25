@@ -1,0 +1,206 @@
+# Getting started
+
+platelet is a DataFrame library for Python with the core of the Polars API, under the same names. It is alpha.
+
+## Install
+
+```sh
+uv add platelet        # or: pip install platelet
+```
+
+It needs Python 3.10 or later, on:
+
+- macOS 15 or later on Apple silicon.
+- Linux with glibc 2.28 or later, on x86-64 (x86-64-v3: Intel Haswell, AMD Excavator or newer) and arm64 (ARMv8.2 with dot product). There is no build for musl, as in Alpine.
+
+It has no dependencies.
+
+## A first query
+
+```python
+import platelet as pl
+
+trips = pl.DataFrame({
+    "city": ["Oslo", "Lima", "Oslo", "Rome"],
+    "km": [3.5, 12.0, 8.1, None],
+})
+
+(
+    trips.filter(pl.col("km") > 3)
+    .group_by("city")
+    .agg(pl.len().alias("trips"), pl.col("km").sum())
+    .sort("km", descending=True)
+    .collect()
+)
+```
+
+```
+platelet.DataFrame: 2 rows x 3 columns
+city    trips       km
+String  Int64  Float64
+------  -----  -------
+Lima        1     12.0
+Oslo        2     11.6
+```
+
+## Frames are plans
+
+There is one kind of frame. A method such as `filter` or `select` checks names and types at once, and returns a new frame. It does no work yet.
+
+```python
+long = trips.filter(pl.col("km") > 5).select("city", "km")
+long
+```
+
+```
+platelet.DataFrame, not collected
+  city: String
+  km: Float64
+plan:
+  frame: all 2 columns
+  filter ("km" > 5)
+  select "city", "km"
+```
+
+The query runs when the data is needed: by `collect()`, by `rows()` or `to_dict()`, by writing a file, or by a library that reads Arrow streams.
+`collect()` returns a frame that holds its data.
+
+## Read files
+
+`scan_parquet` and `scan_csv` take:
+
+- a path,
+- a path with wildcards, such as `"logs/**/*.parquet"`,
+- the bytes of a file (`bytes`, `bytearray` or `memoryview`),
+- an open file,
+- or a list of these.
+
+`read_parquet` and `read_csv` are the same functions. All are lazy: they read the Parquet footers or a CSV sample for the schema, and then only the columns and row groups that the query needs.
+
+Many files are read one after another as one table, and need the same columns. Paths that a wildcard matches are sorted by name.
+
+```python
+trips.filter(pl.col("city") == "Oslo").write_parquet("day-01.parquet")
+trips.filter(pl.col("city") != "Oslo").write_parquet("day-02.parquet")
+
+pl.scan_parquet("day-*.parquet").select("city", "km").collect()
+```
+
+```
+platelet.DataFrame: 4 rows x 2 columns
+city         km
+String  Float64
+------  -------
+Oslo        3.5
+Oslo        8.1
+Lima       12.0
+Rome       null
+```
+
+Bytes are read where they are, without a copy. Use this for data that you fetched yourself. platelet has no network access, so `s3://` and `https://` paths don't work:
+
+```python
+pl.scan_parquet("s3://bucket/day-01.parquet")
+```
+
+```
+platelet.UnsupportedError: scan_parquet reads files of this machine, not 's3://bucket/day-01.parquet'
+  fetch the file first, and pass its bytes
+```
+
+```python
+with open("day-01.parquet", "rb") as file:
+    data = file.read()
+
+pl.scan_parquet(data).select(pl.len()).collect().item()
+```
+
+```
+2
+```
+
+## Write files
+
+`write_parquet` and `write_csv` run the query and write to a path, a piece at a time, so the result can be larger than memory. `sink_parquet` and `sink_csv` are
+the same functions.
+
+```python
+pl.scan_parquet("day-*.parquet").filter(pl.col("km") > 4).write_csv("long.csv")
+pl.read_csv("long.csv").collect()
+```
+
+```
+platelet.DataFrame: 2 rows x 2 columns
+city         km
+String  Float64
+------  -------
+Oslo        8.1
+Lima       12.0
+```
+
+## Get data out
+
+```python
+result = trips.group_by("city").len().collect()
+
+print(result.rows())
+print(result.to_dict())
+print(result.rows(named=True)[0])
+```
+
+```
+[('Oslo', 2), ('Lima', 1), ('Rome', 1)]
+{'city': ['Oslo', 'Lima', 'Rome'], 'len': [2, 1, 1]}
+{'city': 'Oslo', 'len': 2}
+```
+
+`item()` gives a single value, and `to_numpy()` gives an array if NumPy is installed. A frame also speaks the Arrow PyCapsule interface, so pyarrow,
+Polars and DuckDB can read it. See [databases](databases.md).
+
+## Errors
+
+Mistakes show up at the line that makes them, not when the query runs.
+
+```python
+trips.select("town")
+```
+
+```
+platelet.ColumnNotFoundError: no column "town"
+  columns: city, km
+  if the text itself is meant: pl.lit("town")
+```
+
+```python
+trips.filter(pl.col("city") > 2)
+```
+
+```
+platelet.TypeMismatchError: cannot compare String column "city" with Int64 2
+  cast one side: pl.col("city").cast(pl.Int64)
+```
+
+All errors about data or a query are a `pl.PlateletError`. The [API reference](reference.md#errors) lists them.
+
+To get an error in place of a killed process when memory runs out, [set a limit](reference.md#set_memory_limit).
+
+## Where it differs from Polars
+
+- Integer overflow raises an error, in sums too. Counts are `Int64`.
+- Rows come out in the same order whatever the number of threads. Groups are in the order in which they first appear.
+- NaN is the largest float everywhere.
+- Nothing converts to or from text, Booleans or dates without `cast()`.
+
+[API, differences and limits](api.md#differences-from-polars) has more.
+
+## Not there yet
+
+Windows, lists and structs, `Decimal`, cloud storage and spilling to disk. Joins, sorts and large group-bys must fit in memory; use Polars when they don't.
+The [full list](api.md#not-there-yet) has the rest.
+
+## Next
+
+- [API reference](reference.md): every function and method.
+- [Coding agents](agents.md): what an agent needs to write platelet code.
+- [AWS Lambda](lambda.md): query objects in S3.
+- [Databases](databases.md): DuckDB, `sqlite3` and ADBC.

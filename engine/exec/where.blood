@@ -1,0 +1,81 @@
+/// `filter` and `unique` of an expression, which change how many values there are. No kernel does that, so they are turned into
+/// something else before an expression runs: `filter` inside an aggregate into a `when`, whose nulls aggregates skip, and `unique`
+/// of a whole `select` into a step.
+namespace exec
+
+fn call(name: str, move args: Vec<Node>) -> Node { .Call { name: name.clone(), args: move args, options: [] } }
+fn yes() -> Node { .Value(.Bool(true)) }
+
+/// Whether there is a `filter` in it that no aggregate is around.
+fn is_loose(n: Node) -> bool {
+    let .Call { name, args, .. } = n else { return false }
+    if name == "filter" { return true }
+    if reduces(name) { return false }
+    for a in args { if is_loose(a) { return true } }
+    false
+}
+@inline(never)
+fn reduces(name: str) -> bool { let role = try { function(name)?.role } catch { base.Error { .. } => Role.Alias }; role is .Rows || role is .Reduce(_) }
+
+/// The same expression with every `filter` in an aggregate gone. One that stands elsewhere stays, and `lower` refuses it.
+fn unfiltered(n: Node) -> Node fails { base.Error } {
+    let .Call { args, .. } = n else { return n.clone() }
+    let inner: Vec<Node> = []
+    for a in args { inner.push(unfiltered(a)?) }
+    around(n, move inner)?
+}
+@inline(never)
+fn around(n: Node, move args: Vec<Node>) -> Node fails { base.Error } {
+    if n is .Call { name, .. } {
+        if reduces(name) && args.len() == 1 {
+            if is_loose(args[0]) {
+                let (x, c) = lift(args[0])?
+                return reduced_where(n, x, c)?
+            }
+        }
+    }
+    with_args(n, move args)
+}
+/// Takes a filter out of the functions of one value around it: what is filtered, and by what.
+fn lift(n: Node) -> (Node, Node) fails { base.Error } {
+    let .Call { name, args, .. } = n else { fail garbled() }
+    if name == "filter" {
+        if args.len() != 2 { fail garbled() }
+        if is_loose(args[0]) || is_loose(args[1]) { fail base.unsupported("filter() inside another filter() isn't supported yet\n  combine the conditions with &") }
+        return (args[0].clone(), args[1].clone())
+    }
+    for i in 0..args.len() {
+        if i == 0 || args[i] is .Value(_) { continue }
+        fail base.unsupported("filter() can't be part of a larger expression in an aggregate yet\n  filter last: (a * b).filter(c).sum(), not (a.filter(c) * b).sum()")
+    }
+    let (x, c) = lift(args[0])?
+    let inner = args.clone()
+    inner[0] = move x
+    (with_args(n, move inner), move c)
+}
+/// An aggregate of the values of `x` where `c` holds.
+fn reduced_where(n: Node, x: Node, c: Node) -> Node fails { base.Error } {
+    let .Call { name, args, options } = n else { fail garbled() }
+    let some = call("when", [c.clone(), x.clone(), .Value(.Null)])
+    let count = call("count", [call("when", [c.clone(), yes(), .Value(.Null)])])
+    match called(name, args, options)?.role {
+        .Reduce(.Len) => count,
+        .Reduce(.First) | .Reduce(.Last) => fail base.unsupported("$name() of a filter() isn't supported yet"),
+        .Reduce(.Unique) => {
+            // The rows that were left out are one null too many, unless there is one among the others.
+            let nulls = call("count", [call("when", [call("and", [c.clone(), call("is_null", [x.clone()])]), yes(), .Value(.Null)])])
+            let extra = call("and", [call("ne", [call("len", []), move count]), call("eq", [move nulls, .Value(.Int(0))])])
+            call("sub", [with_args(n, [move some]), call("when", [move extra, .Value(.Int(1)), .Value(.Int(0))])])
+        },
+        _ => with_args(n, [move some]),
+    }
+}
+
+/// What `unique` is of, under the same name, if the expression is nothing else.
+fn unique_of(n: Node) -> Option<Node> {
+    let .Call { name, args, .. } = n else { return .None }
+    if args.len() != 1 { return .None }
+    if name == "unique" { return .Some(args[0].clone()) }
+    if name != "alias" { return .None }
+    if unique_of(args[0]) is .Some(x) { .Some(with_args(n, [x])) } else { .None }
+}

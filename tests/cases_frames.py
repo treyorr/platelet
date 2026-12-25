@@ -176,6 +176,89 @@ case("join/texts that differ late", lambda pl, f: f.t.join(f.u, on="a", how="lef
 case("join/texts that only together are the same", lambda pl, f: f.t.join(f.u, on=["a", "b"]),
      tables={"t": {"a": ["ab", "a", ""], "b": ["c", "bc", "abc"], "n": [1, 2, 3]}, "u": {"a": ["a", "", "abc"], "b": ["bc", "abc", ""], "w": [1, 2, 3]}})
 
+# Conditions behind a join that move to one of its sides, and some that mustn't.
+LATER = {
+    "left": lambda pl: pl.col("i") > 0,
+    "right": lambda pl: pl.col("w") > 0,
+    "right, null": lambda pl: pl.col("w").is_null(),
+    "key": lambda pl: pl.col("k") > 1,
+    "same name": lambda pl: pl.col("i_right") > 10,
+    "either": lambda pl: ((pl.col("i") > 0) & (pl.col("w") > 1)) | ((pl.col("i") < -5) & (pl.col("w") < 3)),
+    "either, one says nothing": lambda pl: (pl.col("i") > 0) | (pl.col("w") > 1),
+    "both": lambda pl: (pl.col("i") > 0) & (pl.col("w") > 0) & (pl.col("i") > pl.col("i_right")),
+}
+for how in ("inner", "left", "full"):
+    for name, later in LATER.items():
+        frame(f"join {how}/filtered later, {name}", lambda pl, f, how=how, later=later: (
+            f.t.select("id", "k", "i").join(f.r.with_columns(w=pl.col("i") // 10 % 5), on="k", how=how).filter(later(pl))), shapes=("65", "1025"))
+for how in ("semi", "anti"):
+    frame(f"join {how}/filtered later", lambda pl, f, how=how: f.t.select("id", "k").join(f.r, on="k", how=how).filter(pl.col("id") > 9, pl.col("k") < 3))
+frame("join cross/filtered later", lambda pl, f: f.t.select("id", "k").join(f.r, how="cross").filter(pl.col("i") > 10, pl.col("id") > 5, pl.col("k") == pl.col("k_right")))
+frame("filter/moves through other steps", lambda pl, f: (
+    f.t.select("id", "k", "i", "x").sort("i", "id").rename({"i": "k", "k": "i"}).with_columns(y=pl.col("k") + 1, z="i").drop("x").filter(pl.col("z") > 1, pl.col("k") < 5, pl.col("y") > 0)))
+frame("filter/behind a window", lambda pl, f: (
+    f.t.select("id", "i").sort("id").with_columns(before=pl.col("i").shift(1)).sort("id").filter(pl.col("i") > 0)))
+frame("filter/behind a filter that needs all rows", lambda pl, f: (
+    f.t.select("id", "x").sort("id").filter(pl.col("x") > pl.col("x").mean()).filter(pl.col("id") > 9)))
+frame("filter/behind a slice", lambda pl, f: f.t.select("id", "i").sort("id").head(20).filter(pl.col("i") > 0))
+frame("filter/behind a group_by", lambda pl, f: (
+    f.t.group_by("k").agg(pl.col("i").sum(), n=pl.col("i").max()).filter(pl.col("k") > 1, pl.col("n") > 2).sort("k")), shapes=("65", "1025"))
+frame("filter/a join that is filtered twice", lambda pl, f: (
+    f.t.select("id", "k").join(f.r.select("k", "i"), on="k").filter(pl.col("i") > 10).join(f.t.select("id", "j"), on="id").filter(pl.col("j") > 0, pl.col("i") < 14)))
+# One side is filtered, so its keys are looked for in the other before that is held. `few` filters less than `fewer`.
+KEYS = {"int": ["k"], "id": ["id"], "text": ["s"], "float": ["x"], "two": ["k", "s"], "two ints": ["k", "i"]}
+for how in ("inner", "left", "full", "semi", "anti"):
+    for name, on in KEYS.items():
+        for nulls_equal in (False, True):
+            def sides(pl, f, on=on):
+                fewer = f.t.select(*on, a=pl.col("id") + 0 if "id" in on else pl.col("id")).filter(pl.col("a") % 3 == 0, pl.col("a") > 5, pl.col("a") < 40)
+                few = f.t.select(*on, b=pl.col("id") * 2).filter(pl.col("b") != 7)
+                return fewer, few
+            label = f"by {name}{', nulls_equal' if nulls_equal else ''}"
+            frame(f"join {how}/right side reduced {label}", lambda pl, f, how=how, on=on, eq=nulls_equal, sides=sides: (
+                sides(pl, f)[0].join(sides(pl, f)[1], on=on, how=how, nulls_equal=eq)), shapes=("65", "all_null"))
+            frame(f"join {how}/left side reduced {label}", lambda pl, f, how=how, on=on, eq=nulls_equal, sides=sides: (
+                sides(pl, f)[1].join(sides(pl, f)[0], on=on, how=how, nulls_equal=eq)), shapes=("65", "all_null"))
+    frame(f"join {how}/reduced to nothing", lambda pl, f, how=how: (
+        f.t.select("id", "k").filter(pl.col("id") < 0).join(f.big.filter(pl.col("w") > 5), on="id", how=how)), shapes=("65", "0"))
+    frame(f"join {how}/reduced one after the other", lambda pl, f, how=how: (
+        f.r.filter(pl.col("i") == 10).select("k").join(f.t.select("id", "k").filter(pl.col("id") > 3), on="k", how=how)
+        .join(f.big.filter(pl.col("w") > 5), left_on="k", right_on="id", how=how)), shapes=("65", "1025"))
+    frame(f"join {how}/reduced, keys that are expressions", lambda pl, f, how=how: (
+        f.t.select("id", "i").filter(pl.col("id") < 9).join(f.big.filter(pl.col("w") > 5), left_on=pl.col("id") + 30, right_on=pl.col("id").cast(pl.Int32) + 1, how=how)), shapes=("65",))
+# The keys of the left side move into what the right side is made of.
+DEEP = {
+    "groups": lambda pl, t: t.group_by("k", "i").agg(pl.col("x").max(), n=pl.col("id").min()),
+    "groups by another key": lambda pl, t: t.group_by("i").agg(pl.col("k").max(), pl.col("id").min()).sort("i"),
+    "a join": lambda pl, t: t.select("id", "k", "i").join(t.select("id", "x"), on="id", how="left"),
+    "a sorted slice": lambda pl, t: t.select("id", "k", "i").sort("i", "id").head(30),
+    "a window": lambda pl, t: t.select("id", "k", "i").sort("id").with_columns(m=pl.col("i").max().over("k"), before=pl.col("id").shift(1)),
+    "unique rows": lambda pl, t: t.select("k", "i").unique(["k", "i"]).sort("k", "i"),
+    "a new key": lambda pl, t: t.select("id", "k", "i").sort("id").with_columns(k=pl.col("k") % 3),
+    "a concat": lambda pl, t: pl.concat([t.select("id", "k", "i"), t.select("id", "k", "i").head(9)]),
+}
+for how in ("inner", "left", "full", "semi", "anti"):
+    for name, deep in DEEP.items():
+        for on in (["k"], ["k", "i"]):
+            frame(f"join {how}/keys move into {name}, by {' and '.join(on)}", lambda pl, f, how=how, on=on, deep=deep: (
+                f.t.select("k", "i", a="id").filter(pl.col("a") % 7 == 0, pl.col("a") > 3, pl.col("a") < 50).join(deep(pl, f.t), on=on, how=how)), shapes=("65", "1025"))
+
+
+def shared(pl, f):
+    return f.t.select("id", "k", "i", "s").filter(pl.col("id") > 2).join(f.r.select("k", "w"), on="k", how="left").with_columns(n=pl.col("i") * 2)
+
+
+frame("shared/twice", lambda pl, f: shared(pl, f).join(shared(pl, f).group_by("k").agg(m=pl.col("n").max()), on="k"))
+frame("shared/each reads other columns", lambda pl, f: (
+    shared(pl, f).group_by("k").agg(pl.col("i").sum()).join(shared(pl, f).select("k", "s", "w"), on="k", how="left")))
+frame("shared/three times", lambda pl, f: (
+    shared(pl, f).select("id", "k").join(shared(pl, f).select("k", "n").head(5), on="k").join(shared(pl, f).select("id", "w"), on="id")))
+frame("shared/filtered differently", lambda pl, f: (
+    shared(pl, f).filter(pl.col("i") > 0).join(shared(pl, f).filter(pl.col("i") < 0, pl.col("w") == "p").select("k", j="i"), on="k", how="left")), shapes=("65", "1025"))
+frame("shared/within what is shared", lambda pl, f: (
+    pl.concat([shared(pl, f).sort("n", "id").select("id", "s"), shared(pl, f).sort("n", "id").select("id", "s"), shared(pl, f).select("id", "s")])))
+frame("shared/concat of the same", lambda pl, f: (
+    pl.concat([f.t.group_by("k").agg(pl.col("i").max()).sort("k")] * 2).sort("k", "i")))
 frame("join semi/a key that is an expression", lambda pl, f: f.t.select("id", "i").join(f.r, left_on=pl.col("i") % 5, right_on=pl.col("k") + 1, how="semi"))
 frame("join full/keys that are expressions", lambda pl, f: f.t.select("id", "i").join(f.r, left_on=pl.col("i") % 5, right_on=pl.col("k") + 1, how="full"))
 frame("join inner/keys that are expressions", lambda pl, f: f.t.select("id", "i").join(f.r, left_on=pl.col("i") % 5, right_on=pl.col("k") + 1))
@@ -273,3 +356,11 @@ for unit, factor in (("ms", 1), ("ns", 1000)):
     case(f"in/parquet {unit}", lambda pl, f, u=unit, v=values: pl.scan_parquet(from_parquet(u, {"a": v})), tables={}, **options)
 case("in/DataFrame of a dict", lambda pl, f: pl.DataFrame({"a": [1, None], "b": [1.5, 2.0], "s": ["x", None], "t": [True, None],
                                                          "d": [dt.date(2024, 1, 1), None], "u": [dt.datetime(2024, 1, 1, 2), None]}))
+
+# --- GroupBy.len ---------------------------------------------------------------------------------
+
+frame("group_by/len method", lambda pl, f: f.t.group_by("k").len(), **COUNT)
+frame("group_by/len method, two keys", lambda pl, f: f.t.group_by("k", "s").len(None), **COUNT)
+frame("group_by/len method, named", lambda pl, f: f.t.group_by("k").len(name="n"), diverges="counts-are-int64", expect=retyped(n=pa.int64()))
+frame("group_by/len of a len", lambda pl, f: f.t.group_by("k").len().group_by("len").len("n").sort("len"), diverges="counts-are-int64",
+      expect=retyped(len=pa.int64(), n=pa.int64()))

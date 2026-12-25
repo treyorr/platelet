@@ -73,3 +73,15 @@ test "quotes in and out of place" {
         assert sound(b, 0, b.len() - 1, ',') == good
     }
 }
+
+test "a carriage return after a closing quote ends the line or the quotes are wrong" {
+    // In the last one the return is the last byte of a block of 64, and its newline the first of the next.
+    let long = "\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"\r\n"
+    for (text, odd) in [("\"x\"\r\n", false), ("\"x\"\ry\n", true), ("\"x\"\r\r\n", true), (long, false)] {
+        let d = std.bytes.of_str(text)
+        let to = d.len()
+        d.resize_u8(to + TAIL, 0)
+        let at: Vec<u32> = Vec.filled(100, 0)
+        assert split(d, 0, to, to, ',', 1, 10, mut at.view_of_mut()).odd == odd
+    }
+}

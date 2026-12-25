@@ -1,14 +1,17 @@
-# API
+# API at a glance
 
 It is the parts of the Polars API that analytical queries are made of, under the same names. `help(pl.scan_parquet)` and the like describe each function.
 
-**Frames** `select` `with_columns` `filter` `group_by().agg` `join` `sort` `unique` `head` `tail` `slice` `drop` `rename` `collect` `explain` `schema` `columns` `height`
-`to_dict` `rows` `item` `to_numpy` `write_parquet` `write_csv`
+**Frames** `select` `with_columns` `filter` `group_by().agg` `group_by().len` `join` `sort` `unique` `head` `tail` `slice` `drop` `rename` `collect` `explain` `schema` `columns` `height`
+`to_dict` `rows` `item` `to_numpy` `write_parquet` `write_csv` `sink_parquet` `sink_csv`
 
 **Input** `DataFrame(dict)` `scan_parquet` `scan_csv` `read_parquet` `read_csv` `from_arrow` (a table of any library that hands out Arrow streams, such as
-pyarrow and Polars)
+pyarrow, Polars and DuckDB)
 
-**Expressions** `col` `lit` `when` `len` `concat` `coalesce`, operators, and `alias` `cast` `sum` `mean` `min` `max` `count` `n_unique` `std` `var` `median` `quantile` `first`
+`scan_parquet` and `scan_csv` take a path, a path with wildcards (`"logs/**/*.parquet"`), the bytes of a file, an open file, or a list of these. Many files are
+read one after another as if they were one, a piece at a time, and need the same columns.
+
+**Expressions** `col` (also `col.name`) `lit` `when` `len` `concat` `coalesce`, `sum` `mean` `min` `max` of one column name, operators, and `not_` `alias` `cast` `sum` `mean` `min` `max` `count` `n_unique` `unique` `filter` (inside an aggregate) `std` `var` `median` `quantile` `first`
 `last` `is_null` `is_not_null` `is_nan` `is_in` `is_between` `fill_null` `fill_nan` `abs` `round` `clip` `over` `shift` `cum_sum` `rank`
 
 **Text** `str.` `contains` `starts_with` `ends_with` `replace` `replace_all` `slice` `to_lowercase` `to_uppercase` `strip_chars` `len_chars` `to_date`
@@ -18,7 +21,8 @@ pyarrow and Polars)
 ## Frames are plans
 
 There is one kind of frame. It is a plan until its data is needed: by `collect()`, by `rows()` or `to_dict()`, by writing a file, or by any library that
-reads Arrow streams, such as `pyarrow.table(frame)`. Files are read in pieces, and only the columns and row groups that a query needs.
+reads Arrow streams, such as `pyarrow.table(frame)`, `polars.from_arrow(frame)` and `duckdb.sql("select * from frame")`. They share the memory of the frame, and
+none of them needs pyarrow for it. Files are read in pieces, and only the columns and row groups that a query needs.
 
 ```python
 import platelet as pl
@@ -50,6 +54,22 @@ platelet.TypeMismatchError: cannot compare Int64 column "riders" with String "2"
   cast one side: pl.col("riders").cast(pl.String)
 ```
 
+## Memory
+
+A query that needs more memory than there is gets the whole process killed. With a limit it stops with an error that you can catch:
+
+```python
+pl.set_memory_limit(2_000_000_000)  # bytes; None for no limit
+try:
+    result = trips.sort("km").collect()
+except pl.MemoryLimitError:
+    ...
+```
+
+The limit counts what queries work on and every frame that is alive, but not data that a frame shares with NumPy or Arrow. The environment variable
+`PLATELET_MEMORY_LIMIT` sets it too. Memory that a query has freed stays with the process for the next one, and goes back to the system after a second
+without a query.
+
 ## Differences from Polars
 
 Where platelet gives another answer than Polars 2.2.0, it is on purpose:
@@ -60,15 +80,17 @@ Where platelet gives another answer than Polars 2.2.0, it is on purpose:
 - Nothing converts to or from text, Booleans or dates without `cast()`.
 - A plain string is a column only where columns are selected. In `then("big")` it is text.
 - CSV values with leading zeros, such as postcodes, stay text.
+- In CSV, a carriage return after a closing quote must be followed by a newline. Polars reads `"x"\r,y`; platelet refuses it.
 
 [tests/divergences.py](../tests/divergences.py) has the whole list with the reasons.
 
 ## Not there yet
 
-- Linux and Windows.
+- Windows, Intel Macs and Linux with musl.
 - Spilling to disk. Joins, sorts, `unique`, windows, medians and group-bys with very many groups hold their rows in memory. `explain()` says which steps do. Polars
   spills, so use it for those when the data is larger than memory.
 - Lists, structs, `Decimal` and `Categorical`. A Parquet file may have such columns as long as the query doesn't touch them.
+- `filter` of an expression outside an aggregate, and `first()` or `last()` of one.
 - Right joins (swap the frames), `over()` inside `over()`, and joins on conditions other than equality.
-- Files in cloud storage, several files at once, JSON, and Parquet files with brotli compression (reading works, writing doesn't).
+- Files in cloud storage (fetch the bytes and pass those), files that lack some of the columns, JSON, and Parquet files with brotli compression (reading works, writing doesn't).
 - `Series`, SQL and Python functions on rows aren't planned.

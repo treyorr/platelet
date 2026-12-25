@@ -56,7 +56,7 @@ def pytest_runtest_protocol(item):
 
 def on_platelet(nodeid):
     """Whether a test judges platelet. Random pipelines change with the generator, so they don't count."""
-    return "test_design.py::" in nodeid or "::test_parity[" in nodeid and nodeid.endswith("-platelet]")
+    return "test_design.py::" in nodeid or "test_pdsh.py::test_pdsh[" in nodeid or "::test_parity[" in nodeid and nodeid.endswith("-platelet]")
 
 
 @pytest.hookimpl(tryfirst=True)

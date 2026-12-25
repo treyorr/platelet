@@ -18,53 +18,58 @@ const FIELDS: u64 = 1048576
 /// `nulls` are texts that mean null, besides empty ones.
 pub struct Options { pub separator: str, pub has_header: bool, pub nulls: Vec<str> }
 
-/// An open file, and once projected, what to read of it. Give it to `close` in the end.
+/// What a file has, and once projected, what to read of it. Whoever calls has the source of its bytes.
 pub struct Scan {
     path: Vec<u8>
-    fd: i32
     size: u64
     how: Format
     fields: Vec<base.Field>
+    kinds: Vec<u64>              // what the values of each looked like
     from: u64                    // where the first row begins
     mean: f64                    // bytes of a row, in the sample
     columns: Vec<u64>
     quotes: Vec<Atomic<u64>>     // for each unit whether it has an odd number of them: 0 not known yet, 1 no, 2 yes
 }
 
-/// A scan of nothing.
-pub fn Scan.none() -> Scan { Scan { path: [], fd: -1, size: 0, how: Format { sep: ',', nulls: [] }, fields: [], from: 0, mean: 1.0, columns: [], quotes: [] } }
-pub fn Scan.close(move s: Scan) needs { std.sys.Fs } { if s.fd >= 0 { base.close_file(s.fd) } }
 pub fn Scan.fields(s: Scan) -> Vec<base.Field> { s.fields.clone() }
 
 /// Opens a file and infers the types of its columns from samples.
-pub fn Scan.open(path: [u8], o: Options) -> Scan needs { std.sys.Fs, base.Caller } fails { base.Error } {
+pub fn Scan.open(src: base.Source, path: [u8], o: Options) -> Scan needs { std.sys.Fs, base.Caller } fails { base.Error } {
     if o.separator.len() != 1 || o.separator == "\"" || o.separator == "\n" { fail base.broken("a CSV file can't be separated by that") }
-    let fd = base.open_file(path)?
-    errdefer base.close_file(fd)
-    let size = base.file_size(fd) catch { base.Refused { errno } => fail base.os_error(errno, path) }
+    let size = base.file_size(src) catch { base.Refused { errno } => fail base.os_error(errno, path) }
     let how = Format { sep: o.separator.byte(0), nulls: [std.bytes.of_str(n) for n in o.nulls] }
-    let s = Scan { path: path.to_vec(), fd, size, how, ..Scan.none() }
-    s.infer(o.has_header)?
+    let s = Scan { path: path.to_vec(), size, how, fields: [], kinds: [], from: 0, mean: 1.0, columns: [], quotes: [] }
+    s.infer(src, o.has_header)?
     s
+}
+
+/// Gives each column the type that holds what any of the files shows. Column `to[k][i]` of file `k` is column `i` of the first.
+pub fn agree(mut files: Vec<Scan>, to: [Vec<u64>]) {
+    for i in 0..files[0].kinds.len() {
+        let kinds: u64 = 0
+        for k in 0..files.len() { kinds |= files[k].kinds[to[k][i]] }
+        let ty = type_for(kinds)
+        for k in 0..files.len() { files[k].fields[to[k][i]].ty = ty }
+    }
 }
 
 fn Scan.broken(s: Scan, text: str) -> base.Error { base.Error { class: "ParseError", text: "${base.show_path(s.path)}$text" } }
 
 /// Appends the bytes `at..at + n` of the file to `to`, which then has room for `split` to look ahead. A newline is added
 /// at the end of a file that has none.
-fn Scan.read(s: Scan, at: u64, n: u64, mut to: std.bytes.Bytes) needs { std.sys.Fs } fails { base.Error } {
+fn Scan.read(s: Scan, src: base.Source, at: u64, n: u64, mut to: std.bytes.Bytes) needs { std.sys.Fs } fails { base.Error } {
     to.reserve(n + 1 + TAIL)
-    let got = base.read_file(s.fd, at, n, mut to) catch { base.Refused { errno } => fail base.os_error(errno, s.path) }
+    let got = base.read_file(src, at, n, mut to) catch { base.Refused { errno } => fail base.os_error(errno, s.path) }
     if got != n { fail s.broken(" became shorter while it was read") }
     if at + n == s.size && n > 0 && to.view_of()[to.len() - 1] != '\n' { to.push_byte('\n') }
 }
 
-fn Scan.infer(mut s: Scan, header: bool) needs { std.sys.Fs, base.Caller } fails { base.Error } {
+fn Scan.infer(mut s: Scan, src: base.Source, header: bool) needs { std.sys.Fs, base.Caller } fails { base.Error } {
     let head = std.bytes.Bytes.new()
     let want = SAMPLE * 4
     loop {
         head.clear()
-        s.read(0, std.num.min(want, s.size), mut head)?
+        s.read(src, 0, std.num.min(want, s.size), mut head)?
         let all = want >= s.size
         let b = head.view_of()
         let from: u64 = if b.starts_with("\u{FEFF}") { 3 } else { 0 }
@@ -78,7 +83,7 @@ fn Scan.infer(mut s: Scan, header: bool) needs { std.sys.Fs, base.Caller } fails
             let names: Vec<str> = []
             if header {
                 for k in 0..at.len() - 1 {
-                    if !sound(b, at[k], at[k + 1] - 1, s.how.sep) { fail s.torn(at[k])? }
+                    if !sound(b, at[k], at[k + 1] - 1, s.how.sep) { fail s.torn(src, at[k])? }
                     names.push(name_of(b, at[k], at[k + 1]))
                 }
                 first = next
@@ -92,27 +97,28 @@ fn Scan.infer(mut s: Scan, header: bool) needs { std.sys.Fs, base.Caller } fails
                 s.from = std.num.min(first, s.size)
                 // Within a quoted text of many lines, a place would look like rows that it isn't.
                 let alone = if seen is .Some(x) { x.lines } else { true }
-                if !alone { s.sample_places(b.len(), mut kinds)? }
+                if !alone { s.sample_places(src, b.len(), mut kinds)? }
                 if !header { names = ["column_$k" for k in 0..kinds.len()] }
                 names = distinct(names)
                 s.fields = [base.Field.of(names[k], type_for(kinds[k])) for k in 0..kinds.len()]
+                s.kinds = move kinds
                 return
             }
         }
-        if all { fail s.torn(first)? }
+        if all { fail s.torn(src, first)? }
         if want > LONGEST { fail s.broken(": the first row is longer than 256 MiB\n  is a quote missing?") }
         want *= 4
     }
 }
 
 /// Looks at places all over the file, unless the sample of its beginning reaches the end.
-fn Scan.sample_places(s: Scan, seen: u64, mut kinds: [u64]) needs { std.sys.Fs } fails { base.Error } {
+fn Scan.sample_places(s: Scan, src: base.Source, seen: u64, mut kinds: [u64]) needs { std.sys.Fs } fails { base.Error } {
     if seen >= s.size { return }
     let w = std.bytes.Bytes.new()
     for i in 1..=PLACES {
         let at = if i == PLACES { s.size - SAMPLE } else { s.from + (s.size - s.from) / PLACES * i }
         w.clear()
-        s.read(at, std.num.min(SAMPLE, s.size - at), mut w)?
+        s.read(src, at, std.num.min(SAMPLE, s.size - at), mut w)?
         let b = w.view_of()
         // Whether the place lies within quotes isn't known. Rarely do both guesses make sense.
         for quoted in [false, true] {
@@ -158,7 +164,7 @@ fn Scan.bytes(s: Scan, unit: u64) -> u64 { std.num.min(UNIT, s.size - s.from - u
 
 /// Whether a unit begins within quotes, for which every unit before it has to be known. Other workers are reading those
 /// that aren't. If one takes too long, or gave up, we read its unit too.
-fn Scan.quoted(s: Scan, unit: u64) -> bool needs { std.sys.Fs } fails { base.Error } {
+fn Scan.quoted(s: Scan, src: base.Source, unit: u64) -> bool needs { std.sys.Fs } fails { base.Error } {
     let odd = false
     let known: [Atomic<u64>] = s.quotes.view_of()
     let patience: u64 = 100
@@ -171,7 +177,7 @@ fn Scan.quoted(s: Scan, unit: u64) -> bool needs { std.sys.Fs } fails { base.Err
         }
         if q == 0 {
             let b = std.bytes.Bytes.new()
-            s.read(s.from + u * UNIT, s.bytes(u), mut b)?
+            s.read(src, s.from + u * UNIT, s.bytes(u), mut b)?
             q = s.tell(u, b, 0)
         }
         odd = odd != (q == 2)
@@ -187,7 +193,7 @@ fn Scan.tell(s: Scan, unit: u64, b: [u8], at: u64) -> u64 {
 }
 
 /// The number of the row that begins or lies at byte `at`, as an editor or a spreadsheet counts: from 1, with the header.
-fn Scan.row_of(s: Scan, at: u64) -> u64 needs { std.sys.Fs } fails { base.Error } {
+fn Scan.row_of(s: Scan, src: base.Source, at: u64) -> u64 needs { std.sys.Fs } fails { base.Error } {
     let b = std.bytes.Bytes.new()
     let inside = false
     let row: u64 = 1
@@ -195,7 +201,7 @@ fn Scan.row_of(s: Scan, at: u64) -> u64 needs { std.sys.Fs } fails { base.Error 
     while p < at {
         let n = std.num.min(at - p, UNIT)
         b.clear()
-        s.read(p, n, mut b)?
+        s.read(src, p, n, mut b)?
         for x in b.view_of()[0..n] {
             if x == '"' { inside = !inside }
             if x == '\n' && !inside { row += 1 }
@@ -204,8 +210,8 @@ fn Scan.row_of(s: Scan, at: u64) -> u64 needs { std.sys.Fs } fails { base.Error 
     }
     row
 }
-fn Scan.torn(s: Scan, at: u64) -> base.Error needs { std.sys.Fs } fails { base.Error } {
-    s.broken(", row ${s.row_of(at)?}: a quote is out of place\n  quotes go around a whole value, and a quote within them is written twice")
+fn Scan.torn(s: Scan, src: base.Source, at: u64) -> base.Error needs { std.sys.Fs } fails { base.Error } {
+    s.broken(", row ${s.row_of(src, at)?}: a quote is out of place\n  quotes go around a whole value, and a quote within them is written twice")
 }
 
 /// Where one worker is in the scan.
@@ -227,16 +233,18 @@ pub struct Cursor {
 @derive(Copy, Eq)
 enum Utf8 { Unknown, Valid, Invalid }
 
-pub fn Scan.cursor(s: Scan) -> Cursor {
-    Cursor { bytes: std.bytes.Bytes.new(), base: 0, unit: 0, fresh: false, next: 0, stop: 0, at: [], rows: 0, from: 0, crs: false, utf8: .Unknown, parts: [base.Register.new() for _ in s.columns] }
+pub fn Cursor.new() -> Cursor {
+    Cursor { bytes: std.bytes.Bytes.new(), base: 0, unit: 0, fresh: false, next: 0, stop: 0, at: [], rows: 0, from: 0, crs: false, utf8: .Unknown, parts: [] }
 }
+/// Goes on with another file.
+pub fn Cursor.enter(mut c: Cursor, s: Scan) { while c.parts.len() < s.columns.len() { c.parts.push(base.Register.new()) } }
 pub fn Cursor.open(mut c: Cursor, s: Scan, unit: u64) {
     c.unit = unit
     c.fresh = true
 }
 
 /// Reads the unit and finds the first row that begins in it.
-fn Cursor.start(mut c: Cursor, s: Scan) needs { std.sys.Fs } fails { base.Error } {
+fn Cursor.start(mut c: Cursor, s: Scan, src: base.Source) needs { std.sys.Fs } fails { base.Error } {
     // The byte before tells whether a row begins right here.
     let before: u64 = if c.unit > 0 { 1 } else { 0 }
     let from = s.from + c.unit * UNIT
@@ -244,12 +252,12 @@ fn Cursor.start(mut c: Cursor, s: Scan) needs { std.sys.Fs } fails { base.Error 
     c.fresh = false
     c.base = from - before
     c.bytes.clear()
-    s.read(c.base, std.num.min(before + n + AHEAD, s.size - c.base), mut c.bytes)?
+    s.read(src, c.base, std.num.min(before + n + AHEAD, s.size - c.base), mut c.bytes)?
     c.stop = before + n
     let _ = s.tell(c.unit, c.bytes, before)
     c.next = 0
     if c.unit > 0 {
-        let quoted = s.quoted(c.unit)?
+        let quoted = s.quoted(src, c.unit)?
         let b = c.bytes.view_of()
         c.next = if b[0] == '\n' && !quoted { 1 } else { next_row(b, 1, c.stop, quoted) }
     }
@@ -257,8 +265,8 @@ fn Cursor.start(mut c: Cursor, s: Scan) needs { std.sys.Fs } fails { base.Error 
 /// How far the file is read.
 fn Cursor.end(c: Cursor) -> u64 { c.base + c.bytes.len() }
 
-pub fn Cursor.next(mut c: Cursor, s: Scan) -> u64 needs { std.sys.Fs } fails { base.Error } {
-    if c.fresh { c.start(s)? }
+pub fn Cursor.next(mut c: Cursor, s: Scan, src: base.Source) -> u64 needs { std.sys.Fs } fails { base.Error } {
+    if c.fresh { c.start(s, src)? }
     let width = s.fields.len()
     let most = std.num.max(std.num.min(MOST, FIELDS / width), 1)
     base.grow(mut c.at, most * width + SPARE, 0)
@@ -269,11 +277,11 @@ pub fn Cursor.next(mut c: Cursor, s: Scan) -> u64 needs { std.sys.Fs } fails { b
         let b = split(c.bytes, c.next, to, c.stop, s.how.sep, width, most, mut c.at.view_of_mut())
         c.bytes.truncate(to)
         if b.stop is .Long {
-            fail s.broken(", row ${s.row_of(c.base + b.next)?} has more fields than the file has columns, $width\n  put a value that contains the separator in quotes")
+            fail s.broken(", row ${s.row_of(src, c.base + b.next)?} has more fields than the file has columns, $width\n  put a value that contains the separator in quotes")
         }
         if b.odd {
             for k in 0..b.rows * width {
-                if !sound(c.bytes, c.at[k].to_u64(), c.at[k + 1].to_u64() - 1, s.how.sep) { fail s.torn(c.base + c.at[k].to_u64())? }
+                if !sound(c.bytes, c.at[k].to_u64(), c.at[k + 1].to_u64() - 1, s.how.sep) { fail s.torn(src, c.base + c.at[k].to_u64())? }
             }
         }
         if b.rows > 0 {
@@ -285,13 +293,13 @@ pub fn Cursor.next(mut c: Cursor, s: Scan) -> u64 needs { std.sys.Fs } fails { b
             return b.rows
         }
         // The row goes on after what is read.
-        if c.end() >= s.size { fail s.torn(c.base + c.next)? }
-        if to - c.next > LONGEST { fail s.broken(", row ${s.row_of(c.base + c.next)?} is longer than 256 MiB\n  is a quote missing?") }
-        s.read(c.end(), std.num.min(s.size - c.end(), to), mut c.bytes)?
+        if c.end() >= s.size { fail s.torn(src, c.base + c.next)? }
+        if to - c.next > LONGEST { fail s.broken(", row ${s.row_of(src, c.base + c.next)?} is longer than 256 MiB\n  is a quote missing?") }
+        s.read(src, c.end(), std.num.min(s.size - c.end(), to), mut c.bytes)?
     }
 }
 
-pub fn Cursor.load(mut c: Cursor, s: Scan, i: u64) needs { std.sys.Fs } fails { base.Error } {
+pub fn Cursor.load(mut c: Cursor, s: Scan, src: base.Source, i: u64) needs { std.sys.Fs } fails { base.Error } {
     let field = s.fields[s.columns[i]]
     let f = Fields { at: c.at, rows: c.rows, width: s.fields.len(), column: s.columns[i], crs: c.crs }
     c.parts[i].rows = c.rows
@@ -319,7 +327,7 @@ pub fn Cursor.load(mut c: Cursor, s: Scan, i: u64) needs { std.sys.Fs } fails { 
     c.parts[i].nulls = nulls > 0
     if bad is .Some(row) {
         let v = f.value(c.bytes, row, s.how)
-        let place = ", row ${s.row_of(c.base + v.from)?}, column \"${field.name}\": "
+        let place = ", row ${s.row_of(src, c.base + v.from)?}, column \"${field.name}\": "
         if field.ty is .String { fail s.broken("${place}the text is not UTF-8") }
         let text = std.text.from_utf8_lossy(c.bytes.view_of()[v.from..std.num.min(v.to, v.from + 60)])
         fail s.broken("$place`$text` is not ${article(field.ty)}, the type that samples of the file showed")
