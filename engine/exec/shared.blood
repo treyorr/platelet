@@ -108,9 +108,7 @@ fn Seen.known_until(s: Seen, nodes: [Node], ids: [u64]) -> u64 {
 /// Notes that a step has run, and marks it if someone comes back to it.
 @inline(never)
 fn Seen.passed(mut s: Seen, nodes: [Node], i: u64, id: u64, marks: bool, mut out: Vec<Node>) {
-    let dear = false
-    for n in nodes[1..i + 1] { if n is .Call { name, .. } { dear = dear || name == "join" || name == "group_by" || name == "unique" || name == "concat" || name == "sort" } }
-    if !dear { return }
+    if !is_dear(nodes[0..i + 1]) { return }
     while s.met.len() <= id { s.met.push(false) }
     if s.met[id] { return }
     s.met[id] = true

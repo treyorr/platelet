@@ -16,15 +16,13 @@ fn lighten(mut f: Flow, mut g: Flow, mut st: Store, j: Joined, args: [Node]) -> 
         if g.settled() || ours.share > MOST { return false }
         if !f.settled() { settle(mut f, mut st, ALL)? }
         let (left, right) = keys_for(mut f, mut g, j, args)?
-        let index = known(f, mut st, left, j.nulls_equal, f.share, theirs.rows)?
-        g.tests.push(g.prog.met(index, right, false))
+        ask(f, mut g, mut st, left, right, j.nulls_equal, theirs.rows, false)?
         return false
     }
     if f.settled() || (!only && (how is .Left || theirs.share > MOST)) { return false }
     if !g.settled() { settle(mut g, mut st, ALL)? }
     let (left, right) = keys_for(mut f, mut g, j, args)?
-    let index = known(g, mut st, right, j.nulls_equal, g.share, ours.rows)?
-    f.tests.push(f.prog.met(index, left, how is .Anti))
+    ask(g, mut f, mut st, right, left, j.nulls_equal, ours.rows, how is .Anti)?
     only
 }
 /// A side that still has this much of what it once had is taken to have the keys of nearly all rows of the other.
@@ -45,6 +43,61 @@ fn keys_for(mut f: Flow, mut g: Flow, j: Joined, args: [Node]) -> (Vec<Emit>, Ve
     }
     (left, right)
 }
+/// The same for a right side that has a plan with joins or groups of its own: the test becomes a filter at its end, which then moves to
+/// where its rows come from. Answers the steps to run for it.
+@inline(never)
+fn ahead(mut f: Flow, mut st: Store, j: Joined, args: [Node]) -> Option<Vec<Node>> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let .Some(how) = j.how else { return .None }
+    if how is .Full || j.once_left || j.once_right || any_wide(args[1..])? { return .None }
+    let .Plan { schema, nodes } = args[0] else { return .None }
+    if !is_dear(nodes) { return .None }
+    let ours = f.guess(st)?
+    if ours.share > MOST { return .None }
+    let source = start(nodes[0], mut st)?
+    if ours.rows * 2.0 > source.guess(st)?.rows { return .None }
+    if !f.settled() { settle(mut f, mut st, ALL)? }
+    let Schema { fields, .. } = Schema.decode(schema)?
+    let g = Flow.new(.Nothing, Columns.of(move fields), Rel.none())
+    let (left, right) = keys_for(mut f, mut g, j, args)?
+    let conditions: Vec<Node> = []
+    for x in askable(f, mut st, left, j.nulls_equal, source.had.to_f64(), false)? {
+        let options: Vec<base.Literal> = [.Int(x.index.to_i64())]
+        for k in x.from..x.to { options.push(.Int(right[k].ty.number().to_i64())) }
+        conditions.push(.Call { name: "among", args: args[1 + j.keys + x.from..1 + j.keys + x.to].to_vec(), options: move options })
+    }
+    let steps = nodes.clone()
+    steps.push(filter_step(conditions))
+    .Some(ordered(move steps, st.frames)?)
+}
+/// Whether a plan has more to do than to read, filter and compute.
+fn is_dear(nodes: [Node]) -> bool {
+    for n in nodes { if n is .Call { name, .. } { if name == "join" || name == "group_by" || name == "unique" || name == "concat" || name == "sort" { return true } } }
+    false
+}
+
+/// Tests the rows of `to`, about `asks` of them, for the keys that `from` has, or if `lost`, that it doesn't have.
+fn ask(from: Flow, mut to: Flow, mut st: Store, keys: [Emit], others: Vec<Emit>, nulls_equal: bool, asks: f64, lost: bool) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    for x in askable(from, mut st, keys, nulls_equal, asks, lost)? { to.tests.push(to.prog.met(x.index, others[x.from..x.to].to_vec(), lost)) }
+}
+/// An index of the keys `from..to` of a join.
+@derive(Copy)
+struct Asked { index: u64, from: u64, to: u64 }
+fn askable(from: Flow, mut st: Store, keys: [Emit], nulls_equal: bool, asks: f64, lost: bool) -> Vec<Asked> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let out: Vec<Asked> = []
+    // One of several keys alone may tell most rows, and is looked up in no time.
+    if keys.len() > 1 && !lost {
+        for i in 0..keys.len() {
+            if !is_int(keys[i].ty) && !(keys[i].ty is .Date) { continue }
+            let index = known(from, mut st, keys[i..i + 1], nulls_equal, from.share, asks)?
+            let density = st.indexes[index].words[0].density()
+            if density > 0.5 { continue }
+            st.indexes[index].share = density
+            out.push(Asked { index, from: i, to: i + 1 })
+        }
+    }
+    out.push(Asked { index: known(from, mut st, keys, nulls_equal, from.share, asks)?, from: 0, to: keys.len() })
+    out
+}
 /// Keeps an index of the keys that a flow has.
 fn known(f: Flow, mut st: Store, keys: [Emit], nulls_equal: bool, share: f64, asks: f64) -> u64 needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let x = Index { types: [k.ty for k in keys], nulls_equal, words: [], texts: [], share }
@@ -64,12 +117,19 @@ fn Flow.guess(mut f: Flow, st: Store) -> Size needs { std.sys.Fs, std.tasks.Task
         whole.file = f.file.clone()
         f.had = with_input<u64>(whole, st, []) { _, s => .Ok(s.total()) }?
     }
-    let share: f64 = 1.0
-    for t in f.tests { share *= chance(f.prog, st, t) }
+    let share = f.chances(st)
     Size { rows: f.had.to_f64() * share, share: f.share * share }
 }
 
-/// A guess at how many rows pass a test.
+/// A guess at how many rows pass all tests.
+fn Flow.chances(f: Flow, st: Store) -> f64 {
+    let share: f64 = 1.0
+    // A plan that is only checked has no indexes.
+    if st.dry { return share }
+    for t in f.tests { share *= chance(f.prog, st, t) }
+    share
+}
+/// The same for one test.
 fn chance(p: Program, st: Store, i: u64) -> f64 {
     match p.ops[i].act {
         .Met { row, lost } => {

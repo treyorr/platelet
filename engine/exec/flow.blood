@@ -143,7 +143,7 @@ fn settle(mut f: Flow, mut st: Store, limit: u64) needs { std.sys.Fs, std.tasks.
             let t = keep(f, st, f.emits(live), f.fields(live), limit)?
             let n: u64 = 0
             for b in t.blocks { n += b.rows }
-            if f.had > 0 { f.share *= std.num.min(n.to_f64() / f.had.to_f64(), 1.0) }
+            f.share *= if f.kind is .Table { std.num.min(n.to_f64() / std.num.max(f.rel.rows, 1).to_f64(), 1.0) } else if f.had > 0 { std.num.min(n.to_f64() / f.had.to_f64(), 1.0) } else { f.chances(st) }
             f.rel = Rel.of(st.add(move t))
             // Rows without columns still count.
             f.rel.rows = n

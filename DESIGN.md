@@ -360,7 +360,9 @@ cut. If a key has several rows, their numbers lie next to each other in ascendin
 **Rows that can't match are never held.** If a side is still to be read or filtered when a join comes, the engine guesses how many rows each
 side has: those of the file or frame, times a fixed fraction for each condition. The side with fewer runs first, and if it has lost a fifth
 of its rows or more, its keys become a test for the scan of the other, beside that one's own filters. So a fact table behind a chain of filtered dimensions is
-held only as far as the query needs it, and its other columns are decoded only where a key was found. For integers within 256 places
+held only as far as the query needs it, and its other columns are decoded only where a key was found. If the right
+side is a plan with joins or groups of its own, the test becomes a filter at that plan's end and moves as any other does, so a `group_by` there never sees rows
+whose groups no one asks for. Of several keys, one that alone tells more than half of the rows is tested first. For integers within 256 places
 for each key, or 8 for each row that asks, the test is a bitmap. A guess can cost time but never changes the result, and it depends on nothing but the plan and the input. The left
 side of a left or full join keeps the rows that match nothing, and `validate` looks at all rows, so those stay. A semi or anti
 join whose left side is the larger one is nothing but such a test, and holds none of its rows.

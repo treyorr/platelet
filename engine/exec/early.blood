@@ -135,7 +135,7 @@ fn is_calm(n: Node) -> bool {
 fn never_fails(name: str) -> bool {
     let role = try { function(name)?.role } catch { base.Error { .. } => Role.Cast }
     match role {
-        .Compare(_) | .Between | .IsIn | .And | .Or | .Not | .IsNull | .IsNotNull | .IsNan | .FillNull | .Coalesce | .When => true,
+        .Compare(_) | .Between | .IsIn | .Among | .And | .Or | .Not | .IsNull | .IsNotNull | .IsNan | .FillNull | .Coalesce | .When => true,
         .Contains | .StartsWith | .EndsWith | .Lower | .Upper | .Strip | .LenChars | .Part(_) => true,
         _ => false,
     }

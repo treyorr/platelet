@@ -326,6 +326,8 @@ fn group_by(mut f: Flow, mut st: Store, args: [Node], keys: u64, want: Wanted, f
     }
     let r = reduce_all(mut f, mut st, vals, calls.nodes)?
     let g = Flow.over(st, move r.rel)
+    // Fewer rows have fewer keys, more or less.
+    g.share = f.share * f.chances(st)
     let fields: Vec<base.Field> = []
     let ops: Vec<u64> = []
     for i in 0..keys {

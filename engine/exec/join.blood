@@ -71,8 +71,9 @@ fn Joined.needs(j: Joined, args: [Node], right: [base.Field], want: Wanted) -> W
 fn join(mut f: Flow, mut st: Store, args: [Node], options: [base.Literal], want: Wanted) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let a = About.of(f.cols.fields, args, options, want)?
     let g: Vec<Flow> = []
-    other(args[0], mut st, a.needs, mut g)?
-    if !st.dry { if lighten(mut f, mut g[0], mut st, a.join, args)? { return f.numbers.clear() } }
+    let early: Option<Vec<Node>> = if st.dry { .None } else { ahead(mut f, mut st, a.join, args)? }
+    if early is .Some(steps) { evaluate(steps, mut st, a.needs, mut g)? } else { other(args[0], mut st, a.needs, mut g)? }
+    if !st.dry && early is .None { if lighten(mut f, mut g[0], mut st, a.join, args)? { return f.numbers.clear() } }
     meet(mut f, mut g[0], mut st, a.join, args, want)?
 }
 /// A join, and what it needs of the other frame.

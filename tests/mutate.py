@@ -47,6 +47,8 @@ MUTATIONS = [
              'for b in x { out.push("$b,") }', 'out.push("${x.len()}")'),
     Mutation("shared_needs", "rows that are shared have only the columns that their first user reads",
              "while seen.survey(marked, given, Wanted.new(true))? { marked = with_needs(marked, seen) }", ""),
+    Mutation("full_ahead", "a full join loses the rows of a right side with steps of its own that match nothing",
+             "if how is .Full || j.once_left || j.once_right || any_wide(args[1..])? { return .None }", "if any_wide(args[1..])? { return .None }"),
     Mutation("half_or", "one side of an | is taken for all of it",
              "let .Some(y) = move b else { return .None }", "let .Some(y) = move b else { return .Some(x) }"),
     Mutation("csv_quotes", "a unit of a CSV file doesn't know that it begins within quotes",

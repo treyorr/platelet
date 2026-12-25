@@ -226,6 +226,24 @@ for how in ("inner", "left", "full", "semi", "anti"):
         .join(f.big.filter(pl.col("w") > 5), left_on="k", right_on="id", how=how)), shapes=("65", "1025"))
     frame(f"join {how}/reduced, keys that are expressions", lambda pl, f, how=how: (
         f.t.select("id", "i").filter(pl.col("id") < 9).join(f.big.filter(pl.col("w") > 5), left_on=pl.col("id") + 30, right_on=pl.col("id").cast(pl.Int32) + 1, how=how)), shapes=("65",))
+# The keys of the left side move into what the right side is made of.
+DEEP = {
+    "groups": lambda pl, t: t.group_by("k", "i").agg(pl.col("x").max(), n=pl.col("id").min()),
+    "groups by another key": lambda pl, t: t.group_by("i").agg(pl.col("k").max(), pl.col("id").min()).sort("i"),
+    "a join": lambda pl, t: t.select("id", "k", "i").join(t.select("id", "x"), on="id", how="left"),
+    "a sorted slice": lambda pl, t: t.select("id", "k", "i").sort("i", "id").head(30),
+    "a window": lambda pl, t: t.select("id", "k", "i").sort("id").with_columns(m=pl.col("i").max().over("k"), before=pl.col("id").shift(1)),
+    "unique rows": lambda pl, t: t.select("k", "i").unique(["k", "i"]).sort("k", "i"),
+    "a new key": lambda pl, t: t.select("id", "k", "i").sort("id").with_columns(k=pl.col("k") % 3),
+    "a concat": lambda pl, t: pl.concat([t.select("id", "k", "i"), t.select("id", "k", "i").head(9)]),
+}
+for how in ("inner", "left", "full", "semi", "anti"):
+    for name, deep in DEEP.items():
+        for on in (["k"], ["k", "i"]):
+            frame(f"join {how}/keys move into {name}, by {' and '.join(on)}", lambda pl, f, how=how, on=on, deep=deep: (
+                f.t.select("k", "i", a="id").filter(pl.col("a") % 7 == 0, pl.col("a") > 3, pl.col("a") < 50).join(deep(pl, f.t), on=on, how=how)), shapes=("65", "1025"))
+
+
 def shared(pl, f):
     return f.t.select("id", "k", "i", "s").filter(pl.col("id") > 2).join(f.r.select("k", "w"), on="k", how="left").with_columns(n=pl.col("i") * 2)
 

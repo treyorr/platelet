@@ -127,6 +127,9 @@ struct Shard<K> { heads: Vec<u32>, keys: Vec<K>, heap: Vec<u8>, starts: Vec<u32>
 /// Whether no key has two rows. Null keys count if they are equal.
 pub fn Lookup.once<K>(ix: Lookup<K>) -> bool { ix.unique }
 
+/// Which part of the places between the least and the greatest key has one, if the index is a bitmap.
+pub fn Lookup.density<K>(ix: Lookup<K>) -> f64 { if ix.bits.len() == 0 { 1.0 } else { base.count_bits(ix.bits).to_f64() / ix.span.to_f64() } }
+
 /// The keys of a unit by shard, and where each shard ends.
 struct Dealt<K> { keys: Vec<K>, at: Vec<u32>, ends: Vec<u32> }
 
