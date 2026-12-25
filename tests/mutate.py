@@ -88,7 +88,7 @@ MUTATIONS = [
     Mutation("known_stale", "groups found through one dictionary are reused for the next",
              "if known.dict != l.dict || known.ids.len() < dict.len() {", "if known.ids.len() < dict.len() {"),
     Mutation("deaf_index", "the hash index never hears of the groups that numbers found in an array",
-             "    leave_direct<K>(mut ix, g)\n", ""),
+             "hash_from_now<K>(mut ix, g)\n    for i in 0..codes", "for i in 0..codes"),
     Mutation("long_block", "a row's number tells its block although the last one is longer than the others",
              "if rows > BLOCK || (b + 1 < blocks && rows != BLOCK)", "if b + 1 < blocks && rows != BLOCK"),
     Mutation("empty_register", "a key that is widened is read from a register that nobody filled",
@@ -199,6 +199,16 @@ MUTATIONS = [
              "s.plain(start_of(h.low) + w * 64 + left.trailing_zeros())", "s.plain(start_of(h.low) + left.trailing_zeros())"),
     Mutation("picks_part", "every part of a list is looked up from the start",
              "list.view_of()[k * PICKS..k * PICKS + out.len()]", "list.view_of()[0..out.len()]"),
+    Mutation("rise_break", "keys that stop to ascend between two batches are still taken to ascend",
+             "if (keys[0] ^ mask) < (last ^ mask) || !ascends(", "if !ascends("),
+    Mutation("reach_overlaps", "units whose ranges overlap are not combined",
+             "if all[i + 1].0 < key { return .None }", "if all[i + 1].0 < key && all.len() > 99 { return .None }"),
+    Mutation("border_twice", "a group that units share is written by each of them",
+             "without[l.units[i]].push(l.groups[i])", "if i > 9 { without[l.units[i]].push(l.groups[i]) }"),
+    Mutation("border_lost", "a group that units share has only the rows of the first",
+             "for i in 1..l.units.len() {\n        for c", "for i in 2..l.units.len() {\n        for c"),
+    Mutation("rise_forgotten", "groups that were numbered without an index are missing from it",
+             "if !(ix.mode is .Hashed) && g.keys.len() > 0 {", "if ix.mode is .Direct && g.keys.len() > 0 {"),
 ]
 
 

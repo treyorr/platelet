@@ -363,6 +363,12 @@ table only says which unit that was.
 Whole numbers within a range of 65,536 in a unit's first batch find their group in an array and aren't hashed. The unit goes over to hashing, and puts the groups it has into
 the index, once a key is outside of that range or comes as a dictionary code. Until then the index knows nothing of the array's groups.
 
+**Keys that ascend** are common: rows come sorted by an order's number, or in the order of time. As long as each key of a unit is at least as large as the one
+before it, a group is told from the last one by a comparison, without array or hash, and the unit is never given up. A batch that breaks the order is undone and goes the
+usual way. If the keys of the units lie in ranges that don't overlap, sorted inside or not, two units share a group only where one range ends and the next begins. Only those groups are
+combined, and every unit writes its own to the result, which is first-seen order already, and frees them. Query 18 of PDS-H has 15M such groups at scale factor
+10; it takes less than half of the time and memory that it took with partitions. A null key, a text or several keys rule this out.
+
 Packing several keys is slow, so a unit first numbers the values of each key by itself. The numbers are the digits of a code that finds
 the group in a list, and only a new group is packed. If more than 262,144 codes are possible, the unit packs from there on.
 

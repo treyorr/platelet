@@ -220,7 +220,7 @@ def test_validate_sees_rows_that_match_nothing(pl):
 def test_ctrl_c_stops_a_query():
     out = run("""
 import os, signal, threading, time, numpy as np, platelet as pl, pyarrow as pa
-f = pl.from_arrow(pa.table({"k": np.arange(12_000_000) * 7919}))
+f = pl.from_arrow(pa.table({"k": np.arange(12_000_000) * 7919 % 12_000_017}))
 def press():
     time.sleep(.08)
     global at
@@ -232,7 +232,7 @@ try:
     print("finished")
 except KeyboardInterrupt:
     print(time.perf_counter() - at)
-print(len(f.filter(pl.col("k") < 7919 * 5).collect()))
+print(len(f.filter(pl.col("k") < 5).collect()))
 """, BLOOD_THREADS="1")
     late, after = out.split()
     assert float(late) < 0.3 and after == "5"  # about 0.05 when the machine is idle
@@ -346,3 +346,66 @@ def test_semi_and_anti_joins_with_keys_in_clusters(pl, type, gap):
     for how, rows in (("semi", found), ("anti", ~found)):
         got = pl.from_arrow(left).join(pl.from_arrow(right), on="k", how=how)
         assert pa.table(got.collect())["row"].to_pylist() == np.flatnonzero(rows).tolist()
+
+
+def rising_keys(name, n, rng):
+    """Keys that ascend all the way, most of the way or in each part only. A unit of `n` rows in memory has 65,536 to 131,072 of them."""
+    steps = np.cumsum(rng.integers(0, 3, n)) - n // 2
+    long = np.repeat(np.arange(n // 50_000 + 1), 50_000)[:n]
+    parts = np.arange(n) // 65_536
+    return {
+        "ascends": lambda: steps,
+        "a group spans units": lambda: np.repeat(np.arange(9) * 7, n // 9 + 1)[:n],
+        "one group": lambda: np.full(n, -3),
+        "many small and few long": lambda: np.sort(np.where(rng.random(n) < 0.5, long * 1_000_000, steps)),
+        "descends": lambda: -steps,
+        "breaks once": lambda: np.concatenate([steps[: n - 7], steps[:7]]),
+        "breaks in the first batch": lambda: np.concatenate([steps[100:200], steps[:100], steps[200:]]),
+        "each unit starts again": lambda: np.arange(n) % 65_536 // 2,
+        "each batch starts again": lambda: np.arange(n) % 16_384 * 5,
+        "units overlap by one group": lambda: np.arange(n) // 2 - parts * 2,
+        "shuffled in each unit": lambda: np.concatenate([rng.permutation(p) for p in np.array_split(steps, np.arange(65_536, n, 65_536))]),
+        "parts out of order": lambda: np.concatenate([steps[parts == p] for p in rng.permutation(parts[-1] + 1)]),
+        "ends of the range": lambda: np.sort(np.concatenate([np.repeat([-(2**63), 2**63 - 1, -1, 0], 100), rng.integers(-(2**63), 2**63 - 1, n - 400)])),
+    }[name]()
+
+
+@pytest.mark.parametrize("shape", ["ascends", "a group spans units", "one group", "many small and few long", "descends", "breaks once", "breaks in the first batch",
+                                   "each unit starts again", "each batch starts again", "units overlap by one group", "shuffled in each unit", "parts out of order", "ends of the range"])
+@pytest.mark.parametrize("form", ["memory", "file", "nulls", "float", "unsigned", "date"])
+def test_groups_of_keys_that_ascend(pl, tmp_path, shape, form):
+    """Units whose keys lie in ranges of their own aren't combined, but for the group where one ends and the next begins."""
+    n = 700_000
+    rng = np.random.default_rng(len(shape))
+    k = rising_keys(shape, n, rng)
+    if form == "float":
+        k = k.astype("f8") / 4
+    elif form == "unsigned":
+        k = k.astype("u8")
+    elif form == "date":
+        k = pa.array((k % 2**31).astype("i4")).cast(pa.date32())
+    v = rng.integers(-(2**40), 2**40, n)
+    t = pa.table({"k": pa.array(k, mask=(np.arange(n) % 100_003 == 5) if form == "nulls" else None), "v": pa.array(v, mask=rng.random(n) < 0.1),
+                  "f": pa.array(rng.integers(0, 1000, n) / 8), "s": pa.array([f"text number {x}" for x in (v % 1000).tolist()])})
+    if form == "file":
+        pq.write_table(t, tmp_path / "t.parquet", row_group_size=100_000)
+    ours = pl.scan_parquet(tmp_path / "t.parquet") if form == "file" else pl.from_arrow(t).lazy()
+    aggs = lambda x: [x.len().alias("n"), *[getattr(x.col("v"), f)().alias(f) for f in ("sum", "min", "max", "mean", "count", "first", "last", "std")],  # noqa: E731
+                      x.col("f").sum().alias("fs"), x.col("f").max().alias("fm")]
+    text = lambda x: [x.col("s").min().alias("least"), x.col("v").sum().alias("sum")]  # noqa: E731
+    for some in (aggs, text):
+        got = pa.table(ours.group_by("k").agg(*some(pl)).collect())
+        want = polars.from_arrow(t).group_by("k", maintain_order=True).agg(*some(polars)).to_arrow()
+        assert got["k"].cast(want["k"].type).combine_chunks().equals(want["k"].combine_chunks())
+        for c in want.column_names[1:]:
+            if c in ("mean", "std"):
+                np.testing.assert_allclose(got[c].to_numpy(), want[c].to_numpy(), rtol=1e-9)
+            else:
+                assert got[c].cast(want[c].type).combine_chunks().equals(want[c].combine_chunks()), c
+
+
+def test_keys_that_ascend_in_each_batch_of_a_lone_unit(pl):
+    """A unit that is alone is not combined with anything, so a group that it opened twice would stay."""
+    k = np.arange(32_768) % 16_384
+    got = pa.table(pl.from_arrow(pa.table({"k": k})).group_by("k").agg(pl.len().alias("n")).collect())
+    assert got["k"].to_pylist() == list(range(16_384)) and set(got["n"].to_pylist()) == {2}

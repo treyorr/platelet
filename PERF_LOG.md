@@ -71,3 +71,16 @@ Tried and dropped:
   opened pages leave the cache and take new memory. The limit is eight.
 - Combining groups on one thread only up to 8,192 partial groups. It helps a million rows with many groups, but `scan_mem` (50M rows, 100 groups) took 5.5%
   longer: several threads had to visit 1,024 partitions of 191 units for 19,000 groups. The limit now also grows with the number of partitions.
+
+### Groups of keys that ascend
+
+Kept. q18 groups 60M rows by `l_orderkey`, by which the file is sorted. 45% of its time went into partitions and into combining units that have no group
+in common. Now a unit whose keys ascend needs no hash table, and units with key ranges of their own are not combined. New time / old time:
+
+| | time | peak memory |
+|---|--:|--:|
+| q18, SF 10 | 0.442 (382.6 to 169.3 ms) | 0.49 (1,200 to 584 MiB) |
+| q18, SF 1 | 0.620 | 0.77 |
+| 25 core queries, none of which has such keys | 0.997 | 1.00 |
+
+Group-bys with shuffled keys, 1M and 3M rows with 10 to 3M groups: 1.006 from files, 1.009 in memory.

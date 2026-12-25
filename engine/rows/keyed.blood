@@ -77,14 +77,29 @@ fn Keyed.assign<K: Key + std.Copy>(mut k: Keyed, lanes: [base.Lane], n: u64, row
     }
     assign<K>(Key.loaded<K>(k.columns[keys]), k.columns[keys].heap, [], row, mut g, mut ix, mut out)
 }
+/// Groups keys that have ascended so far and still do.
+@inline(always)
+fn rising<K: Key + std.Copy>(ks: [K], row: u64, signed: bool, mut g: Groups<K>, mut ix: Index, mut out: [u32]) -> bool {
+    if !(ix.mode is .Rising) && (!(ix.mode is .Open) || g.keys.len() > 0) { return false }
+    if !Key.rises<K>(ks, row, signed, mut g, mut out) { return false }
+    ix.mode = .Rising
+    true
+}
 fn assign_column<K: Key + std.Copy>(l: base.Lane, r: base.Register, n: u64, row: u64, mut known: Known, mut g: Groups<K>, mut ix: Index, mut out: [u32]) {
     if !by_code(l) {
         let ks = Key.key_slice<K>(l, r, n)
         let flags = key_flags(l, r)
+        if flags.len() == 0 && rising<K>(ks, row, l.ty.kind() is .Int, mut g, mut ix, mut out) { return }
         if !(l.ty.kind() is .Float) && Key.direct_assign<K>(ks, flags, row, l.ty.kind() is .Int, mut g, mut ix, mut out) { return }
+        if ix.mode is .Rising { hash_from_now<K>(mut ix, g) }
         return assign<K>(ks, l.heap, flags, row, mut g, mut ix, mut out)
     }
     let dict = Key.dict<K>(l)
+    if (ix.mode is .Open || ix.mode is .Rising) && !Key.slow_hash<K>() && r.flags().len() == 0 {
+        let ks: Vec<K> = Vec.filled(n, Key.blank<K>())
+        base.gather<K>(dict, r.codes.view_of()[0..n], mut ks.view_of_mut())
+        if rising<K>(ks, row, l.ty.kind() is .Int, mut g, mut ix, mut out) { return }
+    }
     if known.dict != l.dict || known.ids.len() < dict.len() {
         known.ids = Vec.filled(dict.len(), NONE)
         known.dict = l.dict

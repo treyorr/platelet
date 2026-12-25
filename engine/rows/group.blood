@@ -68,6 +68,7 @@ struct Part<K> {
     order: Vec<u32>         // group ids by partition
     ends: Vec<u32>          // where each partition ends in `order`
     runs: Vec<Run<K>>       // the rows that aren't in a group yet
+    reach: Option<Reach>
 }
 struct Run<K> { heap_id: u32, rows: Rest<K>, ends: Vec<u32> }   // where each partition ends in `rows`
 
@@ -123,16 +124,19 @@ impl<K: Key + std.Copy + std.Storable> base.Sink<GroupWorker<K>, Part<K>> for Gr
         }
         else {
             aggregate<K>(s, lanes, n, mut w)?
-            w.spilling = !s.texts && mostly_distinct(w.hits + n, w.groups.keys.len(), expected)
+            w.spilling = !s.texts && !(w.index.mode is .Rising) && mostly_distinct(w.hits + n, w.groups.keys.len(), expected)
         }
         w.hits += n
     }
     fn close(s: Group<K>, mut w: GroupWorker<K>) -> Part<K> fails { base.Error } {
         for c in 0..s.cells.len() { if w.narrow[c] { w.groups.cells[c] = wide(w.groups.cells[c]) } }
         let groups = std.mem.replace(mut w.groups, Groups.new<K>(0, s.seed))
-        let (order, ends) = partition_groups(groups, s.part_bits)
         end_run<K>(s, mut w)
-        Part<K> { rows: w.hits, heap_id: 0, groups: move groups, order: move order, ends: move ends, runs: std.mem.take(mut w.runs) }
+        let reach: Option<Reach> = if w.runs.len() == 0 && !s.texts { reach_of<K>(groups, s.types) } else { .None }
+        // Units whose keys ascend are likely to have groups of their own, and then nothing asks for partitions.
+        let none: Vec<u32> = []
+        let (order, ends) = if w.index.mode is .Rising { (none.clone(), move none) } else { partition_groups(groups, s.part_bits) }
+        Part<K> { rows: w.hits, heap_id: 0, groups: move groups, order: move order, ends: move ends, runs: std.mem.take(mut w.runs), reach }
     }
 }
 
@@ -281,6 +285,15 @@ pub fn finish<K: Key + std.Copy>(s: Group<K>, move parts: Vec<Part<K>>) -> Vec<b
         }
         return [fill_all<K>(s, [move t])?]
     }
+    if borders<K>(parts) is .Some(links) {
+        for l in links { join_border<K>(mut parts, l, s.cells) }
+        return fill_apart<K>(s, move parts, links)?
+    }
+    std.tasks.par_for_chunks_mut(mut parts.view_of_mut(), 1) { _, mut p => if p[0].ends.len() == 0 {
+        let (order, ends) = partition_groups(p[0].groups, s.part_bits)
+        p[0].order = move order
+        p[0].ends = move ends
+    } }
     let heaps: Vec<Vec<u8>> = []
     for p in mut parts {
         p.heap_id = heaps.len().to_u32()

@@ -1,0 +1,124 @@
+/// Group-bys whose units have groups of their own. The key of a table that is sorted, or was written over time, lies in another range in each unit, so
+/// two units share the key where one range ends and the next begins at most. Nothing is left to combine but those.
+namespace rows
+
+/// The least and the greatest key of a unit in the order of its type, and their groups.
+@derive(Copy)
+struct Reach { low: u64, high: u64, low_at: u32, high_at: u32 }
+
+/// Nothing if there is more than one key, or one that is null or a text.
+@overflow(wrap)
+fn reach_of<K: Key + std.Copy>(g: Groups<K>, types: [base.Type]) -> Option<Reach> {
+    if types.len() != 1 || Key.slow_hash<K>() || g.null != NONE || g.keys.len() == 0 { return .None }
+    let mask: u64 = if types[0].kind() is .Int { 1u64 << 63 } else { 0 }
+    let first = Key.number<K>(g.keys[0]) ^ mask
+    let r = Reach { low: first, high: first, low_at: 0, high_at: 0 }
+    for i in 0..g.keys.len() {
+        let k = Key.number<K>(g.keys[i]) ^ mask
+        if k < r.low { r = Reach { low: k, low_at: i.to_u32(), ..r } }
+        if k > r.high { r = Reach { high: k, high_at: i.to_u32(), ..r } }
+    }
+    .Some(r)
+}
+
+/// A key that several units have: the first of them, and which group it is in each.
+struct Link { units: Vec<u64>, groups: Vec<u32> }
+
+/// The keys that units share, or nothing if their ranges overlap.
+fn borders<K: std.Copy>(parts: [Part<K>]) -> Option<Vec<Link>> {
+    let all: Vec<(u64, u64, u64)> = []
+    for u in 0..parts.len() {
+        if parts[u].groups.keys.len() == 0 && parts[u].runs.len() == 0 { continue }
+        let .Some(r) = parts[u].reach else { return .None }
+        all.push((r.low, r.high, u))
+    }
+    all.sort()
+    let out: Vec<Link> = []
+    let i: u64 = 0
+    while i + 1 < all.len() {
+        let key = all[i].1
+        if all[i + 1].0 < key { return .None }
+        let j = i + 1
+        while j < all.len() && all[j].0 == key {
+            j += 1
+            // More units may follow only if this one has no other key.
+            if all[j - 1].1 != key { break }
+        }
+        if j > i + 1 {
+            let units: Vec<u64> = [all[k].2 for k in i..j]
+            units.sort()
+            let l = Link { units: move units, groups: [] }
+            for u in l.units { if parts[u].reach is .Some(r) { l.groups.push(if r.high == key { r.high_at } else { r.low_at }) } }
+            out.push(move l)
+        }
+        i = if j > i + 1 { j - 1 } else { i + 1 }
+    }
+    .Some(move out)
+}
+
+/// Gives the first unit of a link all that the others know of the group, in the order of the units.
+fn join_border<K: std.Copy>(mut parts: Vec<Part<K>>, l: Link, cells: [Cell]) {
+    for i in 1..l.units.len() {
+        for c in 0..cells.len() {
+            let w = cells[c].fold.width()
+            let at = l.groups[i].to_u64() * w
+            let state = parts[l.units[i]].groups.cells[c].slice(at, at + w)
+            let none: Vec<u8> = []
+            merge(cells[c].fold, [l.groups[0]], [0], state, [], mut parts[l.units[0]].groups.cells[c].view_of_mut(), mut none)
+        }
+    }
+}
+
+/// Units that become one block of the result.
+struct Filled<K> { parts: Vec<Part<K>>, without: Vec<Vec<u32>>, rows: u64, block: Vec<base.Block>, bad: Vec<base.Error> }
+
+/// The result, in first-seen order: that of the units, and in each that of its groups. A unit's groups are freed when they are written.
+fn fill_apart<K: Key + std.Copy>(s: Group<K>, move parts: Vec<Part<K>>, links: [Link]) -> Vec<base.Block> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let without: Vec<Vec<u32>> = [[] for _ in parts]
+    for l in links { for i in 1..l.units.len() { without[l.units[i]].push(l.groups[i]) } }
+    for w in mut without { w.sort() }
+    let all: Vec<Filled<K>> = []
+    let u: u64 = 0
+    for p in move parts {
+        let n = p.groups.keys.len() - without[u].len()
+        let full = if all.len() == 0 { true } else { all[all.len() - 1].rows > 0 && all[all.len() - 1].rows + n > base.BLOCK }
+        if full { all.push(Filled<K> { parts: [], without: [], rows: 0, block: [], bad: [] }) }
+        let at = all.len() - 1
+        all[at].rows += n
+        all[at].parts.push(move p)
+        all[at].without.push(std.mem.take(mut without[u]))
+        u += 1
+    }
+    std.tasks.par_for_chunks_mut(mut all.view_of_mut(), 1) { _, mut f => if !base.Caller.stopped() {
+        match try fill_units<K>(s, f[0]) {
+            .Ok(b) => f[0].block.push(move b),
+            .Err(e) => f[0].bad.push(move e),
+        }
+        f[0].parts = []
+    } }
+    if base.Caller.stopped() { fail base.stopped() }
+    let out: Vec<base.Block> = []
+    for f in move all {
+        for e in move f.bad { fail move e }
+        for b in move f.block { out.push(move b) }
+    }
+    out
+}
+fn fill_units<K: Key + std.Copy>(s: Group<K>, f: Filled<K>) -> base.Block fails { base.Error } {
+    let out = base.Block { rows: f.rows, cols: [base.Column.sized(o.ty, f.rows) for o in s.outs] }
+    let at: Vec<u32> = [i.to_u32() for i in 0..f.rows]
+    let done: u64 = 0
+    for i in 0..f.parts.len() {
+        let g = f.parts[i].groups
+        let from: u64 = 0
+        for k in 0..f.without[i].len() + 1 {
+            let to = if k < f.without[i].len() { f.without[i][k].to_u64() } else { g.keys.len() }
+            if from < to {
+                for o in 0..s.outs.len() { put_column<K>(s.outs[o], 1, g, [], from, to, at.view_of()[done..done + to - from], mut out.cols[o])? }
+                done += to - from
+            }
+            from = to + 1
+        }
+    }
+    out
+}
