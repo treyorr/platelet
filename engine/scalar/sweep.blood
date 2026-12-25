@@ -71,14 +71,18 @@ fn sweep(parts: [Vec<u8>], a: Arg, n: u64, mut out: [u64]) {
         return
     }
     let first = parts[0].view_of()
-    let small = short()
     // Where long texts lie. They have to ascend, and to fill at least half of the buffer from the first to the last.
     let lo = std.u64.MAX
     let hi: u64 = 0
     let sum: u64 = 0
+    let brief: u64 = 0
     let ascend = true
     for i in 0..n {
-        if a.views[i].len() <= base.INLINE || !base.has(a.valid, i) { continue }
+        if !base.has(a.valid, i) { continue }
+        if a.views[i].len() <= base.INLINE {
+            brief += 1
+            continue
+        }
         let at = a.views[i].at()
         ascend = ascend && at >= hi
         lo = std.num.min(lo, at)
@@ -86,29 +90,71 @@ fn sweep(parts: [Vec<u8>], a: Arg, n: u64, mut out: [u64]) {
         sum += a.views[i].len()
     }
     let whole = sum > 0 && ascend && sum >= (hi - lo) / 2
+    if !whole || (brief > 0 && first.len <= base.INLINE) { one_by_one(parts, a, n, whole, mut out) }
+    if whole && hi - lo >= first.len { across(parts, a, n, lo, hi, mut out) }
+}
+
+/// Searches every text by itself, or if `brief`, those that lie in their views.
+fn one_by_one(parts: [Vec<u8>], a: Arg, n: u64, brief: bool, mut out: [u64]) {
+    let small = short()
     for i in 0..n {
         let len = a.views[i].len()
-        if len < first.len || (whole && len > base.INLINE) || !base.has(a.valid, i) { continue }
+        if len < parts[0].len() || (brief && len > base.INLINE) || !base.has(a.valid, i) { continue }
         spill(a.views[i], mut small)
         if chained(parts, text_of(a.views[i], a.heap, small), 0) { out[i >> 6] |= 1u64 << (i & 63) }
     }
-    if !whole { return }
-    let from = lo
+}
+
+/// Searches `lo..hi` of the buffer, where the long texts lie in order. A place is looked at more closely if three bytes of the first literal are
+/// there. Two would often do, but not in prose, where common words share them. The search goes on after a hit without
+/// starting anew, so its time hardly depends on how many there are.
+fn across(parts: [Vec<u8>], a: Arg, n: u64, lo: u64, hi: u64, mut out: [u64]) requires parts.len() > 0 {
+    let first = parts[0].view_of()
+    let m = first.len
+    let (x, y, z) = probes(first)
+    let (p, q, r) = (first[x], first[y], first[z])
+    let heap = a.heap
+    // The places where the literal may begin, and the end of the text that had the last hit.
+    let ends = hi - m + 1
+    let past = lo
     let row: u64 = 0
-    loop {
-        let at = std.bytes.find(a.heap, from, hi, first)
-        if at + first.len > hi { return }
-        while row < n && (a.views[row].len() <= base.INLINE || !base.has(a.valid, row) || a.views[row].at() + a.views[row].len() <= at) { row += 1 }
-        if row == n { return }
-        let start = a.views[row].at()
-        let end = start + a.views[row].len()
-        // Between two texts there may be bytes that belong to none, and a hit may reach across.
-        if at < start {
-            from = start
-            continue
+    let block = lo
+    while block < ends {
+        let hits: u64 = 0
+        if block + 64 <= ends {
+            hits = ((std.simd.u8x64.load(heap, block + x) == p) & (std.simd.u8x64.load(heap, block + y) == q) & (std.simd.u8x64.load(heap, block + z) == r)).bitmask()
+        } else {
+            for i in 0..ends - block { if heap[block + i + x] == p && heap[block + i + y] == q && heap[block + i + z] == r { hits |= 1u64 << i } }
         }
-        if at + first.len <= end && (parts.len() == 1 || chained(parts, a.heap[start..end], at - start)) { out[row >> 6] |= 1u64 << (row & 63) }
-        from = end
-        row += 1
+        while hits != 0 {
+            let at = block + hits.trailing_zeros()
+            hits &= hits - 1
+            if at < past || (m > 3 && !same(heap, at, first)) { continue }
+            while row < n && (a.views[row].len() <= base.INLINE || !base.has(a.valid, row) || a.views[row].at() + a.views[row].len() <= at) { row += 1 }
+            if row == n { return }
+            let start = a.views[row].at()
+            let end = start + a.views[row].len()
+            // Between two texts there may be bytes that belong to none, and a hit may reach across.
+            if at < start || at + m > end { continue }
+            if parts.len() == 1 || chained(parts, heap[start..end], at - start) { out[row >> 6] |= 1u64 << (row & 63) }
+            past = end
+        }
+        block += 64
     }
+}
+
+/// Three places in a literal that tell it from most other text. They are all of it if it has no more than three bytes.
+fn probes(t: [u8]) -> (u64, u64, u64) requires t.len > 0 {
+    if t.len < 4 { return (0, t.len / 2, t.len - 1) }
+    let (x, y) = std.bytes.find_pair_offsets(t)
+    let z: u64 = 0
+    while z + 1 < t.len && (z == x || z == y || t[z] == t[x] || t[z] == t[y]) { z += 1 }
+    (x, y, z)
+}
+/// Whether `t`, of four bytes or more, is at `at`.
+@inline(always)
+fn same(heap: [u8], at: u64, t: [u8]) -> bool {
+    let m = t.len
+    if m < 8 { return std.bytes.load_u32_le(heap, at) == std.bytes.load_u32_le(t, 0) && std.bytes.load_u32_le(heap, at + m - 4) == std.bytes.load_u32_le(t, m - 4) }
+    std.bytes.load_u64_le(heap, at) == std.bytes.load_u64_le(t, 0) && std.bytes.load_u64_le(heap, at + m - 8) == std.bytes.load_u64_le(t, m - 8) && (m <= 16 || std.bytes.starts_with(heap[at..at + m], t))
 }

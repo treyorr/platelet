@@ -589,6 +589,28 @@ def test_contains_finds_what_polars_finds(pl, tmp_path, pattern, shape):
     assert rows(pl) == rows(polars)
 
 
+@pytest.mark.parametrize("letters", ["ab", "abc\n", "aé€", "special qut"])
+def test_contains_finds_what_python_finds(pl, letters):
+    """Literals of every length, in texts that lie one after another, with hits at every place in a block and across the ends of texts."""
+    import random
+    r = random.Random(letters)
+    texts = ["".join(r.choices(letters, k=r.choice([3, 13, 14, 40, 64, 65, 130]))) for _ in range(3000)]
+    long = [t if len(t.encode()) > 12 else t + "a" * 13 for t in texts]
+    holes = [None if r.random() < 0.3 else t for t in texts]
+    for rows in (texts, long, holes, long[:1], long[:2]):
+        f = pl.DataFrame({"i": list(range(len(rows))), "s": rows})
+        parts = [t for t in rows if t]
+        for size in [1, 2, 3, 4, 5, 7, 8, 9, 12, 13, 15, 16, 17, 24, 40]:
+            for _ in range(3):
+                t = r.choice(parts)
+                at = r.randrange(max(len(t) - size, 0) + 1)
+                literal = t[at:at + size]
+                for g, want in ((f, rows), (f.filter(pl.col("i") % 3 != 0), [t for i, t in enumerate(rows) if i % 3])):
+                    got = pa.table(g.select(hit=pl.col("s").str.contains(literal, literal=True)).collect())["hit"].to_pylist()
+                    assert got == [None if t is None else literal in t for t in want], (literal, size)
+
+
+
 @pytest.mark.parametrize("nulls", [False, True])
 @pytest.mark.parametrize("ty", ["int", "float", "text", "date"])
 def test_counting_what_a_join_found(pl, nulls, ty):

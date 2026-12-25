@@ -360,7 +360,8 @@ after all, because a filter before may have dropped all that have it.
 
 **`contains` searches a batch at once.** Its texts mostly lie one after another in the same buffer. If they do, in order and filling at least half of it, one search runs over
 the buffer and each hit is assigned to its row; a hit that reaches across the end of a text doesn't count. A search in each text by itself spends most of its time on
-starting. A pattern of nothing but literals with `.*` between them needs no regular expression engine: it asks for the literals in this order on one line.
+starting. The one search compares three bytes of the literal at 64 places at a time, and never starts anew after a hit. With two bytes, as is usual, prose has too many
+places that look right: one order comment in five has the `p.c` of "special" in a word such as "packages". A pattern of nothing but literals with `.*` between them needs no regular expression engine: it asks for the literals in this order on one line.
 
 **A count needs no values.** If all that is asked of a joined column is how many of its values aren't null, the row list of its side already tells, as long as the
 column itself has no nulls. Then no value is fetched.

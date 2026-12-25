@@ -5,7 +5,7 @@ Ratios are platelet / Polars unless a line says otherwise, so above 1 is worse. 
 
 ## State
 
-Blood 0.0.23. Against the engine at the start of the branch (`bench/ab.py`, new time / old time): PDS-H SF 10 time 0.69 and memory 0.84, SF 1 time 0.68 and memory 0.94,
+Blood 0.0.23. Against the engine at the start of the branch (`bench/ab.py`, new time / old time): PDS-H SF 10 time 0.68 and memory 0.84, SF 1 time 0.68 and memory 0.94,
 core suite time 0.98 (products of measured steps).
 The published comparison with Polars in `docs/benchmarks.md` is still that of 0.1.0 (SF 10 time 0.90, SF 1 time 1.02).
 
@@ -272,7 +272,7 @@ memory, sums of one column of each side, in ms (`k` is dense or 60 random bits, 
 ### The size of the wheel
 
 Linux x86-64 has the largest, and new joins would have left 25 KB below the limit of 2.2 MB. `squeeze.py` compresses wheels again with zopfli, which only looks longer for the same
-format: 77 KB less on macOS. What else was tried, for the macOS library compressed with gzip:
+format: 2,185,058 to 2,109,256 bytes on Linux x86-64, and 2,076,972 to 1,999,494 on macOS. `--icf=all` in place of `safe` saved 307 bytes and was dropped. What else was tried, for the macOS library compressed with gzip:
 
 | | KB | core suite |
 |---|--:|--:|
@@ -284,3 +284,22 @@ format: 77 KB less on macOS. What else was tried, for the macOS library compress
 
 Blood can't build a library for C with a profile (PGO). std's fork is compiled for each kind of worker (137 KB); a version on top of `par_for_chunks_mut` would be a third of
 that, but the thread that called may then not run a worker itself, and it is the one that has to notice Ctrl-C.
+
+### Search for text
+
+Kept. A quarter of the CPU time of q13 was `std.bytes.find` over order comments, at 2.4 GB/s a core. It compares two bytes of the literal, and prose is full of places where those
+two are right by chance: "special" is told by `p.c`, which "packages" has as well. It also starts anew after each hit. `sweep` now does the search itself, with three bytes at 64
+places at a time and no restart. 3M order comments (146 MB) in memory, one thread, ms:
+
+| | before | after | Polars |
+|---|--:|--:|--:|
+| `special.*requests` | 59.6 | 22.8 | 61.0 |
+| `special` | 50.8 | 14.3 | 43.6 |
+| `packages` | 50.4 | 17.6 | 38.3 |
+| `green` (in no row) | 57.2 | 7.3 | 36.9 |
+| `the` (in half of the rows) | 90.2 | 33.0 | 44.2 |
+| `x` | 20.5 | 21.9 | 37.2 |
+
+q13 at SF 10: 168.5 to 140.5 ms. The other queries and the core suite are the same.
+
+A look at CPU time per step showed 8.5 to 9.2 of 10 cores busy in all large steps at SF 10, so there is no idle time left to win by better scheduling.
