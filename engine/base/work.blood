@@ -62,7 +62,12 @@ pub fn in_order<T>(move lots: Vec<Lot<T>>) -> Vec<T> needs { Caller } fails { Er
         let (_, e) = move x
         fail move e
     }
-    all.sort_by { a, b => a.0.cmp(b.0) }
+    // Every number is there once, so each goes straight to its place. A sort would be compiled for every `T`, which was a tenth of all our code.
+    let i: u64 = 0
+    while i < all.len() {
+        let to = all[i].0
+        if to == i { i += 1 } else { all.swap(i, to) }
+    }
     let out: Vec<T> = Vec.with_capacity(all.len())
     for d in move all {
         let (_, x) = move d

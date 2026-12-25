@@ -80,7 +80,7 @@ MUTATIONS = [
     Mutation("null_mask", "filters keep rows whose value is null",
              "if x.valid.len() != 0 { bits &= x.valid[w] }", ""),
     Mutation("unit_order", "units are merged in reverse",
-             "all.sort_by { a, b => a.0.cmp(b.0) }", "all.reverse()"),
+             "let to = all[i].0", "let to = all.len() - 1 - all[i].0"),
     Mutation("spill_first", "groups of a spilled unit get the wrong first row",
              "for i in old..g.keys.len() { g.first[i] = r.rows[a + g.first[i].to_u64()] }", ""),
     Mutation("unit_from", "every unit of a large row group starts at the same row",
