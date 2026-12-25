@@ -1,0 +1,94 @@
+/// Leaves rows out of one side of a join before they are held, by asking whether the other side has their keys.
+///
+/// The side that has few rows is run first, and its keys become a test of the other, like any that a filter adds. The join itself goes on as if
+/// nothing had happened: rows that would have met nothing are gone, and the order of the others is the same.
+namespace exec
+
+/// Tests the rows of one side of a join for the keys of the other, if that may leave many out. Answers whether nothing is left to join.
+@inline(never)
+fn lighten(mut f: Flow, mut g: Flow, mut st: Store, j: Joined, args: [Node]) -> bool needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let .Some(how) = j.how else { return false }
+    if how is .Full || j.once_left || j.once_right || (f.settled() && g.settled()) || any_wide(args[1..])? { return false }
+    let only = how is .Semi || how is .Anti
+    let (ours, theirs) = (f.guess(st)?, g.guess(st)?)
+    if ours.rows < theirs.rows {
+        // Rows on the left that aren't there can't be missed on the right, whatever the join is.
+        if g.settled() || ours.share > MOST { return false }
+        if !f.settled() { settle(mut f, mut st, ALL)? }
+        let (left, right) = keys_for(mut f, mut g, j, args)?
+        let index = known(f, mut st, left, j.nulls_equal, f.share)?
+        g.tests.push(g.prog.met(index, right, false))
+        return false
+    }
+    if f.settled() || (!only && (how is .Left || theirs.share > MOST)) { return false }
+    if !g.settled() { settle(mut g, mut st, ALL)? }
+    let (left, right) = keys_for(mut f, mut g, j, args)?
+    let index = known(g, mut st, right, j.nulls_equal, g.share)?
+    f.tests.push(f.prog.met(index, left, how is .Anti))
+    only
+}
+/// A side that still has this much of what it once had is taken to have the keys of nearly all rows of the other.
+const MOST: f64 = 0.8
+
+/// The keys of both sides, in the types in which they are compared.
+fn keys_for(mut f: Flow, mut g: Flow, j: Joined, args: [Node]) -> (Vec<Emit>, Vec<Emit>) fails { base.Error } {
+    let left: Vec<Emit> = []
+    let right: Vec<Emit> = []
+    for i in 0..j.keys {
+        let a = lower(mut f, args[1 + i])?
+        let x = typed(mut f.prog, a)?
+        let b = lower(mut g, args[1 + j.keys + i])?
+        let y = typed(mut g.prog, b)?
+        let ty = key_type(x, y)?
+        left.push(Emit { op: x.op, ty })
+        right.push(Emit { op: y.op, ty })
+    }
+    (left, right)
+}
+/// Keeps an index of the keys that a flow has.
+fn known(f: Flow, mut st: Store, keys: [Emit], nulls_equal: bool, share: f64) -> u64 needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let x = Index { types: [k.ty for k in keys], nulls_equal, words: [], texts: [], share }
+    if keys.len() == 1 && !(keys[0].ty.kind() is .Text) { x.words = [hold<u64>(f, st, keys, nulls_equal, .Known)?] } else { x.texts = [hold<base.View>(f, st, keys, nulls_equal, .Known)?] }
+    st.indexes.push(move x)
+    st.indexes.len() - 1
+}
+
+/// About how many rows come out of a flow, and how many that is of those that were there at first.
+@derive(Copy)
+struct Size { rows: f64, share: f64 }
+fn Flow.guess(mut f: Flow, st: Store) -> Size needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if f.settled() { return Size { rows: f.rel.rows.to_f64(), share: f.share } }
+    if f.kind is .Table { f.had = f.rel.rows }
+    if f.had == 0 {
+        let whole = Flow.new(f.kind, Columns.of([]), Rel.none())
+        whole.file = f.file.clone()
+        f.had = with_input<u64>(whole, st, []) { _, s => .Ok(s.total()) }?
+    }
+    let share: f64 = 1.0
+    for t in f.tests { share *= chance(f.prog, st, t) }
+    Size { rows: f.had.to_f64() * share, share: f.share * share }
+}
+
+/// A guess at how many rows pass a test.
+fn chance(p: Program, st: Store, i: u64) -> f64 {
+    match p.ops[i].act {
+        .Met { row, lost } => {
+            let share = if p.ops[row].act is .Seek { index, .. } { st.indexes[index].share } else { 1.0 }
+            if lost { 1.0 - share * 0.5 } else { share }
+        },
+        .Apply { f, args } => match f {
+            .And => chance(p, st, args[0]) * chance(p, st, args[1]),
+            .Or => std.num.min(chance(p, st, args[0]) + chance(p, st, args[1]), 1.0),
+            .Not => 1.0 - chance(p, st, args[0]),
+            .Compare(op) => {
+                let known = p.ops[args[0]].act is .Constant { .. } || p.ops[args[1]].act is .Constant { .. }
+                match op { .Eq => if known { 0.05 } else { 0.1 }, .Ne => 0.95, _ => if known { 0.4 } else { 0.5 } }
+            },
+            .IsIn(set) => std.num.min((set.words.len() + set.views.len()).to_f64() * 0.05, 0.5),
+            .Contains(_) | .StartsWith(_) | .EndsWith(_) => 0.1,
+            .IsNull | .IsNan => 0.05,
+            _ => 0.5,
+        },
+        _ => 0.5,
+    }
+}

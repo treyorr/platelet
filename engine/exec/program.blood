@@ -5,6 +5,8 @@ enum Act {
     Lane(u64)                                       // a column of the source
     Constant { word: u64, text: str, null: bool }
     Apply { f: scalar.Function, args: Vec<u64> }
+    Seek { index: u64, keys: Vec<Emit> }            // the row that an index of the store has for keys, in `codes`
+    Met { row: u64, lost: bool }                    // whether that is one, or none
 }
 /// `seen` is the type that integers among the arguments are taken for, whatever their own is: widening changes no value
 /// in flight. `about` is the leftmost column in it, `plain` that it is nothing but that column, and `shown` is the function,
@@ -25,6 +27,14 @@ fn Program.add(mut p: Program, key: str, move op: Op) -> u64 {
 
 fn Program.lane(mut p: Program, i: u64, f: base.Field) -> u64 { p.add("lane $i", Op { act: .Lane(i), ty: f.ty, seen: f.ty, note: f.note.clone(), about: f.name.clone(), shown: "" }) }
 
+/// Whether an index has a row for keys, or if `lost`, that it has none.
+fn Program.met(mut p: Program, index: u64, keys: Vec<Emit>, lost: bool) -> u64 {
+    let blank = Op { act: .Lane(0), ty: .Boolean, seen: .Boolean, note: "", about: "", shown: "" }
+    let words: Vec<str> = ["${k.op} ${k.ty.name()}" for k in keys]
+    let row = p.add("seek $index ${std.text.join(words, " ")}", Op { act: .Seek { index, keys: keys.clone() }, ty: .UInt32, seen: .UInt32, ..blank.clone() })
+    p.add("met $row $lost", Op { act: .Met { row, lost }, ..blank })
+}
+
 /// Every operation that these need, themselves included.
 fn Program.reach(p: Program, from: [u64]) -> Vec<bool> {
     let used: Vec<bool> = [false for _ in p.ops]
@@ -33,7 +43,12 @@ fn Program.reach(p: Program, from: [u64]) -> Vec<bool> {
     while i > 0 {
         i -= 1
         if !used[i] { continue }
-        if p.ops[i].act is .Apply { args, .. } { for a in args { used[a] = true } }
+        match p.ops[i].act {
+            .Apply { args, .. } => for a in args { used[a] = true },
+            .Seek { keys, .. } => for k in keys { used[k.op] = true },
+            .Met { row, .. } => used[row] = true,
+            _ => (),
+        }
     }
     used
 }

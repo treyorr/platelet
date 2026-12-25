@@ -11,7 +11,7 @@ fn matched(left: [i64], right: [i64], how: How) -> Pairs needs { std.tasks.Tasks
     let types: Vec<base.Type> = [.Int64]
     let sink = Hold.new<u64>(types, false)
     let v = base.TableView { width: 1, rows: [right.len()], cols: [r.blocks[0].cols[0].view()] }
-    let index: Vec<Lookup<u64>> = [lookup<u64>(sink, base.pour<HoldWorker<u64>, Held<u64>, Hold<u64>>(v, sink)?, true)?]
+    let index: Vec<Lookup<u64>> = [lookup<u64>(sink, base.pour<HoldWorker<u64>, Held<u64>, Hold<u64>>(v, sink)?, .Rows)?]
     let w = base.TableView { width: 1, rows: [left.len()], cols: [l.blocks[0].cols[0].view()] }
     let probe = Probe<u64> { types, nulls_equal: false, how, index }
     pairs<u64>(how, index[0], base.pour<ProbeWorker, Met, Probe<u64>>(w, probe)?)?

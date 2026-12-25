@@ -172,6 +172,17 @@ def test_filters_move_below_joins(pl):
     assert late[0].startswith("frame") and late[1].startswith("join") and late[-1].startswith("filter"), late
 
 
+def test_validate_sees_rows_that_match_nothing(pl):
+    few = pl.from_arrow(pa.table({"k": [1, 2, 3, 4], "a": [1, 1, 1, 9]})).filter(pl.col("a") > 8)
+    twice = pl.from_arrow(pa.table({"k": [4, 5, 5, 6, 7, 8], "b": [1, 1, 1, 1, 1, 1]})).filter(pl.col("b") > 0)
+    for how in ("inner", "left"):
+        assert few.join(twice, on="k", how=how).rows() == [(4, 9, 1)]
+        with pytest.raises(pl.PlateletError, match="on the right have the same"):
+            few.join(twice, on="k", how=how, validate="m:1").collect()
+        with pytest.raises(pl.PlateletError, match="on the left have the same"):
+            twice.join(few, on="k", how=how, validate="1:m").collect()
+
+
 def test_ctrl_c_stops_a_query():
     out = run("""
 import os, signal, threading, time, numpy as np, platelet as pl, pyarrow as pa

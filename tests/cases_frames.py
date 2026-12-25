@@ -205,6 +205,27 @@ frame("filter/behind a group_by", lambda pl, f: (
     f.t.group_by("k").agg(pl.col("i").sum(), n=pl.col("i").max()).filter(pl.col("k") > 1, pl.col("n") > 2).sort("k")), shapes=("65", "1025"))
 frame("filter/a join that is filtered twice", lambda pl, f: (
     f.t.select("id", "k").join(f.r.select("k", "i"), on="k").filter(pl.col("i") > 10).join(f.t.select("id", "j"), on="id").filter(pl.col("j") > 0, pl.col("i") < 14)))
+# One side is filtered, so its keys are looked for in the other before that is held. `few` filters less than `fewer`.
+KEYS = {"int": ["k"], "id": ["id"], "text": ["s"], "float": ["x"], "two": ["k", "s"], "two ints": ["k", "i"]}
+for how in ("inner", "left", "full", "semi", "anti"):
+    for name, on in KEYS.items():
+        for nulls_equal in (False, True):
+            def sides(pl, f, on=on):
+                fewer = f.t.select(*on, a=pl.col("id") + 0 if "id" in on else pl.col("id")).filter(pl.col("a") % 3 == 0, pl.col("a") > 5, pl.col("a") < 40)
+                few = f.t.select(*on, b=pl.col("id") * 2).filter(pl.col("b") != 7)
+                return fewer, few
+            label = f"by {name}{', nulls_equal' if nulls_equal else ''}"
+            frame(f"join {how}/right side reduced {label}", lambda pl, f, how=how, on=on, eq=nulls_equal, sides=sides: (
+                sides(pl, f)[0].join(sides(pl, f)[1], on=on, how=how, nulls_equal=eq)), shapes=("65", "all_null"))
+            frame(f"join {how}/left side reduced {label}", lambda pl, f, how=how, on=on, eq=nulls_equal, sides=sides: (
+                sides(pl, f)[1].join(sides(pl, f)[0], on=on, how=how, nulls_equal=eq)), shapes=("65", "all_null"))
+    frame(f"join {how}/reduced to nothing", lambda pl, f, how=how: (
+        f.t.select("id", "k").filter(pl.col("id") < 0).join(f.big.filter(pl.col("w") > 5), on="id", how=how)), shapes=("65", "0"))
+    frame(f"join {how}/reduced one after the other", lambda pl, f, how=how: (
+        f.r.filter(pl.col("i") == 10).select("k").join(f.t.select("id", "k").filter(pl.col("id") > 3), on="k", how=how)
+        .join(f.big.filter(pl.col("w") > 5), left_on="k", right_on="id", how=how)), shapes=("65", "1025"))
+    frame(f"join {how}/reduced, keys that are expressions", lambda pl, f, how=how: (
+        f.t.select("id", "i").filter(pl.col("id") < 9).join(f.big.filter(pl.col("w") > 5), left_on=pl.col("id") + 30, right_on=pl.col("id").cast(pl.Int32) + 1, how=how)), shapes=("65",))
 frame("join semi/a key that is an expression", lambda pl, f: f.t.select("id", "i").join(f.r, left_on=pl.col("i") % 5, right_on=pl.col("k") + 1, how="semi"))
 frame("join full/keys that are expressions", lambda pl, f: f.t.select("id", "i").join(f.r, left_on=pl.col("i") % 5, right_on=pl.col("k") + 1, how="full"))
 frame("join inner/keys that are expressions", lambda pl, f: f.t.select("id", "i").join(f.r, left_on=pl.col("i") % 5, right_on=pl.col("k") + 1))

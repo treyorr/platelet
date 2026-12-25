@@ -6,7 +6,7 @@ namespace exec
 enum Kind { Nothing, Parquet, Csv, Table }
 
 /// Only the one that `kind` names is in use; the others are empty and cost nothing.
-struct Input { kind: Kind, parquet: parquet.Scan, csv: platelet.csv.Scan, table: base.TableScan }
+struct Input { indexes: [Index], kind: Kind, parquet: parquet.Scan, csv: platelet.csv.Scan, table: base.TableScan }
 struct Cursor { parquet: parquet.Cursor, csv: platelet.csv.Cursor, table: base.TableCursor }
 
 fn Input.units(s: Input) -> u64 { match s.kind { .Parquet => s.parquet.units(), .Csv => s.csv.units(), _ => s.table.units() } }

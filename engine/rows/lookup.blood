@@ -13,6 +13,12 @@ const SMALL: u64 = 131072
 /// In a table that keys index directly, the places for each row there may be, and the places that never are too many.
 const SPARSE: u64 = 8
 const NARROW: u64 = 65536
+/// Where only the presence of a key matters, a place is one bit, so there can be more of them for each key.
+const SCARCE: u64 = 256
+
+/// What an index is asked for: the rows of each key, only whether none has two, or only which keys there are.
+@derive(Copy, Eq)
+pub enum Need { Rows, Once, Known }
 
 /// The sink that keeps the keys of one side, a lane each. Unless `nulls_equal`, rows with a null among their keys match nothing.
 pub struct Hold<K> { pub types: Vec<base.Type>, pub nulls_equal: bool, pub blank: K }
@@ -111,7 +117,8 @@ const LOST: u64 = 18446744073709551615
 
 /// The keys of one side, and the rows of each. `direct`: a key's distance from `low` is its place, and the bits from `shift` on are the
 /// shard. Otherwise the hash from `shift` on is. The last shard is that of the null key.
-pub struct Lookup<K> { rows: u64, unique: bool, direct: bool, low: u64, span: u64, shift: u64, seed: base.Seed, shards: Vec<Shard<K>> }
+/// If `bits` has any, it has one for each place, and there are no shards.
+pub struct Lookup<K> { rows: u64, unique: bool, direct: bool, low: u64, span: u64, shift: u64, seed: base.Seed, shards: Vec<Shard<K>>, bits: Vec<u64> }
 /// `heads` has a row for each place, or `NOWHERE`. If a key has several rows, they are numbers instead, and those of number `i` are
 /// `list[starts[i]..starts[i + 1]]`. Hashed keys are at their places in `keys`.
 struct Shard<K> { heads: Vec<u32>, keys: Vec<K>, heap: Vec<u8>, starts: Vec<u32>, list: Vec<u32> }
@@ -122,8 +129,8 @@ pub fn Lookup.once<K>(ix: Lookup<K>) -> bool { ix.unique }
 /// The keys of a unit by shard, and where each shard ends.
 struct Dealt<K> { keys: Vec<K>, at: Vec<u32>, ends: Vec<u32> }
 
-/// Builds the index. Without `lists`, it only knows whether a key is there.
-pub fn lookup<K: Key + std.Copy + std.Storable>(s: Hold<K>, sides: [Held<K>], lists: bool) -> Lookup<K> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+/// Builds the index.
+pub fn lookup<K: Key + std.Copy + std.Storable>(s: Hold<K>, sides: [Held<K>], need: Need) -> Lookup<K> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
     let begins: Vec<u64> = []
     let rows: u64 = 0
     let keys: u64 = 0
@@ -140,12 +147,21 @@ pub fn lookup<K: Key + std.Copy + std.Storable>(s: Hold<K>, sides: [Held<K>], li
     }
     if rows >= NONE.to_u64() { fail too_long(rows) }
     let number = s.types.len() == 1 && !(s.types[0].kind() is .Text) && !(s.types[0].kind() is .Float)
-    let direct = number && keys > 0 && high - low < std.num.max(keys * SPARSE, NARROW)
-    let ix = Lookup<K> { rows, unique: true, direct, low: 0, span: 0, shift: 63, seed: base.Caller.seed(), shards: [] }
+    let bare = need is .Known && nulls.len() == 0
+    let direct = number && keys > 0 && high - low < std.num.max(keys * (if bare { SCARCE } else { SPARSE }), NARROW)
+    let ix = Lookup<K> { rows, unique: true, direct, low: 0, span: 0, shift: 63, seed: base.Caller.seed(), shards: [], bits: [] }
     let count: u64 = 1
     if direct {
         ix.low = low ^ (if s.types[0].kind() is .Int { TOP } else { 0 })
         ix.span = high - low + 1
+        if bare {
+            let bits: Vec<u64> = Vec.filled(base.words(ix.span), 0)
+            let part = std.num.max(bits.len() / 32 + 1, 4096)
+            let first = ix.low
+            std.tasks.par_for_chunks_mut(mut bits.view_of_mut(), part) { k, mut out => mark_keys<K>(sides, first.wrapping_add(k * part * 64), mut out) }
+            ix.bits = move bits
+            return ix
+        }
         let want = if keys > SMALL { std.num.min(keys / SHARD_ROWS, 1u64 << MAX_SHARD_BITS) } else { 1 }
         ix.shift = 0
         while (1u64 << ix.shift) * want < ix.span { ix.shift += 1 }
@@ -162,7 +178,7 @@ pub fn lookup<K: Key + std.Copy + std.Storable>(s: Hold<K>, sides: [Held<K>], li
         dealt = base.in_order(std.tasks.run_workers(units.width()) { _ => deal_worker<K>(ix, count, sides, units) })?
     }
     let q = base.Queue.of(count)
-    let made = base.in_order(std.tasks.run_workers(q.width()) { _ => shard_worker<K>(ix, count, sides, dealt, begins, lists, q) })?
+    let made = base.in_order(std.tasks.run_workers(q.width()) { _ => shard_worker<K>(ix, count, sides, dealt, begins, need is .Rows, q) })?
     for m in move made {
         let (shard, once) = move m
         ix.unique = ix.unique && once
@@ -334,8 +350,25 @@ fn enlarge<K: Key + std.Copy + std.Storable>(ix: Lookup<K>, keys: u64, size: u64
     }
 }
 
+/// Sets the bits of the keys that `out` has a place for.
+fn mark_keys<K: Key + std.Copy>(sides: [Held<K>], low: u64, mut out: [u64]) { for h in sides { mark_in<K>(h.keys, low, mut out) } }
+@inline(never)
+@overflow(wrap)
+fn mark_in<K: Key + std.Copy>(keys: [K], low: u64, mut out: [u64]) {
+    let n = out.len() * 64
+    for k in keys {
+        let place = Key.number<K>(k) - low
+        if place < n { out[place >> 6] |= 1u64 << (place & 63) }
+    }
+}
+
 /// Finds a batch of keys. Those whose flag isn't set are null.
 fn seek<K: Key + std.Copy>(ix: Lookup<K>, keys: [K], heap: [u8], valid: [u64], mut out: [u64]) requires keys.len == out.len {
+    if ix.bits.len() > 0 {
+        seek_bits<K>(keys, ix.low, ix.bits, mut out)
+        if valid.len() > 0 { for i in 0..out.len() { if !set(valid, i) { out[i] = LOST } } }
+        return
+    }
     if ix.direct {
         if ix.shards.len() == 2 { seek_near<K>(keys, ix.low, ix.shards[0].heads, mut out) } else { seek_direct<K>(ix, keys, mut out) }
     } else { seek_hashed<K>(ix, keys, heap, mut out) }
@@ -346,6 +379,15 @@ fn seek<K: Key + std.Copy>(ix: Lookup<K>, keys: [K], heap: [u8], valid: [u64], m
 }
 @inline(always)
 fn found(shard: u64, head: u32) -> u64 { if head == NONE { LOST } else { (shard << 32) | head.to_u64() } }
+@inline(never)
+@overflow(wrap)
+fn seek_bits<K: Key + std.Copy>(keys: [K], low: u64, bits: [u64], mut out: [u64]) requires keys.len == out.len {
+    let n = bits.len() * 64
+    for i in 0..keys.len() {
+        let place = Key.number<K>(keys[i]) - low
+        out[i] = if place < n && (bits[place >> 6] >> (place & 63)) & 1 == 1 { 0 } else { LOST }
+    }
+}
 @inline(never)
 @overflow(wrap)
 fn seek_near<K: Key + std.Copy>(keys: [K], low: u64, heads: [u32], mut out: [u64]) requires keys.len == out.len {
@@ -405,6 +447,27 @@ fn seek_hashed<K: Key + std.Copy>(ix: Lookup<K>, keys: [K], heap: [u8], mut out:
     }
 }
 
+/// What looking up batches needs.
+pub struct Seeker { loaded: Vec<base.Register>, hits: Vec<u64> }
+pub fn Seeker.new() -> Seeker { Seeker { loaded: [], hits: [] } }
+/// Looks up the keys of a batch, which are of the types that the index was made from. `w.hits` gets what `seek` answers.
+fn seek_lanes<K: Key + std.Copy>(ix: Lookup<K>, types: [base.Type], nulls_equal: bool, lanes: [base.Lane], n: u64, mut w: Seeker) {
+    while w.loaded.len() < types.len() + 1 { w.loaded.push(base.Register.new()) }
+    base.grow(mut w.hits, base.BATCH, 0)
+    let direct = types.len() == 1 && key_direct(lanes[0])
+    let k = if direct { 0 } else { load_keys(types, nulls_equal, lanes, n, mut w.loaded) }
+    let ks = if direct { Key.key_slice<K>(lanes[0], w.loaded[0], n) } else { Key.loaded<K>(w.loaded[k]) }
+    let heap = if k == 0 { lanes[0].heap } else { w.loaded[k].heap.view_of() }
+    let flags = if direct { lanes[0].valid } else { w.loaded[k].flags() }
+    seek<K>(ix, ks, heap, flags, mut w.hits.slice_mut(0, n))
+}
+/// The row of each key of a batch, or `NOWHERE`. Unless no key has two rows, all it says is whether there is one.
+pub fn seek_rows<K: Key + std.Copy>(ix: Lookup<K>, types: [base.Type], nulls_equal: bool, lanes: [base.Lane], n: u64, mut w: Seeker, mut out: Vec<u32>) {
+    seek_lanes<K>(ix, types, nulls_equal, lanes, n, mut w)
+    base.grow(mut out, n, 0)
+    for i in 0..n { out[i] = (w.hits[i] & 0xffffffff).to_u32() }
+}
+
 /// How many rows `seek` found.
 @inline(always)
 fn Lookup.count<K>(ix: Lookup<K>, hit: u64) -> u64 {
@@ -426,37 +489,32 @@ pub struct Probe<K> { pub types: Vec<base.Type>, pub nulls_equal: bool, pub how:
 /// row. Else `left` and `right` are rows of the result already, where `left` counts from the start of the unit; the one that would only
 /// repeat all rows of the unit stays empty.
 pub struct Met { rows: u64, out: u64, left: Vec<u32>, right: Vec<u32>, hits: Vec<u64> }
-pub struct ProbeWorker { loaded: Vec<base.Register>, hits: Vec<u64>, rows: Vec<u32>, others: Vec<u32>, now: Met }
+pub struct ProbeWorker { found: Seeker, rows: Vec<u32>, others: Vec<u32>, now: Met }
 fn Met.new() -> Met { Met { rows: 0, out: 0, left: [], right: [], hits: [] } }
 
 impl<K: Key + std.Copy + std.Storable> base.Sink<ProbeWorker, Met> for Probe<K> {
-    fn start(s: Probe<K>) -> ProbeWorker { ProbeWorker { loaded: [base.Register.new() for _ in 0..s.types.len() + 1], hits: Vec.filled(base.BATCH, 0), rows: Vec.filled(base.BATCH, 0), others: Vec.filled(base.BATCH, 0), now: Met.new() } }
+    fn start(s: Probe<K>) -> ProbeWorker { ProbeWorker { found: Seeker.new(), rows: Vec.filled(base.BATCH, 0), others: Vec.filled(base.BATCH, 0), now: Met.new() } }
     fn open(s: Probe<K>, mut w: ProbeWorker) { w.now = Met.new() }
     fn take(s: Probe<K>, mut w: ProbeWorker, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } {
-        let direct = s.types.len() == 1 && key_direct(lanes[0])
-        let k = if direct { 0 } else { load_keys(s.types, s.nulls_equal, lanes, n, mut w.loaded) }
-        let ks = if direct { Key.key_slice<K>(lanes[0], w.loaded[0], n) } else { Key.loaded<K>(w.loaded[k]) }
-        let heap = if k == 0 { lanes[0].heap } else { w.loaded[k].heap.view_of() }
-        let flags = if direct { lanes[0].valid } else { w.loaded[k].flags() }
-        seek<K>(s.index[0], ks, heap, flags, mut w.hits.slice_mut(0, n))
+        seek_lanes<K>(s.index[0], s.types, s.nulls_equal, lanes, n, mut w.found)
         let from = w.now.rows
         w.now.rows += n
         let only = s.how is .Semi || s.how is .Anti
         if !only && !s.index[0].unique {
-            for h in w.hits.view_of()[0..n] {
+            for h in w.found.hits.view_of()[0..n] {
                 let c = s.index[0].count(h)
                 w.now.out += if c == 0 && !(s.how is .Inner) { 1 } else { c }
             }
-            base.append<u64>(mut w.now.hits, w.hits.view_of()[0..n])
+            base.append<u64>(mut w.now.hits, w.found.hits.view_of()[0..n])
             return
         }
         if s.how is .Left || s.how is .Full {
-            for i in 0..n { w.others[i] = (w.hits[i] & 0xffffffff).to_u32() }
+            for i in 0..n { w.others[i] = (w.found.hits[i] & 0xffffffff).to_u32() }
             base.append<u32>(mut w.now.right, w.others.view_of()[0..n])
             w.now.out += n
             return
         }
-        let kept = sift(w.hits.view_of()[0..n], from, s.how is .Anti, mut w.rows.view_of_mut(), mut w.others.view_of_mut())
+        let kept = sift(w.found.hits.view_of()[0..n], from, s.how is .Anti, mut w.rows.view_of_mut(), mut w.others.view_of_mut())
         // A unit whose rows all stay needs no list of them.
         if kept < n && w.now.out == from { for i in 0..from { w.now.left.push(i.to_u32()) } }
         if kept < n || w.now.out < from { base.append<u32>(mut w.now.left, w.rows.view_of()[0..kept]) }

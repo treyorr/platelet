@@ -353,6 +353,14 @@ faster than Polars asked for the same order. Integer keys that lie close togethe
 hashed with the seed. An index of more than 131,072 keys is cut into shards that fit the cache, built side by side; the left side isn't
 cut. If a key has several rows, their numbers lie next to each other in ascending order.
 
+**Rows that can't match are never held.** If a side is still to be read or filtered when a join comes, the engine guesses how many rows each
+side has: those of the file or frame, times a fixed fraction for each condition. The side with fewer runs first, and if it has lost a fifth
+of its rows or more, its keys become a test for the scan of the other, beside that one's own filters. So a fact table behind a chain of filtered dimensions is
+held only as far as the query needs it, and its other columns are decoded only where a key was found. For integers within 256 places
+for each key, the test is a bitmap. A guess can cost time but never changes the result, and it depends on nothing but the plan and the input. The left
+side of a left or full join keeps the rows that match nothing, and `validate` looks at all rows, so those stay. A semi or anti
+join whose left side is the larger one is nothing but such a test, and holds none of its rows.
+
 What comes out is a list of row numbers for each side, and no column is touched until a step reads it. A left join in which every row finds
 at most one has no list for the left. The lists' length is counted before they are allocated, so a join with more rows
 than a `u32` can number fails with `UnsupportedError` at once.

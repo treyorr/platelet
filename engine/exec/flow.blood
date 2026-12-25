@@ -8,6 +8,8 @@ struct Flow {
     file: File                       // if `kind` is one of a file
     rel: Rel                         // rows in memory
     width: u64
+    had: u64                         // rows of the source, if they were counted
+    share: f64                       // a guess at how many of the rows that it once had it still has
     cols: Columns
     ops: Vec<u64>
     prog: Program
@@ -22,7 +24,7 @@ const ALL: u64 = 18446744073709551615
 
 fn Flow.new(kind: Kind, move cols: Columns, move rel: Rel) -> Flow needs { base.Caller } {
     let f = Flow {
-        kind, file: File.none(), rel: move rel, width: cols.fields.len(), cols: move cols, ops: [], prog: Program.new(), tests: [], numbers: [], made: []
+        kind, file: File.none(), rel: move rel, width: cols.fields.len(), had: 0, share: 1.0, cols: move cols, ops: [], prog: Program.new(), tests: [], numbers: [], made: []
         done: std.SecureMap.with_key<str, u64>(base.Caller.seed().key()), outside: .None
     }
     f.all_lanes()
@@ -67,7 +69,7 @@ fn with_input<T>(f: Flow, st: Store, outs: [Emit], work: (Stage, Input) -> Resul
             }
             if f.kind is .Csv { file.csv.project(g.columns) } else { file.parquet.project(g.columns, g.filter.bounds)? }
             let Opened { parquet, csv } = move file
-            let s = Input { kind: f.kind, parquet: move parquet, csv: move csv, table: base.TableScan.of([], [], 0) }
+            let s = Input { indexes: st.indexes, kind: f.kind, parquet: move parquet, csv: move csv, table: base.TableScan.of([], [], 0) }
             let r = work(g, s)
             let Input { parquet: a, csv: b, .. } = move s
             file = Opened { parquet: move a, csv: move b }
@@ -85,7 +87,7 @@ fn with_input<T>(f: Flow, st: Store, outs: [Emit], work: (Stage, Input) -> Resul
     }
     let views: Vec<base.ColumnView> = [piece_view(st, x.0, x.1) for x in all]
     let shelves: Vec<base.Shelf> = [base.Shelf.of(layouts[i], f.rel.parts[i].width, views.view_of()[ends[i]..ends[i + 1]], f.rel.parts[i].picked is .Some(_), picks_of(st, f.rel.parts[i])) for i in 0..layouts.len()]
-    let s = Input { kind: .Table, table: base.TableScan.of(shelves, [f.rel.cols[c] for c in g.columns], f.rel.rows), parquet: parquet.Scan.none(), csv: platelet.csv.Scan.none() }
+    let s = Input { indexes: st.indexes, kind: .Table, table: base.TableScan.of(shelves, [f.rel.cols[c] for c in g.columns], f.rel.rows), parquet: parquet.Scan.none(), csv: platelet.csv.Scan.none() }
     work(g, s)?
 }
 
@@ -141,6 +143,7 @@ fn settle(mut f: Flow, mut st: Store, limit: u64) needs { std.sys.Fs, std.tasks.
             let t = keep(f, st, f.emits(live), f.fields(live), limit)?
             let n: u64 = 0
             for b in t.blocks { n += b.rows }
+            if f.had > 0 { f.share *= std.num.min(n.to_f64() / f.had.to_f64(), 1.0) }
             f.rel = Rel.of(st.add(move t))
             // Rows without columns still count.
             f.rel.rows = n
@@ -172,6 +175,7 @@ fn lay(mut f: Flow, mut st: Store, all: [u64], fresh: [u64]) needs { std.sys.Fs,
 fn Flow.restart(mut f: Flow) needs { base.Caller } {
     f.prog = Program.new()
     f.tests = []
+    f.had = 0
     f.numbers = []
     f.forget()
     f.all_lanes()
