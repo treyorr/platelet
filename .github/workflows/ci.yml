@@ -1,0 +1,124 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  wheels:
+    uses: ./.github/workflows/wheels.yml
+
+  engine:
+    name: engine tests (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+      - name: blood test
+        working-directory: engine
+        run: |
+          "$BLOOD" pkg fetch
+          "$BLOOD" test
+      - name: The versions agree
+        if: runner.os == 'Linux'
+        run: python3 .github/scripts/check-version.py
+
+  cpu-check:
+    name: old processors (${{ matrix.platform }})
+    needs: wheels
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {platform: linux-x86_64, runner: ubuntu-24.04}
+          - {platform: linux-aarch64, runner: ubuntu-24.04-arm}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-${{ matrix.platform }}
+          path: dist
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-user
+      - run: sh .github/scripts/cpu-check.sh dist/*.whl
+
+  fuzz:
+    name: fuzz
+    needs: wheels
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-linux-x86_64
+          path: dist
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - run: pip install -q -r .github/requirements-test.txt dist/*.whl
+      # The seed of every round is in the log.
+      - run: python .github/scripts/fuzz.py --seconds 300
+
+  # AddressSanitizer in the engine and the C files, UndefinedBehaviorSanitizer in the C files. `blood test --guard` is
+  # not run: it looks for the same errors as --asan and refuses the same test.
+  sanitize:
+    name: sanitizers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      BLOOD_CC: clang-18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq clang-18 libclang-rt-18-dev
+
+      # One test starts fibers, which only Blood's VM runs. A sanitized build is native, so it is refused there, and
+      # the engine job runs it. Anything else that is refused or fails is a failure.
+      - name: Engine tests with AddressSanitizer
+        working-directory: engine
+        run: |
+          "$BLOOD" pkg fetch
+          out=$("$BLOOD" test --asan 2>&1) || true
+          echo "$out"
+          echo "$out" | grep -q ' failed=0 skipped=0 refused=1'
+          echo "$out" | grep -q '^refused base.the first failure in order wins'
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - run: pip install -q -r .github/requirements-test.txt
+      - run: PLATELET_SANITIZE=1 python build_engine.py
+      # The one test left out limits the time that 40,000 columns take, which means nothing with sanitizers. Every other
+      # job runs it. CPython doesn't free everything when it ends, so leaks are not looked for.
+      - name: The suite and the fuzzer
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+          UBSAN_OPTIONS: print_stacktrace=1
+          PYTHONPATH: src
+        run: |
+          export LD_PRELOAD="$($BLOOD_CC -print-file-name=libclang_rt.asan-x86_64.so)"
+          python tests/run.py -rs --deselect tests/test_engine.py::test_work_grows_with_the_number_of_columns_and_not_its_square
+          python .github/scripts/fuzz.py --seconds 240
