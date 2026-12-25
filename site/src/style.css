@@ -39,6 +39,12 @@ nav a, .results a { display: flex; align-items: center; min-height: 44px; min-wi
 .command { position: relative; display: flex; align-items: center; justify-content: space-between; min-height: 60px; }
 .copy { display: flex; align-items: center; justify-content: flex-end; gap: 10px; min-height: 44px; min-width: 88px; }
 .copy .cell { width: 22px; }
+/* The other way to start. It is made of what platelet is made of. */
+.agent { display: none; }
+.js .agent { display: flex; align-items: center; justify-content: center; gap: 16px; width: 100%; min-height: 52px; padding: 0 16px; background: var(--bone); color: var(--obsidian); white-space: nowrap; transition: background-color .15s; }
+.agent:hover { background: #fff; }
+.agent .cell { width: 24px; fill: currentColor; }
+.agent .dots { fill: var(--bone); }
 .arm { position: absolute; inset: 0; width: 100%; height: 100%; fill: var(--bone); pointer-events: none; }
 
 /* The hero is a poster of 100 by 62.5 units, as large as the window allows. The red stands together at the left, and platelet alone. */
@@ -46,7 +52,6 @@ nav a, .results a { display: flex; align-items: center; min-height: 44px; min-wi
 h1 { position: absolute; left: 0.015em; top: calc(0.8 * var(--u)); font-size: calc(13.4 * var(--u)); letter-spacing: -0.035em; }
 .start { position: absolute; z-index: 1; right: 0; top: calc(10 * var(--u)); width: calc(28 * var(--u)); }
 .lede { font-size: calc(2.67 * var(--u)); white-space: nowrap; }
-.claim { margin-block: calc(0.8 * var(--u)) calc(0.4 * var(--u)); text-wrap: balance; }
 .cells { position: absolute; inset: auto 0 calc(3.5 * var(--u) + 21px); display: flex; align-items: flex-end; }
 .cells > div { position: relative; display: flex; flex-direction: column; align-items: center; text-align: center; }
 .cells .polars { margin-left: calc(3 * var(--u)); }
@@ -77,6 +82,8 @@ h1 { position: absolute; left: 0.015em; top: calc(0.8 * var(--u)); font-size: ca
 .lane + .lane { margin-top: calc(0.6 * var(--c)); }
 .lane i { position: absolute; inset: 0 auto 0 0; width: calc(var(--v) * 100%); background: right -1px top / auto 100% no-repeat; }
 .lane .who { position: relative; font-size: var(--name); } .lane b { position: relative; font-size: max(15px, 1.6 * var(--c)); }
+.ours.in { color: var(--obsidian); }
+.ours.in::before { content: none; }
 .theirs i { background-color: var(--crimson); background-image: $ROD; }
 .ours i { background-color: var(--bone); background-image: $GRAIN; }
 .theirs.short i { background-image: var(--rods); }
@@ -88,7 +95,7 @@ h1 { position: absolute; left: 0.015em; top: calc(0.8 * var(--u)); font-size: ca
 .words { font-size: calc(3.4 * var(--c)); line-height: 1.08; white-space: nowrap; }
 /* Where platelet's bar is long, the multiple has no room beside it. */
 .long .less { position: static; justify-content: flex-end; margin-top: calc(2 * var(--c)); line-height: 1; }
-.results { margin-top: calc(6 * var(--c)); }
+.results { display: flex; gap: 28px; margin-top: calc(6 * var(--c)); }
 
 .code { margin-top: var(--gap); }
 .source { margin-top: calc(4.4 * var(--c)); font-size: calc(2.75 * var(--c)); }
@@ -110,7 +117,9 @@ footer { --k: calc(var(--c) / 19.2); --left: max(0px, 50% - 880px); position: re
 .flow .cell { position: absolute; left: calc(286 * var(--k)); top: calc(370 * var(--k)); width: calc(332 * var(--k)); }
 .last { position: absolute; left: calc(var(--left) + 37 * var(--c)); top: calc(330 * var(--k)); }
 .line { font-size: calc(10.4 * var(--c)); line-height: 1.1; white-space: nowrap; }
-.last .command { width: calc(28 * var(--c)); margin-top: calc(2.4 * var(--c)); }
+.last .command { margin-top: calc(1.6 * var(--c)); }
+.last .command, .last .agent { width: calc(28 * var(--c)); min-width: 300px; }
+.last nav { margin-top: 14px; }
 
 @media (max-width: 900px), (max-aspect-ratio: 11/10) {
   :root { --gap: calc(26 * var(--c)); --big: calc(12 * var(--c)); --mono: clamp(15px, 2.4vw, 20px); }
@@ -120,7 +129,6 @@ footer { --k: calc(var(--c) / 19.2); --left: max(0px, 50% - 880px); position: re
   h1 { font-size: calc(28 * var(--u)); margin-left: 0.01em; }
   .start { width: auto; margin-top: calc(5 * var(--u)); }
   .lede { font-size: calc(8 * var(--u)); }
-  .claim { margin-block: calc(3 * var(--u)) calc(1 * var(--u)); }
   .cells { margin-top: calc(3 * var(--u)); justify-content: space-between; }  /* the discs curve away from each other, so the boxes may overlap */
   .cells .polars { margin-left: calc(1.1 * var(--u)); }
   .cells .platelet { margin-left: calc(-8 * var(--u)); }
@@ -159,7 +167,8 @@ footer { --k: calc(var(--c) / 19.2); --left: max(0px, 50% - 880px); position: re
   .crowd .far { display: none; }
   .last { position: static; }
   .line { font-size: calc(16 * var(--c)); line-height: 1.06; }
-  .last .command { width: auto; margin-top: calc(6 * var(--c)); }
+  .last .command, .last .agent { width: 100%; }
+  .last .command { margin-top: calc(6 * var(--c)); }
 }
 @media (max-width: 560px) { .poked { font-size: 14px; } }
 @media (prefers-reduced-motion: reduce) { .run { display: none; } }

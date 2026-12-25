@@ -2,9 +2,11 @@
 // node build.mjs --images  also draws the images in public/ again, with the Chrome on this machine
 import { buildSync } from "esbuild";
 import { createHash } from "node:crypto";
-import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import subsetFont from "subset-font";
-import { docs } from "./src/docs.mjs";
+import { build } from "vitepress";
+import { mb, download } from "./src/data.mjs";
+import { PAGES, check, llms, markdown, markdownOf, urlOf } from "./src/manual.mjs";
 import { card, icon, page, styled } from "./src/page.mjs";
 
 const at = (path) => new URL(path, import.meta.url);
@@ -25,12 +27,8 @@ const TEXT = {
 };
 const ENTITIES = { "&nbsp;": "\u00a0", "&quot;": '"', "&gt;": ">", "&lt;": "<", "&amp;": "&" };
 const plain = (text) => text.replace(/&\w+;/g, (entity) => ENTITIES[entity]).replace(/\$\{[^}]*\}|\\u\w{4}|\n/g, "") + "\u00a0";
-const subsets = async (text, clean = (shown) => shown) => Object.fromEntries(await Promise.all(Object.entries(FONTS).map(async ([name, file]) =>
-  [name, await subsetFont(readFileSync(at(`node_modules/@fontsource/${name}/files/${file}.woff2`)), clean(text[name]), { targetFormat: "woff2" })])));
-const fonts = await subsets(TEXT, plain);
-// The docs pages show far more characters, so they have fonts of their own, and the landing page's stay small.
-const manual = docs(sheet("src/docs.css"));
-const manualFonts = await subsets(manual.text);
+const fonts = Object.fromEntries(await Promise.all(Object.entries(FONTS).map(async ([name, file]) =>
+  [name, await subsetFont(readFileSync(at(`node_modules/@fontsource/${name}/files/${file}.woff2`)), plain(TEXT[name]), { targetFormat: "woff2" })])));
 
 // The images are committed, so a build needs no browser. The stamp stops it if they show an older design.
 const touch = `<!doctype html><style>body{margin:0}svg{display:block;width:180px}</style>${icon({ dotted: true })}`;
@@ -61,8 +59,16 @@ for (const [name, font] of Object.entries(fonts)) {
   cpSync(at(`node_modules/@fontsource/${name}/LICENSE`), at(`dist/fonts/${name}-OFL.txt`));
 }
 writeFileSync(at("dist/index.html"), html);
-for (const [name, font] of Object.entries(manualFonts)) writeFileSync(at(`dist/fonts/${name}-docs.woff2`), font);
-for (const { url, html } of manual.pages) {
-  mkdirSync(at(`dist${url}`), { recursive: true });
-  writeFileSync(at(`dist${url}index.html`), html);
-}
+
+// The docs, with fonts of their own, and what they are for agents.
+await build(at(".").pathname);
+cpSync(at("node_modules/@fontsource-variable/inter/LICENSE"), at("dist/fonts/inter-OFL.txt"));
+for (const one of PAGES) writeFileSync(at(`dist${markdownOf(one)}`), markdown(one));
+const summary = `A small, fast DataFrame library for Python with the core of the Polars API under the same names. It is lazy and streams files, is a ${mb(download.platelet)} download, and has no dependencies.`;
+for (const [name, text] of Object.entries(llms(summary))) writeFileSync(at(`dist/${name}`), text);
+
+const files = readdirSync(at("dist"), { recursive: true, withFileTypes: true }).filter((one) => one.isFile()).map((one) => `${one.parentPath}/${one.name}`);
+const root = at("dist").pathname;
+const index = files.filter((path) => path.includes("@localSearchIndex")).map((path) => readFileSync(path, "utf8")).join();
+for (const one of PAGES) if (!index.includes(`"${urlOf(one)}#`)) throw new Error(`the search doesn't find ${urlOf(one)}`);
+check(new Map(files.map((path) => [path.slice(root.length), /\.(html|md|txt)$/.test(path) ? readFileSync(path, "utf8") : ""])));

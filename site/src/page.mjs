@@ -7,8 +7,15 @@ import { holding, holdingBack, picture, seated, sitting, tiny } from "./poses.mj
 const GITHUB = "https://github.com/treyorr/platelet";
 const PYPI = "https://pypi.org/project/platelet/";
 const TITLE = "platelet: DataFrames for Python";
-const CLAIM = "On PDS-H at SF 10: faster than Polars, in a third of the memory.";
-const DESCRIPTION = `DataFrames for Python. Reads like Polars. ${CLAIM} A ${mb(download.platelet)} download, and no dependencies.`;
+// What the button for agents copies.
+const PROMPT = `Use platelet for DataFrames in this project. It is a small, fast Python library with the core of the Polars API.
+
+1. Read https://platelet.dev/llms.txt first. It has the rules, and what to write instead of the Polars calls that platelet lacks. All of the docs are in https://platelet.dev/llms-full.txt.
+2. Install it with: uv add platelet
+3. Import it with: import platelet as pl
+
+Use only functions that the docs list.`;
+const DESCRIPTION = `DataFrames for Python. Reads like Polars. A ${mb(download.platelet)} download, and no dependencies.`;
 
 // ---- Cells
 
@@ -45,7 +52,8 @@ const cells = `<div class="cells" data-bytes="${LIBRARIES.map((library) => downl
       ${LIBRARIES.map((library) => `<div class="${library}">${DRAWN[library]}<p><span class="who">${NAMES[library]}</span> <b>${mb(download[library])}</b></p></div>`).join("\n      ")}
     </div>`;
 
-const command = `<div class="command"><code>uv add platelet</code></div>`;
+const command = `<div class="command"><code>uv add platelet</code></div>
+      <button type="button" class="agent" data-prompt="${escape(PROMPT)}">${platelet(picture(tiny))}<span>Copy for your agent</span></button>`;
 
 // ---- The ending: a crowd of red cells, all of one drawing, and the platelet that stops them
 
@@ -72,7 +80,7 @@ const times = (n) => `<span class="times">${n}<svg viewBox="-5 -508 513 508" ari
 // What fits into a bar, in hundredths of the page, of which a bar has 90 at most. A label that doesn't fit stands behind its bar, and the cuts keep away from it.
 const WIDE = { pad: 1.6, name: 6, digit: 1, short: 8 }, NARROW = { pad: 3, name: 10, digit: 2.85, short: 10 }, EMS = { pandas: 3.15, polars: 2.67 };
 const fit = ({ library, text, share: part }) => {
-  if (library === "platelet") return "ours";
+  if (library === "platelet") return part > 0.5 ? "ours in" : "ours";
   const long = 90 * part, name = (at) => at.pad + EMS[library] * at.name, all = (at) => name(at) + at.pad + text.length * at.digit;
   const out = long < all(WIDE);
   if (out !== long < name(NARROW)) throw new Error(`${library}, ${text}: its name fits on one kind of screen only`);
@@ -83,7 +91,7 @@ const fit = ({ library, text, share: part }) => {
 
 const race = ({ id, title, task, words, unit, times: n, bars }) => `
   <section class="race${bars.at(-1).share > 0.2 ? " long" : ""}" aria-labelledby="${id}" data-unit="${unit}">
-    <div class="task"><h2 id="${id}">${title}</h2> <p>${task}</p></div>
+    <div class="task"><h2 id="${id}">${title}</h2> <p>${task && `<span>${task}</span>`}</p></div>
     <div class="lanes">${bars.map((bar) => `
       <p class="lane ${fit(bar)}" style="--v:${round(bar.share)}" data-x="${bar.x.toFixed(3)}"><i></i><span class="who">${NAMES[bar.library]}</span> <b>${bar.text}</b></p>`).join("")}
     </div>
@@ -136,14 +144,13 @@ export const page = ({ css, js, code, output }) => `<!doctype html>
     <h1>platelet</h1>
     <div class="start">
       <p class="lede">DataFrames for Python.</p>
-      <p class="claim">${CLAIM}</p>
       ${command}
     </div>
-    <p class="small">Download size, to scale.</p>
+    <p class="small">Download size</p>
     ${cells}
   </section>
 ${claims.map(race).join("\n")}
-  <p class="results"><a href="${GITHUB}/blob/main/docs/benchmarks.md">All results</a></p>
+  <p class="results"><a href="/docs/benchmarks/">Benchmarks</a> <a href="/docs/">Docs</a></p>
 
   <section class="code" aria-labelledby="code">
     <h2 id="code">Reads like Polars.</h2>

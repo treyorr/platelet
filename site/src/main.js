@@ -211,6 +211,34 @@ function install(command) {
 }
 $$(".command").forEach(install);
 
+// The prompt for agents. Its cell holds on to it as well.
+for (const button of $$(".agent")) {
+  const word = $("span", button), hand = new Living($("svg", button), tiny), rest = word.textContent;
+  const spoken = document.createElement("span");
+  spoken.className = "hidden";
+  spoken.setAttribute("role", "status");
+  button.after(spoken);
+  let forget;
+  button.addEventListener("click", async () => {
+    clearTimeout(forget);
+    try {
+      await navigator.clipboard.writeText(button.dataset.prompt);
+      word.textContent = "Copied for your agent";
+      hand.to({ activation: 1.25 });
+      play("thread", { pitch: 1.1 });
+      play("snap", {}, calm.matches ? 0 : 0.165);
+      reactOnce();
+    } catch {
+      word.textContent = "Couldn\u2019t copy. See /llms.txt";
+      play("tick", { pitch: 0.6 });
+    }
+    spoken.textContent = word.textContent;
+    forget = setTimeout(() => { word.textContent = rest; spoken.textContent = ""; hand.relax(); }, 2600);
+  });
+  button.addEventListener("pointerenter", () => hand.to({ activation: 1.1 }));
+  button.addEventListener("pointerleave", () => hand.relax());
+}
+
 // The tab holds it too. Once.
 let reacted = false;
 function reactOnce() {
@@ -231,11 +259,11 @@ let running;
 
 function run(section, button) {
   running?.();
-  const { unit } = section.dataset, memory = unit === "MiB", digits = memory ? 0 : 1;
+  const { unit } = section.dataset, memory = unit === "MiB", digits = memory ? 0 : 1, per = unit === "s" ? 1000 : 1;
   const lanes = $$(".lane", section).map((lane) => ({ lane, x: +lane.dataset.x, text: $("b", lane), final: $("b", lane).textContent }));
   const most = Math.max(...lanes.map(({ x }) => x));
   const slow = memory ? 1000 / FILL : SLOW.find((n) => most * n <= RACE) ?? 1;
-  const count = (x) => `${x.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits })} ${unit}`;
+  const count = (x) => `${(x / per).toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits })} ${unit}`;
   button.textContent = memory ? "2 GiB a second" : slow === 1 ? "in real time" : `slowed ${slow}x`;
   button.setAttribute("aria-busy", "true");
   for (const one of lanes) {
@@ -243,7 +271,7 @@ function run(section, button) {
     one.end = duration;
     if (!calm.matches) {
       one.moves = [bar.animate([{ clipPath: "inset(0 100% 0 0)" }, { clipPath: "inset(0)" }], { duration })];
-      if (lane.matches(".ours, .out")) for (const word of [$(".who", lane), one.text]) one.moves.push(word.animate([{ transform: `translateX(${-bar.offsetWidth}px)` }, { transform: "none" }], { duration }));
+      if (lane.matches(".ours:not(.in), .out")) for (const word of [$(".who", lane), one.text]) one.moves.push(word.animate([{ transform: `translateX(${-bar.offsetWidth}px)` }, { transform: "none" }], { duration }));
     }
     if (ours) play("tick", { pitch: pitchOf(x) }, duration / 1000);
     else play("thump", { pitch: pitchOf(x), length: 0.7 + 0.25 * Math.log10(x) }, duration / 1000);

@@ -201,5 +201,6 @@ The [full list](api.md#not-there-yet) has the rest.
 ## Next
 
 - [API reference](reference.md): every function and method.
+- [Coding agents](agents.md): what an agent needs to write platelet code.
 - [AWS Lambda](lambda.md): query objects in S3.
 - [Databases](databases.md): DuckDB, `sqlite3` and ADBC.
