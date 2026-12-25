@@ -181,6 +181,14 @@ MUTATIONS = [
              "atomic_compare_exchange_strong(&gives_up, &self, 0);", "(void)self;"),
     Mutation("limit_unseen", "a query over the limit goes on",
              "in_use <= limit || ", "1 || "),
+    Mutation("entry_null", "a null doesn't pass a test that is done by entry",
+             "(m.masks[w] & l.valid[w]) | (null & ~l.valid[w])", "m.masks[w] & l.valid[w]"),
+    Mutation("entry_stale", "a dictionary's answers are taken for the next one",
+             "if m.answers[t].dict != dict {", "if m.answers[t].dict == 0 {"),
+    Mutation("entry_fails", "a value that a test fails for just does not pass",
+             "if done.is_err() || m.slots[i].bad.any { return [] }", "if done.is_err() { return [] }"),
+    Mutation("entry_two", "a test of two columns is done by the entries of one",
+             "if found.is_some() || prog.ops[i].ty is .Boolean { return .None }", "if prog.ops[i].ty is .Boolean { return .None }"),
 ]
 
 

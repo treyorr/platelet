@@ -28,6 +28,7 @@ fn select(g: Stage, s: Input, mut c: Cursor, mut m: Machine) needs { std.sys.Fs 
     }
     for t in 0..g.tests.len() {
         if m.kept == 0 { return }
+        if by_entry(g, s, t, mut c, mut m)? { continue }
         compute(g, s, g.needs[t], mut c, mut m)?
         let i = g.tests[t]
         no_bad(g, s, c, m, i)?

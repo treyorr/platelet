@@ -331,6 +331,10 @@ decompressed without asking. Queries on other threads can't be interrupted, as P
 once per entry, numbers at their own width. They go first and leave a bitmap. Other tests are computed for the rows left. Columns are
 compacted once, after the last test, and only then loaded.
 
+Any other test that reads one column, such as `contains`, is also done once per entry of a dictionary, if there are fewer entries than rows left in
+the batch: the machine computes with the entries, and a null behind them, in place of rows. If the test fails for an entry, the rows are tested
+after all, because a filter before may have dropped all that have it.
+
 **Expressions** compile to a short program over batch registers. An operation that can fail
 reports the rows where it did, and they count only if the row is still selected and `when/then` chose that branch.
 

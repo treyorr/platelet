@@ -275,3 +275,53 @@ def test_keys_that_are_numbers_in_one_row_group_and_codes_in_the_next(tmp_path):
     last = {k: i for i, k in enumerate(keys.tolist())}
     got = pl.scan_parquet(tmp_path / "x.parquet").group_by("k").agg(pl.len(), pl.col("i").last()).rows()
     assert got == [(k, n, last[k]) for k, n in zip(values[order].tolist(), counts[order].tolist())]
+
+
+def test_a_test_is_done_once_per_entry_of_a_dictionary(tmp_path):
+    """With the same result as row by row: from a file without dictionaries, and from a frame."""
+    r = np.random.default_rng(11)
+    n = 60_000
+    # The row groups have dictionaries of their own, one of them none, and one more entries than a batch has rows.
+    words = [f"{a} {b}" for a in ("red", "green", "Blue", "") for b in ("cat", "dog", "12", "x" * 20)]
+    text = np.array(words, object)[r.integers(0, len(words), n)]
+    text[20_000:40_000] = [f"red {i % 9000}" for i in range(20_000)]
+    text[50_000:] = [f"cat number {i}" for i in range(10_000)]
+    gone = r.random(n) < 0.1
+    gone[:10_000] = False
+    days = np.datetime64("2024-01-01") + r.integers(0, 60, n)
+    t = pa.table({
+        "id": np.arange(n), "s": pa.array(text, pa.string(), mask=gone), "n": pa.array(r.integers(-5, 40, n), mask=gone), "f": pa.array(r.integers(0, 9, n) / 4),
+        "d": pa.array(days, mask=gone), "other": r.integers(0, 5, n)})
+    pq.write_table(t, tmp_path / "coded.parquet", row_group_size=10_000, use_dictionary=["s", "n", "f", "d"], dictionary_pagesize_limit=1 << 20)
+    pq.write_table(t, tmp_path / "plain.parquet", row_group_size=10_000, use_dictionary=False)
+    s, num, f, d, other = (pl.col(c) for c in ("s", "n", "f", "d", "other"))
+    late = other + 0 < 1  # a test that runs before, row by row
+    tests = {
+        "contains": [s.str.contains("ca")], "regex": [~s.str.contains("^(red|Blue).*[a-z]$")], "nothing": [s.str.contains("no such text")],
+        "null passes": [s.is_null() | s.str.contains("dog")], "only nulls": [s.str.to_lowercase().is_null()], "filled": [s.fill_null("cat").str.starts_with("cat")],
+        "twice": [s.str.contains("cat"), ~s.str.starts_with("red")], "in": [num.is_in([1, 2, 30])], "sum": [(num * 2 + 1) % 3 == 1], "round": [f.round(0) == 1],
+        "month": [d.dt.month() == 2], "weekday": [d.dt.weekday().is_null() | (d.dt.weekday() > 5)], "when": [pl.when(num > 3).then(num < 9).otherwise(num.is_null())],
+        "after another": [late, s.str.contains("cat")], "before another": [s.str.contains("cat"), num.is_in([3, 4, 5]), late], "two columns": [s.str.contains("cat") | (num == 3)],
+        "same column again": [s.str.to_uppercase().str.contains("CAT"), s.str.len_chars() > 8],
+    }
+    frame = pl.from_arrow(t)
+    for name, some in tests.items():
+        def result(source, some=some):
+            for test in some:
+                source = source.filter(test)
+            return to_table(source.with_columns(up=s.str.to_uppercase()).collect())
+
+        want = result(frame)
+        assert (0 < want.num_rows < n) == (name != "nothing"), name
+        for file in ("coded", "plain"):
+            assert result(pl.scan_parquet(tmp_path / f"{file}.parquet")).equals(want), (name, file)
+
+
+def test_an_entry_of_a_dictionary_that_no_row_has_left_may_fail(tmp_path):
+    n = 30_000
+    t = pa.table({"kind": pa.array(np.arange(n) % 3), "s": pa.array([("1", "2", "bad")[i % 3] for i in range(n)])})
+    pq.write_table(t, tmp_path / "f.parquet", use_dictionary=["s"])
+    f, number = pl.scan_parquet(tmp_path / "f.parquet"), pl.col("s").cast(pl.Int64)
+    assert f.filter(pl.col("kind") < 2).filter(number + 0 == 2).collect().height == n // 3
+    with pytest.raises(pl.CastError, match='cannot cast "bad"'):
+        f.filter(number + 0 == 2).collect()
