@@ -230,7 +230,8 @@ priv fn copy_picked(s: Shelf, column: u64, picks: [u32], near: bool, uniform: bo
     if long > 0 { if !own_text(mut c, 0, cols, places, picks, valid[0..0]) { return .None } }
     .Some(move c)
 }
-/// Writes the cells of the rows `picks` (or `places`) directly into `c.data` in L1d-sized chunks.
+/// Appends the cells of the rows `picks` (or `places`) to `c.data`. Runs of neighbours are copied straight there. All others go
+/// through a small buffer that stays in the cache: `write_zeroed_u8` would write the new memory twice, which costs a join 5-10%.
 /// Texts that are null become empty. Answers how much text is in heaps.
 priv fn pick_all<T: Cell + std.Copy>(cols: [ColumnView], picks: [u32], places: [u64], runs: [u64], valid: [u64], text: bool, uniform: bool, mut c: Column) -> u64 {
     let w = c.ty.width()
@@ -256,25 +257,17 @@ priv fn pick_all<T: Cell + std.Copy>(cols: [ColumnView], picks: [u32], places: [
         }
         return long
     }
+    let some: Vec<u8> = Vec.filled(HANDFUL * w, 0)
     let i: u64 = 0
     while i < n {
         let k = std.num.min(HANDFUL, n - i)
-        let bytes = k * w
-        let _ = c.data.write_zeroed_u8(bytes, |mut dst: [u8]| -> u64 {
-            if places.len() == 0 && !uniform {
-                if valid.len() == 0 { pick_cells_dense<T>(cols[0].data, picks[i..i + k], mut dst) }
-                else { pick_cells<T>(cols[0].data, picks[i..i + k], mut dst) }
-            } else if uniform {
-                pick_uniform_nulls<T>(cols, picks[i..i + k], mut dst)
-            } else {
-                pick_far<T>(cols, places[i..i + k], mut dst)
-            }
-            if text && valid.len() > 0 {
-                for j in 0..k { if !has(valid, i + j) { Cell.set<View>(mut dst, j, NO_VIEW) } }
-            }
-            if far { long += text_bytes(dst) }
-            bytes
-        })
+        if uniform { pick_uniform_nulls<T>(cols, picks[i..i + k], mut some.slice_mut(0, k * w)) }
+        else if places.len() > 0 { pick_far<T>(cols, places[i..i + k], mut some.slice_mut(0, k * w)) }
+        else if valid.len() == 0 { pick_cells_dense<T>(cols[0].data, picks[i..i + k], mut some.slice_mut(0, k * w)) }
+        else { pick_cells<T>(cols[0].data, picks[i..i + k], mut some.slice_mut(0, k * w)) }
+        if text && valid.len() > 0 { for j in 0..k { if !has(valid, i + j) { Cell.set<View>(mut some.view_of_mut(), j, NO_VIEW) } } }
+        if far { long += text_bytes(some.view_of()[0..k * w]) }
+        c.data.push_bytes(some.view_of()[0..k * w])
         i += k
     }
     long
