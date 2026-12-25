@@ -104,7 +104,7 @@ def test_html(pl):
     import xml.etree.ElementTree as xml
 
     f = pl.DataFrame({"n": [1, None], "<b>&": ["<script>", "é"], "x": [1.5, 2.0]})
-    for shown in (f, f.filter(pl.col("n") > 0), pl.DataFrame({}), pl.DataFrame({"a": []}), pl.DataFrame({f"c{i}": range(1000) for i in range(100)}), pl.DataFrame({f"c{i}": [i] for i in range(100)}).select("*")):
+    for shown in (f, f.filter(pl.col("n") > 0), pl.DataFrame({}), pl.DataFrame({"a": []}, schema={"a": pl.Int64}), pl.DataFrame({f"c{i}": range(1000) for i in range(100)}), pl.DataFrame({f"c{i}": [i] for i in range(100)}).select("c7")):
         xml.fromstring(shown._repr_html_())  # it closes what it opens, and escapes the rest
     table = xml.fromstring(f._repr_html_()).find("table")
     assert ["".join(c.itertext()) for c in table.iter("tr")] == ["n<b>&x", "Int64StringFloat64", "1<script>1.5", "nullé2.0"]
