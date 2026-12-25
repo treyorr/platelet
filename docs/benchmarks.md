@@ -61,32 +61,32 @@ Memory is for scale factor 10. The last line has sums, and the geometric means o
 
 | | Polars, SF 1 | platelet | ratio | Polars, SF 10 | platelet | ratio | Polars, peak | platelet, peak | ratio |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| q1 | 41.2 ms | 39.3 ms | 0.95 | 389 ms | 347 ms | 0.89 | 1,315 MiB | 179 MiB | 0.14 |
-| q2 | 6.0 ms | 5.5 ms | 0.91 | 38 ms | 37 ms | 0.97 | 397 MiB | 140 MiB | 0.35 |
-| q3 | 26.5 ms | 27.7 ms | **1.04** | 246 ms | 215 ms | 0.87 | 899 MiB | 247 MiB | 0.27 |
-| q4 | 12.7 ms | 14.9 ms | **1.17** | 111 ms | 117 ms | **1.05** | 815 MiB | 185 MiB | 0.23 |
-| q5 | 26.5 ms | 30.9 ms | **1.16** | 286 ms | 264 ms | 0.92 | 955 MiB | 334 MiB | 0.35 |
-| q6 | 17.0 ms | 14.1 ms | 0.83 | 154 ms | 120 ms | 0.78 | 754 MiB | 134 MiB | 0.18 |
-| q7 | 28.9 ms | 31.5 ms | **1.09** | 309 ms | 268 ms | 0.87 | 947 MiB | 328 MiB | 0.35 |
-| q8 | 33.6 ms | 33.0 ms | 0.98 | 343 ms | 288 ms | 0.84 | 1,121 MiB | 219 MiB | 0.20 |
-| q9 | 41.1 ms | 50.1 ms | **1.22** | 421 ms | 449 ms | **1.07** | 1,147 MiB | 751 MiB | 0.65 |
-| q10 | 40.5 ms | 51.5 ms | **1.27** | 334 ms | 303 ms | 0.91 | 1,260 MiB | 913 MiB | 0.72 |
-| q11 | 6.7 ms | 5.8 ms | 0.86 | 46 ms | 39 ms | 0.84 | 727 MiB | 558 MiB | 0.77 |
-| q12 | 13.2 ms | 14.8 ms | **1.12** | 107 ms | 107 ms | 1.00 | 720 MiB | 165 MiB | 0.23 |
-| q13 | 29.7 ms | 33.8 ms | **1.14** | 288 ms | 289 ms | 1.00 | 1,244 MiB | 952 MiB | 0.77 |
-| q14 | 23.4 ms | 21.4 ms | 0.92 | 217 ms | 174 ms | 0.80 | 874 MiB | 296 MiB | 0.34 |
-| q15 | 17.7 ms | 16.8 ms | 0.95 | 202 ms | 186 ms | 0.92 | 957 MiB | 292 MiB | 0.31 |
-| q16 | 7.7 ms | 13.9 ms | **1.81** | 44 ms | 55 ms | **1.23** | 409 MiB | 249 MiB | 0.61 |
-| q17 | 17.9 ms | 15.8 ms | 0.88 | 152 ms | 130 ms | 0.86 | 822 MiB | 147 MiB | 0.18 |
-| q18 | 32.2 ms | 35.5 ms | **1.10** | 359 ms | 389 ms | **1.08** | 1,720 MiB | 1,274 MiB | 0.74 |
-| q19 | 24.9 ms | 27.4 ms | **1.10** | 215 ms | 207 ms | 0.96 | 828 MiB | 167 MiB | 0.20 |
-| q20 | 24.6 ms | 16.9 ms | 0.69 | 273 ms | 164 ms | 0.60 | 1,333 MiB | 183 MiB | 0.14 |
-| q21 | 36.0 ms | 38.2 ms | **1.06** | 469 ms | 384 ms | 0.82 | 1,365 MiB | 1,420 MiB | **1.04** |
-| q22 | 9.5 ms | 10.9 ms | **1.15** | 49 ms | 54 ms | **1.11** | 408 MiB | 210 MiB | 0.51 |
-| all | 518 ms | 550 ms | **1.04** | 5,054 ms | 4,586 ms | 0.92 | | | 0.35 |
+| q1 | 40.7 ms | 39.0 ms | 0.96 | 388 ms | 346 ms | 0.89 | 1,345 MiB | 181 MiB | 0.13 |
+| q2 | 6.1 ms | 5.5 ms | 0.91 | 37 ms | 36 ms | 0.98 | 416 MiB | 139 MiB | 0.33 |
+| q3 | 26.7 ms | 27.6 ms | **1.03** | 245 ms | 217 ms | 0.89 | 856 MiB | 249 MiB | 0.29 |
+| q4 | 12.8 ms | 14.8 ms | **1.16** | 111 ms | 118 ms | **1.06** | 799 MiB | 186 MiB | 0.23 |
+| q5 | 26.0 ms | 30.9 ms | **1.19** | 286 ms | 263 ms | 0.92 | 944 MiB | 330 MiB | 0.35 |
+| q6 | 17.0 ms | 14.2 ms | 0.83 | 153 ms | 121 ms | 0.79 | 792 MiB | 135 MiB | 0.17 |
+| q7 | 28.9 ms | 31.0 ms | **1.07** | 307 ms | 265 ms | 0.86 | 999 MiB | 331 MiB | 0.33 |
+| q8 | 33.3 ms | 33.1 ms | 0.99 | 339 ms | 287 ms | 0.85 | 1,136 MiB | 218 MiB | 0.19 |
+| q9 | 40.9 ms | 49.5 ms | **1.21** | 418 ms | 448 ms | **1.07** | 1,209 MiB | 752 MiB | 0.62 |
+| q10 | 40.0 ms | 51.2 ms | **1.28** | 336 ms | 304 ms | 0.90 | 1,268 MiB | 917 MiB | 0.72 |
+| q11 | 6.7 ms | 5.7 ms | 0.86 | 46 ms | 38 ms | 0.83 | 691 MiB | 556 MiB | 0.80 |
+| q12 | 13.3 ms | 13.6 ms | **1.02** | 109 ms | 98 ms | 0.90 | 713 MiB | 164 MiB | 0.23 |
+| q13 | 29.6 ms | 33.3 ms | **1.13** | 290 ms | 291 ms | 1.00 | 1,252 MiB | 955 MiB | 0.76 |
+| q14 | 24.0 ms | 21.6 ms | 0.90 | 216 ms | 175 ms | 0.81 | 908 MiB | 298 MiB | 0.33 |
+| q15 | 18.1 ms | 16.9 ms | 0.93 | 203 ms | 187 ms | 0.92 | 930 MiB | 291 MiB | 0.31 |
+| q16 | 7.5 ms | 9.4 ms | **1.25** | 44 ms | 44 ms | 0.98 | 403 MiB | 246 MiB | 0.61 |
+| q17 | 18.1 ms | 15.8 ms | 0.87 | 151 ms | 130 ms | 0.86 | 801 MiB | 147 MiB | 0.18 |
+| q18 | 32.4 ms | 35.9 ms | **1.11** | 359 ms | 384 ms | **1.07** | 1,712 MiB | 1,277 MiB | 0.75 |
+| q19 | 24.8 ms | 26.6 ms | **1.07** | 216 ms | 203 ms | 0.94 | 858 MiB | 166 MiB | 0.19 |
+| q20 | 24.5 ms | 17.0 ms | 0.70 | 270 ms | 165 ms | 0.61 | 1,383 MiB | 186 MiB | 0.13 |
+| q21 | 35.4 ms | 38.3 ms | **1.08** | 450 ms | 371 ms | 0.82 | 1,270 MiB | 1,424 MiB | **1.12** |
+| q22 | 9.3 ms | 11.0 ms | **1.18** | 48 ms | 53 ms | **1.10** | 411 MiB | 213 MiB | 0.52 |
+| all | 516 ms | 542 ms | **1.02** | 5,025 ms | 4,544 ms | 0.90 | | | 0.35 |
 
-- At scale factor 10, platelet is faster in 15 of 22 queries, and takes about a third of the memory. At scale factor 1 it is faster in 9 of 22.
-- q16 at scale factor 1 is the worst: it takes platelet 1.8 times as long. It groups by three texts, counts different values and sorts by texts.
+- At scale factor 10, platelet is faster in 17 of 22 queries, and takes about a third of the memory. At scale factor 1 it is faster in 9 of 22.
+- q10 at scale factor 1 is the worst: it takes platelet 1.3 times as long.
 - q21 is the one query for which platelet takes more memory than Polars.
 - Same machine and versions as above. Medians of 12 warm runs, four in each of three fresh processes. The time includes the scan, and the files are in the page cache.
 - These aren't TPC-H results, and can't be compared with any: the data and the rules differ.

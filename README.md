@@ -51,8 +51,8 @@ It beats Polars' streaming engine in 23 of 25 queries, and pandas in all 18 that
 that is in memory already, platelet often takes more than the others. Measured on an Apple M4. [All results, the method and the caveats](https://github.com/treyorr/platelet/blob/main/docs/benchmarks.md)
 
 The 25 queries are scans, filters, group-bys, single joins and sorts on generated data, one or two tables at a time, on one Apple M4. In the 22 queries
-of PDS-H, which join up to eight tables, the two are about even: on 2.6 GB of Parquet platelet takes 0.92 times as long as Polars in the geometric mean and
-0.35 times the memory, and is slower in 7 queries. On 0.25 GB it takes 1.04 times as long and is slower in 13, by up to 1.8 times. [Every result is
+of PDS-H, which join up to eight tables, the two are about even: on 2.6 GB of Parquet platelet takes 0.90 times as long as Polars in the geometric mean and
+0.35 times the memory, and is slower in 5 queries. On 0.25 GB it takes 1.02 times as long and is slower in 13, by up to 1.3 times. [Every result is
 listed](https://github.com/treyorr/platelet/blob/main/docs/benchmarks.md#pds-h-queries-that-join-many-tables), losses included.
 
 ## What you get
