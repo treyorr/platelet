@@ -23,7 +23,13 @@ fn Rel.none() -> Rel { Rel { rows: 0, parts: [], cols: [] } }
 fn piece_view(st: Store, p: Piece, rows: u64) -> base.ColumnView from { st } {
     let v = if p.owner == GIVEN { st.given[p.at] } else { column_view(st.tables[p.owner], p.at) }
     let w = v.ty.width()
-    base.ColumnView { rows, shift: v.shift + p.from, data: if v.ty is .Boolean { v.data } else { v.data[p.from * w..(p.from + rows) * w] }, ..v }
+    base.ColumnView {
+        rows, shift: v.shift + p.from,
+        data: if v.ty is .Boolean { v.data } else { v.data[p.from * w..(p.from + rows) * w] },
+        words: if v.words.len() > 0 { v.words[p.from..p.from + rows] } else { v.words },
+        views: if v.views.len() > 0 { v.views[p.from..p.from + rows] } else { v.views },
+        ..v
+    }
 }
 fn column_view(t: base.Table, at: u64) -> base.ColumnView from { t } { block_column(t.blocks[at / t.fields.len()], at % t.fields.len()) }
 fn block_column(b: base.Block, i: u64) -> base.ColumnView from { b } { b.cols[i].view() }

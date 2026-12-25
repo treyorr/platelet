@@ -19,6 +19,7 @@ priv fn copy_worker(s: TableScan, lanes: [u64], rows: u64, q: Queue) -> Lot<Opti
 priv fn copy_unit(s: TableScan, lanes: [u64], from: u64, n: u64, mut at: Vec<Register>) -> Option<Block> needs { Caller } fails { Error } {
     // What is known of the rows that each shelf picks: nothing, which are there, or also their places.
     let known: Vec<u8> = [0 for _ in s.shelves]
+    let runs: Vec<Vec<u64>> = [[] for _ in s.shelves]
     let cols: Vec<Column> = []
     for l in lanes {
         if Caller.stopped() { fail stopped() }
@@ -26,15 +27,17 @@ priv fn copy_unit(s: TableScan, lanes: [u64], from: u64, n: u64, mut at: Vec<Reg
         let c = if s.shelves[spot.shelf].picked {
             let picks = s.shelves[spot.shelf].picks[from..from + n]
             let near = is_near(s.shelves[spot.shelf], spot.column)
-            if near && known[spot.shelf] == 0 {
+            let uniform = !near && is_uniform(s.shelves[spot.shelf], spot.column)
+            if (near || uniform) && known[spot.shelf] == 0 {
                 find_missing(picks, mut at[spot.shelf])
                 known[spot.shelf] = 1
             }
-            if !near && known[spot.shelf] < 2 {
+            if uniform && !at[spot.shelf].nulls && runs[spot.shelf].len() == 0 { scan_runs(picks, mut runs[spot.shelf]) }
+            if !near && !uniform && known[spot.shelf] < 2 {
                 locate(s.shelves[spot.shelf], picks, mut at[spot.shelf])
                 known[spot.shelf] = 2
             }
-            copy_picked(s.shelves[spot.shelf], spot.column, picks, near, at[spot.shelf])
+            copy_picked(s.shelves[spot.shelf], spot.column, picks, near, uniform, runs[spot.shelf], at[spot.shelf])
         } else { copy_run(s.shelves[spot.shelf], spot.column, from, n) }
         if move c is .Some(x) { cols.push(move x) } else { return .None }
     }
@@ -81,7 +84,7 @@ priv fn append_view(mut c: Column, v: ColumnView, from: u64, n: u64, mut r: Regi
     let w = v.ty.width()
     c.rows += n
     c.data.push_bytes(v.data[from * w..(from + n) * w])
-    if v.ty is .String { return own_text(mut c, at, [v], [], if r.nulls { r.valid.view_of() } else { r.valid.view_of()[0..0] }) }
+    if v.ty is .String { return own_text(mut c, at, [v], [], [], if r.nulls { r.valid.view_of() } else { r.valid.view_of()[0..0] }) }
     true
 }
 priv fn flag_more(mut c: Column, at: u64, n: u64, r: Register) {
@@ -93,8 +96,8 @@ priv fn flag_more(mut c: Column, at: u64, n: u64, r: Register) {
 }
 
 /// Copies the text behind the views from row `from` on to the column's own heap, and empties those of null rows. The views are of the
-/// only one in `cols`, or of the ones that `at` tells.
-priv fn own_text(mut c: Column, from: u64, cols: [ColumnView], at: [u64], valid: [u64]) -> bool {
+/// only one in `cols`, of uniform `BLOCK`-sized blocks indexed by `picks`, or of the ones that `at` tells.
+priv fn own_text(mut c: Column, from: u64, cols: [ColumnView], at: [u64], picks: [u32], valid: [u64]) -> bool {
     let n = c.rows - from
     let long: u64 = 0
     if valid.len() > 0 { for i in 0..n { if !has(valid, i) { Cell.set<View>(mut c.data.view_of_mut(), from + i, NO_VIEW) } } }
@@ -105,7 +108,10 @@ priv fn own_text(mut c: Column, from: u64, cols: [ColumnView], at: [u64], valid:
     c.heap.reserve_u8(long)
     for i in 0..n {
         let v = Cell.get<View>(c.data, from + i)
-        if v.len() > INLINE { Cell.set<View>(mut c.data.view_of_mut(), from + i, View.keep(v, cols[if at.len() == 0 { 0 } else { at[i] >> 32 }].heap, mut c.heap)) }
+        if v.len() > INLINE {
+            let b = if cols.len() == 1 { 0 } else if at.len() > 0 { at[i] >> 32 } else { picks[i].to_u64() >> 17 }
+            Cell.set<View>(mut c.data.view_of_mut(), from + i, View.keep(v, cols[b].heap, mut c.heap))
+        }
     }
     true
 }
@@ -128,6 +134,18 @@ priv fn text_bytes(views: [u8]) -> u64 {
 
 /// Whether a column is in one block and has no nulls, so that the numbers of its rows are their places.
 priv fn is_near(s: Shelf, column: u64) -> bool { s.blocks() == 1 && s.starts[1] > 0 && s.column(0, column).valid.len() == 0 && !(s.cols[column].ty is .Boolean) }
+/// Whether a column without nulls is in several blocks of `BLOCK` rows, so that a row's number tells its block. Only the last may have fewer.
+/// Blocks from Arrow are as long as whoever made them liked, the last one too.
+priv fn is_uniform(s: Shelf, column: u64) -> bool {
+    let blocks = s.blocks()
+    if blocks <= 1 || s.cols[column].ty is .Boolean { return false }
+    for b in 0..blocks {
+        if s.column(b, column).valid.len() > 0 { return false }
+        let rows = s.starts[b + 1] - s.starts[b]
+        if rows > BLOCK || (b + 1 < blocks && rows != BLOCK) { return false }
+    }
+    true
+}
 /// Flags the rows that are somewhere, as `locate` does.
 priv fn find_missing(picks: [u32], mut r: Register) {
     let n = picks.len()
@@ -151,11 +169,34 @@ priv fn there(picks: [u32]) -> u64 {
     bits
 }
 
-/// How many rows are picked at a time, so that they are still in the cache when they are appended.
+/// How many rows are picked per `write_zeroed_u8` chunk so each slice stays resident in L2 cache.
 const HANDFUL: u64 = 4096
 
-/// The rows `picks` of a shelf. `at` has the flags of those that are somewhere, and their places if they aren't near.
-priv fn copy_picked(s: Shelf, column: u64, picks: [u32], near: bool, at: Register) -> Option<Column> {
+/// Scans `picks` once to record `(block << 32) | end` runs for uniform `BLOCK`-sized shelves (`block == 0xffffffff` for mixed spans).
+@inline(never)
+@overflow(wrap)
+priv fn scan_runs(picks: [u32], mut runs: Vec<u64>) {
+    let n = picks.len()
+    let i: u64 = 0
+    while i < n {
+        let b = picks[i].to_u64() >> 17
+        let lo = (b << 17).to_u32()
+        let hi = ((b + 1) << 17).to_u32()
+        let j = i + 1
+        while j < n && picks[j] >= lo && picks[j] < hi { j += 1 }
+        if j - i >= 16 {
+            runs.push((b << 32) | j)
+            i = j
+        } else {
+            let stop = std.num.min(i + 256, n)
+            runs.push((0xffffffffu64 << 32) | stop)
+            i = stop
+        }
+    }
+}
+
+/// The rows `picks` of a shelf. `at` has the flags of those that are somewhere, and their places if they aren't near or uniform.
+priv fn copy_picked(s: Shelf, column: u64, picks: [u32], near: bool, uniform: bool, runs: [u64], at: Register) -> Option<Column> {
     let n = picks.len()
     let ty = s.cols[column].ty
     let blocks = s.blocks()
@@ -173,33 +214,57 @@ priv fn copy_picked(s: Shelf, column: u64, picks: [u32], near: bool, at: Registe
         return .Some(move c)
     }
     let c = Column.new(ty)
-    let cols: Vec<ColumnView> = [s.column(b, column) for b in 0..blocks]
-    let places = if near { at.words.view_of()[0..0] } else { at.words.view_of()[0..n] }
     c.reserve(n)
+    let cols: Vec<ColumnView> = [s.column(b, column) for b in 0..blocks]
+    let places = if near || uniform { at.words.view_of()[0..0] } else { at.words.view_of()[0..n] }
     let valid = at.flags()
     let long = match ty.width() {
-        16 => pick_all<View>(cols, picks, places, valid, ty is .String, mut c),
-        8 => pick_all<u64>(cols, picks, places, valid, false, mut c),
-        4 => pick_all<u32>(cols, picks, places, valid, false, mut c),
-        2 => pick_all<u16>(cols, picks, places, valid, false, mut c),
-        _ => pick_all<u8>(cols, picks, places, valid, false, mut c),
+        16 => pick_all<View>(cols, picks, places, runs, valid, ty is .String, uniform, mut c),
+        8 => pick_all<u64>(cols, picks, places, runs, valid, false, uniform, mut c),
+        4 => pick_all<u32>(cols, picks, places, runs, valid, false, uniform, mut c),
+        2 => pick_all<u16>(cols, picks, places, runs, valid, false, uniform, mut c),
+        _ => pick_all<u8>(cols, picks, places, runs, valid, false, uniform, mut c),
     }
     flag_more(mut c, 0, n, at)
     c.rows = n
-    if long > 0 { if !own_text(mut c, 0, cols, places, valid[0..0]) { return .None } }
+    if long > 0 { if !own_text(mut c, 0, cols, places, picks, valid[0..0]) { return .None } }
     .Some(move c)
 }
-/// Appends the cells of the rows `picks`, or of `places` if there are any. Texts that are null become empty. Answers how much text of them is in the heaps.
-priv fn pick_all<T: Cell + std.Copy>(cols: [ColumnView], picks: [u32], places: [u64], valid: [u64], text: bool, mut c: Column) -> u64 {
+/// Appends the cells of the rows `picks` (or `places`) to `c.data`. Runs of neighbours are copied straight there. All others go
+/// through a small buffer that stays in the cache: `write_zeroed_u8` would write the new memory twice, which costs a join 5-10%.
+/// Texts that are null become empty. Answers how much text is in heaps.
+priv fn pick_all<T: Cell + std.Copy>(cols: [ColumnView], picks: [u32], places: [u64], runs: [u64], valid: [u64], text: bool, uniform: bool, mut c: Column) -> u64 {
     let w = c.ty.width()
-    let some: Vec<u8> = Vec.filled(HANDFUL * w, 0)
-    let long: u64 = 0
+    let n = picks.len()
     let far = text && any_text(cols)
+    let long: u64 = 0
+    if uniform && valid.len() == 0 && runs.len() > 0 {
+        let i: u64 = 0
+        for r in runs {
+            let b = r >> 32
+            let end = r & 0xffffffff
+            while i < end {
+                let k = std.num.min(HANDFUL, end - i)
+                let bytes = k * w
+                let _ = c.data.write_zeroed_u8(bytes, |mut dst: [u8]| -> u64 {
+                    if b == 0xffffffff { pick_uniform_dense<T>(cols, picks[i..i + k], mut dst) }
+                    else { pick_cells_shifted<T>(cols[b].data, picks[i..i + k], (b << 17).to_u32(), mut dst) }
+                    if far { long += text_bytes(dst) }
+                    bytes
+                })
+                i += k
+            }
+        }
+        return long
+    }
+    let some: Vec<u8> = Vec.filled(HANDFUL * w, 0)
     let i: u64 = 0
-    while i < picks.len() {
-        let k = std.num.min(HANDFUL, picks.len() - i)
-        if places.len() == 0 { pick_cells<T>(cols[0].data, picks[i..i + k], mut some.slice_mut(0, k * w)) }
-        else { pick_far<T>(cols, places[i..i + k], mut some.slice_mut(0, k * w)) }
+    while i < n {
+        let k = std.num.min(HANDFUL, n - i)
+        if uniform { pick_uniform_nulls<T>(cols, picks[i..i + k], mut some.slice_mut(0, k * w)) }
+        else if places.len() > 0 { pick_far<T>(cols, places[i..i + k], mut some.slice_mut(0, k * w)) }
+        else if valid.len() == 0 { pick_cells_dense<T>(cols[0].data, picks[i..i + k], mut some.slice_mut(0, k * w)) }
+        else { pick_cells<T>(cols[0].data, picks[i..i + k], mut some.slice_mut(0, k * w)) }
         if text && valid.len() > 0 { for j in 0..k { if !has(valid, i + j) { Cell.set<View>(mut some.view_of_mut(), j, NO_VIEW) } } }
         if far { long += text_bytes(some.view_of()[0..k * w]) }
         c.data.push_bytes(some.view_of()[0..k * w])
@@ -216,6 +281,71 @@ priv fn long_text(views: [View]) -> u64 {
 @inline(never)
 priv fn pick_cells<T: Cell + std.Copy>(from: [u8], picks: [u32], mut out: [u8]) {
     for i in 0..picks.len() { Cell.set<T>(mut out, i, Cell.get<T>(from, if picks[i] == NOWHERE { 0 } else { picks[i].to_u64() })) }
+}
+@inline(never)
+priv fn pick_cells_dense<T: Cell + std.Copy>(from: [u8], picks: [u32], mut out: [u8]) {
+    let n = picks.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let p0 = picks[i].to_u64()
+        let p1 = picks[i + 1].to_u64()
+        let p2 = picks[i + 2].to_u64()
+        let p3 = picks[i + 3].to_u64()
+        let v0 = Cell.get<T>(from, p0)
+        let v1 = Cell.get<T>(from, p1)
+        let v2 = Cell.get<T>(from, p2)
+        let v3 = Cell.get<T>(from, p3)
+        Cell.set<T>(mut out, i, v0)
+        Cell.set<T>(mut out, i + 1, v1)
+        Cell.set<T>(mut out, i + 2, v2)
+        Cell.set<T>(mut out, i + 3, v3)
+        i += 4
+    }
+    while i < n {
+        Cell.set<T>(mut out, i, Cell.get<T>(from, picks[i].to_u64()))
+        i += 1
+    }
+}
+@inline(never)
+@overflow(wrap)
+priv fn pick_cells_shifted<T: Cell + std.Copy>(from: [u8], picks: [u32], base: u32, mut out: [u8]) {
+    let n = picks.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let p0 = (picks[i] - base).to_u64()
+        let p1 = (picks[i + 1] - base).to_u64()
+        let p2 = (picks[i + 2] - base).to_u64()
+        let p3 = (picks[i + 3] - base).to_u64()
+        let v0 = Cell.get<T>(from, p0)
+        let v1 = Cell.get<T>(from, p1)
+        let v2 = Cell.get<T>(from, p2)
+        let v3 = Cell.get<T>(from, p3)
+        Cell.set<T>(mut out, i, v0)
+        Cell.set<T>(mut out, i + 1, v1)
+        Cell.set<T>(mut out, i + 2, v2)
+        Cell.set<T>(mut out, i + 3, v3)
+        i += 4
+    }
+    while i < n {
+        Cell.set<T>(mut out, i, Cell.get<T>(from, (picks[i] - base).to_u64()))
+        i += 1
+    }
+}
+@inline(never)
+@overflow(wrap)
+priv fn pick_uniform_dense<T: Cell + std.Copy>(cols: [ColumnView], picks: [u32], mut out: [u8]) {
+    for i in 0..picks.len() {
+        let p = picks[i].to_u64()
+        Cell.set<T>(mut out, i, Cell.get<T>(cols[p >> 17].data, p & 131071))
+    }
+}
+@inline(never)
+@overflow(wrap)
+priv fn pick_uniform_nulls<T: Cell + std.Copy>(cols: [ColumnView], picks: [u32], mut out: [u8]) {
+    for i in 0..picks.len() {
+        let p = if picks[i] == NOWHERE { 0u64 } else { picks[i].to_u64() }
+        Cell.set<T>(mut out, i, Cell.get<T>(cols[p >> 17].data, p & 131071))
+    }
 }
 @inline(never)
 priv fn pick_far<T: Cell + std.Copy>(cols: [ColumnView], places: [u64], mut out: [u8]) { for i in 0..places.len() { Cell.set<T>(mut out, i, Cell.get<T>(cols[places[i] >> 32].data, places[i] & 0xffffffff)) } }

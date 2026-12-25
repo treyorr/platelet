@@ -6,7 +6,7 @@ namespace rows
 /// The sink. Its input is a table in memory without a filter, so that units and rows can be told from each other's numbers.
 @derive(Copy)
 pub struct Number<K> { seed: base.Seed, blank: K, keys: u64, part_bits: u64 }
-pub fn Number.new<K: Key + std.Copy>(keys: u64, input: u64) -> Number<K> needs { base.Caller } { Number<K> { seed: base.Caller.seed(), blank: Key.blank<K>(), keys, part_bits: part_bits(input) } }
+pub fn Number.new<K: Key + std.Copy>(keys: u64, input: u64) -> Number<K> needs { base.Caller } { Number<K> { seed: base.Caller.seed(), blank: Key.blank<K>(), keys, part_bits: part_bits(input, PART_ROWS) } }
 
 pub struct NumberWorker<K> { keyed: Keyed, index: Index, batch: Vec<u32>, now: Numbered<K> }
 /// The groups of a unit, by partition, and which one each row is in.
@@ -14,7 +14,7 @@ pub struct Numbered<K> { groups: Groups<K>, ids: Vec<u32>, counts: Vec<u32>, ord
 fn Numbered.new<K: std.Copy>(seed: base.Seed) -> Numbered<K> { Numbered<K> { groups: Groups.new<K>(0, seed), ids: [], counts: [], order: [], ends: [] } }
 
 impl<K: Key + std.Copy + std.Storable> base.Sink<NumberWorker<K>, Numbered<K>> for Number<K> {
-    fn start(s: Number<K>) -> NumberWorker<K> { NumberWorker<K> { keyed: Keyed.new(s.keys, s.seed), index: Index { slots: [] }, batch: Vec.filled(base.BATCH, 0), now: Numbered.new<K>(s.seed) } }
+    fn start(s: Number<K>) -> NumberWorker<K> { NumberWorker<K> { keyed: Keyed.new(s.keys, s.seed), index: Index.new(), batch: Vec.filled(base.BATCH, 0), now: Numbered.new<K>(s.seed) } }
     fn open(s: Number<K>, mut w: NumberWorker<K>) {
         w.now = Numbered.new<K>(s.seed)
         reset_index(mut w.index, 0)
@@ -78,7 +78,7 @@ fn match_all<K: Key + std.Copy>(s: Number<K>, parts: [Numbered<K>]) -> Vec<Match
 }
 fn match_worker<K: Key + std.Copy>(s: Number<K>, parts: [Numbered<K>], q: base.Queue) -> base.Lot<Matched> needs { base.Caller } {
     let out = base.Lot.new<Matched>()
-    let index = Index { slots: [] }
+    let index = Index.new()
     while q.take() is .Some(p) { out.put(q, p, .Ok(match_partition<K>(parts, p, s.seed, mut index))) }
     out
 }

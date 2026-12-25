@@ -103,6 +103,7 @@ fn fill(g: Stage, s: Input, c: Cursor, m: Machine, i: u64, mut r: base.Register,
     match g.prog.ops[i].act {
         .Lane(x) => {
             let l = base.Lane { sel: m.chosen(), kept: n, ..c.lane(s, g.place[x]) }
+            if l.is_direct_words() || l.is_direct_views() { return }
             if l.ty is .Boolean { l.load_bits(mut r) } else { l.load(mut r) }
         },
         .Constant { word, text, null } => repeat(g.prog.ops[i].ty, word, text, null, n, mut r),
@@ -147,19 +148,40 @@ fn argument(g: Stage, s: Input, c: Cursor, m: Machine, i: u64, seen: base.Type) 
     let ty = if is_int(own) && is_int(seen) { seen } else { own }
     let text = own.kind() is .Text
     let n = if own is .Boolean { base.words(m.kept) } else { m.kept }
+    if g.prog.ops[i].act is .Lane(_) {
+        let l = source_lane(g, s, c, m, i)
+        if l.is_direct_words() || l.is_direct_views() {
+            return scalar.Arg {
+                ty, words: if text { m.slots[i].r.words.view_of()[0..0] } else { l.words[0..n] },
+                views: if text { l.views[0..n] } else { m.slots[i].r.views.view_of()[0..0] },
+                heap: l.heap, valid: l.valid, same: false,
+            }
+        }
+    }
     let heap = if text && g.prog.ops[i].act is .Lane(_) { heap_of(g, s, c, i) } else { m.slots[i].r.heap.view_of() }
     scalar.Arg {
         ty, words: m.slots[i].r.words.view_of()[0..if text { 0 } else { n }], views: m.slots[i].r.views.view_of()[0..if text { n } else { 0 }], heap
         valid: m.slots[i].r.flags(), same: g.prog.ops[i].act is .Constant { .. }
     }
 }
+/// The rows that count of the source's lane behind operation `i`.
+fn source_lane(g: Stage, s: Input, c: Cursor, m: Machine, i: u64) -> base.Lane from { s, c, m } {
+    base.Lane { sel: m.chosen(), kept: m.kept, ..c.lane(s, if g.prog.ops[i].act is .Lane(x) { g.place[x] } else { 0 }) }
+}
 fn heap_of(g: Stage, s: Input, c: Cursor, i: u64) -> [u8] from { s, c } { c.lane(s, if g.prog.ops[i].act is .Lane(x) { g.place[x] } else { 0 }).heap }
 
 /// What the sink gets.
 fn emitted(g: Stage, s: Input, c: Cursor, m: Machine, e: Emit) -> base.Lane from { s, c, m } {
     if raw(g.prog, e) {
-        let l = c.lane(s, if g.prog.ops[e.op].act is .Lane(x) { g.place[x] } else { 0 })
-        return base.Lane { sel: m.chosen(), kept: m.kept, ..l }
+        let own = source_lane(g, s, c, m, e.op)
+        // What an expression has decoded needn't be decoded again. Codes stay codes, because a key is hashed once per entry.
+        if m.slots[e.op].turn != m.turn || own.ty is .Boolean || own.held is .Codes || own.is_direct_words() || own.is_direct_views() { return own }
+        return base.Lane { heap: own.heap, ..m.slots[e.op].r.lane(e.ty) }
+    }
+    if g.prog.ops[e.op].act is .Lane(_) {
+        // `fill` leaves such a lane where it is.
+        let own = source_lane(g, s, c, m, e.op)
+        if own.is_direct_words() || own.is_direct_views() { return base.Lane { ty: e.ty, ..own } }
     }
     if e.ty is .Boolean { m.slots[e.op].r.bits() } else { m.slots[e.op].r.lane(e.ty) }
 }

@@ -10,17 +10,24 @@ pub struct Column {
     pub data: Vec<u8>
     pub heap: Vec<u8>
     pub valid: Vec<u8>
+    // Always empty: what `ColumnView.words` and `.views` borrow, since a view can't borrow a literal.
+    words: Vec<u64>
+    views: Vec<View>
 }
 pub struct Block { pub rows: u64, pub cols: Vec<Column> }
 pub struct Table { pub fields: Vec<Field>, pub blocks: Vec<Block> }
 
 /// A borrowed column, of ours or of anyone who has it in Arrow's layout. `shift` is the place of the first row's bit
-/// in `valid`, and in `data` for Booleans. Nothing past the last row is read.
+/// in `valid`, and in `data` for Booleans. Nothing past the last row is read. `words` and `views` are `data` once more as numbers of 8 bytes
+/// or as text, which lanes can hand out as they are. Only `ffi` can make such slices, so they are empty for our own blocks, and for
+/// memory that isn't aligned.
 @derive(Copy)
 pub struct ColumnView {
     pub ty: Type
     pub rows: u64
     pub data: [u8]
+    pub words: [u64]
+    pub views: [View]
     pub heap: [u8]
     pub valid: [u8]
     pub shift: u64
@@ -29,14 +36,14 @@ pub struct ColumnView {
 pub struct TableView { pub width: u64, pub rows: Vec<u64>, pub cols: Vec<ColumnView> }
 
 /// A column to append to.
-pub fn Column.new(ty: Type) -> Column { Column { ty, rows: 0, nulls: 0, data: [], heap: [], valid: [] } }
+pub fn Column.new(ty: Type) -> Column { Column { ty, rows: 0, nulls: 0, data: [], heap: [], valid: [], words: [], views: [] } }
 /// A column of `rows` zeros, or empty strings, to `put` values in.
 pub fn Column.sized(ty: Type, rows: u64) -> Column {
     let bytes = if ty is .Boolean { words(rows) * 8 } else { rows * ty.width() }
-    Column { ty, rows, nulls: 0, data: Vec.zeroed_u8(bytes), heap: [], valid: [] }
+    Column { ty, rows, nulls: 0, data: Vec.zeroed_u8(bytes), heap: [], valid: [], words: [], views: [] }
 }
 
-pub fn Column.view(c: Column) -> ColumnView from { c } { ColumnView { ty: c.ty, rows: c.rows, data: c.data, heap: c.heap, valid: c.valid, shift: 0 } }
+pub fn Column.view(c: Column) -> ColumnView from { c } { ColumnView { ty: c.ty, rows: c.rows, data: c.data, words: c.words, views: c.views, heap: c.heap, valid: c.valid, shift: 0 } }
 pub fn Table.view(t: Table) -> TableView from { t } {
     TableView { width: t.fields.len(), rows: [b.rows for b in t.blocks], cols: [col_at(t, i) for i in 0..t.blocks.len() * t.fields.len()] }
 }
@@ -77,9 +84,27 @@ pub fn Column.put(mut c: Column, xs: [u64], at: [u32]) {
 /// Stores one value in a column whose type takes 8 bytes.
 @inline(always)
 pub fn Column.put_word(mut c: Column, at: u64, x: u64) { std.bytes.store_u64_le(mut c.data.items, at.wrapping_mul(8), x) }
+/// Stores one value in flight at row `at`, narrowed to the column's width. Not for text.
+@inline(always)
+pub fn Column.put_cell(mut c: Column, at: u64, x: u64) {
+    match c.ty {
+        .Boolean => if x != 0 { c.data[at >> 3] |= 1u8 << (at & 7).to_u8() },
+        .Float32 => std.bytes.store_u32_le(mut c.data.items, at.wrapping_mul(4), narrow_float(x)),
+        _ => match c.ty.width() {
+            8 => std.bytes.store_u64_le(mut c.data.items, at.wrapping_mul(8), x),
+            4 => std.bytes.store_u32_le(mut c.data.items, at.wrapping_mul(4), x.to_u32()),
+            2 => std.bytes.store_u16_le(mut c.data.items, at.wrapping_mul(2), x.to_u16()),
+            _ => c.data[at] = x.to_u8(),
+        },
+    }
+}
 /// Stores a view at row `at` whose text is in the column's heap already.
-@inline
-pub fn Column.put_view(mut c: Column, at: u64, v: View) { Cell.set<View>(mut c.data.view_of_mut(), at, v) }
+@inline(always)
+pub fn Column.put_view(mut c: Column, at: u64, v: View) {
+    let off = at.wrapping_mul(16)
+    std.bytes.store_u64_le(mut c.data.items, off, v.a)
+    std.bytes.store_u64_le(mut c.data.items, off.wrapping_add(8), v.b)
+}
 /// Stores text at row `at`, copying what doesn't fit the view.
 @inline
 pub fn Column.put_text(mut c: Column, at: u64, v: View, from: [u8]) { Cell.set<View>(mut c.data.view_of_mut(), at, View.keep(v, from, mut c.heap)) }
@@ -162,6 +187,27 @@ priv fn pack<T: Cell + std.Copy>(src: [u8], n: u64, sel: [u64], mut out: [u8]) {
     }
 }
 
+/// The same for numbers of 8 bytes that are in flight.
+@inline(never)
+@overflow(wrap)
+priv fn pack_words(src: [u64], n: u64, sel: [u64], mut out: [u8]) {
+    let j: u64 = 0
+    for w in 0..words(n) {
+        let x = sel[w]
+        let at = w * 64
+        if x == std.u64.MAX {
+            for k in 0..64 { Cell.set<u64>(mut out, j + k, src[at + k]) }
+            j += 64
+            continue
+        }
+        while x != 0 {
+            Cell.set<u64>(mut out, j, src[at + x.trailing_zeros()])
+            j += 1
+            x &= x - 1
+        }
+    }
+}
+
 /// Appends the rows of a lane that count. A lane at rest in the column's own width is only moved. Everything else
 /// passes through `r`, whose contents are lost.
 pub fn Column.append(mut c: Column, l: Lane, mut r: Register) {
@@ -206,7 +252,8 @@ pub fn Column.append(mut c: Column, l: Lane, mut r: Register) {
     let raw = l.held is .Plain && l.width == width
     // Values in flight are there already.
     let there = l.held is .Words && l.sel.len() == 0
-    if !raw && !there { l.load_values(mut r) }
+    let packs = l.held is .Words && !there && width == 8
+    if !raw && !there && !packs { l.load_values(mut r) }
     c.data.reserve_u8(n * width)
     c.data.resize_u8((at + n) * width, 0)
     let to = at * width
@@ -219,6 +266,7 @@ pub fn Column.append(mut c: Column, l: Lane, mut r: Register) {
         }
         return
     }
+    if packs { return pack_words(l.words, l.rows, l.sel, mut c.data.slice_mut(to, to + n * 8)) }
     let xs = if there { l.words[0..n] } else { r.words.view_of()[0..n] }
     if c.ty is .Float32 { for i in 0..n { std.bytes.store_u32_le(mut c.data.items, to + i * 4, narrow_float(xs[i])) } }
     else {

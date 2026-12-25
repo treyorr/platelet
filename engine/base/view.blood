@@ -60,17 +60,21 @@ pub fn View.text(v: View, heap: [u8]) -> str {
 
 @inline(always)
 @overflow(wrap)
+fn mix(a: u64, b: u64) -> u64 { a.wrapping_mul(b) ^ a.mul_hi(b) }
+
+@inline(always)
+@overflow(wrap)
 pub fn View.hash(v: View, heap: [u8], seed: Seed) -> u64 {
     let n = v.len()
-    if n <= INLINE { return std.hash.wymix(v.a ^ seed.a, v.b ^ seed.b) }
+    if n <= INLINE { return mix(v.a ^ seed.a, v.b ^ seed.b) }
     let lo = v.at()
     let h: u64 = n ^ seed.b
     let i: u64 = 0
     while i + 8 < n {
-        h = std.hash.wymix(std.bytes.load_u64_le(heap, lo + i) ^ seed.a, h)
+        h = mix(std.bytes.load_u64_le(heap, lo + i) ^ seed.a, h)
         i += 8
     }
-    std.hash.wymix(std.bytes.load_u64_le(heap, lo + n - 8) ^ seed.a ^ 0x8EBC6AF09C88C6E3, h)
+    mix(std.bytes.load_u64_le(heap, lo + n - 8) ^ seed.a ^ 0x8EBC6AF09C88C6E3, h)
 }
 
 @inline(always)

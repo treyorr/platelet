@@ -53,15 +53,19 @@ impl<K: Key + std.Copy + std.Storable> base.Sink<HoldWorker<K>, Held<K>> for Hol
     fn start(s: Hold<K>) -> HoldWorker<K> { HoldWorker<K> { loaded: [base.Register.new() for _ in 0..s.types.len() + 1], now: Held.new<K>() } }
     fn open(s: Hold<K>, mut w: HoldWorker<K>) { w.now = Held.new<K>() }
     fn take(s: Hold<K>, mut w: HoldWorker<K>, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } {
-        let k = load_keys(s.types, s.nulls_equal, lanes, n, mut w.loaded)
+        let direct = s.types.len() == 1 && key_direct(lanes[0])
+        let k = if direct { 0 } else { load_keys(s.types, s.nulls_equal, lanes, n, mut w.loaded) }
+        let ks = if direct { Key.key_slice<K>(lanes[0], w.loaded[0], n) } else { Key.loaded<K>(w.loaded[k]) }
         let heap = if k == 0 { lanes[0].heap } else { w.loaded[k].heap.view_of() }
+        let flags = if direct { lanes[0].valid } else { w.loaded[k].flags() }
         let from = w.now.rows
         w.now.rows += n
-        if !w.loaded[k].nulls && w.now.nulls.len() == 0 { Key.store<K>(Key.loaded<K>(w.loaded[k]), heap, mut w.now.keys, mut w.now.heap) }
-        else { hold_some<K>(Key.loaded<K>(w.loaded[k]), heap, w.loaded[k].flags(), from, mut w.now) }
+        if flags.len() == 0 && w.now.nulls.len() == 0 { Key.store<K>(ks, heap, mut w.now.keys, mut w.now.heap) }
+        else { hold_some<K>(ks, heap, flags, from, mut w.now) }
         check_keys(w.now.heap.len())?
         if s.types.len() == 1 && !(s.types[0].kind() is .Text) {
-            let (low, high) = spread_of(w.loaded[0].words.view_of()[0..n], w.loaded[0].flags(), if s.types[0].kind() is .Int { TOP } else { 0 })
+            let ws = if direct { lanes[0].words[0..n] } else { w.loaded[0].words.view_of()[0..n] }
+            let (low, high) = spread_of(ws, flags, if s.types[0].kind() is .Int { TOP } else { 0 })
             w.now.low = std.num.min(w.now.low, low)
             w.now.high = std.num.max(w.now.high, high)
         }
@@ -365,15 +369,39 @@ fn seek_direct<K: Key + std.Copy>(ix: Lookup<K>, keys: [K], mut out: [u64]) requ
 @overflow(wrap)
 fn seek_hashed<K: Key + std.Copy>(ix: Lookup<K>, keys: [K], heap: [u8], mut out: [u64]) requires keys.len == out.len {
     let shards = ix.shards.view_of()
-    let single = shards.len() == 2
-    // First all hashes, so that the machine can wait for several places at a time.
-    for i in 0..keys.len() { out[i] = Key.hash<K>(keys[i], heap, ix.seed) }
-    for i in 0..keys.len() {
-        let s = if single { 0 } else { out[i] >> (ix.shift & 63) }
-        let mask = shards[s].heads.len() - 1
-        let h = slot_of(out[i]) & mask
-        while shards[s].heads[h] != NONE && !Key.same<K>(shards[s].keys[h], shards[s].heap, keys[i], heap) { h = (h + 1) & mask }
-        out[i] = found(s, shards[s].heads[h])
+    let n = keys.len()
+    let tile: u64 = 256
+    if shards.len() == 2 {
+        let heads = shards[0].heads.view_of()
+        let skeys = shards[0].keys.view_of()
+        let sheap = shards[0].heap.view_of()
+        let mask = heads.len() - 1
+        let base: u64 = 0
+        while base < n {
+            let end = std.num.min(base + tile, n)
+            for i in base..end { out[i] = Key.hash<K>(keys[i], heap, ix.seed) }
+            for i in base..end {
+                let h = slot_of(out[i]) & mask
+                while heads[h] != NONE && !Key.same<K>(skeys[h], sheap, keys[i], heap) { h = (h + 1) & mask }
+                out[i] = found(0, heads[h])
+            }
+            base = end
+        }
+        return
+    }
+    let shift = ix.shift & 63
+    let base: u64 = 0
+    while base < n {
+        let end = std.num.min(base + tile, n)
+        for i in base..end { out[i] = Key.hash<K>(keys[i], heap, ix.seed) }
+        for i in base..end {
+            let s = out[i] >> shift
+            let mask = shards[s].heads.len() - 1
+            let h = slot_of(out[i]) & mask
+            while shards[s].heads[h] != NONE && !Key.same<K>(shards[s].keys[h], shards[s].heap, keys[i], heap) { h = (h + 1) & mask }
+            out[i] = found(s, shards[s].heads[h])
+        }
+        base = end
     }
 }
 
@@ -405,9 +433,12 @@ impl<K: Key + std.Copy + std.Storable> base.Sink<ProbeWorker, Met> for Probe<K> 
     fn start(s: Probe<K>) -> ProbeWorker { ProbeWorker { loaded: [base.Register.new() for _ in 0..s.types.len() + 1], hits: Vec.filled(base.BATCH, 0), rows: Vec.filled(base.BATCH, 0), others: Vec.filled(base.BATCH, 0), now: Met.new() } }
     fn open(s: Probe<K>, mut w: ProbeWorker) { w.now = Met.new() }
     fn take(s: Probe<K>, mut w: ProbeWorker, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } {
-        let k = load_keys(s.types, s.nulls_equal, lanes, n, mut w.loaded)
+        let direct = s.types.len() == 1 && key_direct(lanes[0])
+        let k = if direct { 0 } else { load_keys(s.types, s.nulls_equal, lanes, n, mut w.loaded) }
+        let ks = if direct { Key.key_slice<K>(lanes[0], w.loaded[0], n) } else { Key.loaded<K>(w.loaded[k]) }
         let heap = if k == 0 { lanes[0].heap } else { w.loaded[k].heap.view_of() }
-        seek<K>(s.index[0], Key.loaded<K>(w.loaded[k]), heap, w.loaded[k].flags(), mut w.hits.slice_mut(0, n))
+        let flags = if direct { lanes[0].valid } else { w.loaded[k].flags() }
+        seek<K>(s.index[0], ks, heap, flags, mut w.hits.slice_mut(0, n))
         let from = w.now.rows
         w.now.rows += n
         let only = s.how is .Semi || s.how is .Anti

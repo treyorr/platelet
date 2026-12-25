@@ -141,8 +141,9 @@ trait Entry {
     fn hash(x: Self, heap: [u8], seed: base.Seed) -> u64;
     fn same(x: Self, y: Self, heap: [u8]) -> bool;
 }
+@inline(always) @overflow(wrap) fn mix_u64(a: u64, b: u64) -> u64 { a.wrapping_mul(b) ^ a.mul_hi(b) }
 impl Entry for u64 {
-    @inline(always) fn hash(x: u64, heap: [u8], seed: base.Seed) -> u64 { std.hash.wymix(x ^ seed.a, seed.b) }
+    @inline(always) fn hash(x: u64, heap: [u8], seed: base.Seed) -> u64 { mix_u64(x ^ seed.a, seed.b) }
     @inline(always) fn same(x: u64, y: u64, heap: [u8]) -> bool { x == y }
 }
 impl Entry for base.View {

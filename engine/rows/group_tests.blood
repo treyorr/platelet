@@ -8,7 +8,7 @@ fn groups_of(keys: [u64], valid: [u64], row: u64, mut g: Groups<u64>, mut ix: In
 
 test "groups come in first-seen order, with null as one of them" {
     let g = Groups.new<u64>(0, base.Seed.of(1))
-    let ix = Index { slots: [] }
+    let ix = Index.new()
     reset_index(mut ix, 0)
     assert groups_of([5, 9, 5, 0, 0], [0b10111], 100, mut g, mut ix) == [0u32, 1, 0, 2, 3]
     assert g.first == [100u32, 101, 103, 104]
@@ -17,7 +17,7 @@ test "groups come in first-seen order, with null as one of them" {
 
 test "a table grows past its first size" {
     let g = Groups.new<u64>(0, base.Seed.of(1))
-    let ix = Index { slots: [] }
+    let ix = Index.new()
     reset_index(mut ix, 0)
     let keys: Vec<u64> = [i * 1024 for i in 0u64..5000]
     let first = groups_of(keys, [], 0, mut g, mut ix)

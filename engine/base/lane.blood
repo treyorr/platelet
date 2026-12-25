@@ -75,10 +75,41 @@ pub fn Register.coded(r: Register, ty: Type, words: [u64], views: [View], heap: 
     Lane { ty, rows: r.rows, kept: r.rows, sel: r.valid.view_of()[0..0], valid: r.flags(), held: .Codes, width: 0, bytes: [], words, views, heap, codes: r.codes.view_of()[0..r.rows], dict }
 }
 
+/// True when `l` already holds dense `Words` with no selection filter.
+@inline(always)
+pub fn Lane.is_direct_words(l: Lane) -> bool { l.held is .Words && l.sel.len() == 0 && !(l.ty.kind() is .Text) && !(l.ty is .Boolean) }
+/// True when `l` already holds dense `Views` with no selection filter.
+@inline(always)
+pub fn Lane.is_direct_views(l: Lane) -> bool { l.held is .Views && l.sel.len() == 0 && l.ty.kind() is .Text }
+
 /// Decodes the rows that count into `r`, in flight. Views keep pointing into the lane's heap.
 pub fn Lane.load(l: Lane, mut r: Register) {
     l.load_nulls(mut r)
     l.load_values(mut r)
+}
+@inline(never)
+fn copy_bytes8(b: [u8], n: u64, mut out: [u64]) requires b.len >= n * 8 && out.len >= n {
+    for i in 0..n { out[i] = std.bytes.load_u64_le(b, i * 8) }
+}
+@inline(never)
+fn copy_bytes16(b: [u8], n: u64, mut out: [View]) requires b.len >= n * 16 && out.len >= n {
+    for i in 0..n { out[i] = View { a: std.bytes.load_u64_le(b, i * 16), b: std.bytes.load_u64_le(b, i * 16 + 8) } }
+}
+@inline(never)
+fn copy_signed4(b: [u8], n: u64, mut out: [u64]) requires b.len >= n * 4 && out.len >= n {
+    for i in 0..n { out[i] = std.bytes.load_u32_le(b, i * 4).to_i32().to_i64().to_u64() }
+}
+@inline(never)
+fn copy_plain4(b: [u8], n: u64, mut out: [u64]) requires b.len >= n * 4 && out.len >= n {
+    for i in 0..n { out[i] = std.bytes.load_u32_le(b, i * 4).to_u64() }
+}
+@inline(never)
+fn copy_float4(b: [u8], n: u64, mut out: [u64]) requires b.len >= n * 4 && out.len >= n {
+    for i in 0..n { out[i] = std.f32.from_bits(std.bytes.load_u32_le(b, i * 4)).to_f64().to_bits() }
+}
+@inline(never)
+fn copy_slice<T: std.Copy>(xs: [T], n: u64, mut out: [T]) requires xs.len >= n && out.len >= n {
+    for i in 0..n { out[i] = xs[i] }
 }
 /// The same behind `load_nulls`.
 fn Lane.load_values(l: Lane, mut r: Register) {
@@ -90,12 +121,14 @@ fn Lane.load_values(l: Lane, mut r: Register) {
                 gather<View>(l.views, r.codes.view_of()[0..l.kept], mut r.views.slice_mut(0, l.kept))
             },
             .Plain => {
-                let _ = compact<View, Bytes16>(Bytes16 { b: l.bytes }, l.rows, l.sel, mut r.views.view_of_mut())
+                if l.sel.len() == 0 { copy_bytes16(l.bytes, l.rows, mut r.views.view_of_mut()) }
+                else { let _ = compact<View, Bytes16>(Bytes16 { b: l.bytes }, l.rows, l.sel, mut r.views.view_of_mut()) }
                 // Null slots of memory that isn't ours may hold anything.
                 if r.nulls { for i in 0..l.kept { if !has(r.valid, i) { r.views[i] = NO_VIEW } } }
             },
             _ => {
-                let _ = compact<View, Views>(Views { xs: l.views }, l.rows, l.sel, mut r.views.view_of_mut())
+                if l.sel.len() == 0 { copy_slice<View>(l.views, l.rows, mut r.views.view_of_mut()) }
+                else { let _ = compact<View, Views>(Views { xs: l.views }, l.rows, l.sel, mut r.views.view_of_mut()) }
             },
         }
         return
@@ -119,12 +152,24 @@ fn Lane.load_values(l: Lane, mut r: Register) {
         },
         .Plain => widen(l, mut r.words.view_of_mut()),
         _ => {
-            let _ = compact<u64, Words>(Words { xs: l.words }, l.rows, l.sel, mut r.words.view_of_mut())
+            if l.sel.len() == 0 { copy_slice<u64>(l.words, l.rows, mut r.words.view_of_mut()) }
+            else { let _ = compact<u64, Words>(Words { xs: l.words }, l.rows, l.sel, mut r.words.view_of_mut()) }
         },
     }
 }
 
 priv fn widen(l: Lane, mut out: [u64]) {
+    if l.sel.len() == 0 {
+        match l.width {
+            8 => return copy_bytes8(l.bytes, l.rows, mut out),
+            4 => match l.ty.kind() {
+                .Int => return copy_signed4(l.bytes, l.rows, mut out),
+                .Float => return copy_float4(l.bytes, l.rows, mut out),
+                _ => return copy_plain4(l.bytes, l.rows, mut out),
+            },
+            _ => {},
+        }
+    }
     let _ = match l.width {
         8 => compact<u64, Bytes8>(Bytes8 { b: l.bytes }, l.rows, l.sel, mut out),
         4 => match l.ty.kind() {

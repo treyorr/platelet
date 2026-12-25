@@ -161,8 +161,24 @@ pub fn TableCursor.lane(c: TableCursor, s: TableScan, i: u64) -> Lane from { c, 
     if s.shelves[at.shelf].picked { return fetched(s.shelves[at.shelf], at.column, c.parts[i]) }
     let v = s.shelves[at.shelf].column(b, at.column)
     if v.ty is .Boolean { return c.parts[i].bits() }
-    let width = v.ty.width()
     let from = c.at - s.shelves[at.shelf].starts[b]
+    if v.words.len() > 0 {
+        let none = c.parts[i].words.view_of()[0..0]
+        return Lane {
+            ty: v.ty, rows: c.rows, kept: c.rows, sel: none, valid: c.parts[i].flags(),
+            held: .Words, width: 0, bytes: [], words: v.words[from..from + c.rows],
+            views: c.parts[i].views.view_of()[0..0], heap: [], codes: c.parts[i].codes.view_of()[0..0], dict: 0,
+        }
+    }
+    if v.views.len() > 0 && !c.parts[i].nulls {
+        let none = c.parts[i].words.view_of()[0..0]
+        return Lane {
+            ty: v.ty, rows: c.rows, kept: c.rows, sel: none, valid: c.parts[i].flags(),
+            held: .Views, width: 0, bytes: [], words: none, views: v.views[from..from + c.rows],
+            heap: v.heap, codes: c.parts[i].codes.view_of()[0..0], dict: 0,
+        }
+    }
+    let width = v.ty.width()
     c.parts[i].plain(v.ty, width, v.data[from * width..(from + c.rows) * width], v.heap)
 }
 

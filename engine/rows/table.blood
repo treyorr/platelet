@@ -6,32 +6,66 @@ const NONE: u32 = 4294967295
 /// A group key. Text keys point into a heap that travels beside them.
 pub trait Key {
     fn hash(k: Self, heap: [u8], seed: base.Seed) -> u64;
+    /// Whether hashing costs more than keeping the 8 bytes it gives.
+    fn slow_hash() -> bool;
     fn same(a: Self, ah: [u8], b: Self, bh: [u8]) -> bool;
+    fn same_ref(a: Self, heaps: [Vec<u8>], b: Self, bh: [u8]) -> bool;
+    fn tag(k: Self, heap_id: u32) -> Self from {};
     fn keep(k: Self, from: [u8], mut to: Vec<u8>) -> Self from {};
     fn blank() -> Self from {};
     /// The dictionary of a lane that holds codes.
     fn dict(l: base.Lane) -> [Self] from { l };
     /// The loaded values.
     fn loaded(r: base.Register) -> [Self] from { r };
+    /// Direct lane slice if available without float canonicalization, else `loaded(r)`.
+    fn key_slice(l: base.Lane, r: base.Register, n: u64) -> [Self] from { l, r };
+    /// Assigns group ids via a direct array when `u64` keys lie in a small range. False falls back to hashing.
+    fn direct_assign(keys: [Self], valid: [u64], row: u64, signed: bool, mut g: Groups<Self>, mut ix: Index, mut out: [u32]) -> bool;
     /// Appends keys to a list with its own heap.
     fn store(ks: [Self], from: [u8], mut to: Vec<Self>, mut heap: Vec<u8>);
+    /// Packs multi-column keys directly into a spill list and its heap.
+    fn pack_spill(lanes: [base.Lane], loaded: [base.Register], n: u64, mut to: Vec<Self>, mut heap: Vec<u8>);
+    /// Unpacks multi-column keys directly into output columns within one L2-resident band.
+    fn unpack_into(
+        ks: [Self], heaps: [Vec<u8>], kinds: [u8], widths: [u64], key_out: [u64],
+        places: [u32], mut small: Vec<u8>, mut out_cols: [base.Column], mut longs: [Vec<LongText>],
+    );
+    /// Writes single-column non-text keys directly to an output column.
+    fn put_words(ks: [Self], at: [u32], mut c: base.Column);
     /// Keys as the values that they are; one of the two is empty.
     fn words(ks: [Self]) -> Vec<u64> from {};
     fn views(ks: [Self]) -> Vec<base.View> from {};
     /// A key that is a number.
     fn number(k: Self) -> u64;
 }
+@inline(always)
+@overflow(wrap)
+fn mix(a: u64, b: u64) -> u64 { a.wrapping_mul(b) ^ a.mul_hi(b) }
+
 impl Key for u64 {
     @inline(always)
-    fn hash(k: u64, heap: [u8], seed: base.Seed) -> u64 { std.hash.wymix(k ^ seed.a, seed.b) }
+    fn hash(k: u64, heap: [u8], seed: base.Seed) -> u64 { mix(k ^ seed.a, seed.b) }
+    @inline(always)
+    fn slow_hash() -> bool { false }
     @inline(always)
     fn same(a: u64, ah: [u8], b: u64, bh: [u8]) -> bool { a == b }
+    @inline(always)
+    fn same_ref(a: u64, heaps: [Vec<u8>], b: u64, bh: [u8]) -> bool { a == b }
+    @inline(always)
+    fn tag(k: u64, heap_id: u32) -> u64 { k }
     @inline(always)
     fn keep(k: u64, from: [u8], mut to: Vec<u8>) -> u64 { k }
     fn blank() -> u64 { 0 }
     fn dict(l: base.Lane) -> [u64] { l.words }
     fn loaded(r: base.Register) -> [u64] { r.words.view_of()[0..r.rows] }
+    fn key_slice(l: base.Lane, r: base.Register, n: u64) -> [u64] { if l.is_direct_words() && !(l.ty.kind() is .Float) { l.words[0..n] } else { r.words.view_of()[0..n] } }
+    fn direct_assign(keys: [u64], valid: [u64], row: u64, signed: bool, mut g: Groups<u64>, mut ix: Index, mut out: [u32]) -> bool {
+        try_direct_u64(keys, valid, row, signed, mut g, mut ix, mut out)
+    }
     fn store(ks: [u64], from: [u8], mut to: Vec<u64>, mut heap: Vec<u8>) { base.append<u64>(mut to, ks) }
+    fn pack_spill(lanes: [base.Lane], loaded: [base.Register], n: u64, mut to: Vec<u64>, mut heap: Vec<u8>) {}
+    fn unpack_into(ks: [u64], heaps: [Vec<u8>], kinds: [u8], widths: [u64], key_out: [u64], places: [u32], mut small: Vec<u8>, mut out_cols: [base.Column], mut longs: [Vec<LongText>]) {}
+    fn put_words(ks: [u64], at: [u32], mut c: base.Column) { c.put(ks, at) }
     fn words(ks: [u64]) -> Vec<u64> { ks.to_vec() }
     fn views(ks: [u64]) -> Vec<base.View> { [] }
     @inline(always)
@@ -41,13 +75,33 @@ impl Key for base.View {
     @inline(always)
     fn hash(k: base.View, heap: [u8], seed: base.Seed) -> u64 { base.View.hash(k, heap, seed) }
     @inline(always)
+    fn slow_hash() -> bool { true }
+    @inline(always)
     fn same(a: base.View, ah: [u8], b: base.View, bh: [u8]) -> bool { base.View.same(a, ah, b, bh) }
+    @inline(always)
+    fn same_ref(a: base.View, heaps: [Vec<u8>], b: base.View, bh: [u8]) -> bool {
+        if a.a != b.a { return false }
+        if a.len() <= base.INLINE { return a.b == b.b }
+        base.View.same(a, heaps[a.b & 0xffffffff], b, bh)
+    }
+    @inline(always)
+    fn tag(k: base.View, heap_id: u32) -> base.View {
+        if k.len() <= base.INLINE { k } else { base.View { a: k.a, b: (k.at() << 32) | heap_id.to_u64() } }
+    }
     @inline(always)
     fn keep(k: base.View, from: [u8], mut to: Vec<u8>) -> base.View { base.View.keep(k, from, mut to) }
     fn blank() -> base.View { base.NO_VIEW }
     fn dict(l: base.Lane) -> [base.View] { l.views }
     fn loaded(r: base.Register) -> [base.View] { r.views.view_of()[0..r.rows] }
+    fn key_slice(l: base.Lane, r: base.Register, n: u64) -> [base.View] { if l.is_direct_views() { l.views[0..n] } else { r.views.view_of()[0..n] } }
+    @inline(always)
+    fn direct_assign(keys: [base.View], valid: [u64], row: u64, signed: bool, mut g: Groups<base.View>, mut ix: Index, mut out: [u32]) -> bool { false }
     fn store(ks: [base.View], from: [u8], mut to: Vec<base.View>, mut heap: Vec<u8>) { for k in ks { to.push(base.View.keep(k, from, mut heap)) } }
+    fn pack_spill(lanes: [base.Lane], loaded: [base.Register], n: u64, mut to: Vec<base.View>, mut heap: Vec<u8>) { pack_into(lanes, loaded, n, mut to, mut heap) }
+    fn unpack_into(ks: [base.View], heaps: [Vec<u8>], kinds: [u8], widths: [u64], key_out: [u64], places: [u32], mut small: Vec<u8>, mut out_cols: [base.Column], mut longs: [Vec<LongText>]) {
+        unpack_band(ks, heaps, kinds, widths, key_out, places, mut small, mut out_cols, mut longs)
+    }
+    fn put_words(ks: [base.View], at: [u32], mut c: base.Column) {}
     fn words(ks: [base.View]) -> Vec<u64> { [] }
     fn views(ks: [base.View]) -> Vec<base.View> { ks.to_vec() }
     fn number(k: base.View) -> u64 { 0 }
@@ -69,19 +123,142 @@ fn Groups.new<K: std.Copy>(cells: u64, seed: base.Seed) -> Groups<K> { Groups<K>
 
 /// The hash index over a `Groups`: high half the hash's tag, low half the group id plus one. A worker
 /// keeps one and clears it between tables. The table index comes from the hash bits above the tag,
-/// and partitions from the bits above those.
-struct Index { slots: Vec<u64> }
+/// and partitions from the bits above those. When integer keys lie in a narrow range, `direct` maps
+/// `(key ^ direct_mask) - direct_low` straight to the group id without hashing or key lookup.
+const DIRECT_MAX: u64 = 65536
+const DIRECT_CAP: u64 = 131072
+struct Index { slots: Vec<u64>, direct: Vec<u32>, direct_low: u64, direct_mask: u64, direct_mode: u8 }
+fn Index.new() -> Index { Index { slots: [], direct: [], direct_low: 0, direct_mask: 0, direct_mode: 0 } }
 
 /// Clears the index and sizes it for `groups` groups at no more than half load.
 fn reset_index(mut ix: Index, groups: u64) {
     let want: u64 = 1024
     while want < groups * 2 { want *= 2 }
     if ix.slots.len() != want { ix.slots = Vec.filled(want, 0) } else { for s in mut ix.slots { s = 0 } }
+    ix.direct_mode = if groups == 0 { 0 } else { 2 }
+}
+
+/// Direct-array group assignment for dense integer keys; falls back seamlessly to hashing if a key lies out of range.
+@overflow(wrap)
+fn try_direct_u64(keys: [u64], valid: [u64], row: u64, signed: bool, mut g: Groups<u64>, mut ix: Index, mut out: [u32]) -> bool requires keys.len == out.len {
+    if ix.direct_mode == 2 { return false }
+    if ix.direct_mode == 0 {
+        if g.keys.len() > 0 || keys.len() == 0 {
+            ix.direct_mode = 2
+            return false
+        }
+        let mask: u64 = if signed { 1u64 << 63 } else { 0 }
+        let lo: u64 = std.u64.MAX
+        let hi: u64 = 0
+        let any = false
+        if valid.len() == 0 {
+            any = true
+            for k in keys {
+                let v = k ^ mask
+                if v < lo { lo = v }
+                if v > hi { hi = v }
+            }
+        } else {
+            for i in 0..keys.len() {
+                if set(valid, i) {
+                    any = true
+                    let v = keys[i] ^ mask
+                    if v < lo { lo = v }
+                    if v > hi { hi = v }
+                }
+            }
+        }
+        if !any { return false }
+        let diff = hi - lo
+        if diff >= DIRECT_MAX {
+            ix.direct_mode = 2
+            return false
+        }
+        let span = diff + 1
+        let margin = std.num.min(lo, std.num.max(span >> 3, 16))
+        let low = lo - margin
+        let cap = std.num.min(span + margin * 2 + 64, DIRECT_CAP)
+        if ix.direct.len() != cap { ix.direct = Vec.filled(cap, NONE) } else { for x in mut ix.direct { x = NONE } }
+        ix.direct_low = low
+        ix.direct_mask = mask
+        ix.direct_mode = 1
+    }
+    let done = assign_direct_u64(keys, valid, row, ix.direct_low, ix.direct_mask, mut ix.direct.view_of_mut(), mut g, mut out)
+    if done < keys.len() {
+        ix.direct_mode = 2
+        let want: u64 = 1024
+        while want < (g.keys.len() + (keys.len() - done)) * 2 { want *= 2 }
+        build_index<u64>(mut ix, g, want)
+        assign_tail_u64(keys, valid, done, row, mut g, mut ix.slots.view_of_mut(), mut out)
+    }
+    true
+}
+
+@inline(never)
+@overflow(wrap)
+fn assign_direct_u64(keys: [u64], valid: [u64], row: u64, low: u64, mask: u64, mut direct: [u32], mut g: Groups<u64>, mut out: [u32]) -> u64 requires keys.len == out.len {
+    let cap = direct.len()
+    if valid.len() == 0 {
+        for i in 0..keys.len() {
+            let k = keys[i]
+            let d = (k ^ mask) - low
+            if d >= cap { return i }
+            let id = direct[d]
+            if id == NONE {
+                id = g.keys.len().to_u32()
+                direct[d] = id
+                g.keys.push(k)
+                g.first.push(row.wrapping_add(i).to_u32())
+            }
+            out[i] = id
+        }
+    } else {
+        for i in 0..keys.len() {
+            if !set(valid, i) {
+                out[i] = find_null<u64>(row.wrapping_add(i), mut g)
+                continue
+            }
+            let k = keys[i]
+            let d = (k ^ mask) - low
+            if d >= cap { return i }
+            let id = direct[d]
+            if id == NONE {
+                id = g.keys.len().to_u32()
+                direct[d] = id
+                g.keys.push(k)
+                g.first.push(row.wrapping_add(i).to_u32())
+            }
+            out[i] = id
+        }
+    }
+    keys.len()
+}
+
+@inline(never)
+fn assign_tail_u64(keys: [u64], valid: [u64], from: u64, row: u64, mut g: Groups<u64>, mut slots: [u64], mut out: [u32]) requires keys.len == out.len && slots.len > 0 {
+    if valid.len() == 0 {
+        for i in from..keys.len() { out[i] = find<u64>(keys[i], [], row.wrapping_add(i), mut g, mut slots) }
+    } else {
+        for i in from..keys.len() {
+            out[i] = if set(valid, i) { find<u64>(keys[i], [], row.wrapping_add(i), mut g, mut slots) } else { find_null<u64>(row.wrapping_add(i), mut g) }
+        }
+    }
+}
+
+/// Goes over from the direct array to hashing, for keys that come in another form than a run of numbers. The slots know nothing of the
+/// groups that the array opened, and the array would never hear of those that are opened from now on.
+fn leave_direct<K: Key + std.Copy>(mut ix: Index, g: Groups<K>) {
+    if ix.direct_mode == 1 {
+        let want: u64 = 1024
+        while want < (g.keys.len() + 1) * 2 { want *= 2 }
+        build_index<K>(mut ix, g, want)
+    }
+    ix.direct_mode = 2
 }
 
 /// Makes room for `more` groups on top of those in `g`.
 fn reserve_index<K: Key + std.Copy>(mut ix: Index, g: Groups<K>, more: u64) {
-    let want = ix.slots.len()
+    let want = if ix.slots.len() == 0 { 1024 } else { ix.slots.len() }
     while want < (g.keys.len() + more) * 2 { want *= 2 }
     if want != ix.slots.len() { build_index<K>(mut ix, g, want) }
 }
@@ -104,21 +281,23 @@ fn build_index<K: Key + std.Copy>(mut ix: Index, g: Groups<K>, slots: u64) {
 fn find<K: Key + std.Copy>(key: K, heap: [u8], row: u64, mut g: Groups<K>, mut slots: [u64]) -> u32 requires slots.len > 0 {
     let mask = slots.len() - 1
     let hv = Key.hash<K>(key, heap, g.seed)
+    let tag = hv << 32
     let h = (hv >> 32) & mask
     loop {
         let s = slots[h]
         if s == 0 { break }
-        if ((s ^ (hv << 32)) >> 32) == 0 && Key.same<K>(g.keys[(s & 0xffffffff) - 1], g.heap, key, heap) { return (s - 1).to_u32() }
+        if ((s ^ tag) >> 32) == 0 && Key.same<K>(g.keys[(s & 0xffffffff) - 1], g.heap, key, heap) { return (s - 1).to_u32() }
         h = (h + 1) & mask
     }
     let id = g.keys.len()
-    slots[h] = (hv << 32) | (id + 1)
+    slots[h] = tag | (id + 1)
     g.keys.push(Key.keep<K>(key, heap, mut g.heap))
     g.first.push(row.to_u32())
     id.to_u32()
 }
 
 /// The group of the null key.
+@inline(never)
 fn find_null<K: Key + std.Copy>(row: u64, mut g: Groups<K>) -> u32 {
     if g.null == NONE {
         g.null = g.keys.len().to_u32()
@@ -132,10 +311,54 @@ fn find_null<K: Key + std.Copy>(row: u64, mut g: Groups<K>) -> u32 {
 @inline(never)
 fn assign<K: Key + std.Copy>(keys: [K], heap: [u8], valid: [u64], row: u64, mut g: Groups<K>, mut ix: Index, mut out: [u32]) requires keys.len == out.len {
     reserve_index<K>(mut ix, g, keys.len())
-    if valid.len() == 0 { for i in 0..keys.len() { out[i] = find<K>(keys[i], heap, row.wrapping_add(i), mut g, mut ix.slots.view_of_mut()) } }
-    else {
+    assign_slots<K>(keys, heap, valid, row, mut g, mut ix.slots.view_of_mut(), mut out)
+}
+
+@inline(never)
+fn assign_slots<K: Key + std.Copy>(keys: [K], heap: [u8], valid: [u64], row: u64, mut g: Groups<K>, mut slots: [u64], mut out: [u32]) requires keys.len == out.len && slots.len > 0 {
+    if valid.len() == 0 {
+        for i in 0..keys.len() { out[i] = find<K>(keys[i], heap, row.wrapping_add(i), mut g, mut slots) }
+    } else {
         for i in 0..keys.len() {
-            out[i] = if set(valid, i) { find<K>(keys[i], heap, row.wrapping_add(i), mut g, mut ix.slots.view_of_mut()) } else { find_null<K>(row.wrapping_add(i), mut g) }
+            out[i] = if set(valid, i) { find<K>(keys[i], heap, row.wrapping_add(i), mut g, mut slots) } else { find_null<K>(row.wrapping_add(i), mut g) }
+        }
+    }
+}
+
+/// Like `find`, tagging new long views with `heap_id` instead of copying bytes into `g.heap`.
+@inline(always)
+@overflow(wrap)
+fn find_ref<K: Key + std.Copy>(key: K, hv: u64, heap_id: u32, src_heap: [u8], heaps: [Vec<u8>], row: u64, mut g: Groups<K>, mut slots: [u64]) -> u32 requires slots.len > 0 {
+    let mask = slots.len() - 1
+    let tag = hv << 32
+    let h = (hv >> 32) & mask
+    loop {
+        let s = slots[h]
+        if s == 0 { break }
+        if ((s ^ tag) >> 32) == 0 && Key.same_ref<K>(g.keys[(s & 0xffffffff) - 1], heaps, key, src_heap) { return (s - 1).to_u32() }
+        h = (h + 1) & mask
+    }
+    let id = g.keys.len()
+    slots[h] = tag | (id + 1)
+    g.keys.push(Key.tag<K>(key, heap_id))
+    g.first.push(row.to_u32())
+    id.to_u32()
+}
+
+/// Group ids for a run of keys, with their hashes unless those are quick to make, referencing `heaps[heap_id]` zero-copy.
+@inline(never)
+fn assign_hashed_ref<K: Key + std.Copy>(keys: [K], hashes: [u64], heap_id: u32, heaps: [Vec<u8>], valid: [u64], row: u64, mut g: Groups<K>, mut ix: Index, mut out: [u32]) requires keys.len == out.len {
+    assign_hashed_slots_ref<K>(keys, hashes, heap_id, heaps[heap_id.to_u64()], heaps, valid, row, mut g, mut ix.slots.view_of_mut(), mut out)
+}
+
+@inline(never)
+fn assign_hashed_slots_ref<K: Key + std.Copy>(keys: [K], hashes: [u64], heap_id: u32, src_heap: [u8], heaps: [Vec<u8>], valid: [u64], row: u64, mut g: Groups<K>, mut slots: [u64], mut out: [u32]) requires keys.len == out.len && slots.len > 0 {
+    let seed = g.seed
+    if valid.len() == 0 {
+        for i in 0..keys.len() { out[i] = find_ref<K>(keys[i], if Key.slow_hash<K>() { hashes[i] } else { Key.hash<K>(keys[i], src_heap, seed) }, heap_id, src_heap, heaps, row.wrapping_add(i), mut g, mut slots) }
+    } else {
+        for i in 0..keys.len() {
+            out[i] = if set(valid, i) { find_ref<K>(keys[i], if Key.slow_hash<K>() { hashes[i] } else { Key.hash<K>(keys[i], src_heap, seed) }, heap_id, src_heap, heaps, row.wrapping_add(i), mut g, mut slots) } else { find_null<K>(row.wrapping_add(i), mut g) }
         }
     }
 }
@@ -143,6 +366,7 @@ fn assign<K: Key + std.Copy>(keys: [K], heap: [u8], valid: [u64], row: u64, mut 
 /// Group ids for dictionary codes, hashing each entry once: `known` maps a code to its group.
 @inline(never)
 fn assign_codes<K: Key + std.Copy>(codes: [u32], dict: [K], heap: [u8], valid: [u64], row: u64, mut known: Vec<u32>, mut g: Groups<K>, mut ix: Index, mut out: [u32]) requires codes.len == out.len {
+    leave_direct<K>(mut ix, g)
     for i in 0..codes.len() {
         if valid.len() != 0 && !set(valid, i) {
             out[i] = find_null<K>(row.wrapping_add(i), mut g)
@@ -260,8 +484,29 @@ fn add_wide(mut acc: [u64], g: u64, lo: u64, hi: u64) {
 /// Whether the sum of 2^30 of these integers, which is more than a unit has, is sure to fit 64 bits.
 @inline(never)
 fn small(xs: [u64]) -> bool {
-    let bits: u64 = 0
-    for x in xs { bits |= x ^ sign(x) }
+    let b0: u64 = 0
+    let b1: u64 = 0
+    let b2: u64 = 0
+    let b3: u64 = 0
+    let n = xs.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        let x0 = xs[i]
+        let x1 = xs[i + 1]
+        let x2 = xs[i + 2]
+        let x3 = xs[i + 3]
+        b0 |= x0 ^ sign(x0)
+        b1 |= x1 ^ sign(x1)
+        b2 |= x2 ^ sign(x2)
+        b3 |= x3 ^ sign(x3)
+        i += 4
+    }
+    let bits = (b0 | b1) | (b2 | b3)
+    while i < n {
+        let x = xs[i]
+        bits |= x ^ sign(x)
+        i += 1
+    }
     bits < 1u64 << 32
 }
 /// Sums of one word each, with the high words that they lack.
