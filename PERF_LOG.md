@@ -53,10 +53,10 @@ Commit `358088a`, one round of five runs (`bench/pdsh.py`). Warm medians in ms, 
 | parquet_filter | 77 | 60 | 0.78 | 0.67 | 27 | 23 |
 | parquet_join | 114 | 87 | 0.77 | 0.95 | 50 | 42 |
 | parquet_group | 42 | 24 | 0.57 | 0.38 | 10.4 | 8.6 |
-| csv_copy | 305 | 316 | 1.04 | 0.35 | 717 | 717 |
-| csv_numbers | 105 | 96 | 0.91 | 0.34 | 238 | 238 |
-| csv_filter | 96 | 89 | 0.93 | 0.37 | 138 | 138 |
-| **geomean** | | | **0.88** | **0.54** | | |
+| csv_copy | 304 | 199 | 0.65 | 0.36 | 717 | 717 |
+| csv_numbers | 106 | 64 | 0.60 | 0.33 | 238 | 238 |
+| csv_filter | 94 | 63 | 0.67 | 0.38 | 138 | 138 |
+| **geomean** | | | **0.80** | **0.55** | | |
 
 ## How to measure
 
@@ -223,3 +223,26 @@ Read back by Polars and platelet, the new files take as long as the old ones or 
 
 Tried and dropped: pages of 128 KiB in place of 1 MiB, so that they stay in the L2 cache (no difference); a match finder of our own for text, twice (at best 0.285
 of the size at 370 MB/s, where std has 0.274 at 421).
+
+### CSV: columns into cells, cells into rows
+
+Formatting was 75% of the CPU time of a CSV sink, about 20 ns for a value: a loop over rows that asked for each value's type and appended digits to a vector. Now each
+column is written into cells of 16, 32 or 48 bytes, 256 rows at a time, by loops without branches, and rows are put together from the cells.
+
+| | before | after | Polars |
+|---|--:|--:|--:|
+| csv_copy, ms | 317 | 199 | 304 |
+| csv_numbers | 96 | 64 | 106 |
+| csv_filter | 89 | 63 | 94 |
+| cast 5M Int64 to String | 12.2 | 5.0 | 5.5 |
+| cast 5M prices | 28.6 | 7.9 | 12.2 |
+| cast 5M random floats, 17 digits | 32.7 | 29.1 | 22.6 |
+| cast 5M dates | 26.5 | 7.6 | 25.6 |
+| cast 5M times | 47 | 20 | 52 |
+| year of 5M dates | 4.1 | 1.8 | 1.1 |
+
+Floats of 16 or 17 digits stay slower than in Polars: that is std's shortest-digits search, and one of our own would need 10 KB of tables.
+
+The size of the library: `with_input`, which is compiled for each of its nine results, now calls one copy of what doesn't depend on them (17 KB less in the wheel).
+Workers that leave their results in a shared place, so that std's fork isn't compiled for each result type (100 KB of code), were tried three ways and dropped: a channel
+of each type is larger still, and Blood doesn't let a closure under a lock use the file system.

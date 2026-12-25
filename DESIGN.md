@@ -521,7 +521,10 @@ and runs at 600 to 900 MB/s where std's runs at 320 to 390, mostly with smaller 
 which a finder of our own for text didn't beat. Frames carry no checksum, as Parquet asks for none.
 
 CSV looks as Polars writes it, with quotes only where a value would be read as something else without them. Durations have
-no form there, in Polars neither. Times in a zone other than UTC wait for the time zone database.
+no form there, in Polars neither. Times in a zone other than UTC wait for the time zone database. A column's values are written into cells of 16, 32 or 48
+bytes, 256 rows at a time and each type by a loop of its own, and the rows are then put together from the cells, 16 bytes at once. That takes half
+the time of appending value after value. A float with at most four digits behind the point and 15 in all needs no search for its shortest form, as no other
+float shares those digits. Casts to String use the same cells.
 
 **Reading.** Files are read into worker buffers rather than mapped. Mapping saved less than 10% of the time in the group-by
 benchmarks and added 100 to 190 MiB of peak memory. A mapped file that another process truncates also kills the

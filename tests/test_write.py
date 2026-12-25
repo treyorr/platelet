@@ -282,6 +282,12 @@ def test_csv_texts_and_separators(tmp_path):
     same_csv(table.slice(0, 0), tmp_path)
 
 
+def test_csv_texts_of_every_length(tmp_path):
+    """Text is searched 16 bytes at a time, and up to twelve bytes lie in the column itself."""
+    texts = [x[:at] + odd + x[at + 1:] for n in [1, 2, 11, 12, 13, 15, 16, 17, 31, 32, 33, 40] for x in ["x" * n] for at in {0, n // 2, n - 1} for odd in 'x,"\n\r']
+    same_csv(pa.table({"s": texts, "n": range(len(texts)), "t": texts[::-1]}), tmp_path)
+
+
 def test_numbers_that_hold_the_separator_are_quoted(tmp_path):
     table = pa.table({"a": [1.5, -2.0], "b": [10, 7], "c": [True, False]})
     for separator in ".-1e":

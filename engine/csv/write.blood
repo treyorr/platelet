@@ -1,10 +1,21 @@
 /// The sink that writes a CSV file.
 namespace platelet.csv
 
-/// Rows as text, in pieces of about `PIECE` bytes.
+/// Rows as text, in pieces of about `PIECE` bytes. A column's values are made into cells of equal size, `CELLS` at a time, and the rows are put together from those.
 pub struct Write { fields: Vec<base.Field>, sep: u8, header: bool, awkward: bool }     // awkward: numbers may hold the separator
 const PIECE: u64 = 1048576
-pub struct WriteWorker { done: Vec<Vec<u8>>, text: std.bytes.Bytes, columns: Vec<base.Register>, raw: str }
+const CELLS: u64 = 256
+/// The length of a cell whose text is still where it was: it is long, or needs quotes.
+const ELSEWHERE: u8 = 255
+pub struct WriteWorker {
+    done: Vec<Vec<u8>>
+    text: Vec<u8>          // the first `at` bytes are in use
+    at: u64
+    columns: Vec<base.Register>
+    cells: Vec<u8>         // of one column after the other
+    lens: Vec<u8>
+    slow: base.Slow
+}
 
 /// `separator` is one byte, neither a quote nor a newline.
 pub fn Write.new(fields: [base.Field], separator: str, header: bool) -> Write fails { base.Error } {
@@ -21,85 +32,192 @@ pub fn Write.new(fields: [base.Field], separator: str, header: bool) -> Write fa
 }
 
 impl base.Sink<WriteWorker, Vec<Vec<u8>>> for Write {
-    fn start(s: Write) -> WriteWorker { WriteWorker { done: [], text: std.bytes.Bytes.new(), columns: [base.Register.new() for _ in s.fields], raw: "" } }
-    fn open(s: Write, mut w: WriteWorker) { w.text.clear() }
+    fn start(s: Write) -> WriteWorker {
+        let size: u64 = 0
+        for f in s.fields { size += base.cell_size(f.ty) * CELLS }
+        WriteWorker {
+            done: [], text: [], at: 0, columns: [base.Register.new() for _ in s.fields],
+            cells: Vec.zeroed_u8(size), lens: Vec.zeroed_u8(s.fields.len() * CELLS), slow: base.Slow.new(),
+        }
+    }
+    fn open(s: Write, mut w: WriteWorker) { w.at = 0 }
     fn take(s: Write, mut w: WriteWorker, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } {
         for i in 0..lanes.len() { lanes[i].load(mut w.columns[i]) }
-        for row in 0..n {
+        let from: u64 = 0
+        while from < n {
+            let to = std.num.min(from + CELLS, n)
+            let need: u64 = 64
+            let at: u64 = 0
             for i in 0..lanes.len() {
-                if i > 0 { w.text.push_byte(s.sep) }
-                let c = w.columns[i]
-                if c.nulls && !base.has(c.valid, row) { continue }
-                if s.fields[i].ty is .String {
-                    let v = c.views[row]
-                    let k = v.len()
-                    if k > base.INLINE { put_text(mut w.text, lanes[i].heap[v.at()..v.at() + k], s.sep) }
-                    else {
-                        let short = v.bytes()
-                        put_text(mut w.text, short[0..k], s.sep)
-                    }
-                    continue
-                }
-                let from = w.text.len()
-                put_value(mut w.text, s.fields[i], c.words[row], mut w.raw)
-                if s.awkward { quote_from(mut w.text, from, s.sep) }
+                let size = base.cell_size(s.fields[i].ty)
+                need += s.fill(i, lanes[i], w.columns[i], from, to, mut w.cells.items.slice_mut(at, at + size * CELLS), mut w.lens.items.slice_mut(i * CELLS, (i + 1) * CELLS), mut w.slow)
+                at += size * CELLS
             }
-            w.text.push_byte('\n')
+            if w.at + need > w.text.len() { w.text.resize_u8(w.at + need + PIECE, 0) }
+            w.at = s.join(lanes, w.columns, from, to - from, w.cells, w.lens, mut w.text, w.at)
+            if w.at >= PIECE { w.cut() }
+            from = to
         }
-        if w.text.len() >= PIECE { w.cut() }
     }
     fn close(s: Write, mut w: WriteWorker) -> Vec<Vec<u8>> fails { base.Error } {
-        if w.text.len() > 0 { w.cut() }
+        if w.at > 0 { w.cut() }
         std.mem.take(mut w.done)
     }
 }
 
 fn WriteWorker.cut(mut w: WriteWorker) {
-    let next = std.bytes.Bytes.with_capacity(w.text.len() + w.text.len() / 8)
-    w.done.push(std.bytes.Bytes.into_vec(std.mem.replace(mut w.text, move next)))
+    let piece = std.mem.take(mut w.text)
+    piece.truncate(w.at)
+    w.done.push(move piece)
+    w.at = 0
 }
 
-fn put_value(mut to: std.bytes.Bytes, f: base.Field, x: u64, mut raw: str) {
-    match f.ty {
-        .Boolean => to.push_str(if x != 0 { "true" } else { "false" }),
-        .Float32 | .Float64 => base.push_float(mut to, std.f64.from_bits(x), f.ty is .Float32, mut raw),
-        .Date => base.push_date(mut to, x.to_i64()),
-        .Datetime => {
-            base.push_time(mut to, x.to_i64(), 'T')
-            if f.note != "" { to.push_str("+0000") }
-        },
-        _ => if f.ty.kind() is .UInt { to.push_u64(x) } else { to.push_i64(x.to_i64()) },
+/// Makes cells of rows `from..to` of column `i`, with what follows each value behind it, and answers how many bytes they need at most.
+fn Write.fill(s: Write, i: u64, lane: base.Lane, c: base.Register, from: u64, to: u64, mut cells: [u8], mut lens: [u8], mut slow: base.Slow) -> u64 {
+    let f = s.fields[i]
+    let size = base.cell_size(f.ty)
+    let n = to - from
+    let end: u8 = if i + 1 == s.fields.len() { '\n' } else { s.sep }
+    let need = n * size
+    if f.ty is .String { need += fill_texts(c.views.view_of()[from..to], s.sep, end, mut cells, mut lens) }
+    else {
+        base.spell(f.ty, c.words.view_of()[from..to], 'T', if f.note != "" { "+0000" } else { "" }, mut cells, mut lens, mut slow)
+        if s.awkward { for k in 0..n { lens[k] = quote_cell(mut cells[k * size..(k + 1) * size], lens[k], s.sep) } }
+        for k in 0..n {
+            cells[k * size + lens[k].to_u64()] = end
+            lens[k] += 1
+        }
     }
+    if c.nulls {
+        for k in 0..n {
+            if !base.has(c.valid, from + k) {
+                cells[k * size] = end
+                lens[k] = 1
+            }
+        }
+    }
+    need
+}
+/// Puts a number or a time in quotes if it holds the separator.
+fn quote_cell(mut cell: [u8], len: u8, sep: u8) -> u8 {
+    let n = len.to_u64()
+    let found = false
+    for k in 0..n { found = found || cell[k] == sep }
+    if !found { return len }
+    let k = n
+    while k > 0 { cell[k] = cell[k - 1]; k -= 1 }
+    cell[0] = '"'
+    cell[n + 1] = '"'
+    len + 2
 }
 
+/// Whether one of the first `n` bytes at `b[at..]`, of 16 at most, is one that text needs quotes for.
+@inline(always)
+fn odd(v: simd<u8, 16>, sep: simd<u8, 16>) -> u32 { ((v == sep) | (v == '"') | (v == '\n') | (v == '\r')).bitmask() }
+
+/// Short texts get a cell. What the others need at most is the answer.
+@inline(never)
+@overflow(wrap)
+fn fill_texts(views: [base.View], sep: u8, end: u8, mut cells: [u8], mut lens: [u8]) -> u64 {
+    let need: u64 = 0
+    let by = std.simd.u8x16.splat(sep)
+    for k in 0..views.len() {
+        let v = views[k]
+        let n = v.len()
+        lens[k] = ELSEWHERE
+        if n - 1 < base.INLINE {
+            let short = v.bytes()
+            let x = std.simd.u8x16.load(short, 0)
+            if odd(x, by) == 0 {
+                std.simd.u8x16.store(x, mut cells, k * 16)
+                cells[k * 16 + n] = end
+                lens[k] = n.to_u8() + 1
+                continue
+            }
+        }
+        need += 2 * n + 32
+    }
+    need
+}
+
+/// Appends `n` rows from the cells at `at`, and answers where they end. There is room for them, and for 64 bytes more.
+@overflow(wrap)
+fn Write.join(s: Write, lanes: [base.Lane], columns: [base.Register], from: u64, n: u64, cells: [u8], lens: [u8], mut out: [u8], at: u64) -> u64 {
+    let sizes: Vec<u64> = [base.cell_size(f.ty) for f in s.fields]
+    let starts: Vec<u64> = []
+    let start: u64 = 0
+    for x in sizes { starts.push(start); start += x * CELLS }
+    let to = at
+    for row in 0..n {
+        for i in 0..sizes.len() {
+            let len = lens[i * CELLS + row]
+            let p = starts[i] + row * sizes[i]
+            if len != ELSEWHERE {
+                std.simd.u8x16.store(std.simd.u8x16.load(cells, p), mut out, to)
+                if len > 16 {
+                    std.simd.u8x16.store(std.simd.u8x16.load(cells, p + 16), mut out, to + 16)
+                    if len > 32 { std.simd.u8x16.store(std.simd.u8x16.load(cells, p + 32), mut out, to + 32) }
+                }
+                to += len.to_u64()
+                continue
+            }
+            let v = columns[i].views[from + row]
+            if v.len() > base.INLINE { to = put_text(lanes[i].heap, v.at(), v.len(), s.sep, mut out, to) }
+            else {
+                let short = v.bytes()
+                to = put_text(short, 0, v.len(), s.sep, mut out, to)
+            }
+            out[to] = if i + 1 == sizes.len() { '\n' } else { s.sep }
+            to += 1
+        }
+    }
+    to
+}
+
+/// Writes the text `b[at..at + n]` at `to`, and answers where it ends.
 /// Text needs quotes if it would be read as something else without them, and so does empty text, which would be null.
-fn put_text(mut to: std.bytes.Bytes, b: [u8], sep: u8) {
-    let odd = b.len() == 0
-    for x in b { odd = odd || x == sep || x == '"' || x == '\n' || x == '\r' }
-    if !odd { return to.push_bytes(b) }
-    to.push_byte('"')
-    for x in b {
-        if x == '"' { to.push_byte('"') }
-        to.push_byte(x)
+@overflow(wrap)
+fn put_text(b: [u8], at: u64, n: u64, sep: u8, mut out: [u8], to: u64) -> u64 {
+    let by = std.simd.u8x16.splat(sep)
+    let bad = n == 0
+    let i: u64 = 0
+    while i + 16 <= n {
+        let v = std.simd.u8x16.load(b, at + i)
+        std.simd.u8x16.store(v, mut out, to + i)
+        bad = bad || odd(v, by) != 0
+        i += 16
     }
-    to.push_byte('"')
-}
-/// Quotes what was written from byte `from` on, if it holds the separator.
-fn quote_from(mut to: std.bytes.Bytes, from: u64, sep: u8) {
-    let b = to.view_of()[from..].to_vec()
-    if !b.contains(sep) { return }
-    to.truncate(from)
-    put_text(mut to, b, sep)
+    while i < n {
+        let x = b[at + i]
+        out[to + i] = x
+        bad = bad || x == sep || x == '"' || x == '\n' || x == '\r'
+        i += 1
+    }
+    if !bad { return to + n }
+    out[to] = '"'
+    let p = to + 1
+    for k in 0..n {
+        let x = b[at + k]
+        out[p] = x
+        p += 1
+        if x == '"' { out[p] = x; p += 1 }
+    }
+    out[p] = '"'
+    p + 1
 }
 
 /// The names of the columns, if they are asked for, as the file begins.
 pub fn Write.head(s: Write) -> Vec<u8> {
     if !s.header { return [] }
-    let head = std.bytes.Bytes.new()
+    let head: Vec<u8> = []
+    let at: u64 = 0
     for i in 0..s.fields.len() {
-        if i > 0 { head.push_byte(s.sep) }
-        put_text(mut head, std.bytes.of_str(s.fields[i].name), s.sep)
+        let name = std.bytes.of_str(s.fields[i].name)
+        head.resize_u8(at + 2 * name.len() + 3, 0)
+        at = put_text(name, 0, name.len(), s.sep, mut head, at)
+        head[at] = if i + 1 == s.fields.len() { '\n' } else { s.sep }
+        at += 1
     }
-    head.push_byte('\n')
-    std.bytes.Bytes.into_vec(move head)
+    head.truncate(at)
+    head
 }

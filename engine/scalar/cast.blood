@@ -182,36 +182,40 @@ fn same_word(t: [u8], word: str) -> bool {
 fn write_all(from: base.Type, zoned: bool, a: Arg, n: u64, mut out: base.Register) fails { base.Error } {
     base.grow(mut out.views, n + 1, base.NO_VIEW)
     out.heap.clear()
-    let t = std.bytes.Bytes.new()
-    let raw = ""
-    for i in 0..n {
-        out.views[i] = base.NO_VIEW
-        if !base.has(a.valid, i) { continue }
-        t.clear()
-        let x = if from is .Boolean { if base.has(a.words, i) { 1u64 } else { 0u64 } } else { a.words[i] }
-        write_value(from, zoned, x, mut t, mut raw)
+    let size = base.cell_size(from)
+    let cells: Vec<u8> = Vec.zeroed_u8(size * 256)
+    let lens: [u8; 256] = [0; 256]
+    let flags: [u64; 256] = [0; 256]
+    let slow = base.Slow.new()
+    let i: u64 = 0
+    while i < n {
+        let m = std.num.min(256, n - i)
+        if from is .Boolean { for k in 0..m { flags[k] = if base.has(a.words, i + k) { 1 } else { 0 } } }
+        base.spell(from, if from is .Boolean { flags[0..m] } else { a.words[i..i + m] }, ' ', if zoned { "+00:00" } else { "" }, mut cells, mut lens, mut slow)
         let at = out.heap.len()
-        out.heap.push_bytes(t)
-        seal(mut out, i, at)
+        out.heap.resize_u8(at + m * size + 48 + base.SLACK, 0)
+        for k in 0..m {
+            let len = lens[k].to_u64()
+            let from = k * size
+            if !base.has(a.valid, i + k) { out.views[i + k] = base.NO_VIEW }
+            else if len <= base.INLINE { out.views[i + k] = base.view_at(cells, from, len) }
+            else {
+                // A text's cell is copied whole, and the next one begins where the text ends.
+                for q in 0..size / 16 { std.simd.u8x16.store(std.simd.u8x16.load(cells, from + q * 16), mut out.heap, at + q * 16) }
+                out.views[i + k] = base.view_at(out.heap, at, len)
+                at += len
+            }
+        }
+        out.heap.truncate(at)
+        i += m
     }
     check_heap(out)?
 }
-fn write_value(ty: base.Type, zoned: bool, x: u64, mut to: std.bytes.Bytes, mut raw: str) {
-    match ty {
-        .Boolean => to.push_str(if x != 0 { "true" } else { "false" }),
-        .Float32 | .Float64 => base.push_float(mut to, f(x), ty is .Float32, mut raw),
-        .Date => base.push_date(mut to, x.to_i64()),
-        .Datetime => {
-            base.push_time(mut to, x.to_i64(), ' ')
-            if zoned { to.push_str("+00:00") }
-        },
-        _ => if ty.kind() is .UInt { to.push_u64(x) } else { to.push_i64(x.to_i64()) },
-    }
-}
 /// The text of one number or time in flight, as a cast to String writes it.
 pub fn shown(ty: base.Type, x: u64) -> str {
-    let to = std.bytes.Bytes.new()
-    let raw = ""
-    write_value(ty, false, x, mut to, mut raw)
-    to.into_str_lossy()
+    let cell: [u8; 48] = [0; 48]
+    let lens: [u8; 1] = [0]
+    let slow = base.Slow.new()
+    base.spell(ty, [x], ' ', "", mut cell, mut lens, mut slow)
+    std.text.from_utf8_lossy(cell[0..lens[0].to_u64()])
 }

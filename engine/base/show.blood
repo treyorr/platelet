@@ -10,7 +10,7 @@ pub fn push_float(mut to: std.bytes.Bytes, x: f64, small: bool, mut raw: str) {
     raw.clear()
     if small { std.text.push_f32_shortest(mut raw, x.to_f32()) } else { std.text.push_f64_shortest(mut raw, x) }
     let y = x.abs()
-    if y == 0.0 || (y >= 0.001 && y < 1e12) || !y.is_finite() { return to.push_str(raw) }
+    if as_std(y) { return to.push_str(raw) }
     // std has an exponent below 1e-4 and from 1e16 on. Take the number apart: its digits, and the exponent of the first.
     let b = std.bytes.of_str(raw)
     let from: u64 = if b[0] == '-' { 1 } else { 0 }
@@ -52,6 +52,10 @@ pub fn push_float(mut to: std.bytes.Bytes, x: f64, small: bool, mut raw: str) {
     to.push_i64(e)
 }
 
+/// Whether a number of this size looks the same from std.
+@inline(always)
+fn as_std(y: f64) -> bool { y == 0.0 || (y >= 0.001 && y < 1e12) || y == std.f64.INFINITY }
+
 /// `x` in at least `width` digits, 6 at most.
 @overflow(wrap)
 fn push_padded(mut to: std.bytes.Bytes, x: u64, width: u64) {
@@ -68,6 +72,21 @@ fn push_padded(mut to: std.bytes.Bytes, x: u64, width: u64) {
 @inline(always)
 @overflow(wrap)
 pub fn civil(day: i64) -> (i64, u64, u64) {
+    // Days from the first of March of a year that begins 82 eras of 400 years before year 0, which are positive for all years that anyone uses.
+    let n = (day + 12699422).to_u64()
+    if n >= 1000000000 { return far_civil(day) }
+    // Neri and Schneider, "Euclidean affine functions and their application to calendar algorithms": a multiplication gives the quotient above and the rest below.
+    let n1 = 4 * n + 3
+    let century = n1 / 146097
+    let p2 = 2939745 * ((n1 - century * 146097) | 3)
+    let doy = (p2 & 0xffffffff) / 11758980
+    let n3 = 2141 * doy + 197913
+    let late: u64 = if doy >= 306 { 1 } else { 0 }
+    ((100 * century + (p2 >> 32) + late).to_i64() - 32800, (n3 >> 16) - 12 * late, (n3 & 0xffff) / 2141 + 1)
+}
+@inline(never)
+@overflow(wrap)
+fn far_civil(day: i64) -> (i64, u64, u64) {
     // Eras of 400 years that begin on the first of March.
     let z = day + 719468
     let era = z.div_floor(146097)
@@ -99,4 +118,216 @@ pub fn push_time(mut to: std.bytes.Bytes, us: i64, between: u8) {
     push_padded(mut to, rest / 1000000 % 60, 2)
     to.push_byte('.')
     push_padded(mut to, rest % 1000000, 6)
+}
+
+/// Values as text in cells of equal size, which is made without a branch for almost all of them. A cell has room for the text and one byte more, and one of a String for a short one.
+pub fn cell_size(ty: Type) -> u64 {
+    match ty {
+        .Boolean | .Int8 | .Int16 | .Int32 | .UInt8 | .UInt16 | .UInt32 | .Date | .String => 16,
+        .Datetime => 48,
+        _ => 32,
+    }
+}
+/// What rare values are written with.
+pub struct Slow { to: std.bytes.Bytes, raw: str }
+pub fn Slow.new() -> Slow { Slow { to: std.bytes.Bytes.new(), raw: "" } }
+fn Slow.leave(mut s: Slow, mut out: [u8], at: u64) -> u64 {
+    let n = s.to.len()
+    s.to.push_u64_le(0)
+    copy_words(s.to, n, mut out, at)
+}
+@inline(never)
+fn Slow.float(mut s: Slow, x: f64, small: bool, mut out: [u8], at: u64) -> u64 {
+    s.raw.clear()
+    if small { std.text.push_f32_shortest(mut s.raw, x.to_f32()) } else { std.text.push_f64_shortest(mut s.raw, x) }
+    if as_std(x.abs()) {
+        let n = s.raw.len()
+        s.raw.push("        ")
+        return copy_words(s.raw, n, mut out, at)
+    }
+    s.to.clear()
+    push_float(mut s.to, x, small, mut s.raw)
+    s.leave(mut out, at)
+}
+/// Copies `n` bytes, and up to seven that follow them.
+@inline(always)
+@overflow(wrap)
+fn copy_words(b: [u8], n: u64, mut out: [u8], at: u64) -> u64 {
+    let i: u64 = 0
+    while i < n { std.bytes.store_u64_le_slice(mut out, at + i, std.bytes.load_u64_le(b, i)); i += 8 }
+    at + n
+}
+
+/// Writes the values of a column of any type but String and Duration to `out`, a cell for each, and their lengths to `lens`.
+/// `between` stands between the date and the time, and `zone` behind it.
+pub fn spell(ty: Type, words: [u64], between: u8, zone: str, mut out: [u8], mut lens: [u8], mut slow: Slow) {
+    match ty {
+        .Boolean => put_flags(words, mut out, mut lens),
+        .Date => put_dates(words, mut out, mut lens, mut slow),
+        .Datetime => put_times(words, between, zone, mut out, mut lens, mut slow),
+        .Float64 => put_floats(words, mut out, mut lens, mut slow),
+        .Float32 => put_singles(words, mut out, mut lens, mut slow),
+        .UInt64 => put_whole(words, mut out, mut lens),
+        _ => put_signed(words, cell_size(ty), mut out, mut lens),
+    }
+}
+
+const ZEROS: u64 = 0x3030303030303030
+const DASH: u64 = 0x2d
+const POINT: u64 = 0x2e
+const COLON: u64 = 0x3a
+/// The eight digits of `x`, the first one lowest.
+@inline(always)
+@overflow(wrap)
+fn digits(x: u64) -> u64 {
+    let v = (x / 10000) | ((x % 10000) << 32)
+    let h = ((v * 5243) >> 19) & 0x7f_0000_007f
+    v = h | ((v - 100 * h) << 16)
+    let t = ((v * 103) >> 10) & 0x000f_000f_000f_000f
+    t | ((v - 10 * t) << 8)
+}
+/// Writes a number at `at` and answers where it ends. Up to eight bytes behind that may change.
+@inline(always)
+@overflow(wrap)
+fn put_uint(x: u64, mut out: [u8], at: u64) -> u64 {
+    if x < 100000000 { return put_few(x, mut out, at) }
+    let top = x / 100000000
+    let p = at
+    if top < 100000000 { p = put_few(top, mut out, p) }
+    else {
+        p = put_few(top / 100000000, mut out, p)
+        std.bytes.store_u64_le_slice(mut out, p, digits(top % 100000000) | ZEROS)
+        p += 8
+    }
+    std.bytes.store_u64_le_slice(mut out, p, digits(x % 100000000) | ZEROS)
+    p + 8
+}
+@inline(always)
+@overflow(wrap)
+fn put_few(x: u64, mut out: [u8], at: u64) -> u64 {
+    let d = digits(x)
+    let lead = std.num.min(d.trailing_zeros() >> 3, 7)
+    std.bytes.store_u64_le_slice(mut out, at, (d | ZEROS) >> (lead * 8))
+    at + 8 - lead
+}
+@inline(never)
+@overflow(wrap)
+fn put_whole(words: [u64], mut out: [u8], mut lens: [u8]) {
+    for i in 0..words.len() { lens[i] = (put_uint(words[i], mut out, i * 32) - i * 32).to_u8() }
+}
+@inline(never)
+@overflow(wrap)
+fn put_signed(words: [u64], size: u64, mut out: [u8], mut lens: [u8]) {
+    for i in 0..words.len() {
+        let at = i * size
+        let minus = words[i] >> 63
+        out[at] = '-'
+        lens[i] = (put_uint((words[i] ^ (0 - minus)) + minus, mut out, at + minus) - at).to_u8()
+    }
+}
+@inline(never)
+@overflow(wrap)
+fn put_flags(words: [u64], mut out: [u8], mut lens: [u8]) {
+    for i in 0..words.len() {
+        std.bytes.store_u64_le_slice(mut out, i * 16, if words[i] != 0 { 0x65757274 } else { 0x65736c6166 })
+        lens[i] = if words[i] != 0 { 4 } else { 5 }
+    }
+}
+
+/// `k` ten thousandths. If a float is nearest to that and `k` has no more than the 15 digits that it can tell apart, or 6 for a Float32, then these digits
+/// are its shortest ones, since no others with so few are as near.
+@inline(always)
+@overflow(wrap)
+fn put_decimal(minus: u64, k: u64, mut out: [u8], at: u64) -> u64 {
+    out[at] = '-'
+    let p = put_uint(k / 10000, mut out, at + minus)
+    let part = digits(k % 10000) >> 32
+    let trail = std.num.min((part << 32).leading_zeros() >> 3, 3)
+    std.bytes.store_u64_le_slice(mut out, p, POINT | (((part | 0x30303030) & 0xffffffff) << 8))
+    p + 5 - trail
+}
+@inline(never)
+@overflow(wrap)
+fn put_floats(words: [u64], mut out: [u8], mut lens: [u8], mut slow: Slow) {
+    for i in 0..words.len() {
+        let at = i * 32
+        let y = std.f64.from_bits(words[i] & 0x7fffffffffffffff)
+        let end: u64 = 0
+        if y < 1e11 {
+            let k = (y * 10000.0 + 0.5).to_u64()
+            if k.to_f64() / 10000.0 == y { end = put_decimal(words[i] >> 63, k, mut out, at) }
+        }
+        if end == 0 {
+            end = slow.float(std.f64.from_bits(words[i]), false, mut out, at)
+        }
+        lens[i] = (end - at).to_u8()
+    }
+}
+/// Six digits are the most that no other Float32 shares.
+@inline(never)
+@overflow(wrap)
+fn put_singles(words: [u64], mut out: [u8], mut lens: [u8], mut slow: Slow) {
+    for i in 0..words.len() {
+        let at = i * 32
+        let y = std.f64.from_bits(words[i] & 0x7fffffffffffffff)
+        let end: u64 = 0
+        if y < 99.9999 {
+            let k = (y * 10000.0 + 0.5).to_u64()
+            if (k.to_f64() / 10000.0).to_f32().to_f64() == y { end = put_decimal(words[i] >> 63, k, mut out, at) }
+        }
+        if end == 0 {
+            end = slow.float(std.f64.from_bits(words[i]), true, mut out, at)
+        }
+        lens[i] = (end - at).to_u8()
+    }
+}
+
+/// Year, month and day with dashes, ten bytes of the sixteen that change. The year has four digits.
+@inline(always)
+@overflow(wrap)
+fn put_day(y: i64, m: u64, d: u64, mut out: [u8], at: u64) {
+    let t = digits(y.to_u64() * 10000 + m * 100 + d) | ZEROS
+    std.bytes.store_u64_le_slice(mut out, at, (t & 0xffffffff) | (DASH << 32) | (((t >> 32) & 0xffff) << 40) | (DASH << 56))
+    std.bytes.store_u64_le_slice(mut out, at + 8, t >> 48)
+}
+@inline(never)
+@overflow(wrap)
+fn put_dates(words: [u64], mut out: [u8], mut lens: [u8], mut slow: Slow) {
+    for i in 0..words.len() {
+        let (y, m, d) = civil(words[i].to_i64())
+        let end = i * 16 + 10
+        if y >= 0 && y <= 9999 { put_day(y, m, d, mut out, i * 16) }
+        else {
+            slow.to.clear()
+            push_date(mut slow.to, words[i].to_i64())
+            end = slow.leave(mut out, i * 16)
+        }
+        lens[i] = (end - i * 16).to_u8()
+    }
+}
+@inline(never)
+@overflow(wrap)
+fn put_times(words: [u64], between: u8, zone: str, mut out: [u8], mut lens: [u8], mut slow: Slow) {
+    for i in 0..words.len() {
+        let at = i * 48
+        let us = words[i].to_i64()
+        let day = us.div_floor(DAY)
+        let (y, m, d) = civil(day)
+        let end = at + 26
+        if y >= 0 && y <= 9999 {
+            put_day(y, m, d, mut out, at)
+            let rest = (us - day * DAY).to_u64()
+            let s = rest / 1000000
+            let t = digits(s / 3600 * 10000 + s / 60 % 60 * 100 + s % 60) | ZEROS
+            out[at + 10] = between
+            std.bytes.store_u64_le_slice(mut out, at + 11, ((t >> 16) & 0xffff) | (COLON << 16) | (((t >> 32) & 0xffff) << 24) | (COLON << 40) | ((t >> 48) << 48))
+            std.bytes.store_u64_le_slice(mut out, at + 19, POINT | (((digits(rest % 1000000) | ZEROS) >> 16) << 8))
+        } else {
+            slow.to.clear()
+            push_time(mut slow.to, us, between)
+            end = slow.leave(mut out, at)
+        }
+        for k in 0..zone.len() { out[end + k] = zone.byte(k) }
+        lens[i] = (end + zone.len() - at).to_u8()
+    }
 }

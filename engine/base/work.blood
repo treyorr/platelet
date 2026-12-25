@@ -63,15 +63,9 @@ pub fn in_order<T>(move lots: Vec<Lot<T>>) -> Vec<T> needs { Caller } fails { Er
     for lot in move lots {
         let Lot { done, bad: b } = move lot
         Vec.append_move(mut all, move done)
-        if move b is .Some(x) {
-            let sooner = if bad is .Some(y) { x.0 < y.0 } else { true }
-            if sooner { bad = .Some(move x) }
-        }
+        sooner(mut bad, move b)
     }
-    if move bad is .Some(x) {
-        let (_, e) = move x
-        fail move e
-    }
+    give_up(move bad)?
     // Every number is there once, so each goes straight to its place. A sort would be compiled for every `T`, which was a tenth of all our code.
     let i: u64 = 0
     while i < all.len() {
@@ -84,6 +78,22 @@ pub fn in_order<T>(move lots: Vec<Lot<T>>) -> Vec<T> needs { Caller } fails { Er
         out.push(move x)
     }
     out
+}
+
+// These two aren't part of `in_order`, which is compiled for every `T`.
+@inline(never)
+fn sooner(mut bad: Option<(u64, Error)>, move b: Option<(u64, Error)>) {
+    if move b is .Some(x) {
+        let first = if bad is .Some(y) { x.0 < y.0 } else { true }
+        if first { bad = .Some(move x) }
+    }
+}
+@inline(never)
+fn give_up(move bad: Option<(u64, Error)>) fails { Error } {
+    if move bad is .Some(x) {
+        let (_, e) = move x
+        fail move e
+    }
 }
 
 /// Where a pipeline ends. `W` is what a worker reuses from unit to unit, `P` what one unit leaves. The parts of all
