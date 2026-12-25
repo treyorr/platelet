@@ -426,10 +426,15 @@ split too.
 
 **Unique** numbers groups the same way, and keeps the first or last row of each. The rows that stay are a picked list in input order.
 
-**Join.** The right side is indexed and the left one looks its keys up, whichever is larger: that gives the order for free, and is
-faster than Polars asked for the same order. Integer keys that lie close together, as ids do, index a table directly. Others are
-hashed with the seed. An index of more than 131,072 keys is cut into shards that fit the cache, built side by side; the left side isn't
-cut. If a key has several rows, their numbers lie next to each other in ascending order.
+**Join.** One side is indexed and the other one looks its keys up. With an index of the right side, the pairs come out by the row on the left and then by that
+on the right, which is the order that a join has. If the left side isn't the larger one and none of its keys repeats, as in `customers.join(orders, ..)`, it is
+indexed instead: each row on the right then finds one row at most, and what the units found is dealt to ranges of left rows and sorted there by counting. That takes a third to
+a half less time than an index of the larger side, and half the memory. Whether keys repeat is seen from 16,384 of them, or at the latest by the index.
+If the right side isn't twice as large and its keys don't repeat either, it stays the one that is indexed, because its index is then as cheap as the sorting.
+Integer keys that lie close together, as ids do, index a table directly. Others are
+hashed with the seed. An index of more than 32,768 keys is cut into shards that fit the cache, built side by side; the side that looks up isn't
+cut. If a key has several rows, their numbers lie next to each other in ascending order. Several integer keys become one if 63 bits have a number for each combination between
+the least and the greatest of each: a word is hashed and compared faster than a row of values, and may index a table.
 
 **Rows that can't match are never held.** If a side is still to be read or filtered when a join comes, the engine guesses how many rows each
 side has: those of the file or frame, times a fixed fraction for each condition. The side with fewer runs first, and if it has lost a fifth

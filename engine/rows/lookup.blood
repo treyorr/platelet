@@ -9,7 +9,7 @@ namespace rows
 const SHARD_ROWS: u64 = 32768
 const MAX_SHARD_BITS: u64 = 10
 /// Up to this many rows, an index is one shard.
-const SMALL: u64 = 131072
+const SMALL: u64 = 32768
 /// In a table that keys index directly, the places for each row there may be, and the places that never are too many.
 const SPARSE: u64 = 8
 const NARROW: u64 = 65536
@@ -34,7 +34,7 @@ pub struct Held<K> { rows: u64, keys: Vec<K>, heap: Vec<u8>, at: Vec<u32>, nulls
 fn start_of(low: u64) -> u64 { low & ~63u64 }
 pub struct HoldWorker<K> { loaded: Vec<base.Register>, now: Held<K> }
 
-const TOP: u64 = 9223372036854775808
+pub const TOP: u64 = 9223372036854775808
 fn Held.new<K: std.Copy>() -> Held<K> { Held<K> { rows: 0, keys: [], heap: [], at: [], nulls: [], low: std.u64.MAX, high: 0, bits: [], count: 0 } }
 
 /// Loads the keys of a batch. They end up in the register that is answered, with flags for those that can't match, or that are null.
@@ -137,6 +137,23 @@ fn spread_of(xs: [u64], valid: [u64], flip: u64) -> (u64, u64) {
     (low, high)
 }
 
+/// The sink that finds the least and the greatest value of each lane, which are integers. `signed` ones come out as `x ^ TOP`, which orders them.
+pub struct Spans { pub signed: Vec<bool> }
+impl base.Sink<HoldWorker<u64>, Vec<(u64, u64)>> for Spans {
+    fn start(s: Spans) -> HoldWorker<u64> { HoldWorker<u64> { loaded: [base.Register.new()], now: Held.new<u64>() } }
+    fn open(s: Spans, mut w: HoldWorker<u64>) { w.now.bits = [if i % 2 == 0 { std.u64.MAX } else { 0 } for i in 0..s.signed.len() * 2] }
+    fn take(s: Spans, mut w: HoldWorker<u64>, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } {
+        for i in 0..lanes.len() {
+            let direct = key_direct(lanes[i])
+            if !direct { lanes[i].load(mut w.loaded[0]) }
+            let (low, high) = spread_of(if direct { lanes[i].words[0..n] } else { w.loaded[0].words.view_of()[0..n] }, if direct { lanes[i].valid } else { w.loaded[0].flags() }, if s.signed[i] { TOP } else { 0 })
+            w.now.bits[i * 2] = std.num.min(w.now.bits[i * 2], low)
+            w.now.bits[i * 2 + 1] = std.num.max(w.now.bits[i * 2 + 1], high)
+        }
+    }
+    fn close(s: Spans, mut w: HoldWorker<u64>) -> Vec<(u64, u64)> fails { base.Error } { [(w.now.bits[i * 2], w.now.bits[i * 2 + 1]) for i in 0..s.signed.len()] }
+}
+
 /// What `seek` finds for a key: a shard in the high half, and in the low one a place there, or a row if the shard has every key once.
 const LOST: u64 = 18446744073709551615
 
@@ -178,6 +195,10 @@ pub fn lookup<K: Key + std.Copy + std.Storable>(s: Hold<K>, move sides: Vec<Held
     let direct = s.numbers() && keys > 0 && high - low < std.num.max(if bare { std.num.max(keys * SCARCE, asks * ASKED) } else { keys * SPARSE }, NARROW)
     let ix = Lookup<K> { rows, unique: true, direct, low: 0, span: 0, shift: 63, seed: base.Caller.seed(), shards: [], bits: [] }
     if !(bare && direct) { for h in mut sides { spell<K>(s, mut h) } }
+    if s.need is .Once && keys > SMALL && repeats<K>(ix, sides) {
+        ix.unique = false
+        return ix
+    }
     let count: u64 = 1
     if direct {
         ix.low = s.plain(low)
@@ -208,7 +229,8 @@ pub fn lookup<K: Key + std.Copy + std.Storable>(s: Hold<K>, move sides: Vec<Held
         dealt = base.in_order(std.tasks.run_workers(units.width()) { _ => deal_worker<K>(ix, count, sides, units) })?
     }
     let q = base.Queue.of(count)
-    let made = base.in_order(std.tasks.run_workers(q.width()) { _ => shard_worker<K>(ix, count, sides, dealt, begins, s.need is .Rows, q) })?
+    let twice = Atomic.new(false)
+    let made = base.in_order(std.tasks.run_workers(q.width()) { _ => shard_worker<K>(ix, count, sides, dealt, begins, s.need, twice, q) })?
     for m in move made {
         let (shard, once) = move m
         ix.unique = ix.unique && once
@@ -225,6 +247,29 @@ pub fn lookup<K: Key + std.Copy + std.Storable>(s: Hold<K>, move sides: Vec<Held
     ix.shards.push(move null)
     ix
 }
+/// Whether some of the keys are there twice, by a look at a few runs of them. If keys repeat at all then most often many do.
+fn repeats<K: Key + std.Copy + std.Storable>(ix: Lookup<K>, sides: [Held<K>]) -> bool {
+    let t = Shard<K> { heads: [], keys: [], heap: [], starts: [], list: [] }
+    enlarge<K>(ix, 0, LOOKS * LOOK * 2, mut t)
+    let first: Vec<u32> = []
+    let spots: Vec<u32> = Vec.filled(LOOK, 0)
+    let some = std.num.min(LOOKS, sides.len())
+    for i in 0..LOOKS {
+        // Runs of the same unit begin apart.
+        let u = (i % some) * (sides.len() / some)
+        let room = sides[u].keys.len() / (LOOKS / some + 1)
+        let from = (i / some) * room
+        let n = std.num.min(LOOK, room)
+        if !root<K>(ix, sides[u].keys.view_of()[from..from + n], sides[u].heap, [], 0, mut t, mut first, mut spots.slice_mut(0, n)) { return true }
+    }
+    false
+}
+/// The same for keys that no index is made of yet.
+pub fn seem_repeated<K: Key + std.Copy + std.Storable>(sides: [Held<K>]) -> bool needs { base.Caller } {
+    sides.len() > 0 && repeats<K>(Lookup<K> { rows: 0, unique: true, direct: false, low: 0, span: 0, shift: 0, seed: base.Caller.seed(), shards: [], bits: [] }, sides)
+}
+const LOOKS: u64 = 8
+const LOOK: u64 = 2048
 fn too_long(rows: u64) -> base.Error { base.unsupported("the join has to hold $rows rows, and platelet can't hold more than 4,294,967,294 in memory at once") }
 
 /// The shard of a key. A direct index takes only keys within its span here.
@@ -261,10 +306,19 @@ fn deal<K: std.Copy>(keys: [K], at: [u32], to: [u16], mut next: [u32], mut out: 
     }
 }
 
-fn shard_worker<K: Key + std.Copy + std.Storable>(ix: Lookup<K>, count: u64, sides: [Held<K>], dealt: [Dealt<K>], begins: [u64], lists: bool, q: base.Queue) -> base.Lot<(Shard<K>, bool)> needs { base.Caller } {
+fn shard_worker<K: Key + std.Copy + std.Storable>(ix: Lookup<K>, count: u64, sides: [Held<K>], dealt: [Dealt<K>], begins: [u64], need: Need, twice: Atomic<bool>, q: base.Queue) -> base.Lot<(Shard<K>, bool)> needs { base.Caller } {
     let out = base.Lot.new<(Shard<K>, bool)>()
     let spots: Vec<u32> = []
-    while q.take() is .Some(p) { out.put(q, p, .Ok(build_shard<K>(ix, p, sides, dealt, begins, lists, mut spots))) }
+    while q.take() is .Some(p) {
+        // Who only asks whether a key is there twice needs no more shards once one is.
+        if need is .Once && twice.load(.Relaxed) {
+            out.put(q, p, .Ok((Shard<K> { heads: [], keys: [], heap: [], starts: [], list: [] }, false)))
+            continue
+        }
+        let x = build_shard<K>(ix, p, sides, dealt, begins, need is .Rows, mut spots)
+        if !x.1 { twice.store(true, .Relaxed) }
+        out.put(q, p, .Ok(move x))
+    }
     out
 }
 

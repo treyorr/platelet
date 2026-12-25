@@ -4,6 +4,7 @@ import gc
 import threading
 
 import numpy as np
+import pyarrow as pa
 import pytest
 
 from harness import import_platelet
@@ -61,6 +62,12 @@ def test_a_query_over_the_limit_stops_and_leaves_nothing(pl, limit):
         small.collect()
     limit(None)
     assert small.collect().height == 1
+
+
+def test_analyze_says_how_much_memory_was_in_use(pl, limit):
+    f = pl.from_arrow(pa.table({"a": np.random.default_rng(1).random(4_000_000)}))
+    before, during = ({x.split()[3]: float(x.split()[2]) for x in q.explain(analyze=True).splitlines() if len(x.split()) > 3 and x[0:1] != "m"} for q in (f.head(1), f.sort("a")))
+    assert before["collect"] + 30 < during["sort"] < before["collect"] + 400
 
 
 def test_a_file_stays_as_it_was(pl, limit, tmp_path):

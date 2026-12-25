@@ -246,3 +246,25 @@ Floats of 16 or 17 digits stay slower than in Polars: that is std's shortest-dig
 The size of the library: `with_input`, which is compiled for each of its nine results, now calls one copy of what doesn't depend on them (17 KB less in the wheel).
 Workers that leave their results in a shared place, so that std's fork isn't compiled for each result type (100 KB of code), were tried three ways and dropped: a channel
 of each type is larger still, and Blood doesn't let a closure under a lock use the file system.
+
+### Joins index the smaller side
+
+`explain(analyze=True)` showed q13 with 161 of its 176 ms and its peak of 870 MiB in one step, a left join of 1.5M customers with 15M orders, and that a join always
+indexed its right side. DESIGN.md said that this gives the order for free. It does, but an index of the larger side costs more than putting the pairs in order. Joins of frames in
+memory, sums of one column of each side, in ms (`k` is dense or 60 random bits, unique on the left):
+
+| rows left, right | dense before | after | random before | after |
+|---|--:|--:|--:|--:|
+| 40,000, 100,000 | 1.36 | 0.72 | 2.01 | 1.33 |
+| 900,000, 1,000,000 | 7.6 | 5.3 | 11.1 | 8.8 |
+| 1,000,000, 2,100,000 | 12.5 | 7.6 | 16.3 | 14.2 |
+| 3,000,000, 3,100,000 | 34.1 | 18.4 | 45.3 | 32.6 |
+| 3,000,000, 6,500,000 | 60.1 | 32.0 | 73.6 | 54.7 |
+| 1,000,000, 10,000,000 | 48.9 | 35.7 | 53.6 | 50.4 |
+
+- The first version took up to 25% longer where keys repeat on the left, since the index was built for nothing. A look at 16,384 keys first makes that 5% at most.
+- Integer keys of several columns become one word: 400,000 rows with 3.2M by two keys take 16 ms and not 24, and the other way around 10 and not 15 (Polars 10 and 11).
+- Dropped: lookups in passes over 256 keys, so that the memory they wait for is asked for at once (13% slower: it is the bandwidth of cache lines that limits a large index, not
+  waiting), and key and row in one slot (10% faster for random integers, 10 to 15% slower for texts).
+- Polars is still ahead where few rows meet many and no order is asked of it: 15M rows that find one of 1.5M random keys take it 38 ms and us 85, a third of which is the
+  order. Joins whose order nobody can see could do without; that would need to follow the order through the plan.

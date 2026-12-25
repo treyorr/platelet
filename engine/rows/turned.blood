@@ -1,0 +1,205 @@
+/// Joins whose left side is the smaller one. The index is of its keys, no two of which may be the same, and the right side's rows look for theirs.
+///
+/// So each row on the right finds one on the left at most, and what is left to do is to put those of each left row together: units deal what they
+/// found by ranges of left rows, and each range is sorted by counting. The pairs come out as they do from `pairs`, by the row on the left, then by
+/// that on the right, but nothing is built from the side that is large.
+namespace rows
+
+/// The sink that looks for the left row of each row on the right. Left rows `p << shift..` are range `p`. `lost`: keep the rows that find none.
+pub struct Turn<K> { types: Vec<base.Type>, nulls_equal: bool, lost: bool, shift: u64, ranges: u64, index: [Lookup<K>] }
+/// What a unit found, by range: rows on the left from the start of the range, and rows of the unit.
+pub struct Caught { rows: u64, left: Vec<u16>, right: Vec<u32>, ends: Vec<u32>, lost: Vec<u32> }
+/// `left` and `right` are the pairs of the unit so far, in the order of its rows.
+pub struct TurnWorker { found: Seeker, rows: u64, count: u64, left: Vec<u32>, right: Vec<u32>, lost: Vec<u32> }
+
+/// Pairs that a range should have, so that its part of the result fits the cache, and how many ranges may be dealt to.
+const RANGE_PAIRS: u64 = 65536
+const MANY_RANGES: u64 = 1024
+priv const ROOM: [u32; 16384] = [0; 16384]
+/// The most rows that the left side may have, since ranges have 65,536 at most.
+pub const TURNS: u64 = 67108864
+
+pub fn Turn.new<K>(types: [base.Type], nulls_equal: bool, how: How, right: u64, index: [Lookup<K>]) -> Turn<K> from { index } {
+    let shift = shift_of(index[0].rows, right)
+    Turn<K> { types: types.to_vec(), nulls_equal, lost: how is .Full, shift, ranges: ranges_of(index[0].rows, shift), index }
+}
+/// How large the ranges are, given the rows of both sides.
+fn shift_of(left: u64, right: u64) -> u64 {
+    let want = std.num.clamp(right / RANGE_PAIRS, 1, MANY_RANGES)
+    let shift: u64 = 0
+    while shift < 16 && (want << shift) < left { shift += 1 }
+    shift
+}
+fn ranges_of(left: u64, shift: u64) -> u64 { ((left + (1u64 << shift)) - 1) >> shift }
+
+impl<K: Key + std.Copy + std.Storable> base.Sink<TurnWorker, Caught> for Turn<K> {
+    fn start(s: Turn<K>) -> TurnWorker { TurnWorker { found: Seeker.new(), rows: 0, count: 0, left: [], right: [], lost: [] } }
+    fn open(s: Turn<K>, mut w: TurnWorker) {
+        w.rows = 0
+        w.count = 0
+        w.lost.clear()
+    }
+    fn take(s: Turn<K>, mut w: TurnWorker, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } {
+        seek_lanes<K>(s.index[0], s.types, s.nulls_equal, lanes, n, mut w.found)
+        // Both keep what they have, unlike with `base.grow`.
+        while w.left.len() < w.count + n {
+            base.append<u32>(mut w.left, ROOM)
+            base.append<u32>(mut w.right, ROOM)
+        }
+        let hits = w.found.hits.view_of()[0..n]
+        if s.lost { for i in 0..n { if hits[i] == LOST { w.lost.push((w.rows + i).to_u32()) } } }
+        w.count += catch_some(hits, w.rows, mut w.left.slice_mut(w.count, w.count + n), mut w.right.slice_mut(w.count, w.count + n))
+        w.rows += n
+    }
+    fn close(s: Turn<K>, mut w: TurnWorker) -> Caught fails { base.Error } { w.dealt(s.shift, s.ranges) }
+}
+/// The pairs of a batch, without those that found nothing. Answers how many.
+@inline(never)
+@overflow(wrap)
+fn catch_some(hits: [u64], from: u64, mut left: [u32], mut right: [u32]) -> u64 requires left.len == hits.len && right.len == hits.len {
+    let j: u64 = 0
+    for i in 0..hits.len() {
+        left[j] = (hits[i] & 0xffffffff).to_u32()
+        right[j] = (from + i).to_u32()
+        j += if hits[i] == LOST { 0 } else { 1 }
+    }
+    j
+}
+@inline(never)
+fn TurnWorker.dealt(mut w: TurnWorker, shift: u64, ranges: u64) -> Caught {
+    let counts: Vec<u32> = Vec.filled(ranges, 0)
+    for l in w.left.view_of()[0..w.count] { counts[l.to_u64() >> (shift & 63)] = counts[l.to_u64() >> (shift & 63)].wrapping_add(1) }
+    let ends = starts(mut counts)
+    let c = Caught { rows: w.rows, left: Vec.filled(w.count, 0), right: Vec.filled(w.count, 0), ends: move ends, lost: w.lost.clone() }
+    deal_pairs(w.left.view_of()[0..w.count], w.right.view_of()[0..w.count], shift, mut counts.view_of_mut(), mut c.left.view_of_mut(), mut c.right.view_of_mut())
+    c
+}
+@inline(never)
+@overflow(wrap)
+fn deal_pairs(left: [u32], right: [u32], shift: u64, mut next: [u32], mut l: [u16], mut r: [u32]) requires right.len == left.len && l.len == left.len && r.len == left.len {
+    let low = (1u64 << (shift & 63)) - 1
+    for i in 0..left.len() {
+        let x = left[i].to_u64()
+        let j = next[x >> (shift & 63)].to_u64()
+        next[x >> (shift & 63)] += 1
+        l[j] = (x & low).to_u16()
+        r[j] = right[i]
+    }
+}
+
+/// The result of a range: the rows on the right, and where those of each left row end. `even` if each has exactly one.
+struct Sorted { right: Vec<u32>, ends: Vec<u32>, even: bool }
+
+/// Puts the units together.
+pub fn turned(how: How, left: u64, right: u64, move units: Vec<Caught>) -> Pairs needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let shift = shift_of(left, right)
+    let begins: Vec<u64> = [0]
+    let lost: u64 = 0
+    for c in units {
+        begins.push(begins[begins.len() - 1] + c.rows)
+        lost += c.lost.len()
+    }
+    if begins[units.len()] >= NONE.to_u64() { fail too_long(begins[units.len()]) }
+    let q = base.Queue.of(ranges_of(left, shift))
+    let parts = base.in_order(std.tasks.run_workers(q.width()) { _ => sorted_worker(!(how is .Inner), left, shift, units, begins, q) })?
+    let lone: Vec<u32> = Vec.with_capacity(lost)
+    for u in 0..units.len() { for r in units[u].lost { lone.push((begins[u] + r.to_u64()).to_u32()) } }
+    // What the units found isn't needed any more, and the lists take as much memory.
+    units = []
+    let ends: Vec<u64> = [0]
+    let even = lost == 0
+    for p in parts {
+        ends.push(ends[ends.len() - 1] + p.right.len())
+        even = even && p.even
+    }
+    let total = ends[parts.len()]
+    let rows = total + lost
+    if rows >= NONE.to_u64() { fail too_long(rows) }
+    let list: Vec<u32> = Vec.filled(rows, 0)
+    std.tasks.par_for_chunks_mut(mut list.slice_mut(0, total), LIST) { k, mut out => gather_right(parts, ends, k * LIST, mut out) }
+    for i in 0..lone.len() { list[total + i] = lone[i] }
+    if even { return Pairs { rows, left: .None, right: .Some(move list) } }
+    for p in mut parts { p.right = [] }
+    let repeats: Vec<u32> = Vec.filled(rows, NONE)
+    std.tasks.par_for_chunks_mut(mut repeats.slice_mut(0, total), LIST) { k, mut out => spell_left(parts, ends, shift, k * LIST, mut out) }
+    if base.Caller.stopped() { fail base.stopped() }
+    Pairs { rows, left: .Some(move repeats), right: .Some(move list) }
+}
+fn sorted_worker(keep: bool, left: u64, shift: u64, units: [Caught], begins: [u64], q: base.Queue) -> base.Lot<Sorted> needs { base.Caller } {
+    let out = base.Lot.new<Sorted>()
+    let next: Vec<u32> = []
+    while q.take() is .Some(p) { out.put(q, p, .Ok(sort_range(keep, std.num.min(1u64 << shift, left - (p << shift)), p, units, begins, mut next))) }
+    out
+}
+/// Sorts range `p`, which has `n` left rows. `keep`: those that nothing found stay, with `NONE`.
+fn sort_range(keep: bool, n: u64, p: u64, units: [Caught], begins: [u64], mut next: Vec<u32>) -> Sorted {
+    let ends: Vec<u32> = Vec.filled(n, 0)
+    for u in 0..units.len() {
+        let (a, b) = range(units[u].ends, p)
+        count_left(units[u].left.view_of()[a..b], mut ends.view_of_mut())
+    }
+    base.grow(mut next, n, 0)
+    let sum: u32 = 0
+    let even = true
+    for i in 0..n {
+        next[i] = sum
+        even = even && (ends[i] == 1 || (ends[i] == 0 && keep))
+        sum += if ends[i] == 0 && keep { 1 } else { ends[i] }
+        ends[i] = sum
+    }
+    let right: Vec<u32> = Vec.filled(sum.to_u64(), NONE)
+    for u in 0..units.len() {
+        let (a, b) = range(units[u].ends, p)
+        place_right(units[u].left.view_of()[a..b], units[u].right.view_of()[a..b], begins[u].to_u32(), mut next.view_of_mut(), mut right.view_of_mut())
+    }
+    Sorted { right: move right, ends: move ends, even }
+}
+@inline(never)
+@overflow(wrap)
+fn count_left(left: [u16], mut counts: [u32]) { for l in left { counts[l.to_u64()] += 1 } }
+@inline(never)
+@overflow(wrap)
+fn place_right(left: [u16], right: [u32], begin: u32, mut next: [u32], mut out: [u32]) requires right.len == left.len {
+    for i in 0..left.len() {
+        let l = left[i].to_u64()
+        out[next[l].to_u64()] = begin + right[i]
+        next[l] += 1
+    }
+}
+/// Copies the rows of the result from `from` on.
+fn gather_right(parts: [Sorted], ends: [u64], from: u64, mut out: [u32]) {
+    let p = home(ends, from).0
+    let j: u64 = 0
+    while j < out.len() {
+        let skip = from + j - ends[p]
+        let n = std.num.min(parts[p].right.len() - skip, out.len() - j)
+        copy_rows(parts[p].right.view_of()[skip..skip + n], 0, mut out[j..j + n])
+        j += n
+        p += 1
+    }
+}
+/// Repeats each left row as often as it has rows of the result, from its row `from` on.
+fn spell_left(parts: [Sorted], ends: [u64], shift: u64, from: u64, mut out: [u32]) {
+    let p = home(ends, from).0
+    let j: u64 = 0
+    while j < out.len() {
+        let skip = from + j - ends[p]
+        let row = above(parts[p].ends, skip)
+        while row < parts[p].ends.len() && j < out.len() {
+            let n = std.num.min(ends[p] + parts[p].ends[row].to_u64() - (from + j), out.len() - j)
+            for i in j..j + n { out[i] = ((p << shift) + row).to_u32() }
+            j += n
+            row += 1
+        }
+        p += 1
+    }
+}
+/// The first of numbers that ascend which is greater than `x`.
+fn above(ends: [u32], x: u64) -> u64 {
+    let (lo, hi) = (0u64, ends.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if ends[mid].to_u64() > x { hi = mid } else { lo = mid + 1 }
+    }
+    lo
+}

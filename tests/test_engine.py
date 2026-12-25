@@ -190,15 +190,6 @@ def test_analyze_fails_like_the_query(pl):
     assert [x[1] for x in _analyzed(texts)] == [2, 1, 1]
 
 
-def test_analyze_says_how_much_memory_was_in_use(pl):
-    if pl.from_arrow(pa.table({"a": np.zeros(1 << 20)})).explain(analyze=True).count(" 0.0") > 8:
-        pytest.skip("a build for a sanitizer doesn't know")
-    f = pl.from_arrow(pa.table({"a": np.random.default_rng(1).random(4_000_000)}))
-    before = _analyzed(f.head(1))[-1][2]
-    sort = next(x for x in _analyzed(f.sort("a")) if x[3].startswith("sort"))
-    assert before + 30 < sort[2] < before + 400 and sort[1] == 4_000_000
-
-
 def test_filters_move_below_joins(pl):
     f = pl.from_arrow(pa.table({"k": [1], "a": [1], "b": [1.0]}))
     g = f.join(f.rename({"a": "c", "b": "d"}).sort("c"), on="k").filter(pl.col("a") > 1, pl.col("d") < 2, pl.col("a") != pl.col("c"))
@@ -247,6 +238,45 @@ def test_a_filtered_file_is_kept_if_few_rows_are_left(pl, tmp_path, n):
     assert "share 1  [holds all rows if they are few]" in q.explain() and "    shared 1: 3 of 4 columns (k, b, c)" in q.explain()
     left = k % 7 > 2
     assert q.rows() == [(b, 6, int((left & (k % 5 == b)).sum()), int(k[left & (k % 5 == b) & (k % 3 == 1)].sum())) for b in range(5)]
+
+
+@pytest.mark.parametrize("how", ["inner", "left", "full", "semi", "anti"])
+def test_joins_by_several_integers_of_any_range(pl, how):
+    """Such keys become one number if there is one for each combination, and it must not be the same for two."""
+    n, rng = 20_000, np.random.default_rng(5)
+    top = 2**63 - 1
+    small = rng.integers(-3, 4, n)
+    ranges = {
+        "few": (small, rng.integers(0, 200, n)),
+        "the ends of Int64": (np.where(small > 0, top - small, -top + small), rng.integers(0, 3, n)),
+        "a high start": (top - 200 + rng.integers(0, 200, n), -top + rng.integers(0, 100, n)),
+        "as many as fit": (rng.integers(0, 2, n) * (2**31 - 2), rng.integers(0, 2, n) * (2**32 - 3) + rng.integers(0, 2, n)),
+        "one more": (rng.integers(0, 2, n) * (2**31 - 1), rng.integers(0, 2, n) * (2**32 - 1) + rng.integers(0, 2, n)),
+        "UInt64": (np.uint64(2**64 - 1) - rng.integers(0, 50, n).astype("u8"), rng.integers(0, 40, n)),
+        "days": (rng.integers(-30, 30, n).astype("M8[D]"), rng.integers(0, 200, n).astype("i1")),
+    }
+    for name, (a, b) in ranges.items():
+        gone = [rng.random(n) < 0.05 for _ in range(4)]
+        t = pa.table({"a": pa.array(a, mask=gone[0]), "b": pa.array(b, mask=gone[1]), "x": np.arange(n)})
+        u = pa.table({"a": pa.array(np.roll(a, 7), mask=gone[2]), "b": pa.array(np.roll(b, 7), mask=gone[3]), "y": np.arange(n)})
+        for left, right in ((t.slice(0, 900), u), (t, u.slice(0, 900)), (t.slice(0, 2500), u.slice(0, 18_000))):
+            for equal in (False, True):
+                ours = pa.table(pl.from_arrow(left).join(pl.from_arrow(right), on=["a", "b"], how=how, nulls_equal=equal))
+                theirs = polars.from_arrow(left).join(polars.from_arrow(right), on=["a", "b"], how=how, nulls_equal=equal, maintain_order="left_right")
+                assert polars.from_arrow(ours).equals(theirs), (name, equal)
+
+
+def test_validate_with_a_smaller_left_side(pl):
+    n = 200_000
+    one = pl.DataFrame({"k": range(50_000), "a": range(50_000)})
+    many = pl.DataFrame({"k": [i % 60_000 for i in range(n)], "b": range(n)})
+    assert len(one.join(many, on="k", validate="1:m").collect()) == sum(i % 60_000 < 50_000 for i in range(n))
+    twice = pl.concat([one, one.filter(pl.col("k") == 49_999)])
+    with pytest.raises(pl.PlateletError, match="on the left have the same"):
+        twice.join(many, on="k", validate="1:m").collect()
+    with pytest.raises(pl.PlateletError, match="on the right have the same"):
+        one.join(many, on="k", validate="1:1").collect()
+    assert twice.join(many, on="k").select(pl.len()).item() == len(one.join(many, on="k").collect()) + 3
 
 
 def test_validate_sees_rows_that_match_nothing(pl):
