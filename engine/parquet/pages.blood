@@ -16,14 +16,14 @@ struct Page { row: u64, at: u64, raw: u64 }
 struct Pages { data: Vec<Page>, dict: Option<(PageHead, u64)> }
 
 /// Reads all page headers of a chunk of `rows` rows.
-fn list_pages(mut w: Window, fd: i32, c: Chunk, rows: u64) -> Pages needs { std.sys.Fs } fails { Bad } {
+fn list_pages(mut w: Window, src: base.Source, c: Chunk, rows: u64) -> Pages needs { std.sys.Fs } fails { Bad } {
     if c.values != rows { fail .Rows }
     let out = Pages { data: [], dict: .None }
     let head = NO_HEAD
     let at = c.start
     let row: u64 = 0
     while row < rows {
-        let body = head_at(mut w, fd, at, c.end, PEEK, mut head)?
+        let body = head_at(mut w, src, at, c.end, PEEK, mut head)?
         if head.kind == PAGE_DICT {
             if out.dict is .Some(_) { fail .Page }
             out.dict = .Some((head, body))

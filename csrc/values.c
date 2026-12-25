@@ -81,6 +81,7 @@ typedef struct {
     struct ArrowArray array;
     const void *buffers[4]; /* null flags, values, and for text its heap and the heap's length */
     int64_t heap_len;
+    PyObject *held; /* the bytes that the values are in, if they aren't ours */
 } Kid;
 typedef struct {
     char *schema;
@@ -93,8 +94,16 @@ typedef struct {
 static void keep_quiet(struct ArrowArray *a) { a->release = NULL; }
 
 static void free_lists(Lists *l) {
-    for (uint64_t i = 0; i < l->cols; i++)
-        for (int k = 0; k < 3; k++) free((void *)l->kids[i].buffers[k]);
+    for (uint64_t i = 0; i < l->cols; i++) {
+        Kid *k = &l->kids[i];
+        if (k->held) { /* the last frame may go while the GIL is released */
+            PyGILState_STATE had = PyGILState_Ensure();
+            Py_DECREF(k->held);
+            PyGILState_Release(had);
+            k->buffers[1] = NULL;
+        }
+        for (int b = 0; b < 3; b++) free((void *)k->buffers[b]);
+    }
     free(l->schema);
     free(l);
 }
@@ -171,20 +180,22 @@ static int put(char *data, Py_ssize_t i, PyObject *v, int type) {
     return 0;
 }
 
-/* One column, from a list, or from bytes that are its values already. */
+/* One column, from a list, or from bytes that are its values already. Those are used where they are. */
 static int fill(Kid *k, PyObject *values, int type, Py_ssize_t rows) {
     size_t width = (size_t)plc_width(type), size = type == BOOLEAN ? (size_t)rows / 8 + 8 : ((size_t)rows + 1) * width;
-    char *data = calloc(1, size);
-    size_t room = 0;
-    k->buffers[1] = data;
-    if (!data) return PyErr_NoMemory(), -1;
     int64_t nulls = 0;
     if (PyBytes_Check(values)) {
         char *from;
         Py_ssize_t n;
         if (PyBytes_AsStringAndSize(values, &from, &n) || n != rows * (Py_ssize_t)width) return PyErr_SetString(PyExc_ValueError, "the columns have different lengths"), -1;
-        memcpy(data, from, (size_t)n);
+        Py_INCREF(values);
+        k->held = values;
+        k->buffers[1] = from;
     } else {
+        char *data = calloc(1, size);
+        size_t room = 0;
+        k->buffers[1] = data;
+        if (!data) return PyErr_NoMemory(), -1;
         uint8_t *valid = NULL;
         for (Py_ssize_t i = 0; i < rows; i++) {
             PyObject *v = PyList_GetItem(values, i);
@@ -205,7 +216,7 @@ static int fill(Kid *k, PyObject *values, int type, Py_ssize_t rows) {
     return 0;
 }
 
-/* A stream over copies of `columns`, whose types `schema` gives, as `Schema.encode` in engine/exec/decode.blood. */
+/* A stream over `columns`, whose types `schema` gives, as `Schema.encode` in engine/exec/decode.blood. */
 int plc_lists(PyObject *schema, PyObject *columns, Py_ssize_t rows, struct ArrowArrayStream *out) {
     Py_ssize_t cols = PyList_Size(columns), size;
     char *bytes;

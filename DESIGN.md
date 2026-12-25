@@ -47,6 +47,11 @@ write_parquet  write_csv
 projections, filters and limits into the scan. `scan_parquet` and `scan_csv` are the same functions
 under their Polars names, so Polars lazy code runs unchanged. `lazy()` returns the frame itself.
 
+A source is a path, a path with wildcards, the bytes of a file, an open file, or a list of these. Many files are one table: they must have
+the same columns, though not in the same order, and a column of CSV files gets the type that holds what any of them shows. Files that
+don't fit are a `ParseError` that names both. Paths with wildcards are sorted as text. There is no network: `boto3` and the like fetch
+bytes, and we read them where they are.
+
 **Expressions.** `col lit when len concat coalesce`, `sum mean min max` of a column's name, operators `+ - * / // % == != < <= > >= & | ~`
 (`not_` is `~`), and:
 
@@ -137,7 +142,7 @@ last one means a bug in platelet and says so. A file that can't be opened or rea
 number and file name. An argument of a wrong Python type is a `TypeError`, unless Polars takes it, and then an
 `UnsupportedError`. Text with half a surrogate pair is a `ValueError`.
 
-`collect()` compares the file's columns with those `scan_parquet` saw, and raises `ParseError` if they changed.
+`collect()` compares the files' columns with those `scan_parquet` saw, and raises `ParseError` if they changed.
 
 ## 5. Layers
 
@@ -413,6 +418,11 @@ checked, and a value whose quotes hide a separator or a newline is an error.
 
 First a batch's fields are found, then the columns that the query needs are parsed, one after the other. Text isn't copied
 but points into the bytes read.
+
+**Many files.** Units go on from one file to the next, so nothing after the scan knows how many files there are. All footers and samples are
+read before the query runs, side by side. Up to 64 files stay open; if there are more, each worker opens the one it reads and closes it when it goes
+on, since a process may have only 256 files open on macOS. A worker that goes on keeps its buffers, and numbers dictionaries on, because
+a filter remembers what it found in one. A file in memory is a frame with one `UInt8` column, which holds on to Python's object; the plan has its handle.
 
 **Writing.** A sink encodes each unit in the worker that has it, and a last step writes the parts in order. Until then the
 whole encoded file is in memory. It is written beside its target and renamed, so a failure leaves no half-written file and

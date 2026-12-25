@@ -259,7 +259,8 @@ What Python writes and `exec/functions.blood` answers. Arguments are nodes; what
 `x..` repeats. A name that isn't built yet fails with `UnsupportedError`.
 
 ```
-sources   scan_parquet(; path)   frame(; handle)   scan_csv(; path, separator, has_header, null_values.. )
+sources   scan_parquet(files.. )   frame(; handle)   scan_csv(files.. ; separator, has_header, null_values.. )      a file is a path as Bytes, or
+          the handle of a frame of one UInt8 column that has its bytes
 
 steps     filter(predicate..)                 select(expr..)                 with_columns(expr..)
           group_by(key.., aggregate..; number of keys)

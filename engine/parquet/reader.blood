@@ -78,7 +78,7 @@ fn Reader.new(c: Column) -> Reader {
 
 /// Points the reader at row `from` of a chunk of `rows` rows. It starts at the page that has the row if `pages` were
 /// listed, and at the first one otherwise.
-fn start_chunk(mut r: Reader, fd: i32, c: Chunk, pages: Pages, optional: bool, rows: u64, from: u64) needs { std.sys.Fs } fails { Bad } {
+fn start_chunk(mut r: Reader, src: base.Source, c: Chunk, pages: Pages, optional: bool, rows: u64, from: u64) needs { std.sys.Fs } fails { Bad } {
     if c.ty != r.phys || c.values != rows { fail .Rows }
     r.optional = optional
     r.codec = c.codec
@@ -111,7 +111,7 @@ fn start_chunk(mut r: Reader, fd: i32, c: Chunk, pages: Pages, optional: bool, r
         }
     }
     while to_skip > 0 {
-        let k = std.num.min(ready(mut r, fd)?, to_skip)
+        let k = std.num.min(ready(mut r, src)?, to_skip)
         pass(mut r, k)
         to_skip -= k
     }
@@ -119,10 +119,10 @@ fn start_chunk(mut r: Reader, fd: i32, c: Chunk, pages: Pages, optional: bool, r
 
 /// Rows left in the current page, moving on to the next page with rows when there are none. The
 /// caller asks only while the chunk has rows left.
-fn ready(mut r: Reader, fd: i32) -> u64 needs { std.sys.Fs } fails { Bad } {
+fn ready(mut r: Reader, src: base.Source) -> u64 needs { std.sys.Fs } fails { Bad } {
     while r.left == 0 {
         if r.rows == 0 { fail .Rows }
-        r.body = head_at(mut r.win, fd, r.at, r.end, HEAD, mut r.head)?
+        r.body = head_at(mut r.win, src, r.at, r.end, HEAD, mut r.head)?
         r.at = r.body + r.head.len
         let h = r.head
         if h.kind == PAGE_DICT {
@@ -152,7 +152,7 @@ fn pass(mut r: Reader, n: u64) {
 
 /// Reads the page header at `at` of a chunk that ends at `end`, with `ahead` bytes at first. Answers where the body
 /// starts, all of which lies in the chunk.
-fn head_at(mut w: Window, fd: i32, at: u64, end: u64, ahead: u64, mut h: PageHead) -> u64 needs { std.sys.Fs } fails { Bad } {
+fn head_at(mut w: Window, src: base.Source, at: u64, end: u64, ahead: u64, mut h: PageHead) -> u64 needs { std.sys.Fs } fails { Bad } {
     let want = ahead
     // Small pages come many to a window.
     let need: u64 = if at >= w.at && at < w.at + w.len { std.num.min(w.at + w.len, end) - std.num.min(at, end) } else { 0 }
@@ -160,7 +160,7 @@ fn head_at(mut w: Window, fd: i32, at: u64, end: u64, ahead: u64, mut h: PageHea
         if at >= end { fail .Rows }
         if need == 0 {
             need = std.num.min(want, end - at)
-            load_window(mut w, fd, at, need)?
+            load_window(mut w, src, at, need)?
         }
         let from = at - w.at
         let got = try page_head(w.bytes.view_of()[from..from + need], mut h)
@@ -199,21 +199,21 @@ fn load_body(mut r: Reader, skip: u64, compressed: bool) fails { Bad } {
 }
 
 /// Loads the dictionary, before anything of the current page is.
-fn load_dict(mut r: Reader, fd: i32) needs { std.sys.Fs } fails { Bad } {
+fn load_dict(mut r: Reader, src: base.Source) needs { std.sys.Fs } fails { Bad } {
     let page = r.head
     let body = r.body
     r.head = r.dict_head
     r.body = r.dict_at
-    read_dict(mut r, fd)?
+    read_dict(mut r, src)?
     r.dict_due = false
     r.head = page
     r.body = body
 }
 
-fn read_dict(mut r: Reader, fd: i32) needs { std.sys.Fs } fails { Bad } {
+fn read_dict(mut r: Reader, src: base.Source) needs { std.sys.Fs } fails { Bad } {
     let h = r.head
     if h.encoding != 0 && h.encoding != 2 { fail .Encoding { id: h.encoding } }
-    load_window(mut r.win, fd, r.body, h.len)?
+    load_window(mut r.win, src, r.body, h.len)?
     load_body(mut r, 0, true)?
     r.dicts += 1
     r.dict_len = h.values
@@ -322,12 +322,12 @@ fn plain_page(mut r: Reader, n: u64) fails { Bad } {
 }
 
 /// Decompresses the current page and decodes its null markers.
-fn open_page(mut r: Reader, fd: i32) needs { std.sys.Fs } fails { Bad } {
+fn open_page(mut r: Reader, src: base.Source) needs { std.sys.Fs } fails { Bad } {
     let h = r.head
     r.coded = h.encoding == 8 || h.encoding == 2
     if r.coded && r.form is .Bits { fail .Page }
-    if r.coded && r.dict_due { load_dict(mut r, fd)? }
-    load_window(mut r.win, fd, r.body, h.len)?
+    if r.coded && r.dict_due { load_dict(mut r, src)? }
+    load_window(mut r.win, src, r.body, h.len)?
     r.row = 0
     r.nulls = false
     let v2 = h.kind == PAGE_V2
@@ -404,8 +404,8 @@ fn count_range(bits: [u64], from: u64, n: u64) -> u64 {
 }
 
 /// Loads the next `n` rows of the current page, `n <= min(left, base.BATCH)`.
-fn load(mut r: Reader, fd: i32, n: u64) needs { std.sys.Fs } fails { Bad } {
-    if !r.open { open_page(mut r, fd)? }
+fn load(mut r: Reader, src: base.Source, n: u64) needs { std.sys.Fs } fails { Bad } {
+    if !r.open { open_page(mut r, src)? }
     catch_up(mut r)?
     let present = n
     if r.nulls {

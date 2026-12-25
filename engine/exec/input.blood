@@ -5,42 +5,89 @@ namespace exec
 @derive(Copy, Eq)
 enum Kind { Nothing, Parquet, Csv, Table }
 
-/// Only the one that `kind` names is in use; the others are empty and cost nothing.
-struct Input { indexes: [Index], kind: Kind, parquet: parquet.Scan, csv: platelet.csv.Scan, table: base.TableScan }
-struct Cursor { parquet: parquet.Cursor, csv: platelet.csv.Cursor, table: base.TableCursor }
+/// Only what `kind` names is in use; the other is empty and costs nothing.
+struct Input { indexes: [Index], kind: Kind, files: Files, table: base.TableScan }
+/// Where a worker is. `file` is the one that it reads, and `own` its number if the worker has opened it by itself, or `CLOSED`.
+struct Cursor { file: u64, own: i32, parquet: parquet.Cursor, csv: platelet.csv.Cursor, table: base.TableCursor }
 
-fn Input.units(s: Input) -> u64 { match s.kind { .Parquet => s.parquet.units(), .Csv => s.csv.units(), _ => s.table.units() } }
-fn Input.rows(s: Input, unit: u64) -> u64 { match s.kind { .Parquet => s.parquet.rows(unit), .Csv => s.csv.rows(unit), _ => s.table.rows(unit) } }
+fn Input.units(s: Input) -> u64 { if s.kind is .Table { s.table.units() } else { s.files.starts[s.files.names.len()] } }
+fn Input.rows(s: Input, unit: u64) -> u64 {
+    if s.kind is .Table { return s.table.rows(unit) }
+    let k = s.files.at(unit)
+    if s.kind is .Parquet { s.files.parquet[k].rows(unit - s.files.starts[k]) } else { s.files.csv[k].rows(unit - s.files.starts[k]) }
+}
 /// About how many rows there are.
 fn Input.total(s: Input) -> u64 {
     let n: u64 = 0
     for u in 0..s.units() { n += s.rows(u) }
     n
 }
-fn Input.cursor(s: Input) -> Cursor { Cursor { parquet: s.parquet.cursor(), csv: s.csv.cursor(), table: s.table.cursor() } }
-fn Cursor.open(mut c: Cursor, s: Input, unit: u64) { match s.kind { .Parquet => c.parquet.open(s.parquet, unit), .Csv => c.csv.open(s.csv, unit), _ => c.table.open(s.table, unit) } }
-fn Cursor.next(mut c: Cursor, s: Input) -> u64 needs { std.sys.Fs } fails { base.Error } { match s.kind { .Parquet => c.parquet.next(s.parquet)?, .Csv => c.csv.next(s.csv)?, _ => c.table.next(s.table) } }
-fn Cursor.load(mut c: Cursor, s: Input, i: u64) needs { std.sys.Fs } fails { base.Error } { match s.kind { .Parquet => c.parquet.load(s.parquet, i)?, .Csv => c.csv.load(s.csv, i)?, _ => c.table.load(s.table, i) } }
-fn Cursor.lane(c: Cursor, s: Input, i: u64) -> base.Lane from { c, s } { match s.kind { .Parquet => c.parquet.lane(s.parquet, i), .Csv => c.csv.lane(s.csv, i), _ => c.table.lane(s.table, i) } }
+fn Input.cursor(s: Input) -> Cursor { Cursor { file: DEAD, own: base.CLOSED, parquet: parquet.Cursor.new(), csv: platelet.csv.Cursor.new(), table: s.table.cursor() } }
+fn Input.source(s: Input, file: u64, own: i32) -> base.Source from { s } { if own == base.CLOSED { s.files.sources[file] } else { base.Source { fd: own, bytes: [] } } }
+fn Cursor.open(mut c: Cursor, s: Input, unit: u64) needs { std.sys.Fs } fails { base.Error } {
+    if s.kind is .Table { return c.table.open(s.table, unit) }
+    let k = s.files.at(unit)
+    if c.file != k {
+        c.leave()
+        if s.files.sources[k].fd == base.CLOSED {
+            c.own = base.open_file(s.files.names[k])?
+            let size = base.file_size(s.source(k, c.own)) catch { base.Refused { errno } => fail base.os_error(errno, s.files.names[k]) }
+            if size != s.files.sizes[k] { fail base.Error { class: "ParseError", text: "${base.show_path(s.files.names[k])} changed while it was read" } }
+        }
+        c.file = k
+        if s.kind is .Parquet { c.parquet.enter(s.files.parquet[k]) } else { c.csv.enter(s.files.csv[k]) }
+    }
+    if s.kind is .Parquet { c.parquet.open(s.files.parquet[k], unit - s.files.starts[k]) } else { c.csv.open(s.files.csv[k], unit - s.files.starts[k]) }
+}
+/// Closes the file that the worker has opened, if there is one.
+fn Cursor.leave(mut c: Cursor) needs { std.sys.Fs } {
+    if c.own != base.CLOSED { base.close_file(c.own) }
+    c.own = base.CLOSED
+    c.file = DEAD
+}
+fn Cursor.next(mut c: Cursor, s: Input) -> u64 needs { std.sys.Fs } fails { base.Error } {
+    if s.kind is .Table { return c.table.next(s.table) }
+    let src = s.source(c.file, c.own)
+    if s.kind is .Parquet { c.parquet.next(s.files.parquet[c.file], src)? } else { c.csv.next(s.files.csv[c.file], src)? }
+}
+fn Cursor.load(mut c: Cursor, s: Input, i: u64) needs { std.sys.Fs } fails { base.Error } {
+    if s.kind is .Table { return c.table.load(s.table, i) }
+    let src = s.source(c.file, c.own)
+    if s.kind is .Parquet { c.parquet.load(s.files.parquet[c.file], src, i)? } else { c.csv.load(s.files.csv[c.file], src, i)? }
+}
+fn Cursor.lane(c: Cursor, s: Input, i: u64) -> base.Lane from { c, s } { match s.kind { .Parquet => c.parquet.lane(s.files.parquet[c.file], i), .Csv => c.csv.lane(s.files.csv[c.file], i), _ => c.table.lane(s.table, i) } }
 
-/// A file that a plan names, and the schema that it must have. `csv` says how to read one of those.
-struct File { kind: Kind, path: Vec<u8>, schema: Vec<u8>, csv: platelet.csv.Options }
-fn File.none() -> File { File { kind: .Nothing, path: [], schema: [], csv: platelet.csv.Options { separator: ",", has_header: true, nulls: [] } } }
+/// Files that a plan names, which are read one after another as if they were one, and the schema that they must have. `csv` says how to read
+/// those.
+struct File { kind: Kind, names: Vec<Named>, schema: Vec<u8>, csv: platelet.csv.Options }
+/// A file by its path, or by the handle of a frame whose only column has its bytes. Then `path` is what errors call it.
+struct Named { path: Vec<u8>, held: Option<u64> }
+fn File.none() -> File { File { kind: .Nothing, names: [], schema: [], csv: platelet.csv.Options { separator: ",", has_header: true, nulls: [] } } }
+fn File.shown(f: File) -> str {
+    let first = base.show_path(f.names[0].path)
+    if f.names.len() == 1 { first } else { "$first and ${f.names.len() - 1} more" }
+}
 fn file_of(n: Node) -> File fails { base.Error } {
-    let .Call { name, options, .. } = n else { fail garbled() }
+    let .Call { name, args, options } = n else { fail garbled() }
     let f = File.none()
-    if options.len() == 0 { fail garbled() }
-    if options[0] is .Bytes(path) { f.path = path.clone() }
-    let rest: u64 = 1
+    if args.len() == 0 { fail garbled() }
+    for i in 0..args.len() {
+        match args[i] {
+            .Value(.Bytes(path)) => f.names.push(Named { path: path.clone(), held: .None }),
+            .Value(.Int(h)) => f.names.push(Named { path: std.bytes.of_str(if args.len() == 1 { "the file in memory" } else { "file ${i + 1} (in memory)" }), held: .Some(h.to_u64()) }),
+            _ => fail garbled(),
+        }
+    }
+    let rest: u64 = 0
     match name {
         "scan_parquet" => f.kind = .Parquet,
         "scan_csv" => {
-            if options.len() < 3 { fail garbled() }
-            let .Text(separator) = options[1] else { fail garbled() }
-            let .Bool(has_header) = options[2] else { fail garbled() }
+            if options.len() < 2 { fail garbled() }
+            let .Text(separator) = options[0] else { fail garbled() }
+            let .Bool(has_header) = options[1] else { fail garbled() }
             f.kind = .Csv
             f.csv = platelet.csv.Options { separator: separator.clone(), has_header, nulls: [] }
-            rest = 3
+            rest = 2
         },
         _ => fail base.unsupported("platelet has no source \"$name\" yet"),
     }
@@ -54,15 +101,131 @@ fn file_of(n: Node) -> File fails { base.Error } {
     f
 }
 
-/// The scan of a file, whichever it is, and one of nothing. Give both to `shut` in the end.
-struct Opened { parquet: parquet.Scan, csv: platelet.csv.Scan }
-fn File.open(f: File) -> Opened needs { std.sys.Fs, base.Caller } fails { base.Error } {
-    if f.kind is .Csv { Opened { parquet: parquet.Scan.none(), csv: platelet.csv.Scan.open(f.path, f.csv)? } }
-    else { Opened { parquet: parquet.Scan.open(f.path)?, csv: platelet.csv.Scan.none() } }
+/// So many files are open at once besides one for each worker. If there are more, each is opened when its turn comes: a process may have only
+/// 256 files open on macOS and 1,024 on most Linux systems.
+const OPEN: u64 = 64
+
+/// Where the bytes of each file are. Give them to `close_all` in the end.
+fn File.open(f: File, st: Store) -> Vec<base.Source> from { st } needs { std.sys.Fs } fails { base.Error } {
+    let out: Vec<base.Source> = []
+    for n in f.names {
+        if n.held is .Some(h) {
+            out.push(base.Source.of(bytes_of(st, h)))
+        } else if f.names.len() > OPEN {
+            out.push(base.Source.closed())
+        } else {
+            let fd = base.open_file(n.path) catch { e => {
+                close_all(out)
+                fail e
+            } }
+            out.push(base.Source { fd, bytes: [] })
+        }
+    }
+    out
 }
-fn Opened.fields(s: Opened) -> Vec<base.Field> { if s.csv.fields().len() > 0 { s.csv.fields() } else { s.parquet.fields() } }
-fn Opened.shut(move s: Opened) needs { std.sys.Fs } {
-    let Opened { parquet, csv } = move s
-    parquet.close()
-    csv.close()
+fn close_all(sources: [base.Source]) needs { std.sys.Fs } { for s in sources { if s.fd >= 0 { base.close_file(s.fd) } } }
+/// The bytes that the frame of a file in memory has.
+fn bytes_of(st: Store, handle: u64) -> [u8] from { st } {
+    for g in st.frames { if g.handle == handle && g.rows.len() == 1 { return st.given[g.at].data } }
+    []
+}
+
+/// What files have, and once projected, what to read of them. Units go on from one file to the next: `starts` has the first of each, and the
+/// number of all.
+struct Files { names: Vec<Vec<u8>>, sources: [base.Source], sizes: Vec<u64>, to: Vec<Vec<u64>>, parquet: Vec<parquet.Scan>, csv: Vec<platelet.csv.Scan>, starts: Vec<u64> }
+struct Head { size: u64, parquet: Option<parquet.Scan>, csv: Option<platelet.csv.Scan> }
+
+fn Files.none(sources: [base.Source]) -> Files from { sources } { Files { names: [], sources, sizes: [], to: [], parquet: [], csv: [], starts: [] } }
+/// Reads the footers of Parquet files, or samples of CSV files, and finds the columns of the first file in the others.
+fn Files.read(f: File, sources: [base.Source]) -> Files from { sources } needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let q = base.Queue.of(sources.len())
+    let out = Files { names: [n.path.clone() for n in f.names], ..Files.none(sources) }
+    for h in move base.in_order(std.tasks.run_workers(q.width()) { _ => head_worker(f, sources, q) })? {
+        let Head { size, parquet, csv } = move h
+        out.sizes.push(size)
+        if move parquet is .Some(x) { out.parquet.push(move x) }
+        if move csv is .Some(x) { out.csv.push(move x) }
+    }
+    let first = out.fields(0)
+    for k in 0..out.names.len() { out.to.push(if k == 0 { [i for i in 0..first.len()] } else { same_columns(first, out.names[0], out.fields(k), out.names[k], f.kind is .Parquet)? }) }
+    if out.csv.len() > 1 { platelet.csv.agree(mut out.csv, out.to) }
+    out
+}
+fn head_worker(f: File, sources: [base.Source], q: base.Queue) -> base.Lot<Head> needs { std.sys.Fs, base.Caller } {
+    let out = base.Lot.new<Head>()
+    while q.take() is .Some(i) { out.put(q, i, try read_head(f, sources[i], f.names[i].path)) }
+    out
+}
+fn read_head(f: File, src: base.Source, path: [u8]) -> Head needs { std.sys.Fs, base.Caller } fails { base.Error } {
+    if src.fd != base.CLOSED { return head_of(f, src, path)? }
+    let fd = base.open_file(path)?
+    let made = try head_of(f, base.Source { fd, bytes: [] }, path)
+    base.close_file(fd)
+    (move made)?
+}
+fn head_of(f: File, src: base.Source, path: [u8]) -> Head needs { std.sys.Fs, base.Caller } fails { base.Error } {
+    let size = base.file_size(src) catch { base.Refused { errno } => fail base.os_error(errno, path) }
+    if f.kind is .Parquet { Head { size, parquet: .Some(parquet.Scan.open(src, path)?), csv: .None } } else { Head { size, parquet: .None, csv: .Some(platelet.csv.Scan.open(src, path, f.csv)?) } }
+}
+/// The columns of a file. All of them have those of the first, but maybe in another order.
+fn Files.fields(s: Files, k: u64) -> Vec<base.Field> { if s.csv.len() > 0 { s.csv[k].fields() } else { s.parquet[k].fields() } }
+
+/// Where a file has each column of the first one.
+fn same_columns(first: [base.Field], a: [u8], fields: [base.Field], b: [u8], typed: bool) -> Vec<u64> needs { base.Caller } fails { base.Error } {
+    let (one, other) = (base.show_path(a), base.show_path(b))
+    let hint = "\n  files that are read together need the same columns"
+    let places: std.SecureMap<str, u64> = std.SecureMap.with_key(base.Caller.seed().key())
+    let out: Vec<u64> = []
+    for i in 0..first.len() {
+        let at = i
+        if i >= fields.len() || fields[i].name != first[i].name {
+            if places.len() == 0 { for k in 0..fields.len() { places.insert(fields[k].name.clone(), k) } }
+            let .Some(k) = places.get_cloned_str(first[i].name) else { fail base.Error { class: "ParseError", text: "$other has no column \"${first[i].name}\", which $one has$hint" } }
+            at = k
+        }
+        if typed && (fields[at].ty != first[i].ty || fields[at].note != first[i].note) {
+            fail base.Error { class: "ParseError", text: "column \"${first[i].name}\" is ${fields[at].shown()} in $other and ${first[i].shown()} in $one$hint" }
+        }
+        out.push(at)
+    }
+    if fields.len() > first.len() {
+        let known: std.SecureMap<str, u64> = std.SecureMap.with_key(base.Caller.seed().key())
+        for x in first { known.insert(x.name.clone(), 0) }
+        for x in fields { if known.get_cloned_str(x.name) is .None { fail base.Error { class: "ParseError", text: "$other has a column \"${x.name}\", which $one doesn't have$hint" } } }
+        fail base.Error { class: "ParseError", text: "$other has a column twice$hint" }
+    }
+    out
+}
+
+/// Chooses the columns to read, by their places in the first file, and cuts units.
+fn Files.project(mut s: Files, columns: [u64], bounds: [base.Bound], full: bool) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let total: u64 = 0
+    for k in 0..s.parquet.len() { total += s.parquet[k].project([s.to[k][c] for c in columns], bounds) }
+    let unit = if full { base.UNIT } else { base.unit_rows(total) }
+    s.starts = [0]
+    for k in 0..s.names.len() {
+        let n = if s.csv.len() > 0 {
+            s.csv[k].project([s.to[k][c] for c in columns])
+            s.csv[k].units()
+        } else {
+            if s.sources[k].fd == base.CLOSED && s.parquet[k].looks(unit) {
+                let fd = base.open_file(s.names[k])?
+                let done = try s.parquet[k].cut(base.Source { fd, bytes: [] }, unit)
+                base.close_file(fd)
+                done?
+            } else { s.parquet[k].cut(s.sources[k], unit)? }
+            s.parquet[k].units()
+        }
+        s.starts.push(s.starts[k] + n)
+    }
+}
+/// The file that has a unit.
+fn Files.at(s: Files, unit: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = s.names.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if s.starts[mid] <= unit { lo = mid } else { hi = mid }
+    }
+    lo
 }

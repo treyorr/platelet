@@ -6,7 +6,7 @@ struct Window { bytes: std.bytes.Bytes, at: u64, len: u64 }
 fn Window.new() -> Window { Window { bytes: std.bytes.Bytes.new(), at: 0, len: 0 } }
 
 /// Makes the window cover file bytes `at..at + need`, keeping what it already holds of them.
-fn load_window(mut w: Window, fd: i32, at: u64, need: u64) needs { std.sys.Fs } fails { Bad } {
+fn load_window(mut w: Window, src: base.Source, at: u64, need: u64) needs { std.sys.Fs } fails { Bad } {
     if at >= w.at && at + need <= w.at + w.len { return }
     let keep: u64 = if at >= w.at && at < w.at + w.len { w.at + w.len - at } else { 0 }
     if keep > 0 { w.bytes.copy_within(0, at - w.at, keep) }
@@ -14,20 +14,20 @@ fn load_window(mut w: Window, fd: i32, at: u64, need: u64) needs { std.sys.Fs } 
     w.at = at
     w.len = keep
     w.bytes.reserve(need - keep + base.SLACK)
-    let got = base.read_file(fd, at + keep, need - keep, mut w.bytes) catch { base.Refused { errno } => fail .Io { errno } }
+    let got = base.read_file(src, at + keep, need - keep, mut w.bytes) catch { base.Refused { errno } => fail .Io { errno } }
     if got != need - keep { fail .Truncated }
     w.len = need
     w.bytes.resize(need + base.SLACK, 0)
 }
 
 /// Reads the footer with one read when it fits in the last 64 KiB.
-fn read_footer(fd: i32, path: [u8]) -> Footer needs { std.sys.Fs } fails { base.Error } {
-    let len = base.file_size(fd) catch { base.Refused { errno } => fail base.os_error(errno, path) }
+fn read_footer(src: base.Source, path: [u8]) -> Footer needs { std.sys.Fs } fails { base.Error } {
+    let len = base.file_size(src) catch { base.Refused { errno } => fail base.os_error(errno, path) }
     let not_parquet = base.Error { class: "ParseError", text: "${base.show_path(path)} is not a Parquet file" }
     if len < 12 { fail move not_parquet }
     let w = Window.new()
     let tail: u64 = std.num.min(len, 65536u64)
-    try { load_window(mut w, fd, len - tail, tail)? } catch { b => fail b.error(base.show_path(path), path) }
+    try { load_window(mut w, src, len - tail, tail)? } catch { b => fail b.error(base.show_path(path), path) }
     let b = w.bytes.view_of()
     let magic = std.bytes.load_u32_le(b, tail - 4)
     if magic == 0x45524150 { fail base.unsupported("${base.show_path(path)} is encrypted, which platelet can't read") }
@@ -36,12 +36,12 @@ fn read_footer(fd: i32, path: [u8]) -> Footer needs { std.sys.Fs } fails { base.
     if size > len - 12 { fail Bad.Truncated.error("the footer of ${base.show_path(path)}", path) }
     let at = len - 8 - size
     try {
-        load_footer(mut w, fd, at, size, len)?
+        load_footer(mut w, src, at, size, len)?
     } catch { b => fail b.error("the footer of ${base.show_path(path)}", path) }
 }
 
-fn load_footer(mut w: Window, fd: i32, at: u64, size: u64, len: u64) -> Footer needs { std.sys.Fs } fails { Bad } {
-    load_window(mut w, fd, at, size)?
+fn load_footer(mut w: Window, src: base.Source, at: u64, size: u64, len: u64) -> Footer needs { std.sys.Fs } fails { Bad } {
+    load_window(mut w, src, at, size)?
     let from = at - w.at
     parse_footer(w.bytes.view_of()[from..from + size], len)?
 }

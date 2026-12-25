@@ -62,20 +62,18 @@ fn Flow.settled(f: Flow) -> bool { f.kind is .Nothing || (f.kind is .Table && f.
 fn with_input<T>(f: Flow, st: Store, outs: [Emit], full: bool, work: (Stage, Input) -> Result<T, base.Error>) -> T needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let g = Stage.of(f.prog, f.tests, outs)
     if f.kind is .Parquet || f.kind is .Csv {
-        let file = f.file.open()?
+        let sources = f.file.open(st)?
         let done = try {
-            if (Schema { grouped: false, fields: file.fields() }).encode() != f.file.schema {
-                fail base.Error { class: "ParseError", text: "${base.show_path(f.file.path)} changed after it was scanned: its columns are different now\n  scan it again" }
+            let files = Files.read(f.file, sources)?
+            if (Schema { grouped: false, fields: files.fields(0) }).encode() != f.file.schema {
+                let (what, them) = if sources.len() == 1 { (f.file.shown(), "it was scanned: its columns are different now\n  scan it again") } else { ("the files", "they were scanned: their columns are different now\n  scan them again") }
+                fail base.Error { class: "ParseError", text: "$what changed after $them" }
             }
-            if f.kind is .Csv { file.csv.project(g.columns) } else { file.parquet.project(g.columns, g.filter.bounds, full)? }
-            let Opened { parquet, csv } = move file
-            let s = Input { indexes: st.indexes, kind: f.kind, parquet: move parquet, csv: move csv, table: base.TableScan.of([], [], 0, full) }
-            let r = work(g, s)
-            let Input { parquet: a, csv: b, .. } = move s
-            file = Opened { parquet: move a, csv: move b }
-            (move r)?
+            files.project(g.columns, g.filter.bounds, full)?
+            let s = Input { indexes: st.indexes, kind: f.kind, files: move files, table: base.TableScan.of([], [], 0, full) }
+            work(g, s)?
         }
-        file.shut()
+        close_all(sources)
         return (move done)?
     }
     let layouts: Vec<base.Layout> = [base.Layout.of(p.rows) for p in f.rel.parts]
@@ -87,7 +85,7 @@ fn with_input<T>(f: Flow, st: Store, outs: [Emit], full: bool, work: (Stage, Inp
     }
     let views: Vec<base.ColumnView> = [piece_view(st, x.0, x.1) for x in all]
     let shelves: Vec<base.Shelf> = [base.Shelf.of(layouts[i], f.rel.parts[i].width, views.view_of()[ends[i]..ends[i + 1]], f.rel.parts[i].picked is .Some(_), picks_of(st, f.rel.parts[i])) for i in 0..layouts.len()]
-    let s = Input { indexes: st.indexes, kind: .Table, table: base.TableScan.of(shelves, [f.rel.cols[c] for c in g.columns], f.rel.rows, full), parquet: parquet.Scan.none(), csv: platelet.csv.Scan.none() }
+    let s = Input { indexes: st.indexes, kind: .Table, table: base.TableScan.of(shelves, [f.rel.cols[c] for c in g.columns], f.rel.rows, full), files: Files.none([]) }
     work(g, s)?
 }
 

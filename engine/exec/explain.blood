@@ -29,7 +29,7 @@ fn write_plan(nodes: [Node], given: [Given], want: Wanted, indent: str, mut out:
 @inline(never)
 fn write_source(nodes: [Node], fields: [base.Field], want: Wanted, indent: str, mut out: Vec<str>) fails { base.Error } {
     let read: Vec<str> = [f.name.clone() for f in fields if want.has(f.name)]
-    let source = if nodes[0] is .Call { name, .. } { if name == "frame" { "frame" } else if name == "shared" { "shared ${shown_place(nodes[0])}" } else { "$name ${base.show_path(file_of(nodes[0])?.path)}" } } else { "" }
+    let source = if nodes[0] is .Call { name, .. } { if name == "frame" { "frame" } else if name == "shared" { "shared ${shown_place(nodes[0])}" } else { "$name ${file_of(nodes[0])?.shown()}" } } else { "" }
     out.push("$indent$source: ${if read.len() == fields.len() { "all" } else { "${read.len()} of" }} ${fields.len()} columns${if read.len() < fields.len() && read.len() > 0 { " (${std.text.join(read, ", ")})" } else { "" }}")
 }
 /// The line of a join, and what it needs of its right side.

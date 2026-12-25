@@ -1,10 +1,9 @@
 /// The source that scans a Parquet file.
 namespace parquet
 
-/// An open file, and once projected, what to read of it. Give it to `close` in the end.
+/// What a file has, and once projected, what to read of it. Whoever calls has the source of its bytes.
 pub struct Scan {
-    path: Vec<u8>
-    fd: i32
+    path: Vec<u8>         // or a name, for errors
     footer: Footer
     columns: Vec<u64>
     rows: Vec<u64>        // of each row group; zero for one that is skipped
@@ -13,35 +12,38 @@ pub struct Scan {
     pages_at: Vec<u64>    // by group: where its columns begin in `pages`
 }
 
-pub fn Scan.open(path: [u8]) -> Scan needs { std.sys.Fs } fails { base.Error } {
-    let fd = base.open_file(path)?
-    errdefer base.close_file(fd)
-    let footer = read_footer(fd, path)?
-    Scan { path: path.to_vec(), fd, footer: move footer, ..Scan.none() }
+pub fn Scan.open(src: base.Source, path: [u8]) -> Scan needs { std.sys.Fs } fails { base.Error } {
+    let footer = read_footer(src, path)?
+    Scan { path: path.to_vec(), footer: move footer, columns: [], rows: [], units: [], pages: [], pages_at: [] }
 }
-/// A scan of nothing.
-pub fn Scan.none() -> Scan { Scan { path: [], fd: -1, footer: Footer { columns: [], groups: [], ordered: [], bytes: [] }, columns: [], rows: [], units: [], pages: [], pages_at: [] } }
-pub fn Scan.close(move s: Scan) needs { std.sys.Fs } { if s.fd >= 0 { base.close_file(s.fd) } }
 pub fn Scan.fields(s: Scan) -> Vec<base.Field> { [c.field.clone() for c in s.footer.columns] }
 
-/// Chooses the columns to read, which lanes are then numbered by, and cuts units. None of the columns is `Other`.
-pub fn Scan.project(mut s: Scan, columns: [u64], bounds: [base.Bound], full: bool) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+/// Chooses the columns to read, which lanes are then numbered by. None of them is `Other`. Answers how many rows are left.
+pub fn Scan.project(mut s: Scan, columns: [u64], bounds: [base.Bound]) -> u64 {
     s.columns = columns.to_vec()
     s.rows = [if s.skips(g, bounds) { 0 } else { g.rows } for g in s.footer.groups]
-    s.pages = [Pages { data: [], dict: .None } for _ in columns]
-    s.pages_at = Vec.filled(s.footer.groups.len(), 0)
     let total: u64 = 0
     for n in s.rows { total += n }
-    let unit = if full { base.UNIT } else { base.unit_rows(total) }
+    total
+}
+/// Whether `cut` has to read the file for units of so many rows.
+pub fn Scan.looks(s: Scan, unit: u64) -> bool {
+    for n in s.rows { if n > unit { return true } }
+    false
+}
+/// Cuts units of about so many rows.
+pub fn Scan.cut(mut s: Scan, src: base.Source, unit: u64) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    s.pages = [Pages { data: [], dict: .None } for _ in s.columns]
+    s.pages_at = Vec.filled(s.footer.groups.len(), 0)
     // Only a group that is cut has to be read from the middle.
     let large: Vec<u64> = [g for g in 0..s.footer.groups.len() if s.rows[g] > unit]
-    for k in 0..large.len() { s.pages_at[large[k]] = (k + 1) * columns.len() }
-    let q = base.Queue.of(large.len() * columns.len())
+    for k in 0..large.len() { s.pages_at[large[k]] = (k + 1) * s.columns.len() }
+    let q = base.Queue.of(large.len() * s.columns.len())
     // Reading the headers of a chunk takes less time than starting a thread.
-    let listed = base.in_order(std.tasks.run_workers(std.num.min(q.width(), 1 + q.n / 6)) { _ => list_worker(s, large, q) })?
+    let listed = base.in_order(std.tasks.run_workers(std.num.min(q.width(), 1 + q.n / 6)) { _ => list_worker(s, src, large, q) })?
     Vec.append_move(mut s.pages, move listed)
     let edges: Vec<Vec<u64>> = [[] for _ in s.footer.groups]
-    for g in large { edges[g] = page_edges(s.pages.view_of()[s.pages_at[g]..s.pages_at[g] + columns.len()], s.footer.groups[g].rows, unit) }
+    for g in large { edges[g] = page_edges(s.pages.view_of()[s.pages_at[g]..s.pages_at[g] + s.columns.len()], s.footer.groups[g].rows, unit) }
     s.units = base.cut(s.rows, edges, unit)
 }
 
@@ -54,13 +56,13 @@ fn Scan.skips(s: Scan, g: Group, bounds: [base.Bound]) -> bool {
     false
 }
 
-fn list_worker(s: Scan, large: [u64], q: base.Queue) -> base.Lot<Pages> needs { std.sys.Fs, base.Caller } {
+fn list_worker(s: Scan, src: base.Source, large: [u64], q: base.Queue) -> base.Lot<Pages> needs { std.sys.Fs, base.Caller } {
     let out = base.Lot.new<Pages>()
     let w = Window.new()
     while q.take() is .Some(i) {
         let g = large[i / s.columns.len()]
         let c = i % s.columns.len()
-        let made = Result.map_err(try list_pages(mut w, s.fd, s.footer.groups[g].chunks[s.footer.columns[s.columns[c]].leaf], s.footer.groups[g].rows)) { move b => s.fault(b, c, g) }
+        let made = Result.map_err(try list_pages(mut w, src, s.footer.groups[g].chunks[s.footer.columns[s.columns[c]].leaf], s.footer.groups[g].rows)) { move b => s.fault(b, c, g) }
         out.put(q, i, move made)
     }
     out
@@ -78,7 +80,13 @@ pub struct Cursor {
     left: u64    // rows of the unit after the batch
     fresh: bool  // the unit's first row group isn't open yet
 }
-pub fn Scan.cursor(s: Scan) -> Cursor { Cursor { readers: [Reader.new(s.footer.columns[c]) for c in s.columns], group: 0, at: 0, n: 0, left: 0, fresh: true } }
+pub fn Cursor.new() -> Cursor { Cursor { readers: [], group: 0, at: 0, n: 0, left: 0, fresh: true } }
+/// Goes on with another file. Its dictionaries get numbers that those before didn't have, because someone may remember what he found in one.
+pub fn Cursor.enter(mut c: Cursor, s: Scan) {
+    let readers = [Reader.new(s.footer.columns[k]) for k in s.columns]
+    for i in 0..std.num.min(readers.len(), c.readers.len()) { readers[i].dicts = c.readers[i].dicts }
+    c.readers = move readers
+}
 
 fn Scan.fault(s: Scan, b: Bad, i: u64, group: u64) -> base.Error { b.error("column \"${s.footer.columns[s.columns[i]].field.name}\" in row group $group of ${base.show_path(s.path)}", s.path) }
 
@@ -92,7 +100,7 @@ pub fn Cursor.open(mut c: Cursor, s: Scan, unit: u64) {
 }
 
 /// A batch ends where any column's page ends.
-pub fn Cursor.next(mut c: Cursor, s: Scan) -> u64 needs { std.sys.Fs } fails { base.Error } {
+pub fn Cursor.next(mut c: Cursor, s: Scan, src: base.Source) -> u64 needs { std.sys.Fs } fails { base.Error } {
     for r in mut c.readers {
         if r.n == 0 { pass(mut r, c.n) }
         r.n = 0
@@ -111,12 +119,12 @@ pub fn Cursor.next(mut c: Cursor, s: Scan) -> u64 needs { std.sys.Fs } fails { b
         for i in 0..c.readers.len() {
             let col = s.columns[i]
             let chunk = s.footer.groups[c.group].chunks[s.footer.columns[col].leaf]
-            start_chunk(mut c.readers[i], s.fd, chunk, s.pages[s.pages_at[c.group] + i], s.footer.columns[col].optional, rows, c.at) catch { b => fail s.fault(b, i, c.group) }
+            start_chunk(mut c.readers[i], src, chunk, s.pages[s.pages_at[c.group] + i], s.footer.columns[col].optional, rows, c.at) catch { b => fail s.fault(b, i, c.group) }
         }
     }
     let n = std.num.min(std.num.min(base.BATCH, c.left), s.rows[c.group] - c.at)
     for i in 0..c.readers.len() {
-        let here = ready(mut c.readers[i], s.fd) catch { b => fail s.fault(b, i, c.group) }
+        let here = ready(mut c.readers[i], src) catch { b => fail s.fault(b, i, c.group) }
         n = std.num.min(n, here)
     }
     c.n = n
@@ -124,7 +132,7 @@ pub fn Cursor.next(mut c: Cursor, s: Scan) -> u64 needs { std.sys.Fs } fails { b
     n
 }
 
-pub fn Cursor.load(mut c: Cursor, s: Scan, i: u64) needs { std.sys.Fs } fails { base.Error } {
-    if c.readers[i].n == 0 { load(mut c.readers[i], s.fd, c.n) catch { b => fail s.fault(b, i, c.group) } }
+pub fn Cursor.load(mut c: Cursor, s: Scan, src: base.Source, i: u64) needs { std.sys.Fs } fails { base.Error } {
+    if c.readers[i].n == 0 { load(mut c.readers[i], src, c.n) catch { b => fail s.fault(b, i, c.group) } }
 }
 pub fn Cursor.lane(c: Cursor, s: Scan, i: u64) -> base.Lane from { c } { c.readers[i].lane() }
