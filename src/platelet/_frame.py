@@ -8,6 +8,7 @@ from struct import unpack_from
 from . import _engine, _plan
 from ._args import a_flag, a_separator, a_length, a_text, an_int, flat, named, refuse, selected
 from ._errors import UnsupportedError
+from ._expr import make
 from ._types import NAMES, DataType, Datetime, type_at
 
 TYPE_CHECKING = False
@@ -266,11 +267,17 @@ class GroupBy:
         """One row for each group: the keys, then these aggregates."""
         return self._frame._then("group_by", [*self._keys, *map(selected, flat(aggs)), *named(named_aggs)], [len(self._keys)])
 
+    def len(self, name: str | None = None) -> DataFrame:
+        """One row for each group: the keys, then the number of its rows, in a column called `name` or "len"."""
+        count = make(_plan.call("len"))
+        return self.agg(count if name is None else count.alias(name))
+
     def __repr__(self) -> str:
         return "<platelet.GroupBy: call .agg(...) for one row for each group>"
 
 
 DataFrame.__module__ = "platelet"
+LazyFrame = DataFrame  # for annotations in code written for Polars
 
 
 def _value(v):

@@ -2,13 +2,13 @@
 
 It is the parts of the Polars API that analytical queries are made of, under the same names. `help(pl.scan_parquet)` and the like describe each function.
 
-**Frames** `select` `with_columns` `filter` `group_by().agg` `join` `sort` `unique` `head` `tail` `slice` `drop` `rename` `collect` `explain` `schema` `columns` `height`
+**Frames** `select` `with_columns` `filter` `group_by().agg` `group_by().len` `join` `sort` `unique` `head` `tail` `slice` `drop` `rename` `collect` `explain` `schema` `columns` `height`
 `to_dict` `rows` `item` `to_numpy` `write_parquet` `write_csv`
 
 **Input** `DataFrame(dict)` `scan_parquet` `scan_csv` `read_parquet` `read_csv` `from_arrow` (a table of any library that hands out Arrow streams, such as
 pyarrow and Polars)
 
-**Expressions** `col` `lit` `when` `len` `concat` `coalesce`, operators, and `alias` `cast` `sum` `mean` `min` `max` `count` `n_unique` `std` `var` `median` `quantile` `first`
+**Expressions** `col` (also `col.name`) `lit` `when` `len` `concat` `coalesce`, `sum` `mean` `min` `max` of one column name, operators, and `not_` `alias` `cast` `sum` `mean` `min` `max` `count` `n_unique` `std` `var` `median` `quantile` `first`
 `last` `is_null` `is_not_null` `is_nan` `is_in` `is_between` `fill_null` `fill_nan` `abs` `round` `clip` `over` `shift` `cum_sum` `rank`
 
 **Text** `str.` `contains` `starts_with` `ends_with` `replace` `replace_all` `slice` `to_lowercase` `to_uppercase` `strip_chars` `len_chars` `to_date`

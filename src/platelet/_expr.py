@@ -112,6 +112,10 @@ class Expr:
     def __invert__(self) -> Expr:
         return self._then("not")
 
+    def not_(self) -> Expr:
+        """The opposite of a Boolean, as `~` gives."""
+        return self._then("not")
+
     def __bool__(self) -> bool:
         raise TypeError(
             "an expression is neither true nor false until a query runs\n"

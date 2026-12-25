@@ -456,3 +456,13 @@ for name, values in PARTIAL.items():
     case(f"partial overflow/group_by, {name}", lambda pl, f: f.t.group_by("g").agg(pl.col("a").sum()), tables={"t": both})
     case(f"partial overflow/from Parquet, {name}", lambda pl, f, w=write: pl.scan_parquet(w()).group_by("g").agg(pl.col("a").sum()), tables={})
 case("literal/broadcasts", lambda pl, f: f.t.select("id", pl.lit("x").alias("b"), pl.lit(dt.date(2024, 1, 1)).alias("c")), shapes=FEW_SHAPES)
+
+# --- Shortcuts -----------------------------------------------------------------------------------
+
+for name in ("sum", "mean", "min", "max"):
+    case(f"shortcut/{name}", lambda pl, f, n=name: f.t.select(getattr(pl, n)("i")), shapes=FEW_SHAPES)
+    case(f"shortcut/{name} by group", lambda pl, f, n=name: f.t.group_by("k").agg(getattr(pl, n)("i")), shapes=FEW_SHAPES)
+case("shortcut/in arithmetic", lambda pl, f: f.t.select((pl.sum("i") / pl.max("j")).alias("z")), shapes=FEW_SHAPES)
+case("col/as an attribute", lambda pl, f: f.t.select(pl.col.i, pl.col.s, (pl.col.i + pl.col.j).alias("z")), shapes=FEW_SHAPES)
+case("not_/of a column", lambda pl, f: f.t.select(pl.col("b").not_()), shapes=FEW_SHAPES)
+case("not_/of text that contains", lambda pl, f: f.t.filter(pl.col("s").str.contains("a.*b").not_()), shapes=FEW_SHAPES)

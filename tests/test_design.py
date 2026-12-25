@@ -1,7 +1,10 @@
 """Promises of DESIGN.md that Polars can't be the reference for."""
 
+import copy
 import hashlib
+import inspect
 import os
+import pickle
 import subprocess
 import sys
 from pathlib import Path
@@ -16,13 +19,14 @@ from files import kept
 from harness import CASES, Library, import_platelet, judge, reference
 
 SURFACE = {
-    "module": """DataFrame read_parquet read_csv scan_parquet scan_csv from_arrow col lit when len concat coalesce
+    "module": """DataFrame read_parquet read_csv scan_parquet scan_csv from_arrow col lit when len sum mean min max concat coalesce
         Boolean Int8 Int16 Int32 Int64 UInt8 UInt16 UInt32 UInt64 Float32 Float64 String Date Datetime Duration
         PlateletError ColumnNotFoundError TypeMismatchError DuplicateColumnError OverflowError CastError ParseError EngineError""",
     "frame": """select with_columns filter group_by join sort unique head tail slice drop rename collect explain schema
         columns to_dict rows item to_numpy write_parquet write_csv lazy __arrow_c_stream__""",
-    "expr": """alias cast sum mean min max count len n_unique std var median quantile first last is_null is_not_null is_nan
+    "expr": """not_ alias cast sum mean min max count len n_unique std var median quantile first last is_null is_not_null is_nan
         is_in is_between fill_null fill_nan abs round clip over shift cum_sum rank str dt""",
+    "group_by": "agg len",
     "str": "contains starts_with ends_with replace slice to_lowercase to_uppercase strip_chars len_chars to_date",
     "dt": "year month day hour weekday truncate",
 }
@@ -30,6 +34,7 @@ OWNERS = {
     "module": lambda pl: pl,
     "frame": lambda pl: pl.DataFrame,
     "expr": lambda pl: type(pl.col("a")),
+    "group_by": lambda pl: pl.DataFrame({"a": [1]}).group_by("a"),
     "str": lambda pl: pl.col("a").str,
     "dt": lambda pl: pl.col("a").dt,
 }
@@ -45,7 +50,7 @@ def test_surface(pl, owner, name):
     getattr(OWNERS[owner](pl), name)
 
 
-@pytest.mark.parametrize("name", ["Series", "LazyFrame", "SQLContext", "sql"])
+@pytest.mark.parametrize("name", ["Series", "SQLContext", "sql"])
 def test_left_out(pl, name):
     pl.DataFrame
     assert not hasattr(pl, name)
@@ -53,7 +58,7 @@ def test_left_out(pl, name):
 
 def test_there_is_one_frame(pl):
     f = pl.DataFrame({"a": [1]})
-    assert f.lazy() is f
+    assert f.lazy() is f and pl.LazyFrame is pl.DataFrame
     assert type(f.select("a")) is type(f.collect()) is pl.DataFrame
     assert pl.scan_parquet is pl.read_parquet and pl.scan_csv is pl.read_csv
 
@@ -62,6 +67,27 @@ def test_errors_share_a_base(pl):
     for name in SURFACE["module"].split():
         if name.endswith("Error"):
             assert issubclass(getattr(pl, name), pl.PlateletError)
+
+
+@pytest.mark.parametrize("name", ["sum", "mean", "min", "max"])
+def test_a_shortcut_takes_one_column(pl, name):
+    shortcut = getattr(pl, name)
+    for several in (("a", "b"), (["a", "b"],), ("*",), ("^a$",)):
+        with pytest.raises(pl.UnsupportedError, match=f"{name} takes one column name"):
+            shortcut(*several)
+    for wrong in ((), (pl.col("a"),), (1,)):
+        with pytest.raises(TypeError, match=name):
+            shortcut(*wrong)
+    assert repr(shortcut(["a"])) == repr(getattr(pl.col("a"), name)())
+
+
+def test_col_dot_name_is_a_column_and_nothing_else(pl):
+    assert repr(pl.col.a) == repr(pl.col("a")) and repr(pl.col._a) == repr(pl.col("_a")) and repr(pl.col.name) == repr(pl.col("name"))
+    for probe in ("__wrapped__", "__foo__", "_ipython_canary_method_should_not_exist_", "_repr_html_"):
+        assert not hasattr(pl.col, probe)
+    assert repr(copy.deepcopy(pl.col).a) == repr(pickle.loads(pickle.dumps(pl.col)).a) == repr(pl.col("a"))
+    assert list(inspect.signature(pl.col).parameters) == ["name"] and inspect.unwrap(pl.col) is pl.col
+    assert "platelet.col" in repr(pl.col)
 
 
 def test_a_missing_file_is_reported_at_the_call(pl):

@@ -12,8 +12,8 @@ from ._errors import (
     UnsupportedError,
 )
 from ._expr import Expr
-from ._frame import DataFrame
-from ._functions import coalesce, col, concat, len, lit, when
+from ._frame import DataFrame, LazyFrame
+from ._functions import coalesce, col, concat, len, lit, max, mean, min, sum, when
 from ._io import from_arrow, read_csv, read_parquet, scan_csv, scan_parquet
 from ._types import (
     Boolean,
@@ -38,9 +38,9 @@ __version__ = "0.1.0a1"
 
 __all__ = [
     "Boolean", "CastError", "ColumnNotFoundError", "DataFrame", "DataType", "Date", "Datetime", "DuplicateColumnError", "Duration",
-    "EngineError", "Expr", "Float32", "Float64", "Int16", "Int32", "Int64", "Int8", "OverflowError", "ParseError", "PlateletError",
+    "EngineError", "Expr", "Float32", "Float64", "Int16", "Int32", "Int64", "Int8", "LazyFrame", "OverflowError", "ParseError", "PlateletError",
     "String", "TypeMismatchError", "UInt16", "UInt32", "UInt64", "UInt8", "UnsupportedError", "coalesce", "col", "concat", "from_arrow",
-    "len", "lit", "read_csv", "read_parquet", "scan_csv", "scan_parquet", "when",
+    "len", "lit", "max", "mean", "min", "read_csv", "read_parquet", "scan_csv", "scan_parquet", "sum", "when",
 ]
 
 

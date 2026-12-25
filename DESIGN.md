@@ -31,13 +31,13 @@ What is still open in Polars 2.2.0, and what we do instead:
 
 About 60 names. One spelling each, using the Polars name where Polars has one.
 
-**Frames.** `pl.DataFrame` is the only frame class. Methods return a new frame and check names and types
+**Frames.** `pl.DataFrame` is the only frame class. `pl.LazyFrame` is another name for it, since code written for Polars has it in annotations. Methods return a new frame and check names and types
 at once. Work happens on `collect()`, and when data leaves the library: `to_dict`, `rows`, `item`,
 `to_numpy`, `len()`, `__arrow_c_stream__`, `write_*`. `collect()` returns a `DataFrame` that holds its
 data. `repr` never runs a query: it shows data for a collected frame, and the schema and plan otherwise.
 
 ```
-select  with_columns  filter  group_by(...).agg  join  sort  unique  head  tail  slice
+select  with_columns  filter  group_by(...).agg  group_by(...).len  join  sort  unique  head  tail  slice
 drop  rename  collect  explain  schema  columns  to_dict  rows  item  to_numpy
 write_parquet  write_csv
 ```
@@ -47,7 +47,8 @@ write_parquet  write_csv
 projections, filters and limits into the scan. `scan_parquet` and `scan_csv` are the same functions
 under their Polars names, so Polars lazy code runs unchanged. `lazy()` returns the frame itself.
 
-**Expressions.** `col lit when len concat coalesce`, operators `+ - * / // % == != < <= > >= & | ~`, and:
+**Expressions.** `col lit when len concat coalesce`, `sum mean min max` of a column's name, operators `+ - * / // % == != < <= > >= & | ~`
+(`not_` is `~`), and:
 
 ```
 alias cast  sum mean min max count len n_unique std var median quantile first last

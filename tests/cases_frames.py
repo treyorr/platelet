@@ -273,3 +273,11 @@ for unit, factor in (("ms", 1), ("ns", 1000)):
     case(f"in/parquet {unit}", lambda pl, f, u=unit, v=values: pl.scan_parquet(from_parquet(u, {"a": v})), tables={}, **options)
 case("in/DataFrame of a dict", lambda pl, f: pl.DataFrame({"a": [1, None], "b": [1.5, 2.0], "s": ["x", None], "t": [True, None],
                                                          "d": [dt.date(2024, 1, 1), None], "u": [dt.datetime(2024, 1, 1, 2), None]}))
+
+# --- GroupBy.len ---------------------------------------------------------------------------------
+
+frame("group_by/len method", lambda pl, f: f.t.group_by("k").len(), **COUNT)
+frame("group_by/len method, two keys", lambda pl, f: f.t.group_by("k", "s").len(None), **COUNT)
+frame("group_by/len method, named", lambda pl, f: f.t.group_by("k").len(name="n"), diverges="counts-are-int64", expect=retyped(n=pa.int64()))
+frame("group_by/len of a len", lambda pl, f: f.t.group_by("k").len().group_by("len").len("n").sort("len"), diverges="counts-are-int64",
+      expect=retyped(len=pa.int64(), n=pa.int64()))
