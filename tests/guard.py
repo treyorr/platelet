@@ -13,7 +13,9 @@ import time
 from pathlib import Path
 
 WHEEL_BYTES = 2_200_000
-IMPORT_MS = 10.0  # about 2 ms on a laptop. The rest is room for a slow, shared CI runner.
+# About 2 ms on a laptop. The rest is room for a slow, shared CI runner: GitHub's Linux runners measure 2 to 5 ms, and
+# its macOS runners have measured 1 to 16 ms for the same wheel. An import of something heavy still shows.
+IMPORT_MS = 25.0 if sys.platform == "darwin" else 10.0
 IMPORTS = 40  # processes each, with and without platelet. The best one counts, since noise only adds.
 LINUX_LIBRARIES = ("libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "ld-linux")  # the last: glibc's loader
 MACOS_LIBRARIES = ("/usr/lib/libSystem.B.dylib",)

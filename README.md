@@ -10,7 +10,7 @@ uv add platelet        # or: pip install platelet
 
 - macOS 15 or later on Apple silicon.
 - Linux with glibc 2.28 or later, on x86-64 (x86-64-v3: Intel Haswell, AMD Excavator or newer) and arm64 (ARMv8.2 with dot product). On an older
-  processor the import says what is missing. musl, as in Alpine, doesn't work.
+  processor the import says what is missing. There is no build for musl, as in Alpine.
 
 ```python
 import platelet as pl
