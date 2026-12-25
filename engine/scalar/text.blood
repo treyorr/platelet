@@ -112,14 +112,15 @@ fn of_text(g: Function, args: [Arg], n: u64, mut out: base.Register, mut bad: Ba
 fn test_text(g: Function, a: Arg, n: u64, mut out: base.Register) {
     base.grow(mut out.words, base.words(n) + 1, 0)
     for w in 0..base.words(n) { out.words[w] = 0 }
+    if g is .Contains(.Chain(parts)) { return sweep(parts, a, n, mut out.words.view_of_mut()) }
     let small = short()
     for i in 0..n {
         if !base.has(a.valid, i) { continue }
         spill(a.views[i], mut small)
         let t = text_of(a.views[i], a.heap, small)
         let hit = match g {
-            .Contains(p) => match p {
-                .Plain(x) => find(x, t, 0) is .Some(_),
+            .Contains(w) => match w {
+                .Chain(parts) => chained(parts, t, 0),
                 .Regex(m) => regex.is_match_bytes(m, t),
             },
             .StartsWith(x) => std.bytes.starts_with(t, x),

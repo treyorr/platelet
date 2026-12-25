@@ -518,7 +518,7 @@ fn lower_text(mut p: Program, g: Function, v: Val, options: [base.Literal]) -> V
     let t = if options.len() > 0 { if options[0] is .Text(t) { t.clone() } else { "" } } else { "" }
     let literal = if options.len() > 0 { if options[options.len() - 1] is .Bool(b) { b } else { false } } else { false }
     match g.role {
-        .Contains => kernel(mut p, "contains $literal $t", shown, .Contains(scalar.Pattern.of(t, literal, "")?), [v.clone()], .Boolean, ""),
+        .Contains => kernel(mut p, "contains $literal $t", shown, .Contains(scalar.Within.of(t, literal)?), [v.clone()], .Boolean, ""),
         .StartsWith => kernel(mut p, "starts $t", shown, .StartsWith(std.bytes.of_str(t)), [v.clone()], .Boolean, ""),
         .EndsWith => kernel(mut p, "ends $t", shown, .EndsWith(std.bytes.of_str(t)), [v.clone()], .Boolean, ""),
         .Replace | .ReplaceAll => {
@@ -560,7 +560,7 @@ fn among(mut p: Program, vals: [Val], options: [base.Literal]) -> Val fails { ba
     let numbers: Vec<u64> = [if o is .Int(x) { x.to_u64() } else { 0 } for o in options]
     if numbers.len() != vals.len() + 1 { fail garbled() }
     let keys: Vec<Emit> = []
-    for i in 0..vals.len() { keys.push(Emit { op: typed(mut p, vals[i])?.op, ty: base.TYPES[numbers[i + 1]] }) }
+    for i in 0..vals.len() { keys.push(Emit { op: typed(mut p, vals[i])?.op, ty: base.TYPES[numbers[i + 1]], nulls: false }) }
     Val { op: p.met(numbers[0], keys, false), ty: .Boolean, note: "", lit: .None, about: vals[0].about.clone(), plain: false }
 }
 

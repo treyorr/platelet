@@ -1,0 +1,114 @@
+/// Searches many texts at once. The texts of a batch mostly lie one after another in the same buffer, so one search runs over all of it and a hit
+/// tells the row. A search in every text by itself spends most of its time on starting, as texts are short.
+namespace scalar
+
+/// What a text has to contain: literals in this order on one line, or a match of a regular expression. No literals at all are in every text.
+pub enum Within { Chain(Vec<Vec<u8>>), Regex(regex.Matcher) }
+
+pub fn Within.of(text: str, literal: bool) -> Within fails { base.Error } {
+    if literal {
+        let one: Vec<Vec<u8>> = []
+        if text.len() > 0 { one.push(std.bytes.of_str(text)) }
+        return .Chain(move one)
+    }
+    if chain_of(text) is .Some(parts) { return .Chain(move parts) }
+    match Pattern.of(text, false, "")? {
+        .Regex(m) => .Regex(m),
+        .Plain(x) => .Chain([x]),
+    }
+}
+
+/// The literals of a pattern that is nothing but literals with `.*` between them.
+fn chain_of(text: str) -> Option<Vec<Vec<u8>>> {
+    let b = std.bytes.of_str(text)
+    let out: Vec<Vec<u8>> = [[]]
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '.' && i + 1 < b.len() && b[i + 1] == '*' {
+            if out[out.len() - 1].len() > 0 { out.push([]) }
+            i += 2
+            continue
+        }
+        // What is still special here has another meaning, and a literal with a line break could join two lines.
+        if b[i] == '\n' || std.bytes.of_str("\\.+*?()|[]{}^$").contains(b[i]) { return .None }
+        out[out.len() - 1].push(b[i])
+        i += 1
+    }
+    if out[out.len() - 1].len() == 0 { let _ = out.try_pop() }
+    .Some(move out)
+}
+
+/// Whether `t` has the literals in order on one line, where the first one is at `at`, or nowhere before that.
+fn chained(parts: [Vec<u8>], t: [u8], at: u64) -> bool {
+    if parts.len() == 0 { return true }
+    let from = at
+    loop {
+        let p = std.bytes.find(t, from, t.len(), parts[0])
+        if p + parts[0].len() > t.len() { return false }
+        let done = p + parts[0].len()
+        let again = false
+        for k in 1..parts.len() {
+            let q = std.bytes.find(t, done, t.len(), parts[k])
+            if q + parts[k].len() > t.len() { return false }
+            // After a line break all of them have to come again.
+            let cut = q
+            while cut > done && t[cut - 1] != '\n' { cut -= 1 }
+            if cut > done {
+                from = cut
+                again = true
+                break
+            }
+            done = q + parts[k].len()
+        }
+        if !again { return true }
+    }
+}
+
+/// Marks the rows whose text has the literals in order. `out` is all zeros.
+fn sweep(parts: [Vec<u8>], a: Arg, n: u64, mut out: [u64]) {
+    if parts.len() == 0 {
+        for i in 0..n { if base.has(a.valid, i) { out[i >> 6] |= 1u64 << (i & 63) } }
+        return
+    }
+    let first = parts[0].view_of()
+    let small = short()
+    // Where long texts lie. They have to ascend, and to fill at least half of the buffer from the first to the last.
+    let lo = std.u64.MAX
+    let hi: u64 = 0
+    let sum: u64 = 0
+    let ascend = true
+    for i in 0..n {
+        if a.views[i].len() <= base.INLINE || !base.has(a.valid, i) { continue }
+        let at = a.views[i].at()
+        ascend = ascend && at >= hi
+        lo = std.num.min(lo, at)
+        hi = at + a.views[i].len()
+        sum += a.views[i].len()
+    }
+    let whole = sum > 0 && ascend && sum >= (hi - lo) / 2
+    for i in 0..n {
+        let len = a.views[i].len()
+        if len < first.len || (whole && len > base.INLINE) || !base.has(a.valid, i) { continue }
+        spill(a.views[i], mut small)
+        if chained(parts, text_of(a.views[i], a.heap, small), 0) { out[i >> 6] |= 1u64 << (i & 63) }
+    }
+    if !whole { return }
+    let from = lo
+    let row: u64 = 0
+    loop {
+        let at = std.bytes.find(a.heap, from, hi, first)
+        if at + first.len > hi { return }
+        while row < n && (a.views[row].len() <= base.INLINE || !base.has(a.valid, row) || a.views[row].at() + a.views[row].len() <= at) { row += 1 }
+        if row == n { return }
+        let start = a.views[row].at()
+        let end = start + a.views[row].len()
+        // Between two texts there may be bytes that belong to none, and a hit may reach across.
+        if at < start {
+            from = start
+            continue
+        }
+        if at + first.len <= end && (parts.len() == 1 || chained(parts, a.heap[start..end], at - start)) { out[row >> 6] |= 1u64 << (row & 63) }
+        from = end
+        row += 1
+    }
+}

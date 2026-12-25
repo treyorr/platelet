@@ -264,7 +264,7 @@ fn sort(mut f: Flow, mut st: Store, args: [Node], options: [base.Literal], found
         let .Bool(down) = options[i] else { fail garbled() }
         let .Bool(last) = options[args.len() + i] else { fail garbled() }
         by.push(rows.By { ty: v.ty, down, last })
-        keys.push(Emit { op: v.op, ty: v.ty })
+        keys.push(Emit { op: v.op, ty: v.ty, nulls: false })
     }
     if st.dry || keys.len() == 0 { return }
     // Columns that are likely to be read as a whole move along with the keys, if there are too many rows for the cache.

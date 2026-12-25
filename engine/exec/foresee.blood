@@ -120,7 +120,7 @@ fn test_by(mut f: Flow, mut g: Flow, mut st: Store, l: Link) needs { std.sys.Fs,
     let w = lower(mut g, l.their)?
     let y = typed(mut g.prog, w)?
     let ty = key_type(x, y)?
-    ask(g, mut f, mut st, [Emit { op: y.op, ty }], [Emit { op: x.op, ty }], l.nulls_equal, ours.rows, false)?
+    ask(g, mut f, mut st, [Emit { op: y.op, ty, nulls: false }], [Emit { op: x.op, ty, nulls: false }], l.nulls_equal, ours.rows, false)?
 }
 /// Adds the other side of a join to `out`, if it has run. Its flow must not be on the stack of `join`, see `evaluate`.
 @inline(never)

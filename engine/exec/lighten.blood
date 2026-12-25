@@ -38,8 +38,8 @@ fn keys_for(mut f: Flow, mut g: Flow, j: Joined, args: [Node]) -> (Vec<Emit>, Ve
         let b = lower(mut g, args[1 + j.keys + i])?
         let y = typed(mut g.prog, b)?
         let ty = key_type(x, y)?
-        left.push(Emit { op: x.op, ty })
-        right.push(Emit { op: y.op, ty })
+        left.push(Emit { op: x.op, ty, nulls: false })
+        right.push(Emit { op: y.op, ty, nulls: false })
     }
     (left, right)
 }

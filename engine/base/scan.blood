@@ -99,7 +99,7 @@ fn Shelf.column(s: Shelf, block: u64, i: u64) -> ColumnView from { s } { s.cols[
 pub struct Spot { pub shelf: u64, pub column: u64 }
 
 @derive(Copy)
-pub struct TableScan { shelves: [Shelf], spots: [Spot], total: u64, unit: u64 }
+pub struct TableScan { shelves: [Shelf], spots: [Spot], valued: [bool], total: u64, unit: u64 }
 /// Where one worker is in the scan.
 pub struct TableCursor {
     at: u64                 // the batch's first row
@@ -112,7 +112,8 @@ pub struct TableCursor {
 }
 
 /// Scans the first `rows` rows of all shelves side by side. There is little to decode, so no units are finer than `Coarse`.
-pub fn TableScan.of(shelves: [Shelf], spots: [Spot], rows: u64, grain: Grain) -> TableScan from { shelves, spots } { TableScan { shelves, spots, total: rows, unit: unit_rows(rows, if grain is .Full { .Full } else { .Coarse }) } }
+/// If `valued` isn't empty, it says for which lanes the values matter, and not only which are null.
+pub fn TableScan.of(shelves: [Shelf], spots: [Spot], rows: u64, grain: Grain, valued: [bool]) -> TableScan from { shelves, spots, valued } { TableScan { shelves, spots, valued, total: rows, unit: unit_rows(rows, if grain is .Full { .Full } else { .Coarse }) } }
 pub fn TableScan.units(s: TableScan) -> u64 { (s.total + s.unit - 1) / s.unit }
 pub fn TableScan.rows(s: TableScan, unit: u64) -> u64 { std.num.min(s.unit, s.total - unit * s.unit) }
 pub fn TableScan.cursor(s: TableScan) -> TableCursor {
@@ -146,6 +147,7 @@ pub fn TableCursor.next(mut c: TableCursor, s: TableScan) -> u64 {
 pub fn TableCursor.load(mut c: TableCursor, s: TableScan, i: u64) {
     let at = s.spots[i]
     if s.shelves[at.shelf].picked {
+        if s.valued.len() > 0 && !s.valued[i] && find_flags(s.shelves[at.shelf], at.column, s.shelves[at.shelf].picks[c.at..c.at + c.rows], mut c.parts[i]) { return }
         if !c.ready[at.shelf] {
             locate(s.shelves[at.shelf], s.shelves[at.shelf].picks[c.at..c.at + c.rows], mut c.from[at.shelf])
             c.ready[at.shelf] = true

@@ -296,7 +296,8 @@ fast ones wait. Inside a unit, work runs on *batches* of up to 16,384 rows in bu
 crosses a page, so it is either all dictionary codes or all plain values. What a unit produces is combined in input
 order, so results, float sums included, don't depend on threads.
 
-**Results come in blocks of 131,072 rows**, half a large unit, at the same rows in every column that is computed from the same table. Parquet
+**Results come in blocks of 131,072 rows**, half a large unit, at the same rows in every column that is computed from the same table. Those of a `group_by` with
+fewer than 4M groups are smaller, down to 16,384 rows, so that every worker has one to fill. Parquet
 files get row groups of a whole unit.
 
 **Freed memory stays for the next query.** The result of a join of 10M rows with ten columns is a gigabyte, and writing to that much new memory takes
@@ -349,6 +350,13 @@ compacted once, after the last test, and only then loaded.
 Any other test that reads one column, such as `contains`, is also done once per entry of a dictionary, if there are fewer entries than rows left in
 the batch: the machine computes with the entries, and a null behind them, in place of rows. If the test fails for an entry, the rows are tested
 after all, because a filter before may have dropped all that have it.
+
+**`contains` searches a batch at once.** Its texts mostly lie one after another in the same buffer. If they do, in order and filling at least half of it, one search runs over
+the buffer and each hit is assigned to its row; a hit that reaches across the end of a text doesn't count. A search in each text by itself spends most of its time on
+starting. A pattern of nothing but literals with `.*` between them needs no regular expression engine: it asks for the literals in this order on one line.
+
+**A count needs no values.** If all that is asked of a joined column is how many of its values aren't null, the row list of its side already tells, as long as the
+column itself has no nulls. Then no value is fetched.
 
 **Expressions** compile to a short program over batch registers. An operation that can fail
 reports the rows where it did, and they count only if the row is still selected and `when/then` chose that branch.

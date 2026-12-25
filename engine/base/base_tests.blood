@@ -103,7 +103,7 @@ fn one_block(c: ColumnView) -> TableView from { c } { TableView { width: 1, rows
 fn listed(t: TableView, ty: Type) -> Vec<str> {
     let layout = Layout.of(t.rows)
     let shelves = [Shelf.of(layout, 1, t.cols, false, NONE)]
-    let s = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], shelves[0].starts[t.rows.len()], .Coarse)
+    let s = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], shelves[0].starts[t.rows.len()], .Coarse, [])
     let c = s.cursor()
     let r = Register.new()
     let out: Vec<str> = []
@@ -144,7 +144,7 @@ test "columns are passed along with and without a filter" {
         let t = one_block(c.view())
         let layout = Layout.of(t.rows)
         let shelves = [Shelf.of(layout, 1, t.cols, false, NONE)]
-        let scan = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], 300, .Coarse)
+        let scan = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], 300, .Coarse, [])
         let w = scan.cursor()
         w.open(scan, 0)
         assert w.next(scan) == 300
@@ -197,7 +197,7 @@ test "workers share a scan of borrowed memory" {
         let t = one_block(v)
         let layout = Layout.of(t.rows)
         let shelves = [Shelf.of(layout, 1, t.cols, false, NONE)]
-        let s = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], n, .Coarse)
+        let s = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], n, .Coarse, [])
         let q = Queue.of(s.units())
         let parts = in_order(std.tasks.run_workers(q.width()) { _ => sum_worker(s, q) })?
         assert parts.len() == 9
@@ -254,7 +254,7 @@ test "rows are picked from several blocks" {
             let picks: Vec<u32> = [99, 0, NOWHERE, 1, 7, 99, if one { 50 } else { 100 }]
             let layout = Layout.of(t.rows)
             let shelves = [Shelf.of(layout, 1, t.cols, true, picks)]
-            let s = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], picks.len(), .Coarse)
+            let s = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], picks.len(), .Coarse, [])
             let c = s.cursor()
             let r = Register.new()
             c.open(s, 0)

@@ -21,7 +21,7 @@ pub enum Function {
     ScaleBy                                // a Duration times a float
     IsIn(Set)
     Concat
-    Contains(Pattern)
+    Contains(Within)
     StartsWith(Vec<u8>), EndsWith(Vec<u8>)
     Replace { find: Pattern, with: str, all: bool }
     Slice { from: i64, len: u64 }

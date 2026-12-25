@@ -10,7 +10,7 @@ struct Numbering { keys: Vec<u64>, list: u64, firsts: Vec<u32>, starts: Vec<u32>
 fn number(mut f: Flow, mut st: Store, keys: [Val]) -> u64 needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let ops: Vec<u64> = [k.op for k in keys]
     for i in 0..f.numbers.len() { if f.numbers[i].keys == ops { return i } }
-    let outs: Vec<Emit> = [Emit { op: k.op, ty: k.ty } for k in keys]
+    let outs: Vec<Emit> = [Emit { op: k.op, ty: k.ty, nulls: false } for k in keys]
     let made = if one_word(keys) { numbered<u64>(f, st, outs)? } else { numbered<base.View>(f, st, outs)? }
     let rows.Ids { ids, firsts, starts } = move made
     f.numbers.push(Numbering { keys: move ops, list: st.list(move ids), firsts: move firsts, starts: move starts })
@@ -74,7 +74,7 @@ fn reduce_all(mut f: Flow, mut st: Store, keys: [Val], calls: [Node]) -> Reduced
         let rows = f.numbers[at].firsts.clone()
         let g = f.clone()
         g.rel.pick(mut st, move rows)
-        st.add(keep(g, st, [Emit { op: k.op, ty: k.ty } for k in keys], t.fields, ALL)?)
+        st.add(keep(g, st, [Emit { op: k.op, ty: k.ty, nulls: false } for k in keys], t.fields, ALL)?)
     } else { st.add(group_stage(f, st, t)?) }
     out.rel.rows = first.count()
     let k = keys.len()
@@ -122,7 +122,7 @@ fn late(mut f: Flow, mut st: Store, keys: [Val], n: Node, field: base.Field) -> 
     let x = moment(mut f.prog, as_number(mut f.prog, v))
     let at: Option<u64> = if keys.len() == 0 { .None } else { .Some(number(mut f, mut st, keys)?) }
     let by = rows.By { ty: x.ty, down: false, last: true }
-    let e = Emit { op: x.op, ty: x.ty }
+    let e = Emit { op: x.op, ty: x.ty, nulls: false }
     let stacks = pile(f, st, [by], [e, e])?
     base.Table { fields: [field.clone()], blocks: rows.quantile(share_of(n)?, by, field.ty, grouping(f, st, at), stacks)? }
 }
@@ -131,7 +131,7 @@ fn count_different(mut f: Flow, mut st: Store, keys: [Val], v: Val, field: base.
     let at: Option<u64> = if keys.len() == 0 { .None } else { .Some(number(mut f, mut st, keys)?) }
     let stacks: Vec<rows.Stack> = []
     let list: u64 = 0
-    if v.ty.kind() is .Text || v.ty.kind() is .Float { list = f.numbers[number(mut f, mut st, [v.clone()])?].list } else { stacks = pile(f, st, [], [Emit { op: v.op, ty: v.ty }])? }
+    if v.ty.kind() is .Text || v.ty.kind() is .Float { list = f.numbers[number(mut f, mut st, [v.clone()])?].list } else { stacks = pile(f, st, [], [Emit { op: v.op, ty: v.ty, nulls: false }])? }
     base.Table { fields: [field.clone()], blocks: rows.different(grouping(f, st, at), stacks, st.picks[list])? }
 }
 
@@ -209,7 +209,7 @@ fn window(mut f: Flow, mut st: Store, n: Node, at: Option<u64>) -> Val needs { s
         let field = base.Field { name: x.about.clone(), ty, note: "" }
         if st.dry { return f.add_lane(field, x.about) }
         let y = as_number(mut f.prog, x)
-        let stacks = pile(f, st, [], [Emit { op: y.op, ty: y.ty }])?
+        let stacks = pile(f, st, [], [Emit { op: y.op, ty: y.ty, nulls: false }])?
         let .Some(blocks) = rows.running_sum(ty, grouping(f, st, at), stacks)? else { fail base.Error { class: "OverflowError", text: "a sum in cum_sum of ${x.shown()} doesn't fit ${ty.name()}" } }
         let part = st.add(base.Table { fields: [field.clone()], blocks: move blocks })
         return f.attach(move part, 0, field)
@@ -224,7 +224,7 @@ fn window(mut f: Flow, mut st: Store, n: Node, at: Option<u64>) -> Val needs { s
     let field = base.Field.of(x.about, if ties is .Average { .Float64 } else { .Int64 })
     if st.dry { return f.add_lane(field, x.about) }
     let by = rows.By { ty: x.ty, down, last: true }
-    let stacks = pile(f, st, [by], [Emit { op: x.op, ty: x.ty }])?
+    let stacks = pile(f, st, [by], [Emit { op: x.op, ty: x.ty, nulls: false }])?
     let part = st.add(base.Table { fields: [field.clone()], blocks: rows.rank(ties, by, grouping(f, st, at), stacks)? })
     f.attach(move part, 0, field)
 }
@@ -266,7 +266,7 @@ fn column_part(f: Flow, mut st: Store, v: Val, field: base.Field) -> Part needs 
         let p = f.rel.parts[at.shelf]
         if p.picked is .None { return Part { width: 1, rows: p.rows.clone(), pieces: [p.pieces[b * p.width + at.column] for b in 0..p.rows.len()], picked: .None } }
     }
-    let made = keep(f, st, [Emit { op: v.op, ty: v.ty }], [field.clone()], ALL)?
+    let made = keep(f, st, [Emit { op: v.op, ty: v.ty, nulls: false }], [field.clone()], ALL)?
     st.add(move made)
 }
 

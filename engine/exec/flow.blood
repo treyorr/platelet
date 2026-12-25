@@ -71,7 +71,7 @@ fn with_input<T>(f: Flow, st: Store, outs: [Emit], grain: base.Grain, work: (Sta
             }
             files.project(g.columns, g.filter.bounds, grain)?
             let all: Vec<Files> = [move files]
-            let s = Input { indexes: st.indexes, kind: f.kind, files: all, opened: [], table: base.TableScan.of([], [], 0, grain) }
+            let s = Input { indexes: st.indexes, kind: f.kind, files: all, opened: [], table: base.TableScan.of([], [], 0, grain, []) }
             work(g, s)?
         }
         close_all(sources)
@@ -87,7 +87,7 @@ fn with_input<T>(f: Flow, st: Store, outs: [Emit], grain: base.Grain, work: (Sta
     let views: Vec<base.ColumnView> = [piece_view(st, x.0, x.1) for x in all]
     let shelves: Vec<base.Shelf> = [base.Shelf.of(layouts[i], f.rel.parts[i].width, views.view_of()[ends[i]..ends[i + 1]], f.rel.parts[i].picked is .Some(_), picks_of(st, f.rel.parts[i])) for i in 0..layouts.len()]
     let spots: Vec<base.Spot> = [f.rel.cols[c] for c in g.columns]
-    let s = Input { indexes: st.indexes, kind: .Table, table: base.TableScan.of(shelves, spots, f.rel.rows, grain), files: [], opened: [] }
+    let s = Input { indexes: st.indexes, kind: .Table, table: base.TableScan.of(shelves, spots, f.rel.rows, grain, g.valued), files: [], opened: [] }
     work(g, s)?
 }
 
@@ -128,7 +128,7 @@ fn keep(f: Flow, st: Store, outs: [Emit], fields: Vec<base.Field>, limit: u64) -
     base.Table { fields: fields.clone(), blocks: move blocks }
 }
 
-fn Flow.emits(f: Flow, which: [u64]) -> Vec<Emit> { [Emit { op: f.ops[i], ty: f.cols.fields[i].ty } for i in which] }
+fn Flow.emits(f: Flow, which: [u64]) -> Vec<Emit> { [Emit { op: f.ops[i], ty: f.cols.fields[i].ty, nulls: false } for i in which] }
 fn Flow.fields(f: Flow, which: [u64]) -> Vec<base.Field> { [f.cols.fields[i].clone() for i in which] }
 
 /// Runs what is left to do, so that every column that someone wants lies in memory, of all rows or the first `limit`.

@@ -210,8 +210,14 @@ fn bits_of(flags: Vec<u8>, a: u64, b: u64) -> Vec<u64> {
 @derive(Copy)
 struct Span { from: u64, to: u64, rows: u64 }
 
+/// The most rows for a block of a result with this many. Workers fill a block each, so a small result has smaller ones, for all of them to help.
+fn block_rows(total: u64) -> u64 { std.num.clamp(total / 32, 16384, base.BLOCK) }
+
 fn spans<K: std.Copy>(tables: [Table<K>], units: u64) -> Vec<Span> {
     let out: Vec<Span> = []
+    let total: u64 = 0
+    for t in tables { total += t.groups.keys.len() }
+    let most = block_rows(total)
     let s = Span { from: 0, to: 0, rows: 0 }
     for u in 0..units {
         let n: u64 = 0
@@ -219,7 +225,7 @@ fn spans<K: std.Copy>(tables: [Table<K>], units: u64) -> Vec<Span> {
             let (a, b) = range(t.ends, u)
             n += b - a
         }
-        if s.rows > 0 && s.rows + n > base.BLOCK {
+        if s.rows > 0 && s.rows + n > most {
             out.push(Span { from: s.from, to: u, rows: s.rows })
             s = Span { from: u, to: u, rows: 0 }
         }

@@ -2,9 +2,10 @@
 /// rows count.
 namespace exec
 
-/// An operation as a column of this type. The type may be wider than the operation's own, which is the same in flight.
+/// An operation as a column of this type. The type may be wider than the operation's own, which is the same in flight. `nulls` says that only that matters:
+/// which values are null.
 @derive(Copy, Eq, Hash)
-struct Emit { op: u64, ty: base.Type }
+struct Emit { op: u64, ty: base.Type, nulls: bool }
 
 /// What a pipeline does between its source and its sink.
 struct Stage {
@@ -16,6 +17,7 @@ struct Stage {
     needs: Vec<Vec<u64>>        // by test: the operations to run for it, in order
     alone: Vec<Option<u64>>     // by test: the lane it reads, if it is one
     asked: Vec<bool>            // by lane: whether a test reads it
+    valued: Vec<bool>           // by lane: whether anyone reads its values, and not only which are null
     outs: Vec<Emit>             // what the sink gets
     rest: Vec<u64>              // the operations to run for that
 }
@@ -42,7 +44,10 @@ fn Stage.of(prog: Program, tests: [u64], outs: [Emit]) -> Stage {
     for ops in needs { for i in ops { if prog.ops[i].act is .Lane(x) { asked[place[x]] = true } } }
     let made: Vec<u64> = [e.op for e in outs if !raw(prog, e)]
     let rest = steps(prog, made)
-    Stage { prog: prog.clone(), columns: move columns, place: move place, filter: move filter, tests: move slow, needs: move needs, alone: move alone, asked: move asked, outs: outs.to_vec(), rest: move rest }
+    let valued = asked.clone()
+    for i in rest { if prog.ops[i].act is .Lane(x) { valued[place[x]] = true } }
+    for e in outs { if !e.nulls { if prog.ops[e.op].act is .Lane(x) { valued[place[x]] = true } } }
+    Stage { prog: prog.clone(), columns: move columns, place: move place, filter: move filter, tests: move slow, needs: move needs, alone: move alone, asked: move asked, valued: move valued, outs: outs.to_vec(), rest: move rest }
 }
 fn steps(prog: Program, roots: [u64]) -> Vec<u64> {
     let used: Vec<bool> = prog.reach(roots)

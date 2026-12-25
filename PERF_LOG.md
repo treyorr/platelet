@@ -5,8 +5,8 @@ Ratios are platelet / Polars unless a line says otherwise, so above 1 is worse. 
 
 ## State
 
-Blood 0.0.23. Against the engine at the start of the branch (`bench/ab.py`, new time / old time): PDS-H SF 10 0.89, SF 1 0.87, core suite 1.00
-(products of the milestones below).
+Blood 0.0.23. Against the engine at the start of the branch (`bench/ab.py`, new time / old time): PDS-H SF 10 time 0.81 and memory 0.84, SF 1 time 0.80 and memory 0.93,
+core suite time 1.00.
 The published comparison with Polars in `docs/benchmarks.md` is still that of 0.1.0 (SF 10 time 0.90, SF 1 time 1.02).
 
 ## How to measure
@@ -97,3 +97,17 @@ frame that it is from, and a small, filtered side of a later join runs first and
 | q7, SF 10 | 0.977 | 1.13 (269 to 303 MiB) |
 | PDS-H, SF 10 | 0.979 | 0.91 |
 | PDS-H, SF 1 | 0.979 | 0.98 |
+
+### Text search over a batch, counts without values, smaller blocks of groups
+
+Kept. Three things about q13. Its pattern `special.*requests` started the regular expression engine 15M times for texts of 49 bytes; now one search for
+`special` runs over the whole buffer. `count` of a column that a left join attached fetched values only to drop them. And the 381,000 groups of q10 came
+in three blocks, so three workers wrote them while seven waited. New time / old time:
+
+| | SF 10 | SF 1 |
+|---|--:|--:|
+| q13 | 0.690 (260.4 to 179.8 ms) | 0.756 |
+| q10 | 0.985 | 0.958 |
+| all 22 | 0.978 | 0.980 |
+
+Memory is unchanged. The core suite, measured for the smaller blocks alone, is at 0.999.

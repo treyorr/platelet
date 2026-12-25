@@ -111,8 +111,8 @@ fn meet(mut f: Flow, mut g: Flow, mut st: Store, j: Joined, args: [Node], want: 
     let right: Vec<Emit> = []
     for i in 0..j.keys {
         let ty = key_type(ours[i], theirs[i])?
-        left.push(Emit { op: ours[i].op, ty })
-        right.push(Emit { op: theirs[i].op, ty })
+        left.push(Emit { op: ours[i].op, ty, nulls: false })
+        right.push(Emit { op: theirs[i].op, ty, nulls: false })
     }
     // Wrong keys are the mistake to report first.
     if j.twice is .Some(name) { fail base.Error { class: "DuplicateColumnError", text: "the join would have two columns named \"$name\"\n  give another suffix, such as suffix=\"_other\", or rename one before" } }

@@ -483,3 +483,57 @@ def test_later_joins_leave_rows_out_of_earlier_ones(pl, snowflake, name, source)
     key = lambda row: [(v is None, v) for v in row]  # noqa: E731
     mine, theirs = (sorted(zip(*(c.to_pylist() for c in t.columns)), key=key) for t in (got, want))
     assert mine == theirs
+
+
+TEXTS = ["special requests", "requests special", "specialrequests", "specialXrequest", "a special deal about requests", "special\nrequests", "special\nspecial requests",
+         "special a\nb requests\nspecial c requests", "requests", "special", "", "short", "x" * 13, "ends with spec", "ial requests start here", "special\r requests",
+         "spécial requests — 日本語", "日本語 special 日本語 requests 日本語", "sspecial requestss", "special special special special", "specialspecialrequests\n", None]
+PATTERNS = ["special.*requests", "special", "requests", "s.*s", ".*special.*", "special.*", ".*", "", "a.*a.*a", "special.*.*requests", "special.*?requests", "日.*本", "l\nr", "special\n",
+            "special.requests", "^special", "requests$", "special.+requests", "a b.*c", "ss.*s", "special.*special.*special", "\\.", "no such text.*special"]
+
+
+@pytest.mark.parametrize("pattern", PATTERNS)
+@pytest.mark.parametrize("shape", ["dense", "sparse", "picked", "codes", "mostly short"])
+def test_contains_finds_what_polars_finds(pl, tmp_path, pattern, shape):
+    """The search runs over the texts of a batch at once. It must not see a match that begins in one row and ends in the next."""
+    rng = np.random.default_rng(11)
+    n = 5000
+    texts = TEXTS if shape != "mostly short" else [t[:11] if t and i % 7 else t for i, t in enumerate(TEXTS * 7)]
+    unique = shape not in ("codes",)
+    s = [None if (t := texts[i]) is None else (f"{t}{k:05}" if unique and k % 3 == 0 else f"{k:05}{t}" if unique and k % 3 == 1 else t) for k, i in enumerate(rng.integers(0, len(texts), n))]
+    path = tmp_path / "t.parquet"
+    pq.write_table(pa.table({"i": np.arange(n), "s": pa.array(s, pa.large_string()), "o": rng.permutation(n)}), path, use_dictionary=shape == "codes", row_group_size=3000)
+
+    def rows(x):
+        f = x.scan_parquet(path)
+        if shape == "sparse":
+            f = f.filter(x.col("i") % 9 == 0)
+        if shape == "picked":
+            f = f.sort("o")
+        out = f.with_columns(hit=x.col("s").str.contains(pattern), plain=x.col("s").str.contains(pattern, literal=True))
+        return pa.table(out.select("i", "hit", "plain").sort("i").collect()).to_pydict(), pa.table(f.filter(x.col("s").str.contains(pattern)).select("i").sort("i").collect())["i"].to_pylist()
+
+    assert rows(pl) == rows(polars)
+
+
+@pytest.mark.parametrize("nulls", [False, True])
+@pytest.mark.parametrize("ty", ["int", "float", "text", "date"])
+def test_counting_what_a_join_found(pl, nulls, ty):
+    """A count only has to know which rows found something, unless someone reads the values too."""
+    rng = np.random.default_rng(3)
+    n = 40_000
+    v = rng.integers(0, 1000, n)
+    values = {"int": pa.array(v), "float": pa.array(np.where(v == 5, np.nan, v / 2)), "text": pa.array([f"value {x}" for x in v]), "date": pa.array(v.astype("int32"), pa.date32())}[ty]
+    if nulls:
+        values = pa.array(values.to_pylist(), values.type, mask=rng.random(n) < 0.1)
+    left, right = pa.table({"k": rng.integers(0, 9000, 30_000), "g": rng.integers(0, 50, 30_000)}), pa.table({"k": rng.integers(0, 7000, n), "v": values})
+
+    def rows(x):
+        f = x.from_arrow(left).lazy().join(x.from_arrow(right).lazy(), on="k", how="left")
+        v = x.col("v")
+        asks = {"alone": [v.count().alias("c")], "with rows": [v.count().alias("c"), x.len().alias("n")], "with values": [v.count().alias("c"), v.min().alias("m")],
+                "nulls": [v.is_null().sum().alias("c")], "computed": [(v == v).count().alias("c"), v.count().alias("d")]}
+        out = [pa.table(f.group_by("g").agg(*a).sort("g").collect()).to_pydict() for a in asks.values()]
+        return [*out, pa.table(f.select(v.count()).collect()).to_pydict(), pa.table(f.filter(v.is_not_null()).group_by("g").agg(v.count()).sort("g").collect()).to_pydict()]
+
+    assert repr(rows(pl)) == repr(rows(polars))  # NaN isn't equal to itself

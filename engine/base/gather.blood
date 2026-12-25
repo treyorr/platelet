@@ -155,6 +155,15 @@ priv fn find_missing(picks: [u32], mut r: Register) {
     grow(mut r.valid, words(n) + 1, 0)
     for w in 0..words(n) { r.valid[w] = there(picks[w * 64..std.num.min(w * 64 + 64, n)]) }
 }
+/// Which of these rows of a column are null, if that is known without looking at the column. Its values are left as they were.
+fn find_flags(s: Shelf, column: u64, picks: [u32], mut r: Register) -> bool {
+    let ty = s.cols[column].ty
+    if ty.kind() is .Text { return false }
+    for b in 0..s.blocks() { if s.column(b, column).valid.len() > 0 { return false } }
+    find_missing(picks, mut r)
+    grow(mut r.words, picks.len(), 0)
+    true
+}
 @inline(never)
 priv fn all_there(picks: [u32]) -> bool {
     let high: u32 = 0

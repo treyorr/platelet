@@ -77,11 +77,14 @@ fn fill_apart<K: Key + std.Copy>(s: Group<K>, move parts: Vec<Part<K>>, links: [
     let without: Vec<Vec<u32>> = [[] for _ in parts]
     for l in links { for i in 1..l.units.len() { without[l.units[i]].push(l.groups[i]) } }
     for w in mut without { w.sort() }
+    let total: u64 = 0
+    for i in 0..parts.len() { total += parts[i].groups.keys.len() - without[i].len() }
+    let most = block_rows(total)
     let all: Vec<Filled<K>> = []
     let u: u64 = 0
     for p in move parts {
         let n = p.groups.keys.len() - without[u].len()
-        let full = if all.len() == 0 { true } else { all[all.len() - 1].rows > 0 && all[all.len() - 1].rows + n > base.BLOCK }
+        let full = if all.len() == 0 { true } else { all[all.len() - 1].rows > 0 && all[all.len() - 1].rows + n > most }
         if full { all.push(Filled<K> { parts: [], without: [], rows: 0, block: [], bad: [] }) }
         let at = all.len() - 1
         all[at].rows += n

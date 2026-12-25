@@ -9,7 +9,7 @@ struct Tally {
 fn Tally.new(keys: [Val]) -> Tally { Tally { keys: keys.to_vec(), values: [], cells: [], outs: [], fields: [], value_at: Map.new(), cell_at: Map.new() } }
 
 fn Tally.value(mut t: Tally, v: Val) -> u64 {
-    let e = Emit { op: v.op, ty: v.ty }
+    let e = Emit { op: v.op, ty: v.ty, nulls: false }
     if t.value_at.lookup(e) is .Some(i) { return i }
     t.value_at.insert(e, t.values.len())
     t.values.push(e)
@@ -97,8 +97,12 @@ fn group_stage(f: Flow, st: Store, t: Tally) -> base.Table needs { std.sys.Fs, s
 /// Whether keys are words, or none; otherwise they are texts.
 fn one_word(keys: [Val]) -> bool { keys.len() == 0 || (keys.len() == 1 && !(keys[0].ty.kind() is .Text)) }
 fn grouped<K: rows.Key + std.Copy + std.Storable>(f: Flow, st: Store, t: Tally) -> Vec<base.Block> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    let outs: Vec<Emit> = [Emit { op: k.op, ty: k.ty } for k in t.keys]
-    for v in t.values { outs.push(v) }
+    let outs: Vec<Emit> = [Emit { op: k.op, ty: k.ty, nulls: false } for k in t.keys]
+    for i in 0..t.values.len() {
+        let nulls = true
+        for c in t.cells { nulls = nulls && (c.fold is .Count || c.fold is .Rows || c.source != i) }
+        outs.push(Emit { nulls, ..t.values[i] })
+    }
     with_input<Vec<base.Block>>(f, st, outs, if t.keys.len() == 0 { .Fine } else { .Coarse }) { g, s => try {
         let sink = rows.Group.new<K>([k.ty for k in t.keys], t.values.len(), t.cells, t.outs.clone(), s.total())
         let parts = run<rows.GroupWorker<K>, rows.Part<K>, rows.Group<K>>(g, s, sink, 0, s.units())?
