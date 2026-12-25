@@ -3,11 +3,15 @@ namespace base
 
 /// The most rows in a unit, whose edges depend only on the input.
 pub const UNIT: u64 = 262144
-/// Rows that a unit should have at most in an input of `rows`, so that a small one still gives work to several processors. Each unit costs
-/// something too, above all in a group-by, which has to combine the groups of all.
-pub fn unit_rows(rows: u64) -> u64 {
+/// How to cut an input: `Full` where each unit makes a block or a row group, `Coarse` where what the units leave has to be combined,
+/// above all the groups of a group-by, and `Fine` where a unit costs next to nothing besides its rows.
+@derive(Copy, Eq)
+pub enum Grain { Full, Coarse, Fine }
+/// Rows that a unit should have at most in an input of `rows`, so that a small one still gives work to several processors.
+pub fn unit_rows(rows: u64, grain: Grain) -> u64 {
     let n = UNIT
-    while n > UNIT / 8 && n * 8 > rows { n /= 2 }
+    let least: u64 = match grain { .Full => 0, .Coarse => 8, .Fine => 32 }
+    while n > UNIT / 8 && n * least > rows { n /= 2 }
     n
 }
 /// The most rows in a block that the engine makes. Units are a multiple, so that the blocks of columns that are computed at different times
@@ -94,7 +98,8 @@ fn Shelf.column(s: Shelf, block: u64, i: u64) -> ColumnView from { s } { s.cols[
 @derive(Copy, Eq)
 pub struct Spot { pub shelf: u64, pub column: u64 }
 
-pub struct TableScan { shelves: [Shelf], spots: Vec<Spot>, total: u64, unit: u64 }
+@derive(Copy)
+pub struct TableScan { shelves: [Shelf], spots: [Spot], total: u64, unit: u64 }
 /// Where one worker is in the scan.
 pub struct TableCursor {
     at: u64                 // the batch's first row
@@ -106,8 +111,8 @@ pub struct TableCursor {
     parts: Vec<Register>    // per column: what lanes point to
 }
 
-/// Scans the first `rows` rows of all shelves side by side.
-pub fn TableScan.of(shelves: [Shelf], move spots: Vec<Spot>, rows: u64, full: bool) -> TableScan from { shelves } { TableScan { shelves, spots: move spots, total: rows, unit: if full { UNIT } else { unit_rows(rows) } } }
+/// Scans the first `rows` rows of all shelves side by side. There is little to decode, so no units are finer than `Coarse`.
+pub fn TableScan.of(shelves: [Shelf], spots: [Spot], rows: u64, grain: Grain) -> TableScan from { shelves, spots } { TableScan { shelves, spots, total: rows, unit: unit_rows(rows, if grain is .Full { .Full } else { .Coarse }) } }
 pub fn TableScan.units(s: TableScan) -> u64 { (s.total + s.unit - 1) / s.unit }
 pub fn TableScan.rows(s: TableScan, unit: u64) -> u64 { std.num.min(s.unit, s.total - unit * s.unit) }
 pub fn TableScan.cursor(s: TableScan) -> TableCursor {

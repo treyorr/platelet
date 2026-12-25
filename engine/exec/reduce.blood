@@ -99,7 +99,7 @@ fn one_word(keys: [Val]) -> bool { keys.len() == 0 || (keys.len() == 1 && !(keys
 fn grouped<K: rows.Key + std.Copy + std.Storable>(f: Flow, st: Store, t: Tally) -> Vec<base.Block> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let outs: Vec<Emit> = [Emit { op: k.op, ty: k.ty } for k in t.keys]
     for v in t.values { outs.push(v) }
-    with_input<Vec<base.Block>>(f, st, outs, false) { g, s => try {
+    with_input<Vec<base.Block>>(f, st, outs, if t.keys.len() == 0 { .Fine } else { .Coarse }) { g, s => try {
         let sink = rows.Group.new<K>([k.ty for k in t.keys], t.values.len(), t.cells, t.outs.clone(), s.total())
         let parts = run<rows.GroupWorker<K>, rows.Part<K>, rows.Group<K>>(g, s, sink, 0, s.units())?
         rows.finish<K>(sink, move parts)?

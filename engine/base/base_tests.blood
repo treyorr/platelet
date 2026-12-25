@@ -103,7 +103,7 @@ fn one_block(c: ColumnView) -> TableView from { c } { TableView { width: 1, rows
 fn listed(t: TableView, ty: Type) -> Vec<str> {
     let layout = Layout.of(t.rows)
     let shelves = [Shelf.of(layout, 1, t.cols, false, NONE)]
-    let s = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], shelves[0].starts[t.rows.len()], false)
+    let s = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], shelves[0].starts[t.rows.len()], .Coarse)
     let c = s.cursor()
     let r = Register.new()
     let out: Vec<str> = []
@@ -144,7 +144,7 @@ test "columns are passed along with and without a filter" {
         let t = one_block(c.view())
         let layout = Layout.of(t.rows)
         let shelves = [Shelf.of(layout, 1, t.cols, false, NONE)]
-        let scan = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], 300, false)
+        let scan = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], 300, .Coarse)
         let w = scan.cursor()
         w.open(scan, 0)
         assert w.next(scan) == 300
@@ -180,10 +180,12 @@ fn sum_worker(s: TableScan, q: Queue) -> Lot<u64> needs { Caller } {
 }
 
 test "small inputs have small units" {
-    assert unit_rows(UNIT * 8) == UNIT
-    assert unit_rows(UNIT * 8 - 1) == UNIT / 2
-    assert unit_rows(1000000) == 65536
-    assert unit_rows(0) == UNIT / 8
+    assert unit_rows(UNIT * 8, .Coarse) == UNIT
+    assert unit_rows(UNIT * 8 - 1, .Coarse) == UNIT / 2
+    assert unit_rows(1000000, .Coarse) == 65536
+    assert unit_rows(0, .Coarse) == UNIT / 8
+    assert unit_rows(UNIT * 32, .Fine) == UNIT
+    assert unit_rows(3000000, .Fine) == 65536
 }
 
 test "workers share a scan of borrowed memory" {
@@ -195,7 +197,7 @@ test "workers share a scan of borrowed memory" {
         let t = one_block(v)
         let layout = Layout.of(t.rows)
         let shelves = [Shelf.of(layout, 1, t.cols, false, NONE)]
-        let s = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], n, false)
+        let s = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], n, .Coarse)
         let q = Queue.of(s.units())
         let parts = in_order(std.tasks.run_workers(q.width()) { _ => sum_worker(s, q) })?
         assert parts.len() == 9
@@ -220,6 +222,20 @@ test "the first failure in order wins" {
     assert text == "earlier"
 }
 
+test "bits move to any place and back" {
+    let bits: Vec<u64> = [0xF0F0_1234_5678_9ABCu64, 0x0FED_CBA9_8765_4321, 0x5A5A_5A5A_5A5A_5A5A]
+    for at in [0u64, 1, 63, 64, 100] {
+        for n in [1u64, 63, 64, 65, 130, 192] {
+            let out: Vec<u64> = Vec.filled(6, 0)
+            put_bits(bits, n, at, mut out)
+            let back: Vec<u64> = Vec.filled(3, 0)
+            let set = shift_bits(out, at, n, mut back)
+            assert set == count_bits(out)
+            for i in 0..n { assert has(back, i) == has(bits, i) }
+        }
+    }
+}
+
 test "a seed changes every hash" {
     let (short, none) = view_of_text("ab")
     let (long, heap) = view_of_text("a text that needs a heap")
@@ -238,7 +254,7 @@ test "rows are picked from several blocks" {
             let picks: Vec<u32> = [99, 0, NOWHERE, 1, 7, 99, if one { 50 } else { 100 }]
             let layout = Layout.of(t.rows)
             let shelves = [Shelf.of(layout, 1, t.cols, true, picks)]
-            let s = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], picks.len(), false)
+            let s = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], picks.len(), .Coarse)
             let c = s.cursor()
             let r = Register.new()
             c.open(s, 0)

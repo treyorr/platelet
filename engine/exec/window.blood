@@ -17,7 +17,7 @@ fn number(mut f: Flow, mut st: Store, keys: [Val]) -> u64 needs { std.sys.Fs, st
     f.numbers.len() - 1
 }
 fn numbered<K: rows.Key + std.Copy + std.Storable>(f: Flow, st: Store, outs: [Emit]) -> rows.Ids needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    with_input<rows.Ids>(f, st, outs, false) { g, s => try {
+    with_input<rows.Ids>(f, st, outs, .Coarse) { g, s => try {
         let sink = rows.Number.new<K>(outs.len(), f.rel.rows)
         let parts = run<rows.NumberWorker<K>, rows.Numbered<K>, rows.Number<K>>(g, s, sink, 0, s.units())?
         rows.number<K>(sink, parts)?
@@ -31,7 +31,7 @@ fn grouping(f: Flow, st: Store, at: Option<u64>) -> rows.Grouping from { f, st }
 
 /// The keys of a sort, and lanes that go along.
 fn pile(f: Flow, st: Store, by: [rows.By], outs: [Emit]) -> Vec<rows.Stack> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    with_input<Vec<rows.Stack>>(f, st, outs, false) { g, s => try {
+    with_input<Vec<rows.Stack>>(f, st, outs, .Coarse) { g, s => try {
         let sink = rows.Pile { by: by.to_vec() }
         let out: Vec<rows.Stack> = []
         for part in move run<rows.PileWorker, Vec<rows.Stack>, rows.Pile>(g, s, sink, 0, s.units())? { for x in move part { out.push(move x) } }
@@ -293,7 +293,7 @@ fn unique(mut f: Flow, mut st: Store, args: [Node], options: [base.Literal]) nee
     f.numbers = []
 }
 fn different<K: rows.Key + std.Copy + std.Storable>(f: Flow, st: Store, outs: [Emit], stays: rows.Stays) -> Vec<u32> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    with_input<Vec<u32>>(f, st, outs, false) { g, s => try {
+    with_input<Vec<u32>>(f, st, outs, .Coarse) { g, s => try {
         let sink = rows.Number.new<K>(outs.len(), f.rel.rows)
         let parts = run<rows.NumberWorker<K>, rows.Numbered<K>, rows.Number<K>>(g, s, sink, 0, s.units())?
         rows.distinct<K>(sink, parts, stays)?

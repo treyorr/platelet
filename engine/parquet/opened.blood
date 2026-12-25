@@ -1,0 +1,127 @@
+/// Pages that are opened before the scan, for files with little to share out.
+///
+/// A cut inside a page makes two units decompress it, so a scan has no more units than its pages let it. With few row groups
+/// that leaves most processors idle. Then the pages are the work to share out: workers open them first, each on its own, and units, which
+/// can be cut anywhere now, read what is there. A page that isn't there is opened by whoever needs it, which is also how damage is reported.
+namespace parquet
+
+/// Rows of a unit that reads such pages. It gets more if there would be more than `MANY` units.
+const SMALL: u64 = 16384
+const MANY: u64 = 16
+/// So many units are enough without this. Opening pages in time is better if it can be done: what a worker has just decompressed is still in his cache.
+const ENOUGH: u64 = 8
+/// The most bytes to hold decompressed at once.
+const ROOM: u64 = 67108864
+
+/// Pages and dictionaries, by number: the pages of chunk `i` of `Scan.pages` begin at `starts[i]`. Each list has one or none.
+pub struct Opened { starts: Vec<u64>, pages: Vec<Vec<Sheet>>, dicts: Vec<Vec<Dict>> }
+pub fn Opened.of(s: Scan) -> Opened {
+    let starts: Vec<u64> = []
+    let n: u64 = 0
+    for p in s.pages {
+        starts.push(n)
+        n += p.data.len()
+    }
+    Opened { starts: move starts, pages: [[] for _ in 0..n], dicts: [[] for _ in s.pages] }
+}
+
+/// Whether the units are cut for pages that are opened first.
+pub fn Scan.shares_pages(s: Scan) -> bool { s.small }
+
+/// Rows to read: for each unit the bits of those that count, or nothing if all do.
+pub fn Scan.open_pages(s: Scan, src: base.Source, mut o: Opened, columns: [bool], from: u64, to: u64, marks: [Vec<u64>]) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let need: Vec<bool> = [x.len() > 0 for x in o.pages]
+    let jobs: Vec<Due> = []
+    for u in from..to {
+        let at: u64 = 0         // the group's first row in the unit
+        let g = s.units[u].group
+        let first = s.units[u].from
+        while at < s.units[u].rows {
+            let n = std.num.min(s.rows[g] - first, s.units[u].rows - at)
+            for c in 0..columns.len() {
+                if !columns[c] || n == 0 { continue }
+                let list = s.pages_at[g] + c
+                let k = s.pages[list].holds(first)
+                while k < s.pages[list].data.len() && s.pages[list].data[k].row < first + n {
+                    let p = s.pages[list].data[k]
+                    let end = if k + 1 < s.pages[list].data.len() { s.pages[list].data[k + 1].row } else { s.rows[g] }
+                    let a = std.num.max(p.row, first)
+                    let z = std.num.min(end, first + n)
+                    let i = o.starts[list] + k
+                    if !need[i] && (marks.len() == 0 || count_range(marks[u - from], at + (a - first), z - a) > 0) {
+                        need[i] = true
+                        jobs.push(Due { list, page: k, size: p.raw })
+                        if s.pages[list].dict is .Some(d) {
+                            if o.dicts[list].len() == 0 && (jobs.len() < 2 || !has_dict(jobs, list)) { jobs.push(Due { list, page: DICT, size: d.0.raw_len }) }
+                        }
+                    }
+                    k += 1
+                }
+            }
+            at += n
+            g += 1
+            first = 0
+        }
+    }
+    // Large ones first, so that no one is left with one in the end.
+    jobs.sort_by { a, b => b.size.cmp(a.size) }
+    let q = base.Queue.of(jobs.len())
+    let made = base.in_order(std.tasks.run_workers(q.width()) { _ => open_worker(s, src, jobs, q) })?
+    let i: u64 = 0
+    for m in move made {
+        let j = jobs[i]
+        i += 1
+        match move m {
+            .Page(x) => o.pages[o.starts[j.list] + j.page] .push(move x),
+            .Dict(d) => o.dicts[j.list] .push(move d),
+            .Nothing => (),
+        }
+    }
+}
+@derive(Copy)
+struct Due { list: u64, page: u64, size: u64 }
+const DICT: u64 = 18446744073709551615
+fn has_dict(jobs: [Due], list: u64) -> bool {
+    for j in jobs { if j.list == list && j.page == DICT { return true } }
+    false
+}
+
+enum Made { Nothing, Page(Sheet), Dict(Dict) }
+fn open_worker(s: Scan, src: base.Source, jobs: [Due], q: base.Queue) -> base.Lot<Made> needs { std.sys.Fs, base.Caller } {
+    let out = base.Lot.new<Made>()
+    let r = Reader.new(s.footer.columns[s.columns[0]])
+    // Whoever reads a page that fails here finds out himself.
+    while q.take() is .Some(i) { out.put(q, i, .Ok(open_job(s, src, jobs[i], mut r) catch { _ => Made.Nothing })) }
+    out
+}
+fn open_job(s: Scan, src: base.Source, j: Due, mut r: Reader) -> Made needs { std.sys.Fs } fails { Bad } {
+    let i = j.list % s.columns.len()
+    let g = s.listed[j.list / s.columns.len() - 1]
+    let col = s.footer.columns[s.columns[i]]
+    let c = s.footer.groups[g].chunks[col.leaf]
+    if c.ty != col.phys { fail .Rows }
+    r.what = What.of(col)
+    r.optional = col.optional
+    r.codec = c.codec
+    r.end = c.end
+    r.dict_due = false
+    if j.page == DICT {
+        let .Some(d) = s.pages[j.list].dict else { return .Nothing }
+        r.head = d.0
+        r.body = d.1
+        read_dict(mut r, src)?
+        return .Dict(std.mem.replace(mut r.dict, Dict.new()))
+    }
+    r.body = head_at(mut r.win, src, s.pages[j.list].data[j.page].at, c.end, HEAD, mut r.head)?
+    open_page(mut r, src)?
+    if !r.in_page && !(r.what.form is .Bits) {
+        let (a, z) = (r.way.pos, r.way.stop)
+        let page: Vec<u8> = Vec.with_capacity(z - a + base.SLACK)
+        page.push_bytes(r.win.bytes.view_of()[a..z + base.SLACK])
+        r.sheet.page = move page
+        r.way.runs = if r.way.coded && z > a { Runs.at(r.sheet.page, 0, z - a)? } else { r.way.runs }
+        r.way.pos = 0
+        r.way.stop = z - a
+    }
+    .Page(Sheet { way: r.way, ..std.mem.replace(mut r.sheet, Sheet.new()) })
+}

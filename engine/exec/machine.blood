@@ -15,6 +15,7 @@ struct Stage {
     tests: Vec<u64>             // Booleans that have to hold as well
     needs: Vec<Vec<u64>>        // by test: the operations to run for it, in order
     alone: Vec<Option<u64>>     // by test: the lane it reads, if it is one
+    asked: Vec<bool>            // by lane: whether a test reads it
     outs: Vec<Emit>             // what the sink gets
     rest: Vec<u64>              // the operations to run for that
 }
@@ -36,9 +37,12 @@ fn Stage.of(prog: Program, tests: [u64], outs: [Emit]) -> Stage {
     let (filter, slow) = Filter.of(prog, tests, place)
     let needs: Vec<Vec<u64>> = [steps(prog, [t]) for t in slow]
     let alone: Vec<Option<u64>> = [only_lane(prog, ops, place) for ops in needs]
+    let asked: Vec<bool> = [false for _ in columns]
+    for l in filter.leaves { asked[l.lane] = true }
+    for ops in needs { for i in ops { if prog.ops[i].act is .Lane(x) { asked[place[x]] = true } } }
     let made: Vec<u64> = [e.op for e in outs if !raw(prog, e)]
     let rest = steps(prog, made)
-    Stage { prog: prog.clone(), columns: move columns, place: move place, filter: move filter, tests: move slow, needs: move needs, alone: move alone, outs: outs.to_vec(), rest: move rest }
+    Stage { prog: prog.clone(), columns: move columns, place: move place, filter: move filter, tests: move slow, needs: move needs, alone: move alone, asked: move asked, outs: outs.to_vec(), rest: move rest }
 }
 fn steps(prog: Program, roots: [u64]) -> Vec<u64> {
     let used: Vec<bool> = prog.reach(roots)

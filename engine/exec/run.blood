@@ -42,7 +42,12 @@ fn select(g: Stage, s: Input, mut c: Cursor, mut m: Machine) needs { std.sys.Fs 
     }
 }
 
-fn run_unit<W, P, S: base.Sink<W, P>>(g: Stage, s: Input, sink: S, unit: u64, mut c: Cursor, mut m: Machine, mut w: W) -> P needs { std.sys.Fs, base.Caller } fails { base.Error } {
+/// Goes on with the rows that `marks` has for the batch, which begins at row `at` of the unit.
+fn recall(marks: [u64], at: u64, mut m: Machine) {
+    m.kept = base.shift_bits(marks, at, m.rows, mut m.sel.view_of_mut())
+}
+
+fn run_unit<W, P, S: base.Sink<W, P>>(g: Stage, s: Input, sink: S, unit: u64, marks: [Vec<u64>], mut c: Cursor, mut m: Machine, mut w: W) -> P needs { std.sys.Fs, base.Caller } fails { base.Error } {
     let rows = s.rows(unit)
     let seen: u64 = 0
     let hits: u64 = 0
@@ -53,7 +58,7 @@ fn run_unit<W, P, S: base.Sink<W, P>>(g: Stage, s: Input, sink: S, unit: u64, mu
         let n = c.next(s)?
         if n == 0 { break }
         m.begin(n)
-        select(g, s, mut c, mut m)?
+        if marks.len() == 0 { select(g, s, mut c, mut m)? } else { recall(marks[0], seen, mut m) }
         seen += n
         hits += m.kept
         if m.kept == 0 { continue }
@@ -68,12 +73,12 @@ fn run_unit<W, P, S: base.Sink<W, P>>(g: Stage, s: Input, sink: S, unit: u64, mu
     base.Sink.close<S>(sink, mut w)?
 }
 
-fn worker<W, P, S: base.Sink<W, P>>(g: Stage, s: Input, sink: S, first: u64, units: base.Queue) -> base.Lot<P> needs { std.sys.Fs, base.Caller } {
+fn worker<W, P, S: base.Sink<W, P>>(g: Stage, s: Input, sink: S, first: u64, marks: [Vec<u64>], units: base.Queue) -> base.Lot<P> needs { std.sys.Fs, base.Caller } {
     let out = base.Lot.new<P>()
     let c = s.cursor()
     let m = g.machine()
     let w = base.Sink.start<S>(sink)
-    while units.take() is .Some(i) { out.put(units, i, try run_unit<W, P, S>(g, s, sink, first + i, mut c, mut m, mut w)) }
+    while units.take() is .Some(i) { out.put(units, i, try run_unit<W, P, S>(g, s, sink, first + i, if marks.len() > 0 { marks[i..i + 1] } else { marks }, mut c, mut m, mut w)) }
     c.leave()
     out
 }
@@ -81,5 +86,54 @@ fn worker<W, P, S: base.Sink<W, P>>(g: Stage, s: Input, sink: S, first: u64, uni
 /// What the sink made of units `from..to`, in order.
 fn run<W, P, S: base.Sink<W, P>>(g: Stage, s: Input, sink: S, from: u64, to: u64) -> Vec<P> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let units = base.Queue.of(to - from)
-    base.in_order(std.tasks.run_workers(units.width()) { _ => worker<W, P, S>(g, s, sink, from, units) })?
+    let opened: Vec<parquet.Opened> = []
+    let marks: Vec<Vec<u64>> = []
+    if s.kind is .Parquet { if s.files[0].names.len() == 1 && s.files[0].parquet[0].shares_pages() { prepare(g, s, from, to, mut opened, mut marks)? } }
+    let t = s.with(opened)
+    base.in_order(std.tasks.run_workers(units.width()) { _ => worker<W, P, S>(g, t, sink, from, marks, units) })?
+}
+
+/// Opens the pages that units `from..to` will read. If there are tests, those of their columns come first, and then the others that still have a row that counts.
+@inline(never)
+fn prepare(g: Stage, s: Input, from: u64, to: u64, mut opened: Vec<parquet.Opened>, mut marks: Vec<Vec<u64>>) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let src = s.files[0].sources[0]
+    opened.push(parquet.Opened.of(s.files[0].parquet[0]))
+    let some = false
+    let rest = false
+    for a in g.asked {
+        some = some || a
+        rest = rest || !a
+    }
+    if some && rest {
+        s.files[0].parquet[0].open_pages(src, mut opened[0], g.asked, from, to, [])?
+        let q = base.Queue.of(to - from)
+        let t = s.with(opened)
+        marks = base.in_order(std.tasks.run_workers(q.width()) { _ => mark_worker(g, t, from, q) })?
+    }
+    let all: Vec<bool> = [true for _ in g.asked]
+    s.files[0].parquet[0].open_pages(src, mut opened[0], all, from, to, marks)?
+}
+fn mark_worker(g: Stage, s: Input, first: u64, q: base.Queue) -> base.Lot<Vec<u64>> needs { std.sys.Fs, base.Caller } {
+    let out = base.Lot.new<Vec<u64>>()
+    let c = s.cursor()
+    let m = g.machine()
+    while q.take() is .Some(i) { out.put(q, i, try mark_unit(g, s, first + i, mut c, mut m)) }
+    c.leave()
+    out
+}
+/// The rows of a unit that pass all tests.
+fn mark_unit(g: Stage, s: Input, unit: u64, mut c: Cursor, mut m: Machine) -> Vec<u64> needs { std.sys.Fs, base.Caller } fails { base.Error } {
+    let out: Vec<u64> = Vec.filled(base.words(s.rows(unit)) + 1, 0)
+    let at: u64 = 0
+    c.open(s, unit)?
+    loop {
+        if base.Caller.stopped() { fail base.stopped() }
+        let n = c.next(s)?
+        if n == 0 { break }
+        m.begin(n)
+        select(g, s, mut c, mut m)?
+        if m.kept > 0 { base.put_bits(m.sel, n, at, mut out) }
+        at += n
+    }
+    out
 }

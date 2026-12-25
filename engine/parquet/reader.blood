@@ -10,12 +10,59 @@ const HEAD: u64 = 16384
 @derive(Copy, Eq)
 enum Shape { Codes, Bytes, Bits, Words, Views }
 
-struct Reader {
+/// What a reader has to know of its column.
+@derive(Copy)
+struct What {
     ty: base.Type
     phys: i64         // the Parquet type
     form: Form
     text: bool
     width: u64        // bytes of a value at rest
+}
+fn What.of(c: Column) -> What { What { ty: c.field.ty, phys: c.phys, form: c.form, text: c.form is .Text, width: c.field.ty.width() } }
+
+/// Where a reader is in an open page.
+@derive(Copy)
+struct Way {
+    row: u64
+    nulls: bool
+    coded: bool
+    runs: Runs
+    pos: u64
+    stop: u64
+}
+const NO_WAY: Way = Way { row: 0, nulls: false, coded: false, runs: Runs { width: 0, pos: 0, end: 0, left: 0, packed: false, code: 0, bit: 0 }, pos: 0, stop: 0 }
+
+/// The numbers of the current page and its dictionary in `Opened`, or `NONE` if they aren't there.
+@derive(Copy)
+struct Lent { page: u64, dict: u64 }
+const NONE: u64 = 18446744073709551615
+
+/// An open page: its values, decompressed, which rows have one, and where to begin.
+struct Sheet {
+    page: Vec<u8>
+    levels: Vec<u64>
+    flags: Vec<u64>   // the values of a page of Booleans; `pos` and `stop` count them
+    way: Way
+}
+fn Sheet.new() -> Sheet { Sheet { page: [], levels: [], flags: [], way: NO_WAY } }
+
+/// A dictionary, never empty.
+struct Dict {
+    vals: base.Register
+    odd: Vec<bool>    // the entries that aren't whole microseconds; empty if all are
+    heap: Vec<u8>
+    len: u64
+}
+fn Dict.new() -> Dict {
+    let vals = base.Register.new()
+    vals.words = [0]
+    vals.views = [base.NO_VIEW]
+    Dict { vals: move vals, odd: [], heap: [], len: 0 }
+}
+
+struct Reader {
+    what: What
     optional: bool
     codec: i64
     at: u64           // file offset of the next page header
@@ -29,31 +76,28 @@ struct Reader {
     left: u64         // rows not handed out yet
     lag: u64          // rows skipped but not passed over yet
     open: bool
-    page: Vec<u8>
-    in_page: bool     // values are in `page`, otherwise in the window
-    made: Vec<u8>     // where a page is turned into values at rest, to change places with `page`
-    flags: Vec<u64>   // the values of a page of Booleans; `pos` and `stop` count them
+    sheet: Sheet
+    way: Way
+    in_page: bool     // values are in `sheet`, otherwise in the window
+    made: Vec<u8>     // where a page is turned into values at rest, to change places with that of `sheet`
     words: Vec<u64>   // numbers on the way to the page
     kept: Vec<u64>
-    levels: Vec<u64>
-    nulls: bool
-    row: u64
-    coded: bool
-    runs: Runs
-    pos: u64
-    stop: u64
-    // the dictionary, never empty once loaded
-    dict: base.Register
-    dict_odd: Vec<bool>   // the entries that aren't whole microseconds; empty if all are
-    dict_heap: Vec<u8>
-    dict_len: u64
+    // the dictionary
+    chunk: u64        // where the chunk starts in the file, plus one
+    dict: Dict
     dict_seen: bool   // the chunk has a dictionary page
     dict_due: bool    // that no one needed yet
     dict_head: PageHead
     dict_at: u64
     dicts: u64        // counts dictionaries, so that others know when what they derived is stale
+    list: u64         // the chunk's number in `Opened`
+    page: u64         // of those listed, the next one
+    lent: Lent
     // the batch
     n: u64            // zero when nothing is loaded
+    out: Batch
+}
+struct Batch {
     held: Shape
     from: u64         // where `Shape.Bytes` start
     batch: base.Register
@@ -61,25 +105,24 @@ struct Reader {
 }
 
 fn Reader.new(c: Column) -> Reader {
-    let dict = base.Register.new()
-    dict.words = [0]
-    dict.views = [base.NO_VIEW]
     Reader {
-        ty: c.field.ty, phys: c.phys, form: c.form, text: c.form is .Text, width: c.field.ty.width(), optional: true, codec: 0, at: 0, end: 0, rows: 0, win: Window.new()
+        what: What.of(c), optional: true, codec: 0, at: 0, end: 0, rows: 0, win: Window.new()
         inflater: Inflater { zstd: std.compress.zstd.DecompressScratch.new(), quick: zstd.Scratch.new() }
         head: NO_HEAD
-        body: 0, left: 0, lag: 0, open: false, page: [], in_page: false, made: [], flags: [], words: [], kept: [], levels: [], nulls: false, row: 0, coded: false
-        runs: Runs { width: 0, pos: 0, end: 0, left: 0, packed: false, code: 0, bit: 0 }
-        pos: 0, stop: 0, dict: move dict, dict_odd: [], dict_heap: [], dict_len: 0, dicts: 0
-        dict_seen: false, dict_due: false, dict_head: NO_HEAD, dict_at: 0
-        n: 0, held: .Words, from: 0, batch: base.Register.new(), dense: base.Register.new()
+        body: 0, left: 0, lag: 0, open: false, sheet: Sheet.new(), way: NO_WAY, in_page: false, made: [], words: [], kept: []
+        chunk: 0, dict: Dict.new(), dicts: 0, dict_seen: false, dict_due: false, dict_head: NO_HEAD, dict_at: 0
+        list: 0, page: 0, lent: Lent { page: NONE, dict: NONE }
+        n: 0, out: Batch { held: .Words, from: 0, batch: base.Register.new(), dense: base.Register.new() }
     }
 }
 
 /// Points the reader at row `from` of a chunk of `rows` rows. It starts at the page that has the row if `pages` were
-/// listed, and at the first one otherwise.
-fn start_chunk(mut r: Reader, src: base.Source, c: Chunk, pages: Pages, optional: bool, rows: u64, from: u64) needs { std.sys.Fs } fails { Bad } {
-    if c.ty != r.phys || c.values != rows { fail .Rows }
+/// listed, and at the first one otherwise. `list` is the number of the chunk in `o`.
+fn start_chunk(mut r: Reader, src: base.Source, o: [Opened], list: u64, c: Chunk, pages: Pages, optional: bool, rows: u64, from: u64) needs { std.sys.Fs } fails { Bad } {
+    if c.ty != r.what.phys || c.values != rows { fail .Rows }
+    // The same chunk still has the same dictionary.
+    let known = pages.data.len() > 0 && r.chunk == c.start + 1 && (r.lent.dict != NONE || (r.dict_seen && !r.dict_due && r.dict.len > 0))
+    r.chunk = c.start + 1
     r.optional = optional
     r.codec = c.codec
     r.at = c.start
@@ -88,30 +131,34 @@ fn start_chunk(mut r: Reader, src: base.Source, c: Chunk, pages: Pages, optional
     r.left = 0
     r.lag = 0
     r.n = 0
-    r.dict_len = 0
-    r.dict_seen = false
-    r.dict_due = false
-    r.dicts += 1
+    r.list = list
+    r.page = 0
+    r.lent.page = NONE
+    if !known {
+        r.dict.len = 0
+        r.dict_seen = false
+        r.dict_due = false
+        r.dicts += 1
+        r.lent.dict = if o.len() > 0 && o[0].dicts[list].len() > 0 { list } else { NONE }
+    }
     let to_skip = from
     if pages.data.len() > 0 {
-        let lo: u64 = 0
-        let hi = pages.data.len()
-        while hi - lo > 1 {
-            let mid = (lo + hi) / 2
-            if pages.data[mid].row <= from { lo = mid } else { hi = mid }
-        }
-        r.at = pages.data[lo].at
-        r.rows = rows - pages.data[lo].row
-        to_skip = from - pages.data[lo].row
-        if pages.dict is .Some(d) {
-            r.dict_seen = true
-            r.dict_due = true
-            r.dict_head = d.0
-            r.dict_at = d.1
+        let k = pages.holds(from)
+        r.at = pages.data[k].at
+        r.page = k
+        r.rows = rows - pages.data[k].row
+        to_skip = from - pages.data[k].row
+        if !known {
+            if pages.dict is .Some(d) {
+                r.dict_seen = true
+                r.dict_due = true
+                r.dict_head = d.0
+                r.dict_at = d.1
+            }
         }
     }
     while to_skip > 0 {
-        let k = std.num.min(ready(mut r, src)?, to_skip)
+        let k = std.num.min(ready(mut r, src, o, pages)?, to_skip)
         pass(mut r, k)
         to_skip -= k
     }
@@ -119,9 +166,25 @@ fn start_chunk(mut r: Reader, src: base.Source, c: Chunk, pages: Pages, optional
 
 /// Rows left in the current page, moving on to the next page with rows when there are none. The
 /// caller asks only while the chunk has rows left.
-fn ready(mut r: Reader, src: base.Source) -> u64 needs { std.sys.Fs } fails { Bad } {
+fn ready(mut r: Reader, src: base.Source, o: [Opened], pages: Pages) -> u64 needs { std.sys.Fs } fails { Bad } {
     while r.left == 0 {
         if r.rows == 0 { fail .Rows }
+        if o.len() > 0 {
+            // All pages are listed then, and none but the first is looked for.
+            if r.page == pages.data.len() { fail .Rows }
+            let at = pages.data[r.page]
+            r.at = at.at
+            r.page += 1
+            let k = o[0].starts[r.list] + r.page - 1
+            r.lent.page = if o[0].pages[k].len() > 0 { k } else { NONE }
+            if r.lent.page != NONE {
+                r.left = if r.page < pages.data.len() { pages.data[r.page].row - at.row } else { r.rows }
+                r.rows -= r.left
+                r.lag = 0
+                r.open = false
+                break
+            }
+        }
         r.body = head_at(mut r.win, src, r.at, r.end, HEAD, mut r.head)?
         r.at = r.body + r.head.len
         let h = r.head
@@ -180,7 +243,7 @@ fn head_at(mut w: Window, src: base.Source, at: u64, end: u64, ahead: u64, mut h
 
 /// The buffer that holds the current page's values.
 @inline
-fn Reader.bytes(r: Reader) -> [u8] from { r } { if r.in_page { r.page.view_of() } else { r.win.bytes.view_of() } }
+fn Reader.bytes(r: Reader) -> [u8] from { r } { if r.in_page { r.sheet.page.view_of() } else { r.win.bytes.view_of() } }
 
 /// Brings `skip` bytes past the start of the page body on into memory, decompressed: `pos..stop`.
 fn load_body(mut r: Reader, skip: u64, compressed: bool) fails { Bad } {
@@ -189,12 +252,12 @@ fn load_body(mut r: Reader, skip: u64, compressed: bool) fails { Bad } {
     if skip > r.head.len || skip > r.head.raw_len { fail .Page }
     r.in_page = compressed && r.codec != 0 && r.head.len > skip
     if r.in_page {
-        inflate(mut r.inflater, r.codec, r.win.bytes.view_of()[from + skip..to], r.head.raw_len - skip, mut r.page)?
-        r.pos = 0
-        r.stop = r.head.raw_len - skip
+        inflate(mut r.inflater, r.codec, r.win.bytes.view_of()[from + skip..to], r.head.raw_len - skip, mut r.sheet.page)?
+        r.way.pos = 0
+        r.way.stop = r.head.raw_len - skip
     } else {
-        r.pos = from + skip
-        r.stop = to
+        r.way.pos = from + skip
+        r.way.stop = to
     }
 }
 
@@ -216,32 +279,32 @@ fn read_dict(mut r: Reader, src: base.Source) needs { std.sys.Fs } fails { Bad }
     load_window(mut r.win, src, r.body, h.len)?
     load_body(mut r, 0, true)?
     r.dicts += 1
-    r.dict_len = h.values
-    if r.text {
-        if h.values > (r.stop - r.pos) / 4 { fail .Dict }
+    r.dict.len = h.values
+    if r.what.text {
+        if h.values > (r.way.stop - r.way.pos) / 4 { fail .Dict }
         // Later pages reuse the buffer the dictionary was read into, so its text moves out.
-        let b = if r.in_page { r.page.view_of() } else { r.win.bytes.view_of() }
-        r.dict_heap.clear()
-        r.dict_heap.push_bytes(b[r.pos..r.stop + base.SLACK])
-        r.dict.views = Vec.filled(h.values + 1, base.NO_VIEW)
+        let b = if r.in_page { r.sheet.page.view_of() } else { r.win.bytes.view_of() }
+        r.dict.heap.clear()
+        r.dict.heap.push_bytes(b[r.way.pos..r.way.stop + base.SLACK])
+        r.dict.vals.views = Vec.filled(h.values + 1, base.NO_VIEW)
         let p: u64 = 0
-        plain_views(r.dict_heap, mut p, r.stop - r.pos, mut r.dict.views.slice_mut(0, h.values))?
+        plain_views(r.dict.heap, mut p, r.way.stop - r.way.pos, mut r.dict.vals.views.slice_mut(0, h.values))?
     } else {
-        let width = phys_width(r.phys)
+        let width = phys_width(r.what.phys)
         if width == 0 { fail .Page }
-        if h.values > (r.stop - r.pos) / width { fail .Dict }
-        r.dict_odd.clear()
+        if h.values > (r.way.stop - r.way.pos) / width { fail .Dict }
+        r.dict.odd.clear()
         let odd: Vec<u64> = []
         r.settled(h.values, mut odd)
         if odd.len() > 0 {
-            r.dict_odd = Vec.filled(h.values, false)
-            for i in odd { r.dict_odd[i] = true }
+            r.dict.odd = Vec.filled(h.values, false)
+            for i in odd { r.dict.odd[i] = true }
         }
-        let b = if r.in_page { r.page.view_of() } else { r.win.bytes.view_of() }
-        r.dict.words = Vec.filled(h.values + 64, 0)
-        widen(b[r.pos..r.pos + h.values * r.width], r.ty, r.width, h.values, mut r.dict)
-        r.dict.words.truncate(h.values + 1)
-        r.dict.words[h.values] = 0
+        let b = if r.in_page { r.sheet.page.view_of() } else { r.win.bytes.view_of() }
+        r.dict.vals.words = Vec.filled(h.values + 64, 0)
+        widen(b[r.way.pos..r.way.pos + h.values * r.what.width], r.what.ty, r.what.width, h.values, mut r.dict.vals)
+        r.dict.vals.words.truncate(h.values + 1)
+        r.dict.vals.words[h.values] = 0
     }
 }
 
@@ -254,68 +317,68 @@ fn widen(b: [u8], ty: base.Type, width: u64, n: u64, mut out: base.Register) {
 /// Turns the `n` PLAIN values from `pos` on into values at rest, where the two differ. `odd` gets the numbers of those
 /// that can't be.
 fn Reader.settled(mut r: Reader, n: u64, mut odd: Vec<u64>) {
-    if r.form is .Same || r.form is .Text || r.form is .Bits { return }
-    settle((if r.in_page { r.page.view_of() } else { r.win.bytes.view_of() })[r.pos..r.stop], n, r.form, r.width, mut r.made, mut odd)
-    r.use_made(n * r.width)
+    if r.what.form is .Same || r.what.form is .Text || r.what.form is .Bits { return }
+    settle((if r.in_page { r.sheet.page.view_of() } else { r.win.bytes.view_of() })[r.way.pos..r.way.stop], n, r.what.form, r.what.width, mut r.made, mut odd)
+    r.use_made(n * r.what.width)
 }
 /// Goes on with the first `size` bytes of `made` as the page.
 fn Reader.use_made(mut r: Reader, size: u64) {
-    std.mem.swap(mut r.page, mut r.made)
+    std.mem.swap(mut r.sheet.page, mut r.made)
     r.in_page = true
-    r.pos = 0
-    r.stop = size
+    r.way.pos = 0
+    r.way.stop = size
 }
 
 /// Turns the page's `n` values, whatever their encoding, into PLAIN ones and then into values at rest. PLAIN values
 /// that are at rest already stay where they are.
 fn plain_page(mut r: Reader, n: u64) fails { Bad } {
     let encoding = r.head.encoding
-    let width = phys_width(r.phys)
-    let b = if r.in_page { r.page.view_of() } else { r.win.bytes.view_of() }
-    if r.form is .Bits {
-        base.grow(mut r.flags, base.words(n) + 1, 0)
+    let width = phys_width(r.what.phys)
+    let b = if r.in_page { r.sheet.page.view_of() } else { r.win.bytes.view_of() }
+    if r.what.form is .Bits {
+        base.grow(mut r.sheet.flags, base.words(n) + 1, 0)
         match encoding {
             0 => {
-                if base.words(n) > 0 && (n + 7) / 8 > r.stop - r.pos { fail .Truncated }
-                let _ = base.read_bits(b[r.pos..r.stop], 0, n, mut r.flags.view_of_mut())
+                if base.words(n) > 0 && (n + 7) / 8 > r.way.stop - r.way.pos { fail .Truncated }
+                let _ = base.read_bits(b[r.way.pos..r.way.stop], 0, n, mut r.sheet.flags.view_of_mut())
             },
             3 => {
-                if r.stop - r.pos < 4 { fail .Truncated }
-                let len = std.bytes.load_u32_le(b, r.pos).to_u64()
-                if len > r.stop - r.pos - 4 { fail .Truncated }
-                for w in 0..base.words(n) + 1 { r.flags[w] = 0 }
-                let _ = read_levels(b, r.pos + 4, r.pos + 4 + len, n, mut r.flags.view_of_mut())?
+                if r.way.stop - r.way.pos < 4 { fail .Truncated }
+                let len = std.bytes.load_u32_le(b, r.way.pos).to_u64()
+                if len > r.way.stop - r.way.pos - 4 { fail .Truncated }
+                for w in 0..base.words(n) + 1 { r.sheet.flags[w] = 0 }
+                let _ = read_levels(b, r.way.pos + 4, r.way.pos + 4 + len, n, mut r.sheet.flags.view_of_mut())?
             },
             _ => fail .Encoding { id: encoding },
         }
-        r.pos = 0
-        r.stop = n
+        r.way.pos = 0
+        r.way.stop = n
         return
     }
     match encoding {
         0 => (),
         5 => {
-            if width != 4 && width != 8 || r.phys > 2 { fail .Page }
-            plain_of_deltas(b, r.pos, r.stop, n, width, mut r.words, mut r.made)?
+            if width != 4 && width != 8 || r.what.phys > 2 { fail .Page }
+            plain_of_deltas(b, r.way.pos, r.way.stop, n, width, mut r.words, mut r.made)?
             r.use_made(n * width)
         },
         6 | 7 => {
-            if !r.text { fail .Page }
-            let size = plain_of_texts(b, r.pos, r.stop, n, encoding == 7, mut r.words, mut r.kept, mut r.made)?
+            if !r.what.text { fail .Page }
+            let size = plain_of_texts(b, r.way.pos, r.way.stop, n, encoding == 7, mut r.words, mut r.kept, mut r.made)?
             r.use_made(size)
         },
         9 => {
             if width != 4 && width != 8 { fail .Page }
             // Rows that are null leave no gap, and nothing says that there are no values beyond the last row.
-            let stride = (r.stop - r.pos) / width
+            let stride = (r.way.stop - r.way.pos) / width
             if n > stride { fail .Truncated }
-            plain_of_streams(b[r.pos..r.stop], stride, width, mut r.made)
+            plain_of_streams(b[r.way.pos..r.way.stop], stride, width, mut r.made)
             r.use_made(n * width)
         },
         _ => fail .Encoding { id: encoding },
     }
-    if r.text { return }
-    if n > (r.stop - r.pos) / width { fail .Truncated }
+    if r.what.text { return }
+    if n > (r.way.stop - r.way.pos) / width { fail .Truncated }
     let odd: Vec<u64> = []
     r.settled(n, mut odd)
     if odd.len() > 0 { fail .Time }
@@ -324,70 +387,62 @@ fn plain_page(mut r: Reader, n: u64) fails { Bad } {
 /// Decompresses the current page and decodes its null markers.
 fn open_page(mut r: Reader, src: base.Source) needs { std.sys.Fs } fails { Bad } {
     let h = r.head
-    r.coded = h.encoding == 8 || h.encoding == 2
-    if r.coded && r.form is .Bits { fail .Page }
-    if r.coded && r.dict_due { load_dict(mut r, src)? }
+    r.way.coded = h.encoding == 8 || h.encoding == 2
+    if r.way.coded && r.what.form is .Bits { fail .Page }
+    if r.way.coded && r.dict_due && r.lent.dict == NONE { load_dict(mut r, src)? }
     load_window(mut r.win, src, r.body, h.len)?
-    r.row = 0
-    r.nulls = false
+    r.way.row = 0
+    r.way.nulls = false
     let v2 = h.kind == PAGE_V2
     if r.optional {
-        r.levels.clear()
-        r.levels.items.reserve(base.words(h.values) + 1)
-        for _ in 0..base.words(h.values) + 1 { r.levels.push(0) }
+        r.sheet.levels.clear()
+        r.sheet.levels.items.reserve(base.words(h.values) + 1)
+        for _ in 0..base.words(h.values) + 1 { r.sheet.levels.push(0) }
     }
     let present = h.values
     if v2 {
         load_body(mut r, h.levels, h.compressed)?
         if r.optional {
             let from = r.body - r.win.at
-            present = read_levels(r.win.bytes.view_of(), from, from + h.levels, h.values, mut r.levels.view_of_mut())?
+            present = read_levels(r.win.bytes.view_of(), from, from + h.levels, h.values, mut r.sheet.levels.view_of_mut())?
         }
     } else {
         load_body(mut r, 0, true)?
         if r.optional {
             if h.level_encoding != 3 { fail .Encoding { id: h.level_encoding } }
-            let b = if r.in_page { r.page.view_of() } else { r.win.bytes.view_of() }
-            if r.stop - r.pos < 4 { fail .Truncated }
-            let len = std.bytes.load_u32_le(b, r.pos).to_u64()
-            let from = r.pos + 4
-            if len > r.stop - from { fail .Truncated }
-            present = read_levels(b, from, from + len, h.values, mut r.levels.view_of_mut())?
-            r.pos = from + len
+            let b = if r.in_page { r.sheet.page.view_of() } else { r.win.bytes.view_of() }
+            if r.way.stop - r.way.pos < 4 { fail .Truncated }
+            let len = std.bytes.load_u32_le(b, r.way.pos).to_u64()
+            let from = r.way.pos + 4
+            if len > r.way.stop - from { fail .Truncated }
+            present = read_levels(b, from, from + len, h.values, mut r.sheet.levels.view_of_mut())?
+            r.way.pos = from + len
         }
     }
-    r.nulls = present < h.values
-    if r.coded {
-        if r.dict_len == 0 && present > 0 { fail .Dict }
-        if present > 0 { r.runs = Runs.at(r.bytes(), r.pos, r.stop)? }
+    r.way.nulls = present < h.values
+    if r.way.coded {
+        if present > 0 { r.way.runs = Runs.at(r.bytes(), r.way.pos, r.way.stop)? }
     } else { plain_page(mut r, present)? }
     r.open = true
 }
 
-/// Passes over rows of the open page that no one asked for.
-fn catch_up(mut r: Reader) fails { Bad } {
-    let n = r.lag
+/// Passes over `n` rows of an open page that no one asked for.
+fn catch_up(mut w: Way, what: What, b: [u8], levels: [u64], n: u64) fails { Bad } {
     if n == 0 { return }
-    r.lag = 0
-    let present = if r.nulls { count_range(r.levels, r.row, n) } else { n }
-    r.row += n
-    if r.coded {
-        if present > 0 {
-            let b = if r.in_page { r.page.view_of() } else { r.win.bytes.view_of() }
-            skip_codes(mut r.runs, b, present)?
-        }
-    } else if !r.text { r.pos += present * (if r.form is .Bits { 1 } else { r.width }) }
+    let present = if w.nulls { count_range(levels, w.row, n) } else { n }
+    w.row += n
+    if w.coded { if present > 0 { skip_codes(mut w.runs, b, present)? } }
+    else if !what.text { w.pos += present * (if what.form is .Bits { 1 } else { what.width }) }
     else {
-        let b = r.bytes()
-        let p = r.pos
-        let end = r.stop
+        let p = w.pos
+        let end = w.stop
         for _ in 0..present {
             if end - p < 4 { fail .Truncated }
             let len = std.bytes.load_u32_le(b, p).to_u64()
             if len > end - p - 4 { fail .Truncated }
             p += 4 + len
         }
-        r.pos = p
+        w.pos = p
     }
 }
 
@@ -403,59 +458,86 @@ fn count_range(bits: [u64], from: u64, n: u64) -> u64 {
     set
 }
 
+/// The page that is open, or is about to be, if someone else has opened it.
+fn sheet_in(o: [Opened], r: Lent) -> Option<view Sheet> from { o } { if r.page != NONE { o[0].pages[r.page].get_view(0) } else { .None } }
+fn dict_in(o: [Opened], r: Lent) -> Option<view Dict> from { o } { if r.dict != NONE { o[0].dicts[r.dict].get_view(0) } else { .None } }
+
 /// Loads the next `n` rows of the current page, `n <= min(left, base.BATCH)`.
-fn load(mut r: Reader, src: base.Source, n: u64) needs { std.sys.Fs } fails { Bad } {
-    if !r.open { open_page(mut r, src)? }
-    catch_up(mut r)?
-    let present = n
-    if r.nulls {
-        base.grow(mut r.batch.valid, base.words(base.BATCH) + 1, 0)
-        present = shift_bits(r.levels, r.row, n, mut r.batch.valid.view_of_mut())
+fn load(mut r: Reader, src: base.Source, o: [Opened], n: u64) needs { std.sys.Fs } fails { Bad } {
+    if !r.open {
+        if r.lent.page != NONE {
+            if sheet_in(o, r.lent) is .Some(x) { r.way = x.way }
+            r.open = true
+            if r.way.coded && r.dict_due && r.lent.dict == NONE { load_dict(mut r, src)? }
+        } else { open_page(mut r, src)? }
     }
-    r.batch.nulls = present < n
-    r.row += n
+    let lag = r.lag
+    r.lag = 0
+    let len = r.dict.len
+    let odd: [bool] = r.dict.odd
+    if dict_in(o, r.lent) is .Some(d) {
+        len = d.len
+        odd = d.odd
+    }
+    if sheet_in(o, r.lent) is .Some(x) {
+        catch_up(mut r.way, r.what, x.page, x.levels, lag)?
+        take(mut r.way, mut r.out, r.what, x.page, x.levels, x.flags, len, odd, n)?
+    } else {
+        let b = if r.in_page { r.sheet.page.view_of() } else { r.win.bytes.view_of() }
+        catch_up(mut r.way, r.what, b, r.sheet.levels, lag)?
+        take(mut r.way, mut r.out, r.what, b, r.sheet.levels, r.sheet.flags, len, odd, n)?
+    }
     r.left -= n
     r.n = n
-    r.batch.rows = n
-    let b = if r.in_page { r.page.view_of() } else { r.win.bytes.view_of() }
-    if r.coded {
-        r.held = .Codes
-        base.grow(mut r.batch.codes, base.BATCH + 1, 0)
-        if r.batch.nulls {
-            base.grow(mut r.dense.codes, base.BATCH + 1, 0)
-            if present > 0 && read_codes(mut r.runs, b, mut r.dense.codes.slice_mut(0, present))? >= r.dict_len { fail .Dict }
-            r.dense.codes[present] = 0
-            if odd_code(r.dict_odd, r.dense.codes.view_of()[0..present]) { fail .Time }
-            spread(r.dense.codes, r.batch.valid, mut r.batch.codes.slice_mut(0, n))
-        } else if read_codes(mut r.runs, b, mut r.batch.codes.slice_mut(0, n))? >= r.dict_len { fail .Dict }
-        else if odd_code(r.dict_odd, r.batch.codes.view_of()[0..n]) { fail .Time }
-    } else if r.form is .Bits {
-        r.held = .Bits
-        base.grow(mut r.batch.words, base.words(base.BATCH) + 1, 0)
-        if r.batch.nulls {
-            base.grow(mut r.dense.words, base.words(base.BATCH) + 1, 0)
-            let _ = shift_bits(r.flags, r.pos, present, mut r.dense.words.view_of_mut())
-            spread_bits(r.dense.words, r.batch.valid, n, mut r.batch.words.view_of_mut())
-        } else { let _ = shift_bits(r.flags, r.pos, n, mut r.batch.words.view_of_mut()) }
-        r.pos += present
-    } else if r.text {
-        r.held = .Views
-        base.grow(mut r.batch.views, base.BATCH + 1, base.NO_VIEW)
-        if r.batch.nulls {
-            base.grow(mut r.dense.views, base.BATCH + 1, base.NO_VIEW)
-            plain_views(b, mut r.pos, r.stop, mut r.dense.views.slice_mut(0, present))?
-            r.dense.views[present] = base.NO_VIEW   // null rows after the last value take this one
-            spread(r.dense.views, r.batch.valid, mut r.batch.views.slice_mut(0, n))
-        } else { plain_views(b, mut r.pos, r.stop, mut r.batch.views.slice_mut(0, n))? }
+}
+/// Decodes the next `n` rows of an open page. `len` and `odd` are those of its dictionary.
+fn take(mut w: Way, mut x: Batch, what: What, b: [u8], levels: [u64], flags: [u64], len: u64, odd: [bool], n: u64) fails { Bad } {
+    let present = n
+    if w.nulls {
+        base.grow(mut x.batch.valid, base.words(base.BATCH) + 1, 0)
+        present = base.shift_bits(levels, w.row, n, mut x.batch.valid.view_of_mut())
+    }
+    x.batch.nulls = present < n
+    w.row += n
+    x.batch.rows = n
+    if w.coded {
+        x.held = .Codes
+        base.grow(mut x.batch.codes, base.BATCH + 1, 0)
+        if x.batch.nulls {
+            base.grow(mut x.dense.codes, base.BATCH + 1, 0)
+            if present > 0 && read_codes(mut w.runs, b, mut x.dense.codes.slice_mut(0, present))? >= len { fail .Dict }
+            x.dense.codes[present] = 0
+            if odd_code(odd, x.dense.codes.view_of()[0..present]) { fail .Time }
+            spread(x.dense.codes, x.batch.valid, mut x.batch.codes.slice_mut(0, n))
+        } else if read_codes(mut w.runs, b, mut x.batch.codes.slice_mut(0, n))? >= len { fail .Dict }
+        else if odd_code(odd, x.batch.codes.view_of()[0..n]) { fail .Time }
+    } else if what.form is .Bits {
+        x.held = .Bits
+        base.grow(mut x.batch.words, base.words(base.BATCH) + 1, 0)
+        if x.batch.nulls {
+            base.grow(mut x.dense.words, base.words(base.BATCH) + 1, 0)
+            let _ = base.shift_bits(flags, w.pos, present, mut x.dense.words.view_of_mut())
+            spread_bits(x.dense.words, x.batch.valid, n, mut x.batch.words.view_of_mut())
+        } else { let _ = base.shift_bits(flags, w.pos, n, mut x.batch.words.view_of_mut()) }
+        w.pos += present
+    } else if what.text {
+        x.held = .Views
+        base.grow(mut x.batch.views, base.BATCH + 1, base.NO_VIEW)
+        if x.batch.nulls {
+            base.grow(mut x.dense.views, base.BATCH + 1, base.NO_VIEW)
+            plain_views(b, mut w.pos, w.stop, mut x.dense.views.slice_mut(0, present))?
+            x.dense.views[present] = base.NO_VIEW   // null rows after the last value take this one
+            spread(x.dense.views, x.batch.valid, mut x.batch.views.slice_mut(0, n))
+        } else { plain_views(b, mut w.pos, w.stop, mut x.batch.views.slice_mut(0, n))? }
     } else {
-        r.from = r.pos
-        r.pos += present * r.width
-        r.held = .Bytes
-        if r.batch.nulls {
-            r.held = .Words
-            base.grow(mut r.batch.words, base.BATCH + 1, 0)
-            widen(b[r.from..r.pos], r.ty, r.width, present, mut r.dense)
-            spread(r.dense.words, r.batch.valid, mut r.batch.words.slice_mut(0, n))
+        x.from = w.pos
+        w.pos += present * what.width
+        x.held = .Bytes
+        if x.batch.nulls {
+            x.held = .Words
+            base.grow(mut x.batch.words, base.BATCH + 1, 0)
+            widen(b[x.from..w.pos], what.ty, what.width, present, mut x.dense)
+            spread(x.dense.words, x.batch.valid, mut x.batch.words.slice_mut(0, n))
         }
     }
 }
@@ -468,11 +550,15 @@ fn odd_code(odd: [bool], codes: [u32]) -> bool {
 }
 
 /// The loaded batch.
-fn Reader.lane(r: Reader) -> base.Lane from { r } {
-    match r.held {
-        .Codes => r.batch.coded(r.ty, r.dict.words, r.dict.views, r.dict_heap, r.dicts),
-        .Bytes => r.batch.plain(r.ty, r.width, r.bytes()[r.from..r.from + r.n * r.width], []),
-        .Bits => r.batch.bits(),
-        _ => base.Lane { heap: r.bytes(), ..r.batch.lane(r.ty) },
+fn Reader.lane(r: Reader, o: [Opened]) -> base.Lane from { r, o } {
+    let b = if sheet_in(o, r.lent) is .Some(x) { x.page.view_of() } else { r.bytes() }
+    match r.out.held {
+        .Codes => {
+            if dict_in(o, r.lent) is .Some(d) { return r.out.batch.coded(r.what.ty, d.vals.words, d.vals.views, d.heap, r.dicts) }
+            r.out.batch.coded(r.what.ty, r.dict.vals.words, r.dict.vals.views, r.dict.heap, r.dicts)
+        },
+        .Bytes => r.out.batch.plain(r.what.ty, r.what.width, b[r.out.from..r.out.from + r.n * r.what.width], []),
+        .Bits => r.out.batch.bits(),
+        _ => base.Lane { heap: b, ..r.out.batch.lane(r.what.ty) },
     }
 }

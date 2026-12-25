@@ -6,15 +6,19 @@ namespace exec
 enum Kind { Nothing, Parquet, Csv, Table }
 
 /// Only what `kind` names is in use; the other is empty and costs nothing.
-struct Input { indexes: [Index], kind: Kind, files: Files, table: base.TableScan }
+/// `files` is one, and `opened` has the pages of it that were opened before, if any were.
+struct Input { indexes: [Index], kind: Kind, files: [Files], opened: [parquet.Opened], table: base.TableScan }
 /// Where a worker is. `file` is the one that it reads, and `own` its number if the worker has opened it by itself, or `CLOSED`.
 struct Cursor { file: u64, own: i32, parquet: parquet.Cursor, csv: platelet.csv.Cursor, table: base.TableCursor }
 
-fn Input.units(s: Input) -> u64 { if s.kind is .Table { s.table.units() } else { s.files.starts[s.files.names.len()] } }
+/// The same with pages that are open.
+fn Input.with(s: Input, opened: [parquet.Opened]) -> Input from { s, opened } { Input { indexes: s.indexes, kind: s.kind, files: s.files, opened, table: s.table } }
+
+fn Input.units(s: Input) -> u64 { if s.kind is .Table { s.table.units() } else { s.files[0].starts[s.files[0].names.len()] } }
 fn Input.rows(s: Input, unit: u64) -> u64 {
     if s.kind is .Table { return s.table.rows(unit) }
-    let k = s.files.at(unit)
-    if s.kind is .Parquet { s.files.parquet[k].rows(unit - s.files.starts[k]) } else { s.files.csv[k].rows(unit - s.files.starts[k]) }
+    let k = s.files[0].at(unit)
+    if s.kind is .Parquet { s.files[0].parquet[k].rows(unit - s.files[0].starts[k]) } else { s.files[0].csv[k].rows(unit - s.files[0].starts[k]) }
 }
 /// About how many rows there are.
 fn Input.total(s: Input) -> u64 {
@@ -23,21 +27,21 @@ fn Input.total(s: Input) -> u64 {
     n
 }
 fn Input.cursor(s: Input) -> Cursor { Cursor { file: DEAD, own: base.CLOSED, parquet: parquet.Cursor.new(), csv: platelet.csv.Cursor.new(), table: s.table.cursor() } }
-fn Input.source(s: Input, file: u64, own: i32) -> base.Source from { s } { if own == base.CLOSED { s.files.sources[file] } else { base.Source { fd: own, bytes: [] } } }
+fn Input.source(s: Input, file: u64, own: i32) -> base.Source from { s } { if own == base.CLOSED { s.files[0].sources[file] } else { base.Source { fd: own, bytes: [] } } }
 fn Cursor.open(mut c: Cursor, s: Input, unit: u64) needs { std.sys.Fs } fails { base.Error } {
     if s.kind is .Table { return c.table.open(s.table, unit) }
-    let k = s.files.at(unit)
+    let k = s.files[0].at(unit)
     if c.file != k {
         c.leave()
-        if s.files.sources[k].fd == base.CLOSED {
-            c.own = base.open_file(s.files.names[k])?
-            let size = base.file_size(s.source(k, c.own)) catch { base.Refused { errno } => fail base.os_error(errno, s.files.names[k]) }
-            if size != s.files.sizes[k] { fail base.Error { class: "ParseError", text: "${base.show_path(s.files.names[k])} changed while it was read" } }
+        if s.files[0].sources[k].fd == base.CLOSED {
+            c.own = base.open_file(s.files[0].names[k])?
+            let size = base.file_size(s.source(k, c.own)) catch { base.Refused { errno } => fail base.os_error(errno, s.files[0].names[k]) }
+            if size != s.files[0].sizes[k] { fail base.Error { class: "ParseError", text: "${base.show_path(s.files[0].names[k])} changed while it was read" } }
         }
         c.file = k
-        if s.kind is .Parquet { c.parquet.enter(s.files.parquet[k]) } else { c.csv.enter(s.files.csv[k]) }
+        if s.kind is .Parquet { c.parquet.enter(s.files[0].parquet[k]) } else { c.csv.enter(s.files[0].csv[k]) }
     }
-    if s.kind is .Parquet { c.parquet.open(s.files.parquet[k], unit - s.files.starts[k]) } else { c.csv.open(s.files.csv[k], unit - s.files.starts[k]) }
+    if s.kind is .Parquet { c.parquet.open(s.files[0].parquet[k], unit - s.files[0].starts[k]) } else { c.csv.open(s.files[0].csv[k], unit - s.files[0].starts[k]) }
 }
 /// Closes the file that the worker has opened, if there is one.
 fn Cursor.leave(mut c: Cursor) needs { std.sys.Fs } {
@@ -48,14 +52,14 @@ fn Cursor.leave(mut c: Cursor) needs { std.sys.Fs } {
 fn Cursor.next(mut c: Cursor, s: Input) -> u64 needs { std.sys.Fs } fails { base.Error } {
     if s.kind is .Table { return c.table.next(s.table) }
     let src = s.source(c.file, c.own)
-    if s.kind is .Parquet { c.parquet.next(s.files.parquet[c.file], src)? } else { c.csv.next(s.files.csv[c.file], src)? }
+    if s.kind is .Parquet { c.parquet.next(s.files[0].parquet[c.file], src, s.opened)? } else { c.csv.next(s.files[0].csv[c.file], src)? }
 }
 fn Cursor.load(mut c: Cursor, s: Input, i: u64) needs { std.sys.Fs } fails { base.Error } {
     if s.kind is .Table { return c.table.load(s.table, i) }
     let src = s.source(c.file, c.own)
-    if s.kind is .Parquet { c.parquet.load(s.files.parquet[c.file], src, i)? } else { c.csv.load(s.files.csv[c.file], src, i)? }
+    if s.kind is .Parquet { c.parquet.load(s.files[0].parquet[c.file], src, s.opened, i)? } else { c.csv.load(s.files[0].csv[c.file], src, i)? }
 }
-fn Cursor.lane(c: Cursor, s: Input, i: u64) -> base.Lane from { c, s } { match s.kind { .Parquet => c.parquet.lane(s.files.parquet[c.file], i), .Csv => c.csv.lane(s.files.csv[c.file], i), _ => c.table.lane(s.table, i) } }
+fn Cursor.lane(c: Cursor, s: Input, i: u64) -> base.Lane from { c, s } { match s.kind { .Parquet => c.parquet.lane(s.files[0].parquet[c.file], s.opened, i), .Csv => c.csv.lane(s.files[0].csv[c.file], i), _ => c.table.lane(s.table, i) } }
 
 /// Files that a plan names, which are read one after another as if they were one, and the schema that they must have. `csv` says how to read
 /// those.
@@ -198,10 +202,10 @@ fn same_columns(first: [base.Field], a: [u8], fields: [base.Field], b: [u8], typ
 }
 
 /// Chooses the columns to read, by their places in the first file, and cuts units.
-fn Files.project(mut s: Files, columns: [u64], bounds: [base.Bound], full: bool) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+fn Files.project(mut s: Files, columns: [u64], bounds: [base.Bound], grain: base.Grain) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let total: u64 = 0
     for k in 0..s.parquet.len() { total += s.parquet[k].project([s.to[k][c] for c in columns], bounds) }
-    let unit = if full { base.UNIT } else { base.unit_rows(total) }
+    let unit = base.unit_rows(total, grain)
     s.starts = [0]
     for k in 0..s.names.len() {
         let n = if s.csv.len() > 0 {
@@ -210,10 +214,10 @@ fn Files.project(mut s: Files, columns: [u64], bounds: [base.Bound], full: bool)
         } else {
             if s.sources[k].fd == base.CLOSED && s.parquet[k].looks(unit) {
                 let fd = base.open_file(s.names[k])?
-                let done = try s.parquet[k].cut(base.Source { fd, bytes: [] }, unit)
+                let done = try s.parquet[k].cut(base.Source { fd, bytes: [] }, unit, false)
                 base.close_file(fd)
                 done?
-            } else { s.parquet[k].cut(s.sources[k], unit)? }
+            } else { s.parquet[k].cut(s.sources[k], unit, !(grain is .Full) && s.names.len() == 1)? }
             s.parquet[k].units()
         }
         s.starts.push(s.starts[k] + n)

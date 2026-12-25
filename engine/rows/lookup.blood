@@ -22,15 +22,20 @@ const ASKED: u64 = 8
 pub enum Need { Rows, Once, Known }
 
 /// The sink that keeps the keys of one side, a lane each. Unless `nulls_equal`, rows with a null among their keys match nothing.
-pub struct Hold<K> { pub types: Vec<base.Type>, pub nulls_equal: bool, pub blank: K }
+pub struct Hold<K> { pub types: Vec<base.Type>, pub nulls_equal: bool, pub need: Need, pub blank: K }
 /// `K` is `u64` for one key that isn't text, else `View`.
-pub fn Hold.new<K: Key + std.Copy>(types: [base.Type], nulls_equal: bool) -> Hold<K> { Hold<K> { types: types.to_vec(), nulls_equal, blank: Key.blank<K>() } }
-/// The keys of one unit that can match. `at` are their rows in the unit, or empty if all rows are there.
-pub struct Held<K> { rows: u64, keys: Vec<K>, heap: Vec<u8>, at: Vec<u32>, nulls: Vec<u32>, low: u64, high: u64 }
+pub fn Hold.new<K: Key + std.Copy>(types: [base.Type], nulls_equal: bool, need: Need) -> Hold<K> { Hold<K> { types: types.to_vec(), nulls_equal, need, blank: Key.blank<K>() } }
+/// The keys of one unit that can match. `at` are their rows in the unit, or empty if all rows are there. `low` and `high` are the least and the
+/// greatest if they are numbers. If only the presence of a key matters, `bits` may have them instead: bit `i` is key `start_of(low) + i`, and `count`
+/// says how many keys there were.
+pub struct Held<K> { rows: u64, keys: Vec<K>, heap: Vec<u8>, at: Vec<u32>, nulls: Vec<u32>, low: u64, high: u64, bits: Vec<u64>, count: u64 }
+/// Bitmaps begin at multiples of 64, so that they can be put together by words.
+@inline(always)
+fn start_of(low: u64) -> u64 { low & ~63u64 }
 pub struct HoldWorker<K> { loaded: Vec<base.Register>, now: Held<K> }
 
 const TOP: u64 = 9223372036854775808
-fn Held.new<K: std.Copy>() -> Held<K> { Held<K> { rows: 0, keys: [], heap: [], at: [], nulls: [], low: std.u64.MAX, high: 0 } }
+fn Held.new<K: std.Copy>() -> Held<K> { Held<K> { rows: 0, keys: [], heap: [], at: [], nulls: [], low: std.u64.MAX, high: 0, bits: [], count: 0 } }
 
 /// Loads the keys of a batch. They end up in the register that is answered, with flags for those that can't match, or that are null.
 fn load_keys(types: [base.Type], nulls_equal: bool, lanes: [base.Lane], n: u64, mut to: Vec<base.Register>) -> u64 {
@@ -77,8 +82,27 @@ impl<K: Key + std.Copy + std.Storable> base.Sink<HoldWorker<K>, Held<K>> for Hol
             w.now.high = std.num.max(w.now.high, high)
         }
     }
-    fn close(s: Hold<K>, mut w: HoldWorker<K>) -> Held<K> fails { base.Error } { std.mem.replace(mut w.now, Held.new<K>()) }
+    fn close(s: Hold<K>, mut w: HoldWorker<K>) -> Held<K> fails { base.Error } {
+        let h = std.mem.replace(mut w.now, Held.new<K>())
+        h.count = h.keys.len()
+        if s.need is .Known && s.numbers() && h.count > 0 {
+            let words = (h.high - start_of(h.low)) / 64 + 1
+            if words <= h.count / 2 {
+                h.bits = Vec.filled(words, 0)
+                mark_in<K>(h.keys, s.plain(start_of(h.low)), mut h.bits.view_of_mut())
+                h.at = []
+                // The next unit goes on with the memory.
+                w.now.keys = std.mem.replace(mut h.keys, [])
+                w.now.keys.clear()
+            }
+        }
+        h
+    }
 }
+/// Whether the keys are numbers that can be places.
+fn Hold.numbers<K>(s: Hold<K>) -> bool { s.types.len() == 1 && !(s.types[0].kind() is .Text) && !(s.types[0].kind() is .Float) }
+/// The key that `low` and `high` have as `x`, where signed ones compare as unsigned.
+fn Hold.plain<K>(s: Hold<K>, x: u64) -> u64 { x ^ (if s.types[0].kind() is .Int { TOP } else { 0 }) }
 fn check_keys(len: u64) fails { base.Error } {
     if len > base.MAX_HEAP { fail base.unsupported("the text of the keys of a join takes more than 2 GiB in one part of the input, which platelet can't handle yet") }
 }
@@ -134,7 +158,7 @@ pub fn Lookup.density<K>(ix: Lookup<K>) -> f64 { if ix.bits.len() == 0 { 1.0 } e
 struct Dealt<K> { keys: Vec<K>, at: Vec<u32>, ends: Vec<u32> }
 
 /// Builds the index. About `asks` keys will be looked up in it.
-pub fn lookup<K: Key + std.Copy + std.Storable>(s: Hold<K>, sides: [Held<K>], need: Need, asks: u64) -> Lookup<K> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+pub fn lookup<K: Key + std.Copy + std.Storable>(s: Hold<K>, move sides: Vec<Held<K>>, asks: u64) -> Lookup<K> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
     let begins: Vec<u64> = []
     let rows: u64 = 0
     let keys: u64 = 0
@@ -145,24 +169,26 @@ pub fn lookup<K: Key + std.Copy + std.Storable>(s: Hold<K>, sides: [Held<K>], ne
         begins.push(rows)
         if s.nulls_equal { for r in h.nulls { nulls.push((rows + r.to_u64()).to_u32()) } }
         rows += h.rows
-        keys += h.keys.len()
+        keys += h.count
         low = std.num.min(low, h.low)
         high = std.num.max(high, h.high)
     }
     if rows >= NONE.to_u64() { fail too_long(rows) }
-    let number = s.types.len() == 1 && !(s.types[0].kind() is .Text) && !(s.types[0].kind() is .Float)
-    let bare = need is .Known && nulls.len() == 0
-    let direct = number && keys > 0 && high - low < std.num.max(if bare { std.num.max(keys * SCARCE, asks * ASKED) } else { keys * SPARSE }, NARROW)
+    let bare = s.need is .Known && nulls.len() == 0
+    let direct = s.numbers() && keys > 0 && high - low < std.num.max(if bare { std.num.max(keys * SCARCE, asks * ASKED) } else { keys * SPARSE }, NARROW)
     let ix = Lookup<K> { rows, unique: true, direct, low: 0, span: 0, shift: 63, seed: base.Caller.seed(), shards: [], bits: [] }
+    if !(bare && direct) { for h in mut sides { spell<K>(s, mut h) } }
     let count: u64 = 1
     if direct {
-        ix.low = low ^ (if s.types[0].kind() is .Int { TOP } else { 0 })
+        ix.low = s.plain(low)
         ix.span = high - low + 1
         if bare {
+            let start = start_of(low)
+            ix.low = s.plain(start)
+            ix.span = high - start + 1
             let bits: Vec<u64> = Vec.filled(base.words(ix.span), 0)
             let part = std.num.max(bits.len() / 32 + 1, 4096)
-            let first = ix.low
-            std.tasks.par_for_chunks_mut(mut bits.view_of_mut(), part) { k, mut out => mark_keys<K>(sides, first.wrapping_add(k * part * 64), mut out) }
+            std.tasks.par_for_chunks_mut(mut bits.view_of_mut(), part) { k, mut out => mark_keys<K>(s, sides, start + k * part * 64, mut out) }
             ix.bits = move bits
             return ix
         }
@@ -182,7 +208,7 @@ pub fn lookup<K: Key + std.Copy + std.Storable>(s: Hold<K>, sides: [Held<K>], ne
         dealt = base.in_order(std.tasks.run_workers(units.width()) { _ => deal_worker<K>(ix, count, sides, units) })?
     }
     let q = base.Queue.of(count)
-    let made = base.in_order(std.tasks.run_workers(q.width()) { _ => shard_worker<K>(ix, count, sides, dealt, begins, need is .Rows, q) })?
+    let made = base.in_order(std.tasks.run_workers(q.width()) { _ => shard_worker<K>(ix, count, sides, dealt, begins, s.need is .Rows, q) })?
     for m in move made {
         let (shard, once) = move m
         ix.unique = ix.unique && once
@@ -354,8 +380,37 @@ fn enlarge<K: Key + std.Copy + std.Storable>(ix: Lookup<K>, keys: u64, size: u64
     }
 }
 
-/// Sets the bits of the keys that `out` has a place for.
-fn mark_keys<K: Key + std.Copy>(sides: [Held<K>], low: u64, mut out: [u64]) { for h in sides { mark_in<K>(h.keys, low, mut out) } }
+/// Turns a bitmap back into keys.
+fn spell<K: Key + std.Copy>(s: Hold<K>, mut h: Held<K>) {
+    if h.bits.len() == 0 { return }
+    h.keys.reserve(h.count)
+    for w in 0..h.bits.len() {
+        let left = h.bits[w]
+        while left != 0 {
+            h.keys.push(Key.of_number<K>(s.plain(start_of(h.low) + w * 64 + left.trailing_zeros())))
+            left &= left - 1
+        }
+    }
+    h.bits = []
+}
+/// Sets the bits of the keys that `out` has a place for, which begins with `start`.
+fn mark_keys<K: Key + std.Copy>(s: Hold<K>, sides: [Held<K>], start: u64, mut out: [u64]) {
+    let last = start + (out.len() * 64 - 1)
+    for h in sides {
+        if h.count == 0 || h.high < start || h.low > last { continue }
+        if h.bits.len() == 0 {
+            mark_in<K>(h.keys, s.plain(start), mut out)
+            continue
+        }
+        let first = start_of(h.low)
+        let from = std.num.max(first, start)
+        let (a, b) = ((from - first) / 64, (from - start) / 64)
+        let n = std.num.min(h.bits.len() - a, out.len() - b)
+        add_bits(h.bits.view_of()[a..a + n], mut out[b..b + n])
+    }
+}
+@inline(never)
+fn add_bits(bits: [u64], mut out: [u64]) requires bits.len == out.len { for i in 0..out.len() { out[i] |= bits[i] } }
 @inline(never)
 @overflow(wrap)
 fn mark_in<K: Key + std.Copy>(keys: [K], low: u64, mut out: [u64]) {
@@ -544,6 +599,9 @@ fn sift(hits: [u64], from: u64, lost: bool, mut rows: [u32], mut others: [u32]) 
 /// The rows of a join: of each side the row for every row of the result, or `NOWHERE`. A side without a list has all its rows, in order.
 pub struct Pairs { pub rows: u64, pub left: Option<Vec<u32>>, pub right: Option<Vec<u32>> }
 
+/// Rows of the result that a worker writes at once.
+const LIST: u64 = 65536
+
 /// Puts the units of the probing side together. For `Semi` and `Anti` there is no list on the right.
 pub fn pairs<K: Key + std.Copy>(how: How, ix: Lookup<K>, move parts: Vec<Met>) -> Pairs needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
     let begins: Vec<u64> = [0]       // the first row of each unit
@@ -560,7 +618,7 @@ pub fn pairs<K: Key + std.Copy>(how: How, ix: Lookup<K>, move parts: Vec<Met>) -
     let right: Vec<u32> = []
     if !only {
         right = Vec.filled(total, 0)
-        std.tasks.par_for_chunks_mut(mut right.view_of_mut(), base.UNIT) { k, mut out => fill<K>(ix, parts, begins, ends, how, true, k * base.UNIT, mut out) }
+        std.tasks.par_for_chunks_mut(mut right.view_of_mut(), LIST) { k, mut out => fill<K>(ix, parts, begins, ends, how, true, k * LIST, mut out) }
     }
     let lone: Vec<u32> = if how is .Full { unmet(ix.rows, right) } else { [] }
     let rows = total + lone.len()
@@ -568,7 +626,7 @@ pub fn pairs<K: Key + std.Copy>(how: How, ix: Lookup<K>, move parts: Vec<Met>) -
     let left: Option<Vec<u32>> = .None
     if !whole || lone.len() > 0 {
         let list: Vec<u32> = Vec.filled(rows, NONE)
-        std.tasks.par_for_chunks_mut(mut list.slice_mut(0, total), base.UNIT) { k, mut out => fill<K>(ix, parts, begins, ends, how, false, k * base.UNIT, mut out) }
+        std.tasks.par_for_chunks_mut(mut list.slice_mut(0, total), LIST) { k, mut out => fill<K>(ix, parts, begins, ends, how, false, k * LIST, mut out) }
         left = .Some(move list)
     }
     base.append<u32>(mut right, lone)

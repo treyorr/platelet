@@ -7,8 +7,9 @@ namespace rows
 const PART_ROWS: u64 = 32768
 const MULTI_PART_ROWS: u64 = 8192
 const MAX_PART_BITS: u64 = 10
-/// Up to this many partial groups, one thread combines them faster than several can.
-const SERIAL_GROUPS: u64 = 65536
+/// Up to this many partial groups, or that many for each partition, one thread combines them faster than several can.
+const SERIAL_GROUPS: u64 = 8192
+const SERIAL_PER_PART: u64 = 64
 
 /// How an output column is made from a group's key and cells.
 @derive(Copy)
@@ -272,7 +273,7 @@ pub fn finish<K: Key + std.Copy>(s: Group<K>, move parts: Vec<Part<K>>) -> Vec<b
         spilled = spilled || p.runs.len() > 0
     }
     if groups == 0 && !spilled && s.types.len() > 0 { return [] }
-    if !spilled && groups <= SERIAL_GROUPS {
+    if !spilled && groups <= std.num.max(SERIAL_GROUPS, SERIAL_PER_PART << s.part_bits) {
         let t = merge_all<K>(parts, s.cells, s.seed)
         if s.types.len() == 0 {
             only_group<K>(mut t.groups, s.cells)

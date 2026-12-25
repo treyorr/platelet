@@ -113,6 +113,6 @@ test "nulls spread over their rows and bitmaps shift" {
     assert out[0] == 7 && out[3] == 8 && out[5] == 9
     let bits: Vec<u64> = [0x8000000000000000, 0b11, 0]
     let shifted: Vec<u64> = [0]
-    assert shift_bits(bits, 63, 3, mut shifted.view_of_mut()) == 3
+    assert base.shift_bits(bits, 63, 3, mut shifted.view_of_mut()) == 3
     assert shifted[0] == 0b111
 }

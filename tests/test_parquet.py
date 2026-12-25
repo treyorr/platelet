@@ -79,6 +79,24 @@ def test_every_type_and_encoding(tmp_path, encoding, pages, size):
     compare(in_micros(TABLE), read(path))
 
 
+# Files with few row groups have their pages opened before the scan, and units are cut inside pages.
+MANY = pa.concat_tables([TABLE] * 9).combine_chunks().append_column("at", pa.array(np.arange(9 * N)))
+
+
+@pytest.mark.parametrize("pages", ["1.0", "2.0"])
+@pytest.mark.parametrize("encoding", ENCODINGS)
+@pytest.mark.parametrize("groups", [17_000, 10**6])
+def test_units_that_share_pages(tmp_path, encoding, pages, groups):
+    path = tmp_path / "f.parquet"
+    pq.write_table(MANY, path, data_page_version=pages, data_page_size=1 << 16, row_group_size=groups, **ENCODINGS[encoding])
+    want = in_micros(MANY)
+    compare(want, read(path))
+    # A test of one column first, whose rows decide which pages of the others are opened.
+    for low, high in ((0, 60_000), (20_000, 20_010), (16_383, 33_000), (44_990, 10**9)):
+        got = pl.read_parquet(path).filter((pl.col("at") >= low) & (pl.col("at") < high)).collect()
+        compare(want[low:high], to_table(got))
+
+
 @pytest.mark.parametrize("pages", ["1.0", "2.0"])
 @pytest.mark.parametrize("codec", ["none", "snappy", "gzip", "zstd", "lz4", "brotli"])
 def test_every_codec(tmp_path, codec, pages):
@@ -268,18 +286,21 @@ SMALL = {
 }
 
 
+@pytest.mark.parametrize("rows", [200, 40_000])
 @pytest.mark.parametrize("name", SMALL)
-def test_damaged_files_fail_with_a_typed_error(tmp_path, name):
+def test_damaged_files_fail_with_a_typed_error(tmp_path, name, rows):
     """In a process of its own, so that a crash is a failure and not the end of the suite."""
     columns, options = SMALL[name]
     good = tmp_path / "good.parquet"
-    pq.write_table(TABLE.select(columns)[:200], good, **options)
+    # The larger ones have small pages, so that the damage hits their headers too, and they are opened before the scan.
+    pq.write_table(MANY.select(columns)[:rows], good, **options, **({} if rows == 200 else {"data_page_size": 2000, "write_batch_size": 200}))
+    times = 400 if rows == 200 else 100
     code = DAMAGE.format(tests=str(Path(__file__).parent))
-    done = subprocess.run([sys.executable, "-c", code, str(good), str(tmp_path / "bad.parquet"), str(random.Random(name).randrange(10**6)), "400"],
+    done = subprocess.run([sys.executable, "-c", code, str(good), str(tmp_path / "bad.parquet"), str(random.Random(name).randrange(10**6)), str(times)],
                           capture_output=True, text=True, timeout=120)
     assert done.returncode == 0, (done.returncode, done.stderr[-3000:])
     read_, refused = map(int, done.stdout.split())
-    assert refused > 100
+    assert refused > (100 if rows == 200 else 10)
 
 
 def test_keys_that_are_numbers_in_one_row_group_and_codes_in_the_next(tmp_path):

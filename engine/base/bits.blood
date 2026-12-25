@@ -56,6 +56,33 @@ pub fn read_bits(src: [u8], from: u64, n: u64, mut out: [u64]) -> u64 {
     set
 }
 
+/// Copies bits `from..from + n` of `src` to the start of `out`, zeroing the rest of the last word.
+/// `src` has a spare word. Answers how many are set.
+@overflow(wrap)
+pub fn shift_bits(src: [u64], from: u64, n: u64, mut out: [u64]) -> u64 {
+    let sh = from & 63
+    let at = from >> 6
+    let set: u64 = 0
+    for i in 0..words(n) {
+        let w = src[at + i] >> sh
+        if sh != 0 { w |= src[at + i + 1] << (64 - sh) }
+        w &= low_bits(n - i * 64)
+        out[i] = w
+        set += w.popcount()
+    }
+    set
+}
+/// Puts the first `n` bits at bit `at` of `out`, which has none there yet and a spare word.
+@overflow(wrap)
+pub fn put_bits(bits: [u64], n: u64, at: u64, mut out: [u64]) {
+    let sh = at & 63
+    for i in 0..words(n) {
+        let w = bits[i] & low_bits(n - i * 64)
+        out[(at >> 6) + i] |= w << sh
+        if sh != 0 { out[(at >> 6) + i + 1] |= w >> (64 - sh) }
+    }
+}
+
 /// Writes the first `n` bits of `bits` to a bitmap at rest from bit `at` on, which is its end.
 @overflow(wrap)
 pub fn append_bits(mut to: Vec<u8>, at: u64, bits: [u64], n: u64) {

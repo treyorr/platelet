@@ -288,8 +288,9 @@ the same few functions, and `exec` holds a tag and picks the source once per bat
 measurable. If units fail, the error of the first one in input order is raised, whatever the timing.
 
 **Units and batches.** The input is cut into fixed *units* of 262,144 rows or fewer: large row groups are cut and small
-ones joined. An input of less than 2 million rows gets smaller units, down to 32,768 rows, so that it still has about eight to sixteen. 32 of them made reading
-Parquet faster yet, but took group-bys of a million rows in memory up to twice as long, because the groups of all units have to be combined. Workers take units from an atomic cursor, which keeps the slower efficiency cores busy without making the
+ones joined. Smaller inputs get smaller units, down to 32,768 rows, so
+that they still have about eight. In a scan of files that only filters, joins or folds, small units cost next to nothing, and there it is about 32. A group-by has to combine the
+groups of all units: with 32 of them it took up to twice as long for a million rows. Workers take units from an atomic cursor, which keeps the slower efficiency cores busy without making the
 fast ones wait. Inside a unit, work runs on *batches* of up to 16,384 rows in buffers each worker reuses, because writing
 10M fresh rows costs two to three times as much as writing the same rows through a reused buffer. A Parquet batch never
 crosses a page, so it is either all dictionary codes or all plain values. What a unit produces is combined in input
@@ -325,6 +326,12 @@ page six times what Polars took. So the page headers of a row group that will be
 where pages end. The pages of different columns need not end together, and in files that Polars writes they never do. A
 strict rule would make such a row group one unit. So a cut may split pages that hold at most 64 KiB more than a quarter of
 what the unit reads. Where there is no such place, the unit grows, up to 2^30 rows.
+
+**Pages that several units need are opened first.** Following pages leaves a table of 150,000 rows in one or two row groups with one or two units, and most
+cores with nothing to do. So if a scan would get fewer than eight units and its columns take at most 64 MiB, it is cut evenly, into units of 16,384 rows or more.
+Its pages are decompressed before that, in parallel and the largest first, and all units read them. The columns that conditions test come first, and a page of another
+column is opened only if a row in it passed. A page that can't be opened is left to the unit that reads it, which reports the error as usual. Larger scans don't
+do this: a page that a worker has just decompressed is still in its cache, and one that was opened early isn't.
 
 **Hashes are seeded.** Every hash of user data mixes in a random number drawn once per process, and maps by name use
 SipHash with the same seed. Otherwise a file could be made whose keys all collide: 200,000 of them took 10 seconds. Results,
@@ -397,13 +404,15 @@ of its rows or more, its keys become a test for the scan of the other, beside th
 held only as far as the query needs it, and its other columns are decoded only where a key was found. If the right
 side is a plan with joins or groups of its own, the test becomes a filter at that plan's end and moves as any other does, so a `group_by` there never sees rows
 whose groups no one asks for. Of several keys, one that alone tells more than half of the rows is tested first. For integers within 256 places
-for each key, or 8 for each row that asks, the test is a bitmap. A guess can cost time but never changes the result, and it depends on nothing but the plan and the input. The left
+for each key, or 8 for each row that asks, the test is a bitmap. Where the held side is only good for such a test, each unit
+keeps its keys as a bitmap at once if that takes less room than the numbers. A guess can cost time but never changes the result, and it depends on nothing but the plan and the input. The left
 side of a left or full join keeps the rows that match nothing, and `validate` looks at all rows, so those stay. A semi or anti
 join whose left side is the larger one is nothing but such a test, and holds none of its rows.
 
 What comes out is a list of row numbers for each side, and no column is touched until a step reads it. A left join in which every row finds
 at most one has no list for the left. The lists' length is counted before they are allocated, so a join with more rows
-than a `u32` can number fails with `UnsupportedError` at once.
+than a `u32` can number fails with `UnsupportedError` at once. When joins follow each other, the lists of the earlier ones are
+rewritten through the new ones, in parallel pieces of 65,536 rows.
 
 **Out of core.** Scans, filters, projections and low-cardinality aggregates run in memory that doesn't grow with
 the input. High-cardinality group-by, join builds and sort hold their data, and `explain()` says so. We

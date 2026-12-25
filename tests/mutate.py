@@ -189,6 +189,16 @@ MUTATIONS = [
              "if done.is_err() || m.slots[i].bad.any { return [] }", "if done.is_err() { return [] }"),
     Mutation("entry_two", "a test of two columns is done by the entries of one",
              "if found.is_some() || prog.ops[i].ty is .Boolean { return .None }", "if prog.ops[i].ty is .Boolean { return .None }"),
+    Mutation("marks_begin", "every batch of a unit gets the marks of the first",
+             "m.kept = base.shift_bits(marks, at, m.rows,", "m.kept = base.shift_bits(marks, 0, m.rows,"),
+    Mutation("lent_stale", "a chunk is read with the dictionary of the one before",
+             "let known = pages.data.len() > 0 && r.chunk == c.start + 1 && (", "let known = pages.data.len() > 0 && r.chunk != 0 && ("),
+    Mutation("bits_place", "the bitmap of a unit's keys lands where the whole begins",
+             "let (a, b) = ((from - first) / 64, (from - start) / 64)", "let (a, b) = ((from - first) / 64, 0u64)"),
+    Mutation("bits_spelled", "a bitmap that is turned back into keys forgets where its words are",
+             "s.plain(start_of(h.low) + w * 64 + left.trailing_zeros())", "s.plain(start_of(h.low) + left.trailing_zeros())"),
+    Mutation("picks_part", "every part of a list is looked up from the start",
+             "list.view_of()[k * PICKS..k * PICKS + out.len()]", "list.view_of()[0..out.len()]"),
 ]
 
 

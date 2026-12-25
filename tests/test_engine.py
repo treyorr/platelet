@@ -326,3 +326,23 @@ def test_different_values_of_groups(pl, groups):
         got = pa.table((f.group_by(*by).agg(*mine) if by else f.select(*mine)).collect())
         want = (g.group_by(*by, maintain_order=True).agg(*theirs) if by else g.select(*theirs)).to_arrow()
         assert got.cast(want.schema).combine_chunks().equals(want.combine_chunks())
+
+
+@pytest.mark.parametrize("type", [pa.int64(), pa.int32(), pa.uint64(), pa.date32()])
+@pytest.mark.parametrize("gap", [0, 1_000_003, 500_000_000])
+def test_semi_and_anti_joins_with_keys_in_clusters(pl, type, gap):
+    """Each part of the keys that lie close to each other becomes a bitmap of its own. Those are put together, or, if they lie too far apart, undone."""
+    n = 100_000
+    rng = np.random.default_rng(gap)
+    low = 0 if type == pa.uint64() else -70_000
+    there = np.concatenate([rng.integers(low, low + 40_000, n) + k * gap for k in range(3)])
+    asked = np.concatenate([rng.integers(low - 100, low + 40_100, 500).clip(low) + k * gap for k in range(4)])
+    if type in (pa.int32(), pa.date32()):
+        there, asked = there.astype("i4"), asked.astype("i4")
+    left = pa.table({"k": pa.array(asked).cast(type), "row": np.arange(len(asked))})
+    right = pa.table({"k": pa.array(there).cast(type)})
+    found = np.isin(asked, there)
+    assert 0 < found.sum() < len(asked)
+    for how, rows in (("semi", found), ("anti", ~found)):
+        got = pl.from_arrow(left).join(pl.from_arrow(right), on="k", how=how)
+        assert pa.table(got.collect())["row"].to_pylist() == np.flatnonzero(rows).tolist()

@@ -58,8 +58,8 @@ fn Flow.lane_at(f: Flow, op: u64) -> u64 { if f.prog.ops[op].act is .Lane(x) { x
 /// Whether all rows are in memory, so that every column has all of them.
 fn Flow.settled(f: Flow) -> bool { f.kind is .Nothing || (f.kind is .Table && f.tests.len() == 0) }
 
-/// Opens the source and runs `work` on it. Units are to be `full` where each makes a block or a row group, and otherwise as many as suit the input.
-fn with_input<T>(f: Flow, st: Store, outs: [Emit], full: bool, work: (Stage, Input) -> Result<T, base.Error>) -> T needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+/// Opens the source and runs `work` on it. `grain` says how it is cut.
+fn with_input<T>(f: Flow, st: Store, outs: [Emit], grain: base.Grain, work: (Stage, Input) -> Result<T, base.Error>) -> T needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let g = Stage.of(f.prog, f.tests, outs)
     if f.kind is .Parquet || f.kind is .Csv {
         let sources = f.file.open(st)?
@@ -69,8 +69,9 @@ fn with_input<T>(f: Flow, st: Store, outs: [Emit], full: bool, work: (Stage, Inp
                 let (what, them) = if sources.len() == 1 { (f.file.shown(), "it was scanned: its columns are different now\n  scan it again") } else { ("the files", "they were scanned: their columns are different now\n  scan them again") }
                 fail base.Error { class: "ParseError", text: "$what changed after $them" }
             }
-            files.project(g.columns, g.filter.bounds, full)?
-            let s = Input { indexes: st.indexes, kind: f.kind, files: move files, table: base.TableScan.of([], [], 0, full) }
+            files.project(g.columns, g.filter.bounds, grain)?
+            let all: Vec<Files> = [move files]
+            let s = Input { indexes: st.indexes, kind: f.kind, files: all, opened: [], table: base.TableScan.of([], [], 0, grain) }
             work(g, s)?
         }
         close_all(sources)
@@ -85,7 +86,8 @@ fn with_input<T>(f: Flow, st: Store, outs: [Emit], full: bool, work: (Stage, Inp
     }
     let views: Vec<base.ColumnView> = [piece_view(st, x.0, x.1) for x in all]
     let shelves: Vec<base.Shelf> = [base.Shelf.of(layouts[i], f.rel.parts[i].width, views.view_of()[ends[i]..ends[i + 1]], f.rel.parts[i].picked is .Some(_), picks_of(st, f.rel.parts[i])) for i in 0..layouts.len()]
-    let s = Input { indexes: st.indexes, kind: .Table, table: base.TableScan.of(shelves, [f.rel.cols[c] for c in g.columns], f.rel.rows, full), files: Files.none([]) }
+    let spots: Vec<base.Spot> = [f.rel.cols[c] for c in g.columns]
+    let s = Input { indexes: st.indexes, kind: .Table, table: base.TableScan.of(shelves, spots, f.rel.rows, grain), files: [], opened: [] }
     work(g, s)?
 }
 
@@ -99,7 +101,7 @@ fn keep(f: Flow, st: Store, outs: [Emit], fields: Vec<base.Field>, limit: u64) -
     check_types(fields)?
     let plain = f.kind is .Table && f.tests.len() == 0
     for e in outs { plain = plain && f.prog.ops[e.op].act is .Lane(_) && f.prog.ops[e.op].ty == e.ty }
-    let blocks = with_input<Vec<base.Block>>(f, st, outs, f.kind is .Table && f.tests.len() == 0) { g, s => try {
+    let blocks = with_input<Vec<base.Block>>(f, st, outs, if f.kind is .Table && f.tests.len() == 0 { .Full } else { .Fine }) { g, s => try {
         if plain {
             let lanes: Vec<u64> = [if g.prog.ops[e.op].act is .Lane(x) { g.place[x] } else { 0 } for e in outs]
             if move s.table.save(lanes, limit)? is .Some(done) { return .Ok(move done) }

@@ -37,6 +37,7 @@ pub trait Key {
     fn views(ks: [Self]) -> Vec<base.View> from {};
     /// A key that is a number.
     fn number(k: Self) -> u64;
+    fn of_number(n: u64) -> Self;
 }
 @inline(always)
 @overflow(wrap)
@@ -70,6 +71,7 @@ impl Key for u64 {
     fn views(ks: [u64]) -> Vec<base.View> { [] }
     @inline(always)
     fn number(k: u64) -> u64 { k }
+    fn of_number(n: u64) -> u64 { n }
 }
 impl Key for base.View {
     @inline(always)
@@ -105,6 +107,7 @@ impl Key for base.View {
     fn words(ks: [base.View]) -> Vec<u64> { [] }
     fn views(ks: [base.View]) -> Vec<base.View> { ks.to_vec() }
     fn number(k: base.View) -> u64 { 0 }
+    fn of_number(n: u64) -> base.View { base.NO_VIEW }
 }
 
 /// Whether bit `i` is set, for bitmaps that aren't empty.

@@ -119,8 +119,15 @@ fn Rel.slice(mut r: Rel, mut st: Store, from: u64, n: u64) {
     r.rows = n
 }
 
+/// Rows of a list that a worker looks up at once.
+const PICKS: u64 = 65536
+@inline(never)
+fn pick_through(picks: [u32], list: [u32], mut out: [u32]) requires list.len == out.len {
+    for i in 0..out.len() { out[i] = if list[i] == base.NOWHERE { base.NOWHERE } else { picks[list[i].to_u64()] } }
+}
+
 /// The rows that a list names, in its order.
-fn Rel.pick(mut r: Rel, mut st: Store, move list: Vec<u32>) {
+fn Rel.pick(mut r: Rel, mut st: Store, move list: Vec<u32>) needs { std.tasks.Tasks } {
     r.rows = list.len()
     let known: Vec<(u64, u64)> = []
     let fresh = false
@@ -129,7 +136,8 @@ fn Rel.pick(mut r: Rel, mut st: Store, move list: Vec<u32>) {
             let done: Option<u64> = .None
             for k in known { if k.0 == i { done = .Some(k.1) } }
             if done is .None {
-                let through: Vec<u32> = [if x == base.NOWHERE { x } else { st.picks[i][x.to_u64()] } for x in list]
+                let through: Vec<u32> = Vec.filled(list.len(), 0)
+                std.tasks.par_for_chunks_mut(mut through.view_of_mut(), PICKS) { k, mut out => pick_through(st.picks[i], list.view_of()[k * PICKS..k * PICKS + out.len()], mut out) }
                 st.picks.push(move through)
                 known.push((i, st.picks.len() - 1))
                 done = .Some(st.picks.len() - 1)

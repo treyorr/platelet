@@ -27,7 +27,7 @@ fn write(mut f: Flow, mut st: Store, step: Node) needs { std.sys.Fs, std.tasks.T
             if st.dry { return }
             check_types(fields)?
             let press = parquet.Press.new(base.NewFile.create(path)?, sink)
-            let done = try with_input<()>(f, st, outs, true) { g, s => try {
+            let done = try with_input<()>(f, st, outs, .Full) { g, s => try {
                 let units = base.Queue.of(s.units())
                 let _ = base.in_order(std.tasks.run_workers(units.width()) { _ => parquet_worker(g, s, sink, press, units) })?
             } }
@@ -39,7 +39,7 @@ fn write(mut f: Flow, mut st: Store, step: Node) needs { std.sys.Fs, std.tasks.T
             let press = platelet.csv.Press.new(base.NewFile.create(path)?)
             let done = try {
                 sink.head(press)?
-                with_input<()>(f, st, outs, true) { g, s => try {
+                with_input<()>(f, st, outs, .Full) { g, s => try {
                     let units = base.Queue.of(s.units())
                     let _ = base.in_order(std.tasks.run_workers(units.width()) { _ => csv_worker(g, s, sink, press, units) })?
                 } }?
@@ -59,7 +59,7 @@ fn parquet_worker(g: Stage, s: Input, sink: parquet.Write, press: parquet.Press,
     while units.take() is .Some(i) {
         base.wait_while(units) { => press.full(i) }
         out.put(units, i, try {
-            press.give(i, run_unit<parquet.WriteWorker, Vec<parquet.Part>, parquet.Write>(g, s, sink, i, mut c, mut m, mut w)?)?
+            press.give(i, run_unit<parquet.WriteWorker, Vec<parquet.Part>, parquet.Write>(g, s, sink, i, [], mut c, mut m, mut w)?)?
             true
         })
     }
@@ -74,7 +74,7 @@ fn csv_worker(g: Stage, s: Input, sink: platelet.csv.Write, press: platelet.csv.
     while units.take() is .Some(i) {
         base.wait_while(units) { => press.full(i) }
         out.put(units, i, try {
-            press.give(i, run_unit<platelet.csv.WriteWorker, Vec<u8>, platelet.csv.Write>(g, s, sink, i, mut c, mut m, mut w)?)?
+            press.give(i, run_unit<platelet.csv.WriteWorker, Vec<u8>, platelet.csv.Write>(g, s, sink, i, [], mut c, mut m, mut w)?)?
             true
         })
     }

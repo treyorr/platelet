@@ -5,7 +5,8 @@ Ratios are platelet / Polars unless a line says otherwise, so above 1 is worse. 
 
 ## State
 
-Blood 0.0.23. Against the engine at the start of the branch (`bench/ab.py`, new time / old time): PDS-H SF 10 0.91, SF 1 0.92, core suite 0.99.
+Blood 0.0.23. Against the engine at the start of the branch (`bench/ab.py`, new time / old time): PDS-H SF 10 0.89, SF 1 0.87, core suite 1.00
+(products of the milestones below).
 The published comparison with Polars in `docs/benchmarks.md` is still that of 0.1.0 (SF 10 time 0.90, SF 1 time 1.02).
 
 ## How to measure
@@ -49,3 +50,24 @@ state to the next. `engine/zstd` needs 3.2 to 3.8 ns. New time / old time:
 
 Tried and dropped: decoding the sequences of four blocks in lockstep, and copying afterwards. It hides the latency, but needs about 100 instructions per
 sequence instead of 65. It broke even on the fast cores and would lose on the slow ones.
+
+### Small inputs: pages opened first, smaller units, keys as bitmaps
+
+Kept. At SF 1 cores stood idle for 153 of 495 ms, 68 of them in scans of tables with one to four row groups, because no unit can start inside a page
+without decompressing it again. Now such a scan opens its pages first and all units share them. Units of scans that don't group are smaller, the keys of
+a side that only filters become a bitmap in each unit, and the row lists of joins are rewritten in parallel. New time / old time:
+
+| | time | peak memory | worst query | best query |
+|---|--:|--:|--:|--:|
+| PDS-H, SF 1 | 0.948 | 1.01 | 1.049 (q20) | 0.650 (q22) |
+| PDS-H, SF 10 | 0.975 | 0.99 | 1.104 (q6, best time 1.061) | 0.826 (q2) |
+| 25 core queries | 1.011 (best time 0.999) | 1.00 | 1.069 (spike_nulls, best time 1.033) | 0.976 (csv) |
+
+q13 needs 11% more memory at SF 1.
+
+Tried and dropped:
+- 32 units for every input. Group-bys of a million rows in memory took up to 1.78 times as long, as their groups have to be combined.
+- Opening pages first whenever there would be fewer than 24 units. A group-by of a million rows in row groups of 100,000 took 1.6 to 2 times as long: the
+  opened pages leave the cache and take new memory. The limit is eight.
+- Combining groups on one thread only up to 8,192 partial groups. It helps a million rows with many groups, but `scan_mem` (50M rows, 100 groups) took 5.5%
+  longer: several threads had to visit 1,024 partitions of 191 units for 19,000 groups. The limit now also grows with the number of partitions.
