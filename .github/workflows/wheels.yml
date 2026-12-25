@@ -18,7 +18,9 @@ jobs:
       matrix:
         include:
           - {platform: macos-arm64, runner: macos-15, processes: 3}
-          - {platform: linux-x86_64, runner: ubuntu-24.04, processes: 4, arch: x86_64}
+          # The four processors of this runner are two cores with two threads each. With four processes, a test that
+          # limits the time 40,000 columns take, 0.2 s on a laptop, took over its 5 s; so two.
+          - {platform: linux-x86_64, runner: ubuntu-24.04, processes: 2, arch: x86_64}
           - {platform: linux-aarch64, runner: ubuntu-24.04-arm, processes: 4, arch: aarch64}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
