@@ -16,7 +16,7 @@ fn target_of(step: Node) -> Target fails { base.Error } {
 }
 
 /// Runs a flow into a file, and leaves its columns without rows. The file is created first, so that a bad path fails before
-/// the work, not after it. What a unit leaves is written as soon as those before it are.
+/// the work, not after it. What a unit leaves is written as soon as the length of what comes before it is known.
 fn write(mut f: Flow, mut st: Store, step: Node) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let all: Vec<u64> = [i for i in 0..f.ops.len()]
     let fields = f.cols.fields.clone()
@@ -27,56 +27,106 @@ fn write(mut f: Flow, mut st: Store, step: Node) needs { std.sys.Fs, std.tasks.T
             if st.dry { return }
             check_types(fields)?
             let press = parquet.Press.new(base.NewFile.create(path)?, sink)
-            let done = try with_input<()>(f, st, outs, .Full) { g, s => try {
-                let units = base.Queue.of(s.units())
-                let _ = base.in_order(std.tasks.run_workers(units.width()) { _ => parquet_worker(g, s, sink, press, units) })?
-            } }
+            let done = try with_input<()>(f, st, outs, .Fine) { g, s => try { write_parquet(g, s, fields, sink, press)? } }
             press.finish(sink, move done)?
         },
         .Csv { path, separator, header } => {
             let sink = platelet.csv.Write.new(fields, separator, header)?
             if st.dry { return }
-            let press = platelet.csv.Press.new(base.NewFile.create(path)?)
-            let done = try {
-                sink.head(press)?
-                with_input<()>(f, st, outs, .Full) { g, s => try {
-                    let units = base.Queue.of(s.units())
-                    let _ = base.in_order(std.tasks.run_workers(units.width()) { _ => csv_worker(g, s, sink, press, units) })?
-                } }?
-            }
-            press.finish(move done)?
+            let press = base.Press.new(base.NewFile.create(path)?, sink.head())
+            let done = try with_input<()>(f, st, outs, .Fine) { g, s => try { write_csv(g, s, sink, press)? } }
+            press.finish(move done) { _ => [] }?
         },
     }
     let part = st.add(base.Table { fields: move fields, blocks: [] })
     f = Flow.over(st, Rel.of(move part))
 }
-// The same twice: Blood has no way yet to hand workers a function that writes.
-fn parquet_worker(g: Stage, s: Input, sink: parquet.Write, press: parquet.Press, units: base.Queue) -> base.Lot<bool> needs { std.sys.Fs, base.Caller } {
+/// How many workers to start. There is more to do than the units, but a few rows aren't worth waking everyone.
+fn hands(s: Input) -> u64 needs { std.tasks.Tasks } { if s.total() < CROWD { 1 } else { std.tasks.Tasks.width() } }
+const CROWD: u64 = 32768
+
+fn write_parquet(g: Stage, s: Input, fields: [base.Field], sink: parquet.Write, press: parquet.Press) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let units = base.Queue.of(s.units())
+    press.begin(units.n)
+    let opened: Vec<parquet.Opened> = []
+    let marks: Vec<Vec<u64>> = []
+    prepare(g, s, 0, units.n, mut opened, mut marks)?
+    let t = s.with(opened)
+    let keep = base.Keep { types: [f.ty for f in fields], most: base.UNIT }
+    let _ = base.in_order(std.tasks.run_workers(hands(s)) { _ => parquet_worker(g, t, keep, sink, marks, press, units) })?
+}
+fn write_csv(g: Stage, s: Input, sink: platelet.csv.Write, press: base.Press) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let units = base.Queue.of(s.units())
+    press.expect(units.n)
+    let opened: Vec<parquet.Opened> = []
+    let marks: Vec<Vec<u64>> = []
+    prepare(g, s, 0, units.n, mut opened, mut marks)?
+    let t = s.with(opened)
+    let _ = base.in_order(std.tasks.run_workers(hands(s)) { _ => csv_worker(g, t, sink, marks, press, units) })?
+}
+fn marks_for(marks: [Vec<u64>], i: u64) -> [Vec<u64>] from { marks } { if marks.len() > 0 { marks[i..i + 1] } else { marks } }
+
+// The same twice: Blood has no way yet to hand workers a function that writes. What was begun is finished before a worker takes another unit. When there are no more
+// units, everybody helps with what is left.
+fn parquet_worker(g: Stage, s: Input, keep: base.Keep, sink: parquet.Write, marks: [Vec<u64>], press: parquet.Press, units: base.Queue) -> base.Lot<bool> needs { std.sys.Fs, base.Caller } {
     let out = base.Lot.new<bool>()
     let c = s.cursor()
     let m = g.machine()
-    let w = base.Sink.start<parquet.Write>(sink)
-    while units.take() is .Some(i) {
-        base.wait_while(units) { => press.full(i) }
-        out.put(units, i, try {
-            press.give(i, run_unit<parquet.WriteWorker, Vec<parquet.Part>, parquet.Write>(g, s, sink, i, [], mut c, mut m, mut w)?)?
-            true
-        })
+    let w = base.Sink.start<base.Keep>(keep)
+    let e = sink.encoder()
+    let mine: Option<u64> = .None
+    loop {
+        match move press.work(units.over(), mut e) {
+            .Ok(did) => if did { continue },
+            .Err(x) => {
+                let (i, why) = move x
+                out.spoil(units, i, move why)
+                continue
+            },
+        }
+        if mine is .None { mine = units.grab() }
+        if mine is .Some(i) {
+            if !press.full(i) || units.over() {
+                mine = .None
+                out.put(units, i, try {
+                    press.give(i, run_unit<base.KeepWorker, Vec<base.Block>, base.Keep>(g, s, keep, i, marks_for(marks, i), mut c, mut m, mut w)?)
+                    true
+                })
+                continue
+            }
+        } else if press.idle() || units.over() { break }
+        base.nap()
     }
     c.leave()
     out
 }
-fn csv_worker(g: Stage, s: Input, sink: platelet.csv.Write, press: platelet.csv.Press, units: base.Queue) -> base.Lot<bool> needs { std.sys.Fs, base.Caller } {
+fn csv_worker(g: Stage, s: Input, sink: platelet.csv.Write, marks: [Vec<u64>], press: base.Press, units: base.Queue) -> base.Lot<bool> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } {
     let out = base.Lot.new<bool>()
+    let room = 2 * std.tasks.Tasks.width()
     let c = s.cursor()
     let m = g.machine()
     let w = base.Sink.start<platelet.csv.Write>(sink)
-    while units.take() is .Some(i) {
-        base.wait_while(units) { => press.full(i) }
-        out.put(units, i, try {
-            press.give(i, run_unit<platelet.csv.WriteWorker, Vec<u8>, platelet.csv.Write>(g, s, sink, i, [], mut c, mut m, mut w)?)?
-            true
-        })
+    let mine: Option<u64> = .None
+    loop {
+        match move try press.write(units.over()) {
+            .Ok(did) => if did { continue },
+            .Err(why) => {
+                out.spoil(units, 0, move why)
+                continue
+            },
+        }
+        if mine is .None { mine = units.grab() }
+        if mine is .Some(i) {
+            if !press.full(i, room) || units.over() {
+                mine = .None
+                out.put(units, i, try {
+                    press.put(i, run_unit<platelet.csv.WriteWorker, Vec<Vec<u8>>, platelet.csv.Write>(g, s, sink, i, marks_for(marks, i), mut c, mut m, mut w)?)
+                    true
+                })
+                continue
+            }
+        } else if press.idle() || units.over() { break }
+        base.nap()
     }
     c.leave()
     out

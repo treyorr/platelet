@@ -12,13 +12,20 @@ pub struct Queue {
 pub fn Queue.of(n: u64) -> Queue {
     Queue { next: std.sync.CachePadded { value: Atomic.new(0u64) }, done: std.sync.CachePadded { value: Atomic.new(0u64) }, failed: Atomic.new(false), idle: std.sync.WaitFlag.new(), n }
 }
-/// How long the caller's thread sleeps between two looks at whether to stop.
-const NAP: u64 = 30000000
-pub fn Queue.take(q: Queue) -> Option<u64> needs { Caller } {
+/// The next number, if there is one, without waiting for the others at the end.
+pub fn Queue.grab(q: Queue) -> Option<u64> needs { Caller } {
     if !Caller.stopped() && !q.failed.load(.Relaxed) {
         let i = q.next.value.fetch_add(1, .Relaxed)
         if i < q.n { return .Some(i) }
     }
+    .None
+}
+/// Whether it doesn't matter any more what the workers make.
+pub fn Queue.over(q: Queue) -> bool needs { Caller } { q.failed.load(.Relaxed) || Caller.stopped() || std.tasks.scope_cancelled() }
+/// How long the caller's thread sleeps between two looks at whether to stop.
+const NAP: u64 = 30000000
+pub fn Queue.take(q: Queue) -> Option<u64> needs { Caller } {
+    if q.grab() is .Some(i) { return .Some(i) }
     // The last worker to get here finds nothing under way.
     if q.done.value.load(.SeqCst) >= std.num.min(q.next.value.load(.SeqCst), q.n) { q.idle.notify_all() }
     // A worker that trapped never finishes what it took. The scope that they all run in knows, and passes the trap on.
@@ -36,12 +43,15 @@ pub fn Lot.new<T>() -> Lot<T> { Lot<T> { done: [], bad: .None } }
 pub fn Lot.put<T>(mut l: Lot<T>, q: Queue, i: u64, move r: Result<T, Error>) {
     match move r {
         .Ok(x) => l.done.push((i, move x)),
-        .Err(e) => {
-            q.failed.store(true, .Relaxed)
-            l.bad = .Some((i, move e))
-        },
+        .Err(e) => l.spoil(q, i, move e),
     }
     let _ = q.done.value.fetch_add(1, .SeqCst)
+}
+
+/// A failure of something that has no number of its own, but belongs to number `i`.
+pub fn Lot.spoil<T>(mut l: Lot<T>, q: Queue, i: u64, move e: Error) {
+    q.failed.store(true, .Relaxed)
+    if (if l.bad is .Some(b) { i < b.0 } else { true }) { l.bad = .Some((i, move e)) }
 }
 
 /// Everything the workers made, in the order of the numbers, or the failure with the lowest number, which is the

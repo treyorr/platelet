@@ -1,9 +1,10 @@
 /// The sink that writes a CSV file.
 namespace platelet.csv
 
-/// Rows as text. The parts are the text of each unit, for `finish`.
+/// Rows as text, in pieces of about `PIECE` bytes.
 pub struct Write { fields: Vec<base.Field>, sep: u8, header: bool, awkward: bool }     // awkward: numbers may hold the separator
-pub struct WriteWorker { text: std.bytes.Bytes, columns: Vec<base.Register>, raw: str }
+const PIECE: u64 = 1048576
+pub struct WriteWorker { done: Vec<Vec<u8>>, text: std.bytes.Bytes, columns: Vec<base.Register>, raw: str }
 
 /// `separator` is one byte, neither a quote nor a newline.
 pub fn Write.new(fields: [base.Field], separator: str, header: bool) -> Write fails { base.Error } {
@@ -19,8 +20,8 @@ pub fn Write.new(fields: [base.Field], separator: str, header: bool) -> Write fa
     Write { fields: fields.to_vec(), sep, header, awkward }
 }
 
-impl base.Sink<WriteWorker, Vec<u8>> for Write {
-    fn start(s: Write) -> WriteWorker { WriteWorker { text: std.bytes.Bytes.new(), columns: [base.Register.new() for _ in s.fields], raw: "" } }
+impl base.Sink<WriteWorker, Vec<Vec<u8>>> for Write {
+    fn start(s: Write) -> WriteWorker { WriteWorker { done: [], text: std.bytes.Bytes.new(), columns: [base.Register.new() for _ in s.fields], raw: "" } }
     fn open(s: Write, mut w: WriteWorker) { w.text.clear() }
     fn take(s: Write, mut w: WriteWorker, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } {
         for i in 0..lanes.len() { lanes[i].load(mut w.columns[i]) }
@@ -45,8 +46,17 @@ impl base.Sink<WriteWorker, Vec<u8>> for Write {
             }
             w.text.push_byte('\n')
         }
+        if w.text.len() >= PIECE { w.cut() }
     }
-    fn close(s: Write, mut w: WriteWorker) -> Vec<u8> fails { base.Error } { w.text.view_of().to_vec() }
+    fn close(s: Write, mut w: WriteWorker) -> Vec<Vec<u8>> fails { base.Error } {
+        if w.text.len() > 0 { w.cut() }
+        std.mem.take(mut w.done)
+    }
+}
+
+fn WriteWorker.cut(mut w: WriteWorker) {
+    let next = std.bytes.Bytes.with_capacity(w.text.len() + w.text.len() / 8)
+    w.done.push(std.bytes.Bytes.into_vec(std.mem.replace(mut w.text, move next)))
 }
 
 fn put_value(mut to: std.bytes.Bytes, f: base.Field, x: u64, mut raw: str) {
@@ -82,27 +92,14 @@ fn quote_from(mut to: std.bytes.Bytes, from: u64, sep: u8) {
     put_text(mut to, b, sep)
 }
 
-/// Writes the text of the units one after another, and puts the file in its place. Whoever has one calls `finish`.
-pub linear struct Press { file: base.NewFile, texts: base.Turns<Vec<u8>>, room: u64 }
-pub fn Press.new(move file: base.NewFile) -> Press needs { std.tasks.Tasks } { Press { file: move file, texts: base.Turns.new<Vec<u8>>(), room: 2 * std.tasks.Tasks.width() } }
-pub fn Press.full(d: Press, i: u64) -> bool { d.texts.full(i, d.room) }
-pub fn Press.give(d: Press, i: u64, move p: Vec<u8>) needs { std.sys.Fs } fails { base.Error } {
-    if !d.texts.put(i, move p) { return }
-    while d.texts.next() is .Some(text) { d.file.write(text)? }
-}
-pub fn Write.head(s: Write, to: Press) needs { std.sys.Fs } fails { base.Error } {
-    if !s.header { return }
+/// The names of the columns, if they are asked for, as the file begins.
+pub fn Write.head(s: Write) -> Vec<u8> {
+    if !s.header { return [] }
     let head = std.bytes.Bytes.new()
     for i in 0..s.fields.len() {
         if i > 0 { head.push_byte(s.sep) }
         put_text(mut head, std.bytes.of_str(s.fields[i].name), s.sep)
     }
     head.push_byte('\n')
-    to.file.write(head)?
-}
-/// `done` says how it went. After a failure nothing is left of the file.
-pub fn Press.finish(move p: Press, move done: Result<(), base.Error>) needs { std.sys.Fs } fails { base.Error } {
-    let Press { file, texts, .. } = move p
-    texts.end()
-    file.settle(move done)?
+    std.bytes.Bytes.into_vec(move head)
 }

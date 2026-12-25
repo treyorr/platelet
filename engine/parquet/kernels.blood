@@ -1,0 +1,248 @@
+/// The kernels of the writer: limits, dictionaries and codes.
+namespace parquet
+
+/// The most entries of a dictionary. After `TRIAL` values, one with more than half as many entries is given up.
+const ENTRIES: u64 = 65536
+const TRIAL: u64 = 8192
+const SIGN: u64 = 0x8000000000000000
+
+/// The least and the greatest of some values, as numbers that sort as the values do. `odd` says that one of them is NaN.
+@derive(Copy)
+struct Range { low: u64, high: u64, odd: bool }
+
+/// Numbers of this type as unsigned ones that sort the same way. Floats of 32 bits move up, so that both widths have their sign at the top. Zeros of the two signs are
+/// neighbours.
+@inline(always)
+@overflow(wrap)
+fn key_of(ty: base.Type, x: u64) -> u64 {
+    match ty.kind() {
+        .Int => x ^ SIGN,
+        .Float => {
+            let up = if ty is .Float32 { x << 32 } else { x }
+            up ^ (0 - (up >> 63) | SIGN)
+        },
+        _ => x,
+    }
+}
+/// The value that has this key.
+@overflow(wrap)
+fn of_key(ty: base.Type, k: u64) -> u64 {
+    match ty.kind() {
+        .Int => k ^ SIGN,
+        .Float => {
+            let up = if k >= SIGN { k ^ SIGN } else { k ^ std.u64.MAX }
+            if ty is .Float32 { up >> 32 } else { up }
+        },
+        _ => k,
+    }
+}
+
+/// The limits of numbers, of which there is one at least.
+@inline(never)
+@overflow(wrap)
+fn range_of(ty: base.Type, xs: [u64]) -> Range {
+    match ty.kind() {
+        .Int => range_with(xs, SIGN),
+        .Float => range_of_floats(xs, if ty is .Float32 { 32 } else { 0 }),
+        _ => range_with(xs, 0),
+    }
+}
+@inline(always)
+fn range_with(xs: [u64], flip: u64) -> Range {
+    let low = std.u64.MAX
+    let high: u64 = 0
+    for x in xs {
+        let k = x ^ flip
+        low = std.num.min(low, k)
+        high = std.num.max(high, k)
+    }
+    Range { low, high, odd: false }
+}
+/// The keys of `key_of`. NaN is beyond infinity on either side.
+@inline(always)
+@overflow(wrap)
+fn range_of_floats(xs: [u64], up: u64) -> Range {
+    let low = std.u64.MAX
+    let high: u64 = 0
+    for x in xs {
+        let y = x << up
+        let k = y ^ (0 - (y >> 63) | SIGN)
+        low = std.num.min(low, k)
+        high = std.num.max(high, k)
+    }
+    let top: u64 = if up == 0 { 0x7ff0000000000000 } else { 0x7f80000000000000 }
+    Range { low, high, odd: high > (top | SIGN) || low < (top ^ 0x7fffffffffffffff) }
+}
+
+/// Where a value is in the hash table of a dictionary, or a free place.
+@derive(Copy)
+struct Seat<T> { x: T, code: u32 }     // a code plus one, or zero
+
+/// A value that a dictionary can hold.
+trait Entry {
+    fn hash(x: Self, heap: [u8], seed: base.Seed) -> u64;
+    fn same(x: Self, y: Self, heap: [u8]) -> bool;
+}
+@inline(always) @overflow(wrap) fn mix_u64(a: u64, b: u64) -> u64 { a.wrapping_mul(b) ^ a.mul_hi(b) }
+impl Entry for u64 {
+    @inline(always) fn hash(x: u64, heap: [u8], seed: base.Seed) -> u64 { mix_u64(x ^ seed.a, seed.b) }
+    @inline(always) fn same(x: u64, y: u64, heap: [u8]) -> bool { x == y }
+}
+impl Entry for base.View {
+    @inline(always) fn hash(x: base.View, heap: [u8], seed: base.Seed) -> u64 { base.View.hash(x, heap, seed) }
+    @inline(always) fn same(x: base.View, y: base.View, heap: [u8]) -> bool { base.View.same(x, heap, y, heap) }
+}
+
+/// Looks for the different values among `xs`. `codes` gets the entry of each, unless there are too many: then a
+/// dictionary doesn't pay, and the answer is false. Entries are in the order they come, whatever the seed, and each is the number of the first value that is it.
+@inline(never)
+@overflow(wrap)
+fn find_entries<T: Entry + std.Copy + std.Storable>(xs: [T], none: T, heap: [u8], seed: base.Seed, mut seats: Vec<Seat<T>>, mut entries: Vec<u32>, mut codes: Vec<u32>) -> bool {
+    entries.clear()
+    base.grow(mut codes, xs.len(), 0)
+    let size: u64 = 1024
+    let empty = Seat<T> { x: none, code: 0 }
+    seats = Vec.filled(size, empty)
+    let out = codes.slice_mut(0, xs.len())
+    for i in 0..xs.len() {
+        let x = xs[i]
+        let at = Entry.hash<T>(x, heap, seed) & (size - 1)
+        while seats[at].code != 0 && !Entry.same<T>(seats[at].x, x, heap) { at = (at + 1) & (size - 1) }
+        let code = seats[at].code
+        if code == 0 {
+            if !another(i, entries.len()) { return false }
+            entries.push(i.to_u32())
+            code = entries.len().to_u32()
+            seats[at] = Seat<T> { x, code }
+            if entries.len() * 2 > size {
+                size *= 4
+                let old = std.mem.take(mut seats)
+                let more: Vec<Seat<T>> = Vec.filled(size, empty)
+                for k in 0..old.len() {
+                    if old[k].code == 0 { continue }
+                    let to = Entry.hash<T>(old[k].x, heap, seed) & (size - 1)
+                    while more[to].code != 0 { to = (to + 1) & (size - 1) }
+                    more[to] = old[k].clone()
+                }
+                seats = move more
+            }
+        }
+        out[i] = code - 1
+    }
+    entries.len() > 0
+}
+/// Whether value `i` may be a new entry after `have` others.
+@inline(always)
+fn another(i: u64, have: u64) -> bool { have < ENTRIES && (i >= TRIAL * 2 || have <= TRIAL / 2) }
+
+/// The same for whole numbers that are less than `ENTRIES` above `low`: they find their entry in an array.
+@inline(never)
+@overflow(wrap)
+fn find_near(xs: [u64], low: u64, mut places: Vec<u32>, mut entries: Vec<u32>, mut codes: Vec<u32>) -> bool {
+    entries.clear()
+    base.grow(mut codes, xs.len(), 0)
+    places = Vec.filled(ENTRIES, 0)
+    let out = codes.slice_mut(0, xs.len())
+    for i in 0..xs.len() {
+        let at = (xs[i] - low) & (ENTRIES - 1)
+        let code = places[at]
+        if code == 0 {
+            if !another(i, entries.len()) { return false }
+            entries.push(i.to_u32())
+            code = entries.len().to_u32()
+            places[at] = code
+        }
+        out[i] = code - 1
+    }
+    true
+}
+
+/// Codes that repeat at least so often become a run of one code.
+const RUN: u64 = 16
+
+/// Codes of up to 16 bits as runs of one code or bit-packed groups of eight, whichever is shorter.
+@inline(never)
+@overflow(wrap)
+fn write_codes(codes: [u32], width: u64, mut out: Vec<u8>) {
+    let n = codes.len()
+    let packed: u64 = 0       // where the codes that will be packed begin
+    let i: u64 = 0
+    while i < n {
+        // A long run covers a whole group. `i` is always a whole number of groups after `packed`.
+        if i + 8 <= n && n - i >= RUN {
+            let g = codes[i..i + 8]
+            if ((g[0] ^ g[1]) | (g[0] ^ g[2]) | (g[0] ^ g[3]) | (g[0] ^ g[4]) | (g[0] ^ g[5]) | (g[0] ^ g[6]) | (g[0] ^ g[7])) != 0 {
+                i += 8
+                continue
+            }
+        }
+        let end = i + 1
+        while end < n && codes[end] == codes[i] { end += 1 }
+        if end - i < RUN && !(end == n && packed == i) {
+            i = std.num.min(i + 8, n)
+            continue
+        }
+        if i > packed { pack_codes(codes[packed..i], width, mut out) }
+        put_run(codes[i], end - i, width, mut out)
+        packed = end
+        i = end
+    }
+    if packed < n { pack_codes(codes[packed..], width, mut out) }
+}
+fn put_run(code: u32, n: u64, width: u64, mut out: Vec<u8>) {
+    push_varint(mut out, n << 1)
+    for k in 0..(width + 7) / 8 { out.push(((code >> (k * 8).to_u32()) & 0xff).to_u8()) }
+}
+/// Only the last codes of a page may be less than a whole group, which zeros fill up.
+@overflow(wrap)
+fn pack_codes(codes: [u32], width: u64, mut out: Vec<u8>) {
+    let groups = (codes.len() + 7) / 8
+    push_varint(mut out, groups << 1 | 1)
+    let at = out.len()
+    // Every group is written as 16 bytes, of which the next one takes back what is too much.
+    out.reserve_u8(groups * width + 16)
+    out.resize_u8(at + groups * width + 16, 0)
+    let to = out.items.slice_mut(at, at + groups * width + 16)
+    let whole = codes.len() / 8
+    for g in 0..whole { pack_group(codes[g * 8..g * 8 + 8], width, mut to, g * width) }
+    if whole < groups {
+        let last: [u32; 8] = [0; 8]
+        for k in whole * 8..codes.len() { last[k - whole * 8] = codes[k] }
+        pack_group(last[0..8], width, mut to, whole * width)
+    }
+    out.truncate(at + groups * width)
+}
+/// Four codes of up to 16 bits fill a word at most.
+@inline(always)
+@overflow(wrap)
+fn pack_group(c: [u32], width: u64, mut to: [u8], at: u64) requires c.len == 8 {
+    let w = width & 31
+    let a = c[0].to_u64() | (c[1].to_u64() << w) | (c[2].to_u64() << (2 * w)) | (c[3].to_u64() << ((3 * w) & 63))
+    let b = c[4].to_u64() | (c[5].to_u64() << w) | (c[6].to_u64() << (2 * w)) | (c[7].to_u64() << ((3 * w) & 63))
+    let half = 4 * w
+    let low = if half >= 64 { a } else { a | (b << (half & 63)) }
+    let high = if half >= 64 { b } else { (b >> 1) >> ((63 - half) & 63) }
+    std.bytes.store_u64_le_slice(mut to, at, low)
+    std.bytes.store_u64_le_slice(mut to, at + 8, high)
+}
+
+/// Which of the rows `from..to` aren't null, as levels of one bit. `from` begins a word, and bits behind the last row are zero.
+@inline(never)
+@overflow(wrap)
+fn write_levels(valid: [u64], from: u64, to: u64, mut out: Vec<u8>) {
+    let w = from / 64
+    let end = base.words(to)
+    while w < end {
+        let k = w + 1
+        if valid[w] == 0 || valid[w] == std.u64.MAX {
+            while k < end && valid[k] == valid[w] { k += 1 }
+            put_run(if valid[w] == 0 { 0 } else { 1 }, std.num.min(k * 64, to) - w * 64, 1, mut out)
+        } else {
+            while k < end && valid[k] != 0 && valid[k] != std.u64.MAX { k += 1 }
+            let groups = (std.num.min(k * 64, to) - w * 64 + 7) / 8
+            push_varint(mut out, groups << 1 | 1)
+            for i in 0..groups { out.push(((valid[w + i / 8] >> ((i % 8) * 8)) & 0xff).to_u8()) }
+        }
+        w = k
+    }
+}

@@ -44,9 +44,10 @@ def test_plain_and_dictionary_pages_in_one_unit(pl, tmp_path):
     k = np.select([i < UNIT, i < 2 * UNIT, i < 3 * UNIT], [r.integers(0, 5000, n) * 2, odd, r.integers(0, 10_000, n)], odd)
     keep = i % 4 == 0  # four row groups in one unit, each with an encoding of its own
     path = str(tmp_path / "mixed.parquet")
-    pl.from_arrow(pa.table({"k": k, "i": i, "h": i // 4 % 2, "s": i % 4})).filter(pl.col("s") == 0).write_parquet(path)
+    pq.write_table(pa.table({"k": k, "i": i, "h": i // 4 % 2}).filter(keep), path, row_group_size=UNIT // 4, use_dictionary=["k"], dictionary_pagesize_limit=1024, write_batch_size=256)
     meta = pq.ParquetFile(path).metadata
-    assert ["RLE_DICTIONARY" in meta.row_group(g).column(0).encodings for g in range(meta.num_row_groups)] == [False, True, False, True]
+    # pyarrow gives a dictionary up when it gets too long, and goes on with plain pages.
+    assert [meta.row_group(g).column(0).total_uncompressed_size > 65536 * 7 for g in range(meta.num_row_groups)] == [True, False, True, False]
     for keys, columns in ((["k"], [k]), (["k", "h"], [k, i // 4 % 2])):
         last, first, count = {}, {}, {}
         for row, key in zip(i[keep].tolist(), zip(*(c[keep].tolist() for c in columns))):

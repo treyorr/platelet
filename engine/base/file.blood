@@ -73,7 +73,10 @@ pub fn show_path(path: [u8]) -> str { std.text.from_utf8_lossy(path) }
 
 /// A file that is written beside the one it will replace, which stays as it was until `place`. Whoever has one gives it
 /// either to `place` or to `drop`.
-pub linear struct NewFile { file: std.sys.AtomicFile, path: Vec<u8> }
+/// Bytes of one write.
+const WRITE: u64 = 2097152
+
+pub linear struct NewFile { fd: std.os.Fd, temp: std.path.OsPath, to: std.path.OsPath, path: Vec<u8> }
 
 pub fn NewFile.create(path: [u8]) -> NewFile needs { std.sys.Fs } fails { Error } {
     let to = std.path.OsPath.from_bytes(path)
@@ -88,19 +91,36 @@ pub fn NewFile.create(path: [u8]) -> NewFile needs { std.sys.Fs } fails { Error 
         }
     }
     let file = std.sys.AtomicFile.create_os(to, mode) catch { std.sys.IoError { kind, .. } => fail os_error(errno_of(kind), path) }
-    NewFile { file: move file, path: path.to_vec() }
+    let (temp, fd) = std.sys.AtomicFile.into_parts(move file)
+    NewFile { fd: move fd, temp: move temp, to: move to, path: path.to_vec() }
 }
-pub fn NewFile.write(f: NewFile, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
-    std.sys.AtomicFile.write_all(f.file, bytes) catch { std.sys.IoError { kind, .. } => fail os_error(errno_of(kind), f.path) }
+/// Any number of workers may write at the same time.
+pub fn NewFile.write_at(f: NewFile, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    // One long write keeps the others out for as long as it takes.
+    let from: u64 = 0
+    while from < bytes.len() {
+        let end = std.num.min(from + WRITE, bytes.len())
+        let _ = std.sys.write_at_non_append_fd(f.fd, at + from, bytes[from..end]) catch { std.sys.IoError { kind, .. } => fail os_error(errno_of(kind), f.path) }
+        from = end
+    }
 }
 /// Puts the file in its place, or removes it if that fails.
 pub fn NewFile.place(move f: NewFile) needs { std.sys.Fs } fails { Error } {
-    let NewFile { file, path } = move f
-    std.sys.AtomicFile.commit(move file) catch { std.sys.IoError { kind, .. } => fail os_error(errno_of(kind), path) }
+    let NewFile { fd, temp, to, path } = move f
+    try {
+        std.sys.Fs.close(move fd)?
+        std.sys.Fs.rename_os(temp, to)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let _ = try std.sys.Fs.remove_os(temp)
+            fail os_error(errno_of(kind), path)
+        },
+    }
 }
 pub fn NewFile.drop(move f: NewFile) needs { std.sys.Fs } {
-    let NewFile { file, .. } = move f
-    std.sys.AtomicFile.abort(move file)
+    let NewFile { fd, temp, .. } = move f
+    let _ = try std.sys.Fs.close(move fd)
+    let _ = try std.sys.Fs.remove_os(temp)
 }
 /// Places the file if all went well, and else drops it and passes the failure on.
 pub fn NewFile.settle(move f: NewFile, move done: Result<(), Error>) needs { std.sys.Fs } fails { Error } {

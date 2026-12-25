@@ -299,7 +299,7 @@ test "a line gives in order what comes in any" {
     l.waiting.push((0, "a"))
     let all = ""
     while l.take() is .Some(x) { all.push(x) }
-    assert all == "abc" && l.next == 3 && !l.full(3, 1)
+    assert all == "abc" && l.passed() == 3 && !l.full(3, 1)
 }
 
 test "a second selection is spread over the first" {

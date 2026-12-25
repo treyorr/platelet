@@ -88,14 +88,15 @@ fn run<W, P, S: base.Sink<W, P>>(g: Stage, s: Input, sink: S, from: u64, to: u64
     let units = base.Queue.of(to - from)
     let opened: Vec<parquet.Opened> = []
     let marks: Vec<Vec<u64>> = []
-    if s.kind is .Parquet { if s.files[0].names.len() == 1 && s.files[0].parquet[0].shares_pages() { prepare(g, s, from, to, mut opened, mut marks)? } }
+    prepare(g, s, from, to, mut opened, mut marks)?
     let t = s.with(opened)
     base.in_order(std.tasks.run_workers(units.width()) { _ => worker<W, P, S>(g, t, sink, from, marks, units) })?
 }
 
-/// Opens the pages that units `from..to` will read. If there are tests, those of their columns come first, and then the others that still have a row that counts.
+/// Opens the pages that units `from..to` will read, if the scan is one whose units share pages. If there are tests, those of their columns come first, and then the others that still have a row that counts.
 @inline(never)
 fn prepare(g: Stage, s: Input, from: u64, to: u64, mut opened: Vec<parquet.Opened>, mut marks: Vec<Vec<u64>>) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if !(s.kind is .Parquet) || s.files[0].names.len() != 1 || !s.files[0].parquet[0].shares_pages() { return }
     let src = s.files[0].sources[0]
     opened.push(parquet.Opened.of(s.files[0].parquet[0]))
     let some = false
