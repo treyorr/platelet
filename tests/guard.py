@@ -50,17 +50,16 @@ def libraries(extension):
 
 
 def import_ms():
-    def best(code, cwd):
-        times = []
-        for _ in range(IMPORTS):
-            start = time.perf_counter()
-            subprocess.run([sys.executable, "-c", code], cwd=cwd, check=True)
-            times.append(time.perf_counter() - start)
-        return min(times) * 1000
+    def took(code, cwd):
+        start = time.perf_counter()
+        subprocess.run([sys.executable, "-c", code], cwd=cwd, check=True)
+        return (time.perf_counter() - start) * 1000
 
     with tempfile.TemporaryDirectory() as empty:  # so that no source tree is found first
-        best("import platelet", empty)  # writes the .pyc files, if the installer didn't
-        return best("import platelet", empty) - best("pass", empty)
+        took("import platelet", empty)  # writes the .pyc files, if the installer didn't
+        # The two take turns, so that a busy stretch on the machine slows both and not only one of them.
+        times = [(took("pass", empty), took("import platelet", empty)) for _ in range(IMPORTS)]
+    return min(with_it for _, with_it in times) - min(bare for bare, _ in times)
 
 
 def main():
