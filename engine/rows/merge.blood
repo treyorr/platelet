@@ -95,7 +95,7 @@ fn scatter_by<T: std.Copy>(part: [u16], xs: [T], start: [u32], mut out: [T]) req
 
 /// The final groups of one partition, or of everything. `ends[u]` counts the groups first seen in
 /// units up to `u`.
-struct Table<K> { groups: Groups<K>, ends: Vec<u32> }
+struct Table<K> { groups: Groups<K>, ends: Vec<u32>, alike: Vec<Alike> }
 
 struct Merger { index: Index, ids: Vec<u32> }
 const STEP: u64 = 4096
@@ -106,7 +106,7 @@ fn range(ends: [u32], p: u64) -> (u64, u64) {
 }
 
 /// Merges partition `p` of every part, in file order, referencing key heaps zero-copy via `heaps`.
-fn merge_partition<K: Key + std.Copy>(parts: [Part<K>], heaps: [Vec<u8>], p: u64, cells: [Cell], seed: base.Seed, mut m: Merger) -> Table<K> {
+fn merge_partition<K: Key + std.Copy>(parts: [Part<K>], heaps: [Vec<u8>], p: u64, cells: [Cell], seed: base.Seed, hashed: bool, mut m: Merger) -> Table<K> {
     let most: u64 = 0
     for x in parts {
         let (a, b) = range(x.ends, p)
@@ -117,19 +117,27 @@ fn merge_partition<K: Key + std.Copy>(parts: [Part<K>], heaps: [Vec<u8>], p: u64
         }
     }
     reset_index(mut m.index, most)
-    let t = Table<K> { groups: Groups.new<K>(cells.len(), seed), ends: Vec.with_capacity(parts.len()) }
+    let t = Table<K> { groups: Groups.new<K>(cells.len(), seed), ends: Vec.with_capacity(parts.len()), alike: [] }
+    let seen: Vec<u32> = Vec.with_capacity(if hashed { most } else { 0 })
     t.groups.keys = Vec.with_capacity(most)
     t.groups.first = Vec.with_capacity(most)
     for c in 0..cells.len() { t.groups.cells[c] = Vec.with_capacity(most * cells[c].fold.width()) }
     for x in parts {
         let (a, b) = range(x.ends, p)
-        if x.eras.len() == 0 { let _ = merge_groups_ref(x, x.order.view_of()[a..b], heaps, cells, mut m, mut t.groups) }
+        if x.eras.len() == 0 {
+            let ids = merge_groups_ref(x, x.order.view_of()[a..b], heaps, cells, mut m, mut t.groups)
+            if hashed {
+                let firsts: Vec<u32> = [x.groups.first[i.to_u64()] for i in x.order.view_of()[a..b]]
+                note_alike(ids, firsts, x.start, mut seen, mut t.alike)
+            }
+        }
         for r in x.runs {
             let (c, d) = range(r.ends, p)
             let i = c
             while i < d {
                 let to = std.num.min(i + STEP, d)
                 merge_rows_ref(r.rows, r.heap_id, heaps, i, to, cells, mut m, mut t.groups)
+                if hashed { note_alike(m.ids.view_of()[0..to - i], r.rows.rows.view_of()[i..to], x.start, mut seen, mut t.alike) }
                 i = to
             }
         }
@@ -193,14 +201,14 @@ fn in_turn<K: Key + std.Copy>(move t: Table<K>, at: [u64], cells: [Cell], units:
         g.cells[c].reserve(turn.len() * w)
         for x in turn { for k in 0..w { g.cells[c].push(t.groups.cells[c][x.1.to_u64() * w + k]) } }
     }
-    Table<K> { groups: move g, ends: move ends }
+    Table<K> { groups: move g, ends: move ends, alike: [] }
 }
 
 /// Merges whole group tables one after another, which leaves the groups in first-seen order. Their first rows count from that of the first unit.
 fn merge_all<K: Key + std.Copy>(parts: [Part<K>], cells: [Cell], seed: base.Seed) -> Table<K> {
     let m = Merger { index: Index.new(), ids: Vec.filled(STEP, 0) }
     reset_index(mut m.index, 0)
-    let t = Table<K> { groups: Groups.new<K>(cells.len(), seed), ends: [] }
+    let t = Table<K> { groups: Groups.new<K>(cells.len(), seed), ends: [], alike: [] }
     for x in parts {
         let ids: Vec<u32> = [i.to_u32() for i in 0..x.groups.keys.len()]
         if x.eras.len() == 0 { let _ = merge_groups(x, ids, cells, mut m, mut t.groups) }

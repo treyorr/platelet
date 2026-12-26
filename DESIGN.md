@@ -427,6 +427,10 @@ gets, and hands it over at the end. With 10,000 groups in 40 units, combining th
 and nothing shows who had which unit. It is handed over early if fewer than 16 rows a group have come, if a unit brings half as many new groups as there were, or if it has to be given up. Sums of floats depend on the
 order, and are still made unit by unit.
 
+**Several keys that seldom repeat** (`engine/rows/hashed.blood`) cost the most when they are packed: each row's keys are written, moved to a partition and compared. From a million rows
+in memory on, a sample says whether fewer than about half of the keys come twice. Then rows are grouped by a hash of 64 bits, and the keys stay where they are. Rows that share a hash are written
+down as pairs, and once the groups are there, the keys of every pair are compared. If two differ, which the seed makes as good as impossible to provoke, the groups are thrown away and the keys packed.
+
 **The first look.** As long as a table has at most 512 groups, a key is compared with the last one that had its place in an array of 4,096 before the index is asked. That needs a cheaper hash, no tag and
 no loop, and takes half as long. Long texts are left to the index.
 

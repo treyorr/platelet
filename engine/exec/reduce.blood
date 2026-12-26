@@ -92,6 +92,7 @@ fn no_reduce(shown: str, v: Val) -> base.Error {
 
 /// One row for each group of the rows that are left, in the order in which they first appear.
 fn group_stage(f: Flow, mut st: Store, t: Tally) -> base.Table needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if grouped_by_hash(f, mut st, t)? is .Some(blocks) { return base.Table { fields: t.fields.clone(), blocks: move blocks } }
     let blocks = if one_word(t.keys) { grouped<u64>(f, mut st, t)? } else { grouped<base.View>(f, mut st, t)? }
     base.Table { fields: t.fields.clone(), blocks: move blocks }
 }
@@ -188,13 +189,63 @@ fn slots_for(f: Flow, st: Store, k: Emit, halves: u64) -> Option<rows.Slots> nee
 /// With fewer rows there is nothing to win.
 const RANGED_FROM: u64 = 65536
 const FEW_NUMBERS: u64 = 8192
-fn grouped<K: rows.Key + std.Copy + std.Storable>(f: Flow, mut st: Store, t: Tally) -> Vec<base.Block> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+/// What the lanes of a group stage are: the keys, and then the values that its cells aggregate.
+fn lanes_of(t: Tally) -> Vec<Emit> {
     let outs: Vec<Emit> = [Emit { op: k.op, ty: k.ty, nulls: false } for k in t.keys]
     for i in 0..t.values.len() {
         let nulls = true
         for c in t.cells { nulls = nulls && (c.fold is .Count || c.fold is .Rows || c.source != i) }
         outs.push(Emit { nulls, ..t.values[i] })
     }
+    outs
+}
+/// Groups by a hash of the keys, if there are several, of a frame in memory whose rows show them, and most rows have keys of their own. Nothing if that isn't so, or if two rows with
+/// other keys have the same hash.
+fn grouped_by_hash(f: Flow, mut st: Store, t: Tally) -> Option<Vec<base.Block>> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if t.keys.len() < 2 || !(f.kind is .Table) || !f.settled() || f.rel.rows < CATALOG_FROM { return .None }
+    for o in t.outs { if o.made is .Key(_) { return .None } }
+    for k in t.keys { if f.lane_at(k.op) == DEAD { return .None } }
+    let keys: Vec<Emit> = [Emit { op: k.op, ty: k.ty, nulls: false } for k in t.keys]
+    // If every row had a twin somewhere, about `look * look / rows / 2` of those would be among `look` rows. A few rows are enough to see most keys that repeat a lot.
+    let look: u64 = FEW_LOOK
+    while look * look < f.rel.rows * 16 { look *= 2 }
+    for n in [FEW_LOOK, look] {
+        // Rows from all over, some of them side by side.
+        let some = f.clone()
+        some.rel.pick(mut st, [(f.rel.rows / n * (i / 64 * 64) + i % 64).to_u32() for i in 0..n])
+        if n - numbered<base.View>(some, st, keys)?.firsts.len() > std.num.max(n * n / f.rel.rows / 4, 4) { return .None }
+    }
+    let alike: Vec<rows.Alike> = []
+    let none: Vec<rows.Catalog<u64>> = []
+    let blocks = with_input<Vec<base.Block>>(f, st, lanes_of(t), .Coarse) { g, s => try {
+        let sink = rows.Group.hashed(t.keys.len(), t.values.len(), t.cells, t.outs.clone(), s.total(), none.view_of())
+        let parts = run<rows.HashingWorker, rows.Part<u64>, rows.Hashing>(g, s, sink, 0, s.units())?
+        rows.finish<u64>(sink.to, move parts, mut alike)?
+    } }?
+    if alike.len() == 0 { return .Some(move blocks) }
+    // Each key of the first row beside that of the second.
+    let (a, b) = (f.rel.clone(), f.rel.clone())
+    a.pick(mut st, [x.a for x in alike])
+    b.pick(mut st, [x.b for x in alike])
+    let r = Rel { rows: alike.len(), parts: [], cols: [] }
+    let shelves = a.parts.len()
+    for p in move a.parts { r.parts.push(move p) }
+    for p in move b.parts { r.parts.push(move p) }
+    let both = Flow.over(st, move r)
+    let pairs: Vec<Emit> = []
+    for side in 0..2u64 {
+        for k in t.keys {
+            let spot = f.rel.cols[f.lane_at(k.op)]
+            both.rel.cols.push(base.Spot { shelf: spot.shelf + side * shelves, column: spot.column })
+            pairs.push(Emit { op: both.add_lane(base.Field { name: k.about.clone(), ty: k.ty, note: k.note.clone() }, k.about).op, ty: k.ty, nulls: false })
+        }
+    }
+    let same = with_input<Vec<bool>>(both, st, pairs, .Coarse) { g, s => try { run<rows.SameWorker, bool, rows.Same>(g, s, rows.Same {}, 0, s.units())? } }?
+    if same.contains(false) { .None } else { .Some(move blocks) }
+}
+const FEW_LOOK: u64 = 1024
+fn grouped<K: rows.Key + std.Copy + std.Storable>(f: Flow, mut st: Store, t: Tally) -> Vec<base.Block> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let outs = lanes_of(t)
     let halves = slot_size(t)
     let range = if halves == 0 { Option<rows.Slots>.None } else { range_of(f, st, t, halves)? }
     let catalog: Vec<rows.Catalog<K>> = []
@@ -203,7 +254,8 @@ fn grouped<K: rows.Key + std.Copy + std.Storable>(f: Flow, mut st: Store, t: Tal
     with_input<Vec<base.Block>>(f, st, outs, if t.keys.len() == 0 { .Fine } else { .Coarse }) { g, s => try {
         let sink = rows.Group.new<K>([k.ty for k in t.keys], t.values.len(), t.cells, t.outs.clone(), s.total(), range, catalog)
         let parts = run<rows.GroupWorker<K>, rows.Part<K>, rows.Group<K>>(g, s, sink, 0, s.units())?
-        rows.finish<K>(sink, move parts)?
+        let none: Vec<rows.Alike> = []
+        rows.finish<K>(sink, move parts, mut none)?
     } }?
 }
 

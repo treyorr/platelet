@@ -788,6 +788,39 @@ def test_windows_over_integers_that_lie_close_together(pl, span, n, nulls):
     assert [a == b for a, b in zip(rows(pl), rows(polars), strict=True)] == [True] * 5
 
 
+@pytest.mark.parametrize("twins", ["none", "far", "near", "null", "odd", "filtered"])
+def test_several_keys_that_seldom_repeat(pl, twins):
+    """Rows are grouped by a hash of their keys, and rows that share one are compared afterwards."""
+    n = 1_200_000
+    rng = np.random.default_rng(len(twins))
+    a, b, f = rng.integers(0, 1000, n), rng.permutation(n), rng.integers(0, 50, n) / 4
+    s = np.array([f"t{i}" for i in range(300)] + [f"a text of more than twelve bytes {i}" for i in range(300)], dtype=object)[rng.integers(0, 600, n)]
+    # The rows with keys that another row has too: in another unit, or close by.
+    to = rng.choice(np.arange(n // 2, n), 300, replace=False)
+    of = {"near": to - 7}.get(twins, to - n // 2)
+    null = np.zeros(n, dtype=bool)
+    if twins != "none":
+        for x in (a, b, f, s): x[to] = x[of]
+    if twins == "null":
+        null[to] = null[of] = True
+        null[to[:50]] = False
+    if twins == "odd":
+        f[of], f[to] = 0.0, -0.0
+        f[of[:100]], f[to[:100]] = np.nan, -np.nan
+    t = pa.table({"a": a, "b": pa.array(b, mask=null), "f": pa.array(f, from_pandas=False), "s": pa.array(s, pa.string()), "v": rng.normal(0, 1, n).round(3), "w": np.arange(n)})
+
+    def rows(x):
+        c, q = x.col, x.from_arrow(t).lazy()
+        if twins == "filtered": q = q.filter(c("w") % 5 != 3)
+        keep = {"maintain_order": True} if x is polars else {}
+        q = q.group_by("a", "b", "f", "s", **keep).agg(c("w").sum(), x.len().alias("n"), c("v").max().alias("m"), c("w").first().alias("first"), c("w").last().alias("last"))
+        return pa.table(q.collect()).combine_chunks()
+
+    got, want = rows(pl), rows(polars)
+    assert got.num_rows == want.num_rows and (got.num_rows < n) == (twins != "none")
+    assert [k for k in want.column_names if got[k].to_pylist() != want[k].to_pylist() and not (k == "f" and np.array_equal(got[k].to_numpy(), want[k].to_numpy(), equal_nan=True))] == []
+
+
 @pytest.mark.parametrize("text", [False, True], ids=["all move along", "a text stays"])
 @pytest.mark.parametrize("down", [False, True])
 @pytest.mark.parametrize("form", ["even", "odd floats", "odd late", "close together", "few", "two scales", "clusters", "ints", "single", "nulls", "two keys"])

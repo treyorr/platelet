@@ -69,7 +69,7 @@ fn slot_worker<K: Key + std.Copy>(s: Group<K>, r: Slots, parts: [Part<K>], q: ba
 /// The groups of slots `a..b`, in first-seen order.
 fn merge_slots<K: Key + std.Copy>(s: Group<K>, r: Slots, parts: [Part<K>], a: u64, b: u64) -> Table<K> {
     let n = b - a
-    let t = Table<K> { groups: Groups.new<K>(s.cells.len(), s.seed), ends: [] }
+    let t = Table<K> { groups: Groups.new<K>(s.cells.len(), s.seed), ends: [], alike: [] }
     // The unit that has a slot first in the high half, and its row there in the low one.
     let at: Vec<u64> = Vec.filled(n, std.u64.MAX)
     let all: Vec<Vec<u64>> = [Vec.filled(n * c.fold.width(), c.fold.start()) for c in s.cells]

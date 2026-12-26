@@ -28,7 +28,10 @@ class Mutation(NamedTuple):
     bug: str
     old: str  # must occur exactly once in the engine or csrc; any run of whitespace matches any other
     new: str
+    also: tuple[tuple[str, str], ...] = ()  # more of the same kind, without which the bug would hardly ever show
 
+
+HASHED = "// Rows are grouped by the hash instead of the keys."
 
 MUTATIONS = [
     Mutation("outer_push", "a filter moves to the side of a join that may have found nothing",
@@ -182,7 +185,7 @@ MUTATIONS = [
     Mutation("not_not", "a filter turns the negation of a negation into never",
              "if f is .Not { return Val { op: args[0], plain: false, ..v.clone() } }", ""),
     Mutation("same_rows", "windows after a sort use the groups that rows were in before",
-             "f.rel.pick(mut st, move rows) f.numbers = []", "f.rel.pick(mut st, move rows)"),
+             "f.numbers = [] if along.len() > 0 && along.len() == live.len()", "if along.len() > 0 && along.len() == live.len()"),
     Mutation("cut_shift", "a block that begins within a byte of flags reads them from the byte's start",
              "shift: if bits || p.valid != 0 { at & 7 } else { 0 }", "shift: 0"),
     Mutation("cut_nulls", "a part of a column has as many nulls as all of it",
@@ -316,7 +319,7 @@ MUTATIONS = [
     Mutation("few_tail", "a count for a few groups leaves out the last rows of a batch",
              "for i in whole * WAYS..ids.len() { if valid.len() == 0 || set(valid, i) { to[ids[i].to_u64()] += 1 } }", ""),
     Mutation("few_stale", "a batch adds the row counts of the batch before",
-             "w.few.counted = false", "w.few.counted = w.hits > 0"),
+             "mut out: [u64]) { for i in 0..ways.len() { ways[i] = 0 }", "mut out: [u64]) {"),
     Mutation("few_nulls", "a sum for a few groups takes nulls for values",
              "to[at] = Step.step<S>(to[at], xs[k] & (0 - ((bits >> k) & 1)))", "to[at] = Step.step<S>(to[at], xs[k])"),
     Mutation("marks_null", "a null key is found by a join's bitmap",
@@ -384,7 +387,7 @@ MUTATIONS = [
     Mutation("slot_null", "null shares a slot with the greatest key",
              "if !set(valid, i) { out[i] = r.span.to_u32() }", "if !set(valid, i) { out[i] = (r.span - 1).to_u32() }"),
     Mutation("slot_full", "a unit stops to note first rows when all but one of the slots have one",
-             "if had == first.len() || (valid.len() == 0 && had == r.span", "if had == first.len() || (valid.len() == 0 && had + 1 >= r.span"),
+             "if had == first.len() { had }", "if had + 1 >= first.len() { had }"),
     Mutation("slot_unit", "a slot belongs to the unit that has it last",
              "at[i] = std.num.min(at[i], if first[i] == NONE { std.u64.MAX } else { unit | first[i].to_u64() })", "at[i] = if first[i] == NONE { at[i] } else { unit | first[i].to_u64() }"),
     Mutation("slot_sign", "narrow sums lose their sign when units are combined",
@@ -430,6 +433,15 @@ MUTATIONS = [
     Mutation("sort_parts", "columns that moved along are looked for in the old table", "        f.rel.parts = [move all]\n", "        f.rel.parts.push(move all)\n"),
     Mutation("shift_side", "a shift up puts the gap first",
              "let (first, second) = if down {", "let (first, second) = if down || lost > 0 {"),
+    # Two rows seldom have the same hash by chance, so these make some that do.
+    Mutation("hash_trust", "rows with the same hash are taken to have the same keys",
+             "if same.contains(false) { .None }", "if false { .None }", ((HASHED, HASHED + "\n        for i in 0..n / 2 { w.hashes[i * 2] = w.hashes[i * 2 + 1] }"),)),
+    Mutation("hash_unit", "rows that share a hash go unnoticed within a table",
+             "if s.hashed {", "if false {", ((HASHED, HASHED + "\n        if w.to.hits == 0 { w.hashes[0] = w.hashes[1] }"),)),
+    Mutation("hash_tables", "rows that share a hash go unnoticed if they are in two tables",
+             "if hashed { let firsts", "if false { let firsts", ((HASHED, HASHED + "\n        if w.to.hits == 0 { w.hashes[0] = 1 }"),)),
+    Mutation("hash_rows", "rows that share a hash go unnoticed after a table was given up",
+             "if hashed { note_alike(m.ids", "if false { note_alike(m.ids", ((HASHED, HASHED + "\n        if w.to.spilling { w.hashes[0] = w.hashes[1] }"),)),
 ]
 
 
@@ -437,13 +449,13 @@ class Unplantable(Exception):
     pass
 
 
-def locate(tree: Path, mutation: Mutation) -> tuple[Path, re.Match]:
-    pattern = re.compile(r"\s+".join(map(re.escape, mutation.old.split())))
+def locate(tree: Path, old: str) -> tuple[Path, re.Match]:
+    pattern = re.compile(r"\s+".join(map(re.escape, old.split())))
     engine = [p for p in sorted((tree / "engine").rglob("*.blood")) if p.is_file() and not p.name.endswith("_tests.blood")]
     sources = engine + sorted((tree / "csrc").glob("*.c"))
     found = [(path, match) for path in sources for match in pattern.finditer(path.read_text())]
     if len(found) != 1:
-        raise Unplantable(f"its code occurs {len(found)} times in the engine, not once: {' '.join(mutation.old.split())[:90]}")
+        raise Unplantable(f"its code occurs {len(found)} times in the engine, not once: {' '.join(old.split())[:90]}")
     return found[0]
 
 
@@ -459,9 +471,10 @@ def build(tree: Path, name: str, mutation: Mutation | None) -> Path:
         else:
             shutil.copy(source, copy / part)
     if mutation:
-        path, match = locate(copy, mutation)
-        text = path.read_text()
-        path.write_text(text[:match.start()] + mutation.new + text[match.end():])
+        for old, new in ((mutation.old, mutation.new), *mutation.also):
+            path, match = locate(copy, old)
+            text = path.read_text()
+            path.write_text(text[:match.start()] + new + text[match.end():])
     done = subprocess.run([sys.executable, "build_engine.py"], cwd=copy, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if done.returncode:
         raise Unplantable(f"the engine doesn't build with it:\n{done.stdout[-1500:]}")
@@ -508,7 +521,8 @@ def main():
     unplantable = {}
     for m in mutations:
         try:
-            locate(args.tree, m)
+            for old in (m.old, *(old for old, _ in m.also)):
+                locate(args.tree, old)
         except Unplantable as e:
             unplantable[m.name] = str(e)
             print(f"{m.name:12} CAN'T BE PLANTED: {e}")

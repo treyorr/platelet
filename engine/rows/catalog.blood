@@ -82,8 +82,8 @@ fn merge_more<K: Key + std.Copy>(s: Group<K>, mut parts: Vec<Part<K>>) -> Table<
     for p in mut parts {
         let g = p.more.pop() ?? Groups.new<K>(s.cells.len(), s.seed)
         heaps.push(std.mem.take(mut g.heap))
-        some.push(Part<K> { rows: p.rows, start: p.start, heap_id: some.len().to_u32(), groups: move g, order: std.mem.take(mut p.order), ends: std.mem.take(mut p.ends), runs: [], reach: .None, more: [], eras: [] })
+        some.push(Part<K> { rows: p.rows, start: p.start, heap_id: some.len().to_u32(), groups: move g, order: std.mem.take(mut p.order), ends: std.mem.take(mut p.ends), runs: [], reach: .None, more: [], eras: [], alike: [] })
     }
     let m = Merger { index: Index.new(), ids: Vec.filled(STEP, 0) }
-    merge_partition<K>(some, heaps, 0, s.cells, s.seed, mut m)
+    merge_partition<K>(some, heaps, 0, s.cells, s.seed, false, mut m)
 }

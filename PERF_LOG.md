@@ -526,10 +526,10 @@ Everything that a group-by in memory does more than once was looked for, with pr
 | q8 | 72.2 | 49.1 | 0.68 | 1.01 |
 | q9 | 25.2 | 16.5 | 0.65 | 0.97 |
 | q6 | 50.4 | 46.6 | 0.93 | 1.00 |
-| q10 | 206.0 | 176.4 | 0.85 | 0.88 |
+| q10 | 206.0 | 92.8 | 0.45 | 0.79 |
 | j5 | 146.5 | 121.1 | 0.83 | 1.05 |
 | sort | 42.7 | 30.0 | 0.70 | 0.87 |
-| all 25 | 1035.9 | 887.3 | 0.86 | 0.97 |
+| all 25 | 1035.9 | 804.0 | 0.78 | 0.96 |
 
 - **Keys of rows in memory aren't stored** (q10). A group's first row shows them, and is all that is written.
 - **Close integers have slots** (q5, q8). No unit looks a key up, and units are combined slot by slot.
@@ -538,6 +538,8 @@ Everything that a group-by in memory does more than once was looked for, with pr
 - **A first look** in a small array (q1, q2, q9) before the index: 2.8 to 1.4 ns for a short text.
 - **Products of 32 bits** (q9) take a fifth of the time of those of 64.
 - **Picks by region** (j5, q6). A pick from a long column read a line of 128 bytes for a value of 8. Regions of 2^15 to 2^17 rows take the same time.
+- **Keys that seldom repeat are grouped by hash** (q10), and every pair of rows with the same hash is compared afterwards. Two or three such keys take 0.57 to 0.69 of the time.
+  With keys that come twice it is even, and with five times 1.4 times slower, so a sample decides: 1,024 rows first, then as many that 16 pairs or so would show.
 - **Sorted floats are read back** from the words that they were sorted by (sort), rows get no numbers if all columns move along, and a table with up to three comparisons replaces the tree that finds a range.
 
 Tried and reverted:
