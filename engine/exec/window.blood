@@ -52,27 +52,30 @@ struct Reduced { fields: Vec<base.Field>, rel: Rel }
 /// Computes aggregates, whose arguments are known. Those that aren't running need the rows to be in memory.
 fn reduce_all(mut f: Flow, mut st: Store, asked: [Val], calls: [Node]) -> Reduced needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let shown = Tally.new(asked)
-    shown.show_keys()
+    shown.show_keys([])
     let out = Reduced { fields: shown.fields.clone(), rel: Rel.none() }
     let keys = asked.to_vec()
     let briefs = abridge(mut f, mut st, mut keys)?
+    let by_row = if st.dry { [] } else { shown_by_row(f, keys, briefs.len()) }
     let t = Tally.new(keys)
-    t.show_keys()
     let later: Vec<u64> = []
-    for i in 0..calls.len() {
-        if is_running(calls[i])? {
-            tally(mut f, mut t, calls[i])?
-            out.fields.push(t.fields[t.fields.len() - 1].clone())
-        } else {
-            later.push(i)
-            out.fields.push(late_field(mut f, calls[i])?)
-        }
-    }
-    if st.dry { return out }
+    for i in 0..calls.len() { if !is_running(calls[i])? { later.push(i) } }
     // If nothing is computed as rows come by, all rows are numbered anyway, and the first one of each group has its keys. Zeros of two signs are
     // one key, so a float isn't just what the first row has.
     let by_number = keys.len() > 0 && later.len() == calls.len() && calls.len() > 0
     for k in keys { by_number = by_number && !(k.ty.kind() is .Float) }
+    if by_number { by_row.clear() }
+    t.show_keys(by_row)
+    for i in 0..calls.len() {
+        if !later.contains(i) {
+            tally(mut f, mut t, calls[i])?
+            out.fields.push(t.fields[t.fields.len() - 1].clone())
+        } else {
+            out.fields.push(late_field(mut f, calls[i])?)
+        }
+    }
+    if st.dry { return out }
+    if by_row.len() > 0 { t.out("", .UInt32, "", .Row) }
     let first = if by_number {
         let at = number(mut f, mut st, keys)?
         let rows = f.numbers[at].firsts.clone()
@@ -81,9 +84,10 @@ fn reduce_all(mut f: Flow, mut st: Store, asked: [Val], calls: [Node]) -> Reduce
         st.add(keep(g, st, [Emit { op: k.op, ty: k.ty, nulls: false } for k in keys], t.fields, ALL)?)
     } else { st.add(group_stage(f, st, t)?) }
     out.rel.rows = first.count()
-    let k = keys.len()
-    out.rel.cols = key_spots(asked.len(), briefs)
+    let k = keys.len() - by_row.len()
+    out.rel.cols = key_spots(asked.len(), briefs, by_row)
     out.rel.parts.push(move first)
+    if by_row.len() > 0 { pick_keys(f, mut st, keys, by_row, mut out.rel, t.fields.len() - 1) }
     for i in 0..briefs.len() {
         let part = briefs[i].show(f, mut st, out.rel.parts[0], k - briefs.len() + i)
         out.rel.parts.push(move part)

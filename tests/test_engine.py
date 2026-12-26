@@ -682,3 +682,38 @@ def test_groups_by_columns_of_joined_tables(pl, star, keys, how):
         joined = pl.from_arrow(pa.table(t["sales"].join(t["shops"], on="shop").join(t["makers"], on="maker").collect())).lazy()
         want = pa.table(joined.group_by(*keys).agg(pl.col("v").median().alias("m")).collect())
         assert "-0.0" in got[1] and got[1] == repr(want.to_pydict())
+
+
+@pytest.mark.parametrize("different", [40, 9_000, 400_000], ids=["few", "some", "nearly all"])
+@pytest.mark.parametrize("keys", [["text"], ["a", "b"], ["b", "text", "day"], ["zero", "text", "a"], ["b", "open"]], ids="-".join)
+@pytest.mark.parametrize("how", ["whole", "sliced", "filtered", "joined"])
+def test_groups_of_rows_in_memory_show_their_first_row(pl, different, keys, how):
+    """Several keys, or texts, come from the first row of each group. Rows lie in blocks of any size, and more than one unit has them."""
+    rng = np.random.default_rng(different)
+    n = 420_000
+    i = rng.integers(0, different, n)
+    t = pa.table({"text": pa.array([f"no {k}" if k % 3 else f"a text that is number {k}" for k in i], mask=i % 13 == 0), "a": pa.array(i * 7 - 90, mask=i % 17 == 0), "b": pa.array((i % 911).astype("int16")),
+                  "day": pa.array((i % 50).astype("int32"), pa.date32()), "zero": np.where(np.arange(n) % 2 == 1, -0.0, 0.0), "open": i % 4 == 0, "v": rng.integers(-9, 99, n)})
+    cuts = [0, 3, 90_000, 90_001, 250_000, n]
+    t = pa.concat_tables([t.slice(a, b - a) for a, b in zip(cuts, cuts[1:])])
+    side = pa.table({"b": np.arange(900).astype("int16"), "w": np.arange(900) % 77})
+
+    def rows(x):
+        f = x.from_arrow(t).lazy()
+        if how == "sliced":
+            f = f.slice(77_777, 300_000)
+        if how == "filtered":
+            f = f.filter(x.col("v") % 5 != 0)
+        if how == "joined":
+            f = f.join(x.from_arrow(side).lazy(), on="b", **({"maintain_order": "left"} if x is polars else {}))
+        g = f.group_by(*keys, **({"maintain_order": True} if x is polars else {})).agg(x.col("v").sum().alias("s"), x.len().alias("n"), x.col("a").max().alias("top"), x.col("zero").first().alias("first"))
+        later = g.filter(x.col("s") > 50).select(*reversed(keys), "n")
+        return [pa.table(q.collect()).to_pydict() for q in (g, later)]
+
+    got, want = rows(pl), rows(polars)
+    if "zero" in keys:
+        # Which zero Polars shows is an ambiguity, see tests/divergences.py. Zeros of both signs are equal here.
+        assert repr(got[0]["zero"]) == repr(got[0]["first"])
+    del want[0]["first"], got[0]["first"]
+    # The lists are too long for pytest to say what differs.
+    assert [a == b for a, b in zip(got, want)] == [True, True]

@@ -413,6 +413,10 @@ the side a number, which takes the place of those keys. The result picks the key
 from 65,536 rows on, if the join named each row twice on the mean, or eight times below 1,048,576 rows. Floats are left out because zeros of both signs are one
 key and the group shows the first of its rows. So are left joins with rows that found nothing.
 
+**Keys of rows in memory** aren't unpacked for the result. If there are several keys or a text, no filter waits, and the rows are in memory, the group-by answers the number of each
+group's first row, and the key columns are the input's columns with a list of those rows, which later steps can narrow further without moving a value. With as many groups as rows that
+takes 0.85 of the time and 0.88 of the memory.
+
 **First-seen order** needs no sort. Every group remembers its first row. Marking those rows in a bitmap makes
 the output position of a group the number of marks before it, and groups inside a partition are already in
 ascending order, so the output is filled in parallel, one chunk at a time.

@@ -27,9 +27,10 @@ fn Tally.out(mut t: Tally, about: str, ty: base.Type, note: str, made: rows.Made
     t.fields.push(base.Field { name: about.clone(), ty, note: note.clone() })
 }
 
-/// The keys themselves, as columns.
-fn Tally.show_keys(mut t: Tally) {
+/// The keys themselves, as columns, except those that somebody else shows.
+fn Tally.show_keys(mut t: Tally, but: Vec<u64>) {
     for i in 0..t.keys.len() {
+        if but.contains(i) { continue }
         let k = t.keys[i].clone()
         // Floats that are equal share a group, which shows the first of them.
         if k.ty.kind() is .Float {

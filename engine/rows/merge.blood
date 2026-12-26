@@ -138,7 +138,7 @@ fn merge_partition<K: Key + std.Copy>(parts: [Part<K>], heaps: [Vec<u8>], p: u64
     t
 }
 
-/// Merges whole group tables one after another, which leaves the groups in first-seen order.
+/// Merges whole group tables one after another, which leaves the groups in first-seen order. Their first rows count from that of the first unit.
 fn merge_all<K: Key + std.Copy>(parts: [Part<K>], cells: [Cell], seed: base.Seed) -> Table<K> {
     let m = Merger { index: Index.new(), ids: Vec.filled(STEP, 0) }
     reset_index(mut m.index, 0)
@@ -157,7 +157,7 @@ fn merge_groups<K: Key + std.Copy>(x: Part<K>, from: [u32], cells: [Cell], mut m
     let ids: Vec<u32> = Vec.with_capacity(from.len())
     for o in from {
         let i = o.to_u64()
-        let row = x.groups.first[i].to_u64()
+        let row = x.start.wrapping_add(x.groups.first[i]).to_u64()
         ids.push(if o == x.groups.null { find_null<K>(row, mut g) } else { find<K>(x.groups.keys[i], x.groups.heap, row, mut g, mut m.index.slots.view_of_mut()) })
     }
     widen<K>(mut g, cells, [])
@@ -238,7 +238,7 @@ fn spans<K: std.Copy>(tables: [Table<K>], units: u64) -> Vec<Span> {
 /// Fills one block. A group's place is the number of groups first seen before it, counted in a bitmap
 /// over the unit's selected rows. Output rows are tiled into L2/DTLB-resident bands because each partition's
 /// `places` are monotonically increasing, keeping every scatter write inside a single 64-128 KiB band.
-fn fill_block<K: Key + std.Copy>(q: Group<K>, tables: [Table<K>], heaps: [Vec<u8>], unit_rows: [u64], s: Span) -> base.Block fails { base.Error } {
+fn fill_block<K: Key + std.Copy>(q: Group<K>, tables: [Table<K>], heaps: [Vec<u8>], units: [Extent], s: Span) -> base.Block fails { base.Error } {
     let out = base.Block { rows: s.rows, cols: [base.Column.sized(o.ty, s.rows) for o in q.outs] }
     let band: u64 = 2048
     let handled: Vec<bool> = Vec.filled(q.outs.len(), false)
@@ -262,7 +262,7 @@ fn fill_block<K: Key + std.Copy>(q: Group<K>, tables: [Table<K>], heaps: [Vec<u8
     let seg_end: Vec<u64> = Vec.filled(nt, 0)
     let total: u64 = 0
     for u in s.from..s.to {
-        let bits: Vec<u64> = Vec.filled(base.words(unit_rows[u]), 0)
+        let bits: Vec<u64> = Vec.filled(base.words(units[u].rows), 0)
         for ti in 0..nt {
             let (a, b) = range(tables[ti].ends, u)
             base_a[ti] = a
@@ -301,7 +301,7 @@ fn fill_block<K: Key + std.Copy>(q: Group<K>, tables: [Table<K>], heaps: [Vec<u8
                 count += c - cur[ti]
             }
             if count > 0 {
-                if q.types.len() > 1 {
+                if handled.contains(true) {
                     for ti in 0..nt {
                         let c0 = cur[ti]
                         let c1 = seg_end[ti]
@@ -323,7 +323,7 @@ fn fill_block<K: Key + std.Copy>(q: Group<K>, tables: [Table<K>], heaps: [Vec<u8
                         let c1 = seg_end[ti]
                         if c1 > c0 {
                             let off = base_off[ti]
-                            put_column(q.outs[o], q.types.len(), tables[ti].groups, heaps, base_a[ti] + c0, base_a[ti] + c1, places.view_of()[off + c0..off + c1], mut out.cols[o])?
+                            put_column(q.outs[o], q.types.len(), tables[ti].groups, heaps, units[u].start, base_a[ti] + c0, base_a[ti] + c1, places.view_of()[off + c0..off + c1], mut out.cols[o])?
                         }
                     }
                 }
@@ -451,13 +451,13 @@ fn fill_all<K: Key + std.Copy>(q: Group<K>, tables: [Table<K>]) -> base.Block fa
     let at: Vec<u32> = [i.to_u32() for i in 0..n]
     let no_heaps: Vec<Vec<u8>> = []
     for o in 0..q.outs.len() {
-        if q.outs[o].ty.kind() is .Text { put_texts<K>(q.outs[o], q.types.len(), tables, no_heaps, 0, at, 0, mut out.cols[o])? } else { put_column(q.outs[o], q.types.len(), g, no_heaps, 0, n, at, mut out.cols[o])? }
+        if q.outs[o].ty.kind() is .Text { put_texts<K>(q.outs[o], q.types.len(), tables, no_heaps, 0, at, 0, mut out.cols[o])? } else { put_column(q.outs[o], q.types.len(), g, no_heaps, 0, 0, n, at, mut out.cols[o])? }
     }
     out
 }
 
-/// Finishes groups `a..b` for an output that isn't text, and writes them to rows `at` of its column.
-fn put_column<K: Key + std.Copy>(o: Out, keys: u64, g: Groups<K>, heaps: [Vec<u8>], a: u64, b: u64, at: [u32], mut c: base.Column) fails { base.Error } {
+/// Finishes groups `a..b` for an output that isn't text, and writes them to rows `at` of its column. Their first rows count from `start`.
+fn put_column<K: Key + std.Copy>(o: Out, keys: u64, g: Groups<K>, heaps: [Vec<u8>], start: u32, a: u64, b: u64, at: [u32], mut c: base.Column) fails { base.Error } {
     let xs: Vec<u64> = []
     let gone: Vec<u32> = []        // rows that are null
     match o.made {
@@ -473,6 +473,7 @@ fn put_column<K: Key + std.Copy>(o: Out, keys: u64, g: Groups<K>, heaps: [Vec<u8
             if z >= a && z < b { c.set_null(at[z - a].to_u64()) }
             return
         },
+        .Row => for i in a..b { xs.push(start.wrapping_add(g.first[i]).to_u64()) },
         .Cell(x) => {
             c.put(g.cells[x].view_of()[a..b], at)
             return

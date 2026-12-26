@@ -117,7 +117,7 @@ fn fill_units<K: Key + std.Copy>(s: Group<K>, f: Filled<K>) -> base.Block fails 
         for k in 0..f.without[i].len() + 1 {
             let to = if k < f.without[i].len() { f.without[i][k].to_u64() } else { g.keys.len() }
             if from < to {
-                for o in 0..s.outs.len() { put_column<K>(s.outs[o], 1, g, [], from, to, at.view_of()[done..done + to - from], mut out.cols[o])? }
+                for o in 0..s.outs.len() { put_column<K>(s.outs[o], 1, g, [], f.parts[i].start, from, to, at.view_of()[done..done + to - from], mut out.cols[o])? }
                 done += to - from
             }
             from = to + 1

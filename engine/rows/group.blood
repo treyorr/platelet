@@ -22,6 +22,7 @@ pub enum Made {
     MeanF { cell: u64, count: u64 }
     MeanT { cell: u64, count: u64 }        // rounded down to a whole number
     One(u64)                               // of `First`, `Last` and the folds of text
+    Row                                    // the group's first row in the whole input, if no filter leaves some out
     Spread { cell: u64, ddof: u64, root: bool }
 }
 pub struct Out { pub name: str, pub ty: base.Type, pub made: Made }
@@ -63,6 +64,7 @@ struct Rest<K> {
 
 struct Part<K> {
     rows: u64               // selected rows
+    start: u32              // those of the units before, modulo 2^32
     heap_id: u32            // index in shared `heaps` once extracted for parallel merge
     groups: Groups<K>
     order: Vec<u32>         // group ids by partition
@@ -70,6 +72,9 @@ struct Part<K> {
     runs: Vec<Run<K>>       // the rows that aren't in a group yet
     reach: Option<Reach>
 }
+/// Where a unit starts among all selected rows, modulo 2^32, and how many of them it has.
+@derive(Copy)
+struct Extent { start: u32, rows: u64 }
 struct Run<K> { heap_id: u32, rows: Rest<K>, ends: Vec<u32> }   // where each partition ends in `rows`
 
 fn Rest.new<K: std.Copy>(sources: u64) -> Rest<K> {
@@ -137,7 +142,7 @@ impl<K: Key + std.Copy + std.Storable> base.Sink<GroupWorker<K>, Part<K>> for Gr
         // Units whose keys ascend are likely to have groups of their own, and then nothing asks for partitions.
         let none: Vec<u32> = []
         let (order, ends) = if w.index.mode is .Rising { (none.clone(), move none) } else { partition_groups(groups, s.part_bits) }
-        Part<K> { rows: w.hits, heap_id: 0, groups: move groups, order: move order, ends: move ends, runs: std.mem.take(mut w.runs), reach }
+        Part<K> { rows: w.hits, start: 0, heap_id: 0, groups: move groups, order: move order, ends: move ends, runs: std.mem.take(mut w.runs), reach }
     }
 }
 
@@ -282,7 +287,10 @@ fn end_run<K: Key + std.Copy + std.Storable>(s: Group<K>, mut w: GroupWorker<K>)
 pub fn finish<K: Key + std.Copy>(s: Group<K>, move parts: Vec<Part<K>>) -> Vec<base.Block> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
     let groups: u64 = 0
     let spilled = false
-    for p in parts {
+    let rows: u64 = 0
+    for p in mut parts {
+        p.start = (rows & 0xffffffff).to_u32()
+        rows += p.rows
         groups += p.groups.keys.len()
         spilled = spilled || p.runs.len() > 0
     }
@@ -315,11 +323,11 @@ pub fn finish<K: Key + std.Copy>(s: Group<K>, move parts: Vec<Part<K>>) -> Vec<b
     }
     let split = base.Queue.of(1u64 << s.part_bits)
     let tables = base.in_order(std.tasks.run_workers(split.width()) { _ => merge_worker<K>(s, parts, heaps, split) })?
-    let unit_rows: Vec<u64> = [p.rows for p in parts]
+    let units: Vec<Extent> = [Extent { start: p.start, rows: p.rows } for p in parts]
     parts = []
-    let blocks = spans<K>(tables, unit_rows.len())
+    let blocks = spans<K>(tables, units.len())
     let fill = base.Queue.of(blocks.len())
-    base.in_order(std.tasks.run_workers(fill.width()) { _ => fill_worker<K>(s, tables, heaps, unit_rows, blocks, fill) })?
+    base.in_order(std.tasks.run_workers(fill.width()) { _ => fill_worker<K>(s, tables, heaps, units, blocks, fill) })?
 }
 
 fn merge_worker<K: Key + std.Copy>(s: Group<K>, parts: [Part<K>], heaps: [Vec<u8>], q: base.Queue) -> base.Lot<Table<K>> needs { base.Caller } {
@@ -329,8 +337,8 @@ fn merge_worker<K: Key + std.Copy>(s: Group<K>, parts: [Part<K>], heaps: [Vec<u8
     out
 }
 
-fn fill_worker<K: Key + std.Copy>(s: Group<K>, tables: [Table<K>], heaps: [Vec<u8>], unit_rows: [u64], blocks: [Span], q: base.Queue) -> base.Lot<base.Block> needs { base.Caller } {
+fn fill_worker<K: Key + std.Copy>(s: Group<K>, tables: [Table<K>], heaps: [Vec<u8>], units: [Extent], blocks: [Span], q: base.Queue) -> base.Lot<base.Block> needs { base.Caller } {
     let out = base.Lot.new<base.Block>()
-    while q.take() is .Some(i) { out.put(q, i, try fill_block<K>(s, tables, heaps, unit_rows, blocks[i])) }
+    while q.take() is .Some(i) { out.put(q, i, try fill_block<K>(s, tables, heaps, units, blocks[i])) }
     out
 }

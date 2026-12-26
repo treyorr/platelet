@@ -375,6 +375,12 @@ MUTATIONS = [
              "0x0505050505050505", "0x0404040404040404"),
     Mutation("read_null", "a null comes back from a sort as a number",
              "if out[i] == f.null { last.push(i.to_u32()) }", ""),
+    Mutation("row_start", "a group's first row counts from the start of its unit",
+             "xs.push(start.wrapping_add(g.first[i]).to_u64())", "xs.push(g.first[i].to_u64())"),
+    Mutation("row_merged", "a group's first row counts from the start of its unit if one thread combines the units",
+             "let row = x.start.wrapping_add(x.groups.first[i]).to_u64()", "let row = x.groups.first[i].to_u64()"),
+    Mutation("row_filter", "the first row of a group is found among all rows and not those that a filter left",
+             "if briefs > 0 || !(f.kind is .Table) || !f.settled() || f.rel.rows", "if briefs > 0 || !(f.kind is .Table) || f.rel.rows"),
     Mutation("shift_side", "a shift up puts the gap first",
              "let (first, second) = if down {", "let (first, second) = if down || lost > 0 {"),
 ]

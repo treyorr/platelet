@@ -111,13 +111,14 @@ fn Brief.show(b: Brief, f: Flow, mut st: Store, groups: Part, at: u64) -> Part n
     }
     Part { picked: .Some(st.list(move list)), ..f.rel.parts[b.part].clone() }
 }
-/// Where the `asked` keys are among the parts of a result, of which the first has those that no number stands for.
-fn key_spots(asked: u64, briefs: [Brief]) -> Vec<base.Spot> {
+/// Where the `asked` keys are among the parts of a result, of which the first has those that no number stands for. Those in `but` get their place later.
+fn key_spots(asked: u64, briefs: [Brief], but: Vec<u64>) -> Vec<base.Spot> {
     let out: Vec<base.Spot> = []
     let next: u64 = 0
     for i in 0..asked {
         let spot: Option<base.Spot> = .None
         for b in 0..briefs.len() { for j in 0..briefs[b].keys.len() { if briefs[b].keys[j] == i { spot = .Some(base.Spot { shelf: b + 1, column: briefs[b].columns[j] }) } } }
+        if but.contains(i) { spot = .Some(base.Spot { shelf: 0, column: 0 }) }
         if spot is .None {
             spot = .Some(base.Spot { shelf: 0, column: next })
             next += 1
@@ -126,3 +127,52 @@ fn key_spots(asked: u64, briefs: [Brief]) -> Vec<base.Spot> {
     }
     out
 }
+
+/// Which keys the first row of each group has just as they are, so that they needn't be written from the group's table: several keys are packed in one
+/// text there, and any text is copied more often than once. The rows of the input must be in memory, all of them, for a row to have a number.
+fn shown_by_row(f: Flow, keys: [Val], briefs: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if briefs > 0 || !(f.kind is .Table) || !f.settled() || f.rel.rows >= base.NOWHERE.to_u64() { return out }
+    let text = false
+    for k in keys { text = text || k.ty.kind() is .Text }
+    if !text && keys.len() < 2 { return out }
+    for i in 0..keys.len() { if f.lane_at(keys[i].op) != DEAD && f.prog.ops[keys[i].op].ty == keys[i].ty { out.push(i) } }
+    out
+}
+/// Adds the parts that keys are from to a result, with the first row of each group. Column `at` of the first part numbers those rows.
+fn pick_keys(f: Flow, mut st: Store, keys: [Val], shown: [u64], mut out: Rel, at: u64) needs { std.tasks.Tasks } {
+    let list = numbers_of(st, out.parts[0], at, out.rows)
+    let r = Rel.none()
+    let parts: Vec<u64> = []
+    for i in shown {
+        let spot = f.rel.cols[f.lane_at(keys[i].op)]
+        if !parts.contains(spot.shelf) {
+            parts.push(spot.shelf)
+            r.parts.push(f.rel.parts[spot.shelf].clone())
+        }
+        for p in 0..parts.len() { if parts[p] == spot.shelf { out.cols[i] = base.Spot { shelf: out.parts.len() + p, column: spot.column } } }
+    }
+    r.pick(mut st, move list)
+    for p in move r.parts { out.parts.push(move p) }
+}
+/// All of a UInt32 column of a table that a stage made.
+fn numbers_of(st: Store, p: Part, column: u64, rows: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let list: Vec<u32> = Vec.filled(rows, 0)
+    let l = base.Layout.of(p.rows)
+    let views: Vec<base.ColumnView> = [piece_view(st, p.pieces[k * p.width + column], p.rows[k]) for k in 0..p.rows.len()]
+    std.tasks.par_for_chunks_mut(mut list.view_of_mut(), PICKS) { k, mut out =>
+        let from = k * PICKS
+        let b: u64 = 0
+        let done: u64 = 0
+        while done < out.len() {
+            while l.starts[b + 1] <= from + done { b += 1 }
+            let skip = from + done - l.starts[b]
+            let n = std.num.min(p.rows[b] - skip, out.len() - done)
+            copy_numbers(views[b].data[skip * 4..(skip + n) * 4], mut out[done..done + n])
+            done += n
+        }
+    }
+    list
+}
+@inline(never)
+fn copy_numbers(from: [u8], mut to: [u32]) requires from.len == to.len * 4 { for i in 0..to.len() { to[i] = std.bytes.load_u32_le(from, i * 4) } }
