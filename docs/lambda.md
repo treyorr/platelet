@@ -1,6 +1,6 @@
 # platelet on AWS Lambda
 
-platelet is small: about 2 MB to download, about 4 MB installed, about 2 ms to import, and no dependencies. These were
+platelet is small: about 2 MB to download, 4.5 MB installed, 2 to 3 ms to import, and no dependencies. These were
 [measured on macOS arm64](benchmarks.md#size-and-import). It goes straight into a `.zip` deployment package. It needs no layer and no container image.
 
 ## Runtime and processor

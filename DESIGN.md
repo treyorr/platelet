@@ -25,7 +25,7 @@ What is still open in Polars 2.2.0, and what we do instead:
 | `max` skips NaN although NaN compares greater than infinity | NaN is the largest float, everywhere |
 | `median()` and `quantile(0.5)` disagree | Both interpolate linearly |
 | Some aggregations silently leave the streaming engine | `explain()` prints the plan that runs, and marks steps that hold all rows |
-| 46.6 MB download, 155 MB installed, about 80 ms to import | 2.0 MB, 4.5 MB, about 2 ms |
+| 46.6 MB download, 155 MB installed, about 80 ms to import | 2.1 MB, 4.5 MB, 2 to 3 ms |
 
 ## 2. The Python surface
 
@@ -187,7 +187,7 @@ expressions, the bindings, the footer of a Parquet file, what starts the workers
 in the LLVM IR that Blood hands over as text. It names them by package and function. A name that no longer matches costs size, never correctness. The planner isn't among them: queries
 of a few thousand rows spend most of their time in it.
 
-`tests/guard.py` holds what a release must keep: a wheel of at most 2.2 MB, an import that adds little to starting Python (about 2 ms on a
+`tests/guard.py` holds what a release must keep: a wheel of at most 2.2 MB, an import that adds little to starting Python (2 to 3 ms on a
 laptop; the limit is 10 ms on Linux and 25 ms on macOS, whose CI runners vary), and no library but the system's C library. Nothing is measured for speed on Linux yet.
 
 **Old processors.** Blood compiles for x86-64-v3, and on Linux arm64 for ARMv8.2 with dot product. An older processor would end Python with

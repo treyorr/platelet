@@ -1,43 +1,52 @@
 # Performance log
 
-Work on branch `perf-next-gen`, off `now-roadmap`. The newest state comes first, and the log of what was tried is at the end.
+How 0.2.0 got faster, on the branch `perf-next-gen`. The newest state comes first, and the log of what was tried is at the end.
 Ratios are platelet / Polars unless a line says otherwise, so above 1 is worse. Apple M4 (4 fast and 6 slow cores, 16 GB), Polars 2.2.0 streaming.
 
 ## State
 
-Blood 0.0.23. Against the engine at the start of the branch (`ed59406`), measured directly with `bench/ab.py`, new time / old time: PDS-H SF 10 time 0.67 and memory 0.81, SF 1 time 0.66 and
-memory 0.91, core suite time 1.00 and memory 1.00 (the largest change for the worse is q8, 1.06, and 1.02 by its best time). Single operators in memory take 0.41 of what they took before the last step.
-The comparisons with Polars below are the published ones, also in `docs/benchmarks.md`. Those of 0.1.0 were SF 10 time 0.90, SF 1 time 1.02.
+Ready for 0.2.0. The optimizing stops here. Blood 0.0.23. Against the engine of 0.1.0, which is the one at the start of the branch, measured directly with `bench/ab.py` (three rounds of
+five runs), new time / old time in the geometric mean:
+
+| | time | peak memory | worst | best |
+|---|--:|--:|--:|--:|
+| PDS-H, SF 10 | 0.665 | 0.81 | 0.78 (q15) | 0.38 (q18) |
+| PDS-H, SF 1 | 0.653 | 0.92 | 0.88 (q2) | 0.48 (q22) |
+| 25 core queries | 0.838 | 0.97 | 1.02 (csv, spike_hc) | 0.43 (q10) |
+
+j1 to j4 and most queries of the core suite on Parquet are where they were. The comparisons with Polars below are the published ones, also in `docs/benchmarks.md`. Those of 0.1.0 were SF 10 time 0.90, SF 1 time 1.02.
+
+What is still behind: 38 of 84 single operators, q16 at 2.5 times its floor, sums of 1,000 groups at 1.58 times theirs, and j1 and j2 in the first run of a process.
 
 ### PDS-H against Polars
 
-Commit `fc3220a`, three rounds of five runs (`bench/pdsh.py`). Warm medians in ms, peak RSS in MiB. Faster in 22 of 22 at both scale factors; the closest is q9, at 0.85 and 0.90.
+Commit `c8c6c97`, version 0.2.0, three rounds of five runs (`bench/pdsh.py`). Warm medians in ms, peak RSS in MiB. Faster in 22 of 22 at both scale factors; the closest are q22 (0.81) and q9 (0.75) at SF 10, and q5 (0.85) and q9 (0.82) at SF 1.
 
 | | SF 10 Polars | platelet | ratio | MiB Polars | platelet | ratio | SF 1 Polars | platelet | ratio | MiB Polars | platelet | ratio |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| q1 | 391.8 | 198.8 | 0.51 | 1309 | 169 | 0.13 | 40.7 | 23.4 | 0.58 | 472 | 167 | 0.35 |
-| q2 | 37.9 | 23.0 | 0.61 | 397 | 139 | 0.35 | 6.1 | 4.8 | 0.79 | 204 | 117 | 0.57 |
-| q3 | 246.0 | 164.7 | 0.67 | 889 | 245 | 0.28 | 26.6 | 20.0 | 0.75 | 309 | 156 | 0.50 |
-| q4 | 110.6 | 73.2 | 0.66 | 841 | 176 | 0.21 | 12.8 | 8.8 | 0.69 | 300 | 131 | 0.44 |
-| q5 | 286.8 | 193.7 | 0.68 | 984 | 321 | 0.33 | 26.1 | 22.1 | 0.84 | 324 | 158 | 0.49 |
-| q6 | 153.3 | 90.5 | 0.59 | 797 | 130 | 0.16 | 17.0 | 10.3 | 0.61 | 278 | 132 | 0.48 |
-| q7 | 310.1 | 197.4 | 0.64 | 973 | 340 | 0.35 | 28.9 | 22.0 | 0.76 | 325 | 164 | 0.50 |
-| q8 | 345.5 | 218.5 | 0.63 | 1065 | 206 | 0.19 | 33.6 | 24.7 | 0.73 | 370 | 160 | 0.43 |
-| q9 | 422.5 | 359.5 | 0.85 | 1181 | 732 | 0.62 | 41.5 | 37.4 | 0.90 | 426 | 200 | 0.47 |
-| q10 | 337.8 | 231.9 | 0.69 | 1276 | 765 | 0.60 | 39.4 | 30.1 | 0.76 | 414 | 224 | 0.54 |
-| q11 | 45.7 | 20.5 | 0.45 | 719 | 157 | 0.22 | 6.6 | 3.1 | 0.46 | 243 | 121 | 0.50 |
-| q12 | 112.4 | 71.5 | 0.64 | 706 | 164 | 0.23 | 13.3 | 9.4 | 0.70 | 264 | 135 | 0.51 |
-| q13 | 291.1 | 137.4 | 0.47 | 1260 | 773 | 0.61 | 29.8 | 18.0 | 0.60 | 421 | 182 | 0.43 |
-| q14 | 215.9 | 135.3 | 0.63 | 917 | 254 | 0.28 | 23.6 | 15.5 | 0.66 | 315 | 147 | 0.47 |
-| q15 | 199.6 | 146.0 | 0.73 | 999 | 286 | 0.29 | 17.8 | 13.8 | 0.78 | 297 | 148 | 0.50 |
-| q16 | 45.0 | 32.3 | 0.72 | 408 | 241 | 0.59 | 7.8 | 6.2 | 0.80 | 204 | 124 | 0.61 |
-| q17 | 151.1 | 95.4 | 0.63 | 837 | 143 | 0.17 | 18.3 | 11.6 | 0.63 | 282 | 131 | 0.46 |
-| q18 | 362.2 | 143.0 | 0.39 | 1711 | 641 | 0.37 | 32.2 | 18.1 | 0.56 | 397 | 178 | 0.45 |
-| q19 | 216.8 | 154.1 | 0.71 | 799 | 165 | 0.21 | 24.9 | 18.4 | 0.74 | 307 | 157 | 0.51 |
-| q20 | 270.9 | 120.7 | 0.45 | 1401 | 187 | 0.13 | 24.5 | 13.5 | 0.55 | 350 | 149 | 0.43 |
-| q21 | 451.6 | 224.3 | 0.50 | 1330 | 585 | 0.44 | 35.9 | 23.1 | 0.64 | 522 | 168 | 0.32 |
-| q22 | 47.9 | 36.0 | 0.75 | 413 | 200 | 0.48 | 9.4 | 5.4 | 0.57 | 200 | 116 | 0.58 |
-| **geomean** | | | **0.61** | | | **0.29** | | | **0.68** | | | **0.47** |
+| q1 | 392.2 | 203.6 | 0.52 | 1350 | 171 | 0.13 | 41.7 | 22.6 | 0.54 | 491 | 168 | 0.34 |
+| q2 | 38.3 | 23.4 | 0.61 | 426 | 141 | 0.33 | 6.0 | 4.7 | 0.79 | 211 | 118 | 0.56 |
+| q3 | 249.7 | 169.4 | 0.68 | 838 | 247 | 0.29 | 26.6 | 20.0 | 0.75 | 314 | 157 | 0.50 |
+| q4 | 115.1 | 75.2 | 0.65 | 834 | 180 | 0.22 | 12.8 | 9.2 | 0.72 | 301 | 128 | 0.43 |
+| q5 | 291.9 | 201.2 | 0.69 | 916 | 318 | 0.35 | 26.0 | 22.1 | 0.85 | 319 | 162 | 0.51 |
+| q6 | 155.0 | 92.1 | 0.59 | 802 | 130 | 0.16 | 16.9 | 10.3 | 0.61 | 287 | 133 | 0.46 |
+| q7 | 313.3 | 196.1 | 0.63 | 986 | 337 | 0.34 | 29.1 | 21.4 | 0.74 | 334 | 165 | 0.49 |
+| q8 | 345.4 | 218.3 | 0.63 | 1106 | 207 | 0.19 | 33.8 | 24.1 | 0.71 | 374 | 161 | 0.43 |
+| q9 | 423.6 | 317.4 | 0.75 | 1188 | 730 | 0.61 | 41.3 | 33.9 | 0.82 | 425 | 203 | 0.48 |
+| q10 | 343.6 | 235.1 | 0.68 | 1258 | 763 | 0.61 | 40.8 | 30.1 | 0.74 | 466 | 225 | 0.48 |
+| q11 | 47.1 | 20.5 | 0.44 | 751 | 158 | 0.21 | 6.7 | 3.1 | 0.46 | 246 | 122 | 0.50 |
+| q12 | 108.1 | 70.6 | 0.65 | 718 | 167 | 0.23 | 13.3 | 9.4 | 0.70 | 274 | 135 | 0.49 |
+| q13 | 293.6 | 138.9 | 0.47 | 1297 | 779 | 0.60 | 29.8 | 17.8 | 0.60 | 426 | 181 | 0.42 |
+| q14 | 222.2 | 135.6 | 0.61 | 889 | 255 | 0.29 | 23.5 | 15.5 | 0.66 | 320 | 148 | 0.46 |
+| q15 | 205.0 | 147.9 | 0.72 | 947 | 284 | 0.30 | 17.9 | 13.7 | 0.76 | 302 | 150 | 0.50 |
+| q16 | 45.3 | 30.9 | 0.68 | 416 | 236 | 0.57 | 7.6 | 6.0 | 0.79 | 209 | 124 | 0.59 |
+| q17 | 152.9 | 95.9 | 0.63 | 811 | 141 | 0.17 | 17.9 | 11.6 | 0.65 | 293 | 131 | 0.45 |
+| q18 | 379.1 | 146.0 | 0.39 | 1695 | 642 | 0.38 | 31.8 | 18.1 | 0.57 | 415 | 179 | 0.43 |
+| q19 | 226.8 | 157.1 | 0.69 | 836 | 165 | 0.20 | 24.9 | 18.2 | 0.73 | 319 | 158 | 0.50 |
+| q20 | 309.6 | 126.8 | 0.41 | 1346 | 189 | 0.14 | 24.3 | 13.6 | 0.56 | 351 | 152 | 0.43 |
+| q21 | 477.2 | 241.6 | 0.51 | 1298 | 588 | 0.45 | 36.1 | 23.7 | 0.66 | 537 | 170 | 0.32 |
+| q22 | 51.0 | 41.2 | 0.81 | 424 | 202 | 0.48 | 9.5 | 5.4 | 0.56 | 210 | 116 | 0.55 |
+| **geomean** | | | **0.60** | | | **0.29** | | | **0.67** | | | **0.47** |
 
 ### Streaming sinks against Polars
 
@@ -45,27 +54,28 @@ Commit `fc3220a`, three rounds of five runs (`bench/pdsh.py`). Warm medians in m
 
 | | Polars | platelet | time | memory | file MiB Polars | platelet |
 |---|--:|--:|--:|--:|--:|--:|
-| parquet_copy_zstd | 296 | 236 | 0.80 | 0.73 | 160 | 143 |
-| parquet_copy_snappy | 205 | 180 | 0.88 | 0.73 | 223 | 196 |
-| parquet_copy_lz4 | 219 | 182 | 0.83 | 0.69 | 232 | 194 |
-| parquet_copy_uncompressed | 158 | 147 | 0.93 | 0.73 | 435 | 348 |
-| parquet_numbers | 101 | 69 | 0.68 | 0.58 | 74 | 66 |
-| parquet_filter | 75 | 61 | 0.80 | 0.78 | 27 | 23 |
-| parquet_join | 115 | 73 | 0.63 | 0.87 | 50 | 40 |
-| parquet_group | 43 | 25 | 0.58 | 0.39 | 10.4 | 8.6 |
-| csv_copy | 303 | 198 | 0.65 | 0.41 | 717 | 717 |
-| csv_numbers | 107 | 64 | 0.60 | 0.33 | 238 | 238 |
-| csv_filter | 93 | 62 | 0.67 | 0.36 | 138 | 138 |
-| **geomean** | | | **0.72** | **0.57** | | |
+| parquet_copy_zstd | 293 | 234 | 0.80 | 0.74 | 160 | 143 |
+| parquet_copy_snappy | 203 | 180 | 0.89 | 0.70 | 223 | 196 |
+| parquet_copy_lz4 | 220 | 183 | 0.83 | 0.75 | 232 | 194 |
+| parquet_copy_uncompressed | 155 | 145 | 0.93 | 0.71 | 435 | 348 |
+| parquet_numbers | 101 | 69 | 0.68 | 0.57 | 74 | 66 |
+| parquet_filter | 77 | 61 | 0.80 | 0.81 | 27 | 23 |
+| parquet_join | 115 | 74 | 0.64 | 0.87 | 50 | 40 |
+| parquet_group | 42 | 25 | 0.59 | 0.40 | 10.4 | 8.6 |
+| csv_copy | 302 | 198 | 0.65 | 0.37 | 717 | 717 |
+| csv_numbers | 105 | 63 | 0.60 | 0.32 | 238 | 238 |
+| csv_filter | 93 | 61 | 0.65 | 0.37 | 138 | 138 |
+| **geomean** | | | **0.73** | **0.57** | | |
 
 ### Core suite against Polars
 
-`bench/run.py`, five rounds of five runs: platelet is faster in 25 of 25, by 1.11 (j1) to 5.12 times (skip). In the published run of 0.1.0 Polars was the faster one in q9 (by 1.09) and q10 (by 1.19),
-but two runs of `bench/run.py` differ by more than a comparison of two builds, and by that this branch left the suite where it was. The full table is in `docs/benchmarks.md`.
+`bench/run.py`, five rounds of five runs: platelet is faster in 25 of 25, 0.50 in the geometric mean, by 1.18 (filter) to 5.09 times (skip). In the published run of 0.1.0 Polars was the faster one in q9 (by 1.09)
+and q10 (by 1.19); now platelet leads there by 1.77 and 3.94. This machine had too little memory for q10, which slowed Polars more: by the fastest runs it is 2.9. The full table is in `docs/benchmarks.md`.
 
 ### Single operators against Polars
 
-`bench/operators.py`, 84 operators on 20M rows in memory: 0.77 in the geometric mean, faster in 44 and slower in 40. All of them are in `docs/benchmarks.md`, and the log says which are far behind.
+`bench/operators.py`, 84 operators on 20M rows in memory: 0.75 in the geometric mean, faster in 46 and slower in 38, 17 of them by 10% at most. Furthest behind are rolling_max (3.35), `first` and `last` (2.2 to 3.3, but 0.2 ms),
+medians of a whole column (2.1 to 2.6), its standard deviation (1.3 to 2.1), round (1.63), len_chars (1.48), i / 3 and the first 10 by two keys (1.40). All are in `docs/benchmarks.md`.
 
 ### How far from the hardware
 
@@ -75,43 +85,41 @@ Memory reads at 70 GB/s with one thread and 115 with all, copies (read and writt
 
 | | GB/s | platelet / floor |
 |---|--:|--:|
-| max of integers | 110 | 1.05 |
-| sum of integers | 112 | 1.03 |
-| sum of floats | 110 | 1.04 |
-| sum of a product | 108 | 1.07 |
-| filter to 1%, sum | 172 | 0.67 (most cache lines of the second column aren't needed) |
-| filter to half, sum | 105 | 1.10 |
-| a + b | 92 | 1.16 |
+| max of integers | 109 | 1.06 |
+| sum of integers | 109 | 1.06 |
+| sum of floats | 109 | 1.06 |
+| sum of a product | 108 | 1.06 |
+| filter to 1%, sum | 171 | 0.67 (most cache lines of the second column aren't needed) |
+| filter to half, sum | 107 | 1.08 |
+| a + b | 95 | 1.13 |
 | group by 1,000 keys, sum | 73 | 1.58 |
 
 PDS-H, whole query / the time libzstd 1.5.7 needs on all threads for nothing but unpacking the columns that the query names, from memory into a buffer in cache:
 
 | | q1 | q2 | q3 | q4 | q5 | q6 | q7 | q8 | q9 | q10 | q11 | q12 | q13 | q14 | q15 | q16 | q17 | q18 | q19 | q20 | q21 | q22 | geomean |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| SF 10 | 1.25 | 1.25 | 1.06 | 1.87 | 0.96 | 0.86 | 0.98 | 0.83 | 1.31 | 1.29 | 1.15 | 1.70 | 1.40 | 0.80 | 0.97 | 2.67 | 0.82 | 1.62 | 0.92 | 0.98 | 1.52 | 1.63 | **1.20** |
-| SF 1 | 1.47 | 2.33 | 1.24 | 1.96 | 1.30 | 0.96 | 1.31 | 1.05 | 1.58 | 1.55 | 1.82 | 2.24 | 1.62 | 0.83 | 1.13 | 3.96 | 0.92 | 1.98 | 1.03 | 1.43 | 2.80 | 1.99 | **1.54** |
+| SF 10 | 1.25 | 1.28 | 1.05 | 1.86 | 0.96 | 0.88 | 0.95 | 0.82 | 1.14 | 1.29 | 1.15 | 1.76 | 1.41 | 0.80 | 0.97 | 2.50 | 0.81 | 1.57 | 0.91 | 0.99 | 1.58 | 1.63 | **1.19** |
+| SF 1 | 1.46 | 2.33 | 1.24 | 2.01 | 1.30 | 0.96 | 1.23 | 1.01 | 1.39 | 1.60 | 1.81 | 2.06 | 1.72 | 0.85 | 1.17 | 3.80 | 0.93 | 1.95 | 1.04 | 1.42 | 2.76 | 1.92 | **1.52** |
 
 - At SF 10 everything a query does, with reading, decoding, joins and groups, takes 1.2 times as long as libzstd takes to unpack its input, and less than that for nine of the 22, since our own
-  zstd decoder is faster or pages were skipped. 6.9 to 9.2 of the 10 cores are busy.
-- Next to memory bandwidth there is a factor of 14 at SF 10, which is the price of zstd and not of the engine: the unpacked bytes of q6 could be read in 9.5 ms, unpacking them takes libzstd 106, and the query takes 92.
-- What is farthest away is q16 (2.7 at SF 10, 4.0 at SF 1): it reads little and then groups, joins and counts different values on 7 and 4 cores. At SF 1 a query lasts 3 to 40 ms, and its serial parts weigh more.
-- Copies of `lineitem` against unpacking it, packing it with the C library of the codec and writing it, one after the other: zstd 1.47, lz4 1.38, uncompressed 1.95 (it also has to decode, choose encodings
+  zstd decoder is faster or pages were skipped. 7.0 to 9.3 of the 10 cores are busy.
+- Next to memory bandwidth there is a factor of 13 at SF 10, which is the price of zstd and not of the engine: the unpacked bytes of q6 could be read in 9.6 ms, unpacking them takes libzstd 104, and the query takes 91.
+- What is farthest away is q16 (2.5 at SF 10, 3.8 at SF 1): it reads little and then groups, joins and counts different values on 7 and 4 cores. At SF 1 a query lasts 3 to 33 ms, and its serial parts weigh more.
+- Copies of `lineitem` against unpacking it, packing it with the C library of the codec and writing it, one after the other (at `fc3220a`): zstd 1.47, lz4 1.38, uncompressed 1.95 (it also has to decode, choose encodings
   and build dictionaries, which is all that there is without a codec).
 
 ### Wheels
 
-CI at `fc3220a`: Linux x86-64 2,101,898 bytes, Linux arm64 1,995,441, macOS arm64 1,997,340, of 2,200,000. That is 98 KB of room on the largest, where there were 62. The step before the operators had 142, and they
-took 44 of it. Import takes 2.4 ms on top of Python.
+CI at `c8c6c97`: Linux x86-64 2,160,385 bytes, Linux arm64 2,052,086, macOS arm64 2,065,121, of 2,200,000. That is 40 KB of room on the largest. Import takes 2.5 ms on top of Python.
 
 ### Checks
 
-`tests/mutate.py` plants 165 bugs, and the suite catches each of them on the engine of the last step. Two of the last 28 survived at first: one had no effect that anyone could see and was replaced, the other showed that no test had a sample that
-misses every small value, and now one has. 18,730 tests pass, and all 22 queries agree with Polars at SF 0.01 and SF 1. One CI run was stopped by the limit of two minutes for a test, in one that runs nothing
-but Polars (`test_polars_passes_the_other_cases_unless_it_loses_a_row`, 9 s here with three threads): it was waiting inside Polars' `collect`. The same commit passed when that job was run again.
+CI is green on macOS arm64, Linux x86-64 and Linux arm64, with fuzzing, the sanitizers and the old processors. 18,937 tests pass on macOS and 18,935 on Linux, 78 of Blood's own, and all 22 queries agree with Polars at SF 0.01 and SF 1.
+`tests/mutate.py --check` finds that every bug in its list can still be planted, and the suite catches the 14 that came with the steps since `0b293e0`, and the 3 that had to move with the code. The full list was last run before those steps, and not again.
 
 ### Left out: NDJSON and Decimal
 
-Both were on the list "if the wheel stays comfortably under 2.2 MB". With windows the largest wheel, Linux x86-64, had 2,134,732 bytes, and now has 2,101,898. JSON lines need a splitter of their own (a
+Both were on the list "if the wheel stays comfortably under 2.2 MB". With windows the largest wheel, Linux x86-64, had 2,134,732 bytes, and now has 2,160,385. JSON lines need a splitter of their own (a
 key for each value, and values that don't touch), unescaping, and inference over keys that come and go, of the CSV reader only the parsing of numbers can be shared; Decimal would
 add a 128-bit variant to most kernels. Either would use up most of what is left, so neither was begun.
 
@@ -529,7 +537,7 @@ Everything that a group-by in memory does more than once was looked for, with pr
 | q10 | 206.0 | 92.8 | 0.45 | 0.79 |
 | j5 | 146.5 | 121.1 | 0.83 | 1.05 |
 | sort | 42.7 | 30.0 | 0.70 | 0.87 |
-| all 25 | 1035.9 | 804.0 | 0.78 | 0.96 |
+| all 25, sum of the times | 1035.9 | 804.0 | 0.78 | 0.96 |
 
 - **Keys of rows in memory aren't stored** (q10). A group's first row shows them, and is all that is written.
 - **Close integers have slots** (q5, q8). No unit looks a key up, and units are combined slot by slot.
@@ -550,3 +558,8 @@ Tried and reverted:
 - All the state of a slot side by side, added in runs of 512 rows: q5 1.01, q3 and q7 1.00 to 1.03. Later columns became nearly free, but the first touch of a slot costs 8 ns: ten workers with 3 MB of slots each overflow the L2 cache either way.
 - The table from a sample for several keys: q2 1.40, q9 1.17. Numbers of combined values are quicker to look up.
 - Moving selected rows together two at a time, with a select instead of a chain: filter 0.99 to 1.00, spike 0.98, PDS-H 1.00. Memory and starting the workers are what is left there.
+
+### The wheel again
+
+The steps above took Linux x86-64 to 2,248,000 bytes, 48 KB over the limit, which stayed where it is. What starts and ends a step (tasks, the combining of units, the runtime's sorts) is now built for size
+like the bindings: 2,160,385 bytes. PDS-H at SF 1 takes 0.999 of the time that it took before.
