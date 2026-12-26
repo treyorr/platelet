@@ -12,7 +12,7 @@ pyarrow, Polars and DuckDB)
 read one after another as if they were one, a piece at a time, and need the same columns.
 
 **Expressions** `col` (also `col.name`) `lit` `when` `len` `concat` `coalesce`, `sum` `mean` `min` `max` of one column name, operators, and `not_` `alias` `cast` `sum` `mean` `min` `max` `count` `n_unique` `unique` `filter` (inside an aggregate) `std` `var` `median` `quantile` `first`
-`last` `is_null` `is_not_null` `is_nan` `is_in` `is_between` `fill_null` `fill_nan` `abs` `round` `clip` `over` `shift` `cum_sum` `rank`
+`last` `is_null` `is_not_null` `is_nan` `is_in` `is_between` `fill_null` `fill_nan` `abs` `round` `clip` `over` `shift` `diff` `pct_change` `forward_fill` `backward_fill` `cum_sum` `cum_min` `cum_max` `cum_count` `rolling_sum` `rolling_mean` `rolling_min` `rolling_max` `rank`
 
 **Text** `str.` `contains` `starts_with` `ends_with` `replace` `replace_all` `slice` `to_lowercase` `to_uppercase` `strip_chars` `len_chars` `to_date`
 

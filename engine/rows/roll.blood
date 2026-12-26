@@ -1,0 +1,497 @@
+/// Functions of the rows before and after each one: running and rolling sums, means and extremes, shifts, and filled gaps. The rows of a group are in
+/// the order in which they lie, or in that of some keys. One worker does all of a group.
+namespace rows
+
+/// What becomes of the values of several rows.
+@derive(Copy, Eq)
+pub enum Folding { Sum, Mean, Min, Max }
+/// Which rows go into the result of a row: the last `size` of its group, of which `ahead` come after it. All up to itself if `size` is 0.
+/// There is no result where fewer than `least` of them have a value, or for all up to itself, where the row has none.
+@derive(Copy)
+pub struct Around { pub size: u64, pub ahead: u64, pub least: u64 }
+
+/// The order in which rows are looked at: that of `by` within the groups of `g`. The keys are the first lanes of `stacks`.
+@derive(Copy)
+pub struct Course { pub g: Grouping, pub by: [By], pub stacks: [Stack] }
+/// Whether that is the order in which they lie.
+fn Course.is_plain(c: Course) -> bool { c.g.starts.len() == 0 && c.by.len() == 0 }
+fn Course.order(c: Course) -> Vec<u32> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let out: Vec<u32> = Vec.with_capacity(c.g.rows)
+    if c.is_plain() { for i in 0..c.g.rows { out.push(i.to_u32()) } } else { for part in sorted(c.by, c.stacks, c.g.ids, c.g.count())? { base.append<u32>(mut out, part) } }
+    out
+}
+/// Lots of whole groups, of about a unit of rows or more: the first group of each, and the end.
+fn lots(g: Grouping) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    let at = base.UNIT
+    while at < g.rows {
+        let group = g.group_at(at)
+        if group > out[out.len() - 1] { out.push(group) }
+        at += base.UNIT
+    }
+    out.push(g.count())
+    out
+}
+/// Stacks without keys, for rows that are only sorted by group.
+pub fn blank(rows: u64) -> Vec<Stack> {
+    let out: Vec<Stack> = []
+    let left = rows
+    while left > 0 {
+        let n = std.num.min(left, base.UNIT)
+        out.push(Stack { rows: n, keys: [] })
+        left -= n
+    }
+    out
+}
+
+/// Folds the values of the rows around each one, which are the lane behind the keys, as they are. Null adds nothing. Answers nothing if an integer
+/// doesn't fit.
+pub fn folded(how: Folding, reach: Around, from: base.Type, to: base.Type, c: Course) -> Option<Vec<base.Block>> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if c.g.rows == 0 { return .Some([]) }
+    if c.is_plain() { return if reach.size == 0 { all_before(how, from, to, c.stacks)? } else { around(how, reach, from, to, c)? } }
+    let order = c.order()?
+    let cuts = lots(c.g)
+    let q = base.Queue.of(cuts.len() - 1)
+    let parts = base.in_order(std.tasks.run_workers(q.width()) { _ => fold_worker(how, reach, from, to, c, starts_of(c.stacks), order, cuts, q) })?
+    let all: Vec<Loose> = []
+    for p in move parts { if move p is .Some(x) { all.push(move x) } else { return .None } }
+    .Some(gathered(all, to, c.g.rows)?)
+}
+/// The same for all rows up to each, as they lie. What goes on from one stack to the next is in the runner, which is found first for stacks to be
+/// done side by side. A sum of floats isn't, since it would be rounded in another way.
+fn all_before(how: Folding, from: base.Type, to: base.Type, stacks: [Stack]) -> Option<Vec<base.Block>> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let r = Runner.new(how, Around { size: 0, ahead: 0, least: 0 }, from, to)
+    let states: Vec<(u64, u64)> = [(r.low, r.high)]
+    if !(how is .Sum && from.kind() is .Float) {
+        let q = base.Queue.of(stacks.len())
+        for x in base.in_order(std.tasks.run_workers(q.width()) { _ => state_worker(how, from, to, stacks, q) })? {
+            r.join(x)
+            states.push((r.low, r.high))
+        }
+        let q = base.Queue.of(stacks.len())
+        return joined_blocks(base.in_order(std.tasks.run_workers(q.width()) { _ => before_worker(how, from, to, stacks, states, q) })?)
+    }
+    let out: Vec<base.Block> = []
+    for s in stacks {
+        if base.Caller.stopped() { fail base.stopped() }
+        out.push(r.next_block(s, to))
+    }
+    .Some(move out)
+}
+fn joined_blocks(move parts: Vec<Option<Vec<base.Block>>>) -> Option<Vec<base.Block>> {
+    let out: Vec<base.Block> = []
+    for p in move parts {
+        let .Some(blocks) = move p else { return .None }
+        for b in move blocks { out.push(move b) }
+    }
+    .Some(move out)
+}
+fn state_worker(how: Folding, from: base.Type, to: base.Type, stacks: [Stack], q: base.Queue) -> base.Lot<(u64, u64)> needs { base.Caller } {
+    let out = base.Lot.new<(u64, u64)>()
+    let r = Runner.new(how, Around { size: 0, ahead: 0, least: 0 }, from, to)
+    while q.take() is .Some(u) {
+        r.begin()
+        r.next_rows(stacks[u])
+        out.put(q, u, .Ok((r.low, r.high)))
+    }
+    out
+}
+fn before_worker(how: Folding, from: base.Type, to: base.Type, stacks: [Stack], states: [(u64, u64)], q: base.Queue) -> base.Lot<Option<Vec<base.Block>>> needs { base.Caller } {
+    let out = base.Lot.new<Option<Vec<base.Block>>>()
+    let r = Runner.new(how, Around { size: 0, ahead: 0, least: 0 }, from, to)
+    while q.take() is .Some(u) {
+        r.low = states[u].0
+        r.high = states[u].1
+        r.fits = true
+        let b = r.next_block(stacks[u], to)
+        let made: Option<Vec<base.Block>> = if r.fits { .Some([move b]) } else { .None }
+        out.put(q, u, .Ok(move made))
+    }
+    out
+}
+fn Runner.next_block(mut r: Runner, s: Stack, to: base.Type) -> base.Block {
+    r.next_rows(s)
+    block_of(to, r.desk.words.view_of()[0..s.rows], s.keys[0].valid, mut r.desk.at)
+}
+fn Runner.next_rows(mut r: Runner, s: Stack) {
+    let d = std.mem.replace(mut r.desk, Desk.new())
+    d.xs.clear()
+    base.append<u64>(mut d.xs, s.keys[0].words)
+    base.grow(mut d.words, s.rows, 0)
+    r.run(mut d.xs, s.keys[0].valid, mut d.words.slice_mut(0, s.rows), mut d.has.slice_mut(0, 0))
+    r.desk = move d
+}
+/// Buffers that a worker uses again.
+struct Desk { xs: Vec<u64>, valid: Vec<u8>, words: Vec<u64>, has: Vec<u8>, at: Vec<u32> }
+fn Desk.new() -> Desk { Desk { xs: [], valid: [], words: [], has: [], at: [] } }
+fn block_of(ty: base.Type, words: [u64], valid: [u8], mut at: Vec<u32>) -> base.Block {
+    let c = base.Column.sized(ty, words.len)
+    while at.len() < words.len { at.push(at.len().to_u32()) }
+    c.put(words, at.view_of()[0..words.len])
+    if valid.len() > 0 { for i in 0..words.len { if valid[i] == 0 { c.set_null(i) } } }
+    base.Block { rows: words.len, cols: [move c] }
+}
+
+/// The same for windows of rows as they lie. Lots of rows are done side by side, each with the rows around it that its windows reach.
+fn around(how: Folding, reach: Around, from: base.Type, to: base.Type, c: Course) -> Option<Vec<base.Block>> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let lot = std.num.max(base.UNIT, std.num.min(reach.size, c.g.rows))
+    let q = base.Queue.of((c.g.rows + lot - 1) / lot)
+    joined_blocks(base.in_order(std.tasks.run_workers(q.width()) { _ => around_worker(how, reach, from, to, c, starts_of(c.stacks), lot, q) })?)
+}
+fn around_worker(how: Folding, reach: Around, from: base.Type, to: base.Type, c: Course, starts: [u64], lot: u64, q: base.Queue) -> base.Lot<Option<Vec<base.Block>>> needs { base.Caller } {
+    let out = base.Lot.new<Option<Vec<base.Block>>>()
+    let nulls = has_nulls(c.stacks, 0)
+    let r = Runner.new(how, reach, from, to)
+    let d = Desk.new()
+    while q.take() is .Some(l) {
+        let (a, b) = (l * lot, std.num.min((l + 1) * lot, c.g.rows))
+        let first = a - std.num.min(reach.size - 1 - reach.ahead, a)
+        let end = b + std.num.min(reach.ahead, c.g.rows - b)
+        d.xs.clear()
+        d.valid.clear()
+        for u in 0..c.stacks.len() {
+            let (lo, hi) = (std.num.max(first, starts[u]), std.num.min(end, starts[u + 1]))
+            if lo >= hi { continue }
+            let k = c.stacks[u].keys[0]
+            base.append<u64>(mut d.xs, k.words.view_of()[lo - starts[u]..hi - starts[u]])
+            if !nulls { continue }
+            if k.valid.len() == 0 { d.valid.resize_u8(d.valid.len() + hi - lo, 1) } else { base.append<u8>(mut d.valid, k.valid.view_of()[lo - starts[u]..hi - starts[u]]) }
+        }
+        base.grow(mut d.words, end - first, 0)
+        d.has.clear()
+        d.has.resize_u8(end - first, 1)
+        r.begin()
+        r.from = a - first
+        r.end = b - first
+        r.run(mut d.xs, d.valid, mut d.words.slice_mut(0, end - first), mut d.has.view_of_mut())
+        let blocks: Vec<base.Block> = []
+        let at = a - first
+        while at < b - first {
+            let next = std.num.min(at + base.UNIT, b - first)
+            blocks.push(block_of(to, d.words.view_of()[at..next], d.has.view_of()[at..next], mut d.at))
+            at = next
+        }
+        let made: Option<Vec<base.Block>> = if r.fits { .Some(move blocks) } else { .None }
+        out.put(q, l, .Ok(move made))
+    }
+    out
+}
+fn has_nulls(stacks: [Stack], lane: u64) -> bool {
+    for s in stacks { if s.rows > 0 { if s.keys[lane].valid.len() > 0 { return true } } }
+    false
+}
+fn fold_worker(how: Folding, reach: Around, from: base.Type, to: base.Type, c: Course, starts: [u64], order: [u32], cuts: [u64], q: base.Queue) -> base.Lot<Option<Loose>> needs { base.Caller } {
+    let out = base.Lot.new<Option<Loose>>()
+    let lane = c.by.len()
+    let nulls = has_nulls(c.stacks, lane)
+    let r = Runner.new(how, reach, from, to)
+    while q.take() is .Some(l) {
+        let (a, b) = (c.g.span(cuts[l]).0, c.g.span(cuts[l + 1] - 1).1)
+        let xs: Vec<u64> = Vec.with_capacity(b - a)
+        let valid: Vec<u8> = []
+        for row in order[a..b] {
+            let (u, i) = home(starts, row.to_u64())
+            xs.push(c.stacks[u].keys[lane].words[i])
+            if nulls { valid.push(if c.stacks[u].keys[lane].valid.len() == 0 { 1 } else { c.stacks[u].keys[lane].valid[i] }) }
+        }
+        let words: Vec<u64> = Vec.filled(b - a, 0)
+        let gone: Vec<u8> = if reach.size == 0 { valid.clone() } else { Vec.filled(b - a, 1) }
+        r.fits = true
+        for group in cuts[l]..cuts[l + 1] {
+            let (from, end) = (c.g.span(group).0 - a, c.g.span(group).1 - a)
+            r.begin()
+            r.run(mut xs.slice_mut(from, end), if nulls { valid.view_of()[from..end] } else { valid.view_of()[0..0] }, mut words.slice_mut(from, end),
+                mut gone.slice_mut(if reach.size == 0 { 0 } else { from }, if reach.size == 0 { 0 } else { end }))
+        }
+        let made: Option<Loose> = if r.fits { .Some(loose(order[a..b], words, gone, units_of(c.g.rows))) } else { .None }
+        out.put(q, l, .Ok(move made))
+    }
+    out
+}
+
+/// Folds the rows of one group after another. Sums of integers are 128 bits wide, so a sum that fits is right whatever came before, and a row leaves
+/// a window by being subtracted. Nothing leaves other folds that way: what a float was rounded to can't be taken back, and neither can the largest
+/// value. There the rows are cut into runs as long as a window, so that a window is the end of one run and the start of the next. Both are folds that
+/// go on by one row at a time, and every result takes three steps, whatever the size.
+struct Runner { how: Folding, reach: Around, kind: base.Kind, to: base.Kind, small: bool, low: u64, high: u64, fits: bool, from: u64, end: u64, back: Vec<u64>, desk: Desk }
+fn Runner.new(how: Folding, reach: Around, from: base.Type, to: base.Type) -> Runner {
+    let r = Runner { how, reach, kind: from.kind(), to: to.kind(), small: from is .Float32, low: 0, high: 0, fits: true, from: 0, end: std.u64.MAX, back: [], desk: Desk.new() }
+    r.begin()
+    r
+}
+fn Runner.begin(mut r: Runner) {
+    r.low = r.nothing()
+    r.high = 0
+}
+/// Goes on with what others have come to.
+fn Runner.join(mut r: Runner, x: (u64, u64)) {
+    if r.is_whole() {
+        push_wide(mut r.low, mut r.high, x.0, false)
+        r.high = r.high.wrapping_add(x.1)
+    } else { r.low = joined(r.how, r.low, x.0) }
+}
+fn Runner.is_whole(r: Runner) -> bool { (r.how is .Sum || r.how is .Mean) && !(r.kind is .Float) }
+/// What a row without a value counts as.
+fn Runner.nothing(r: Runner) -> u64 { if r.how is .Min { std.u64.MAX } else { 0 } }
+
+/// Goes on with these rows, or begins and ends with them if there is a window, and then clears what windows have too few values in `has`. `fits`
+/// ends if a sum doesn't fit, but not for windows outside `from..end`, which may not have all of their rows.
+fn Runner.run(mut r: Runner, mut xs: [u64], valid: [u8], mut out: [u64], mut has: [u8]) requires (valid.len == 0 || valid.len == xs.len) && out.len == xs.len {
+    let n = xs.len
+    if r.how is .Min || r.how is .Max { order_words(r.kind, mut xs) }
+    if valid.len > 0 {
+        let none = r.nothing()
+        for i in 0..n { if valid[i] == 0 { xs[i] = none } }
+    }
+    if r.reach.size == 0 { r.up_to(xs, mut out) } else {
+        // No window needs to be longer than the group on either side.
+        let ahead = std.num.min(r.reach.ahead, n)
+        let size = ahead + std.num.min(r.reach.size - r.reach.ahead, n)
+        r.count(valid, size, ahead, mut out, mut has)
+        if r.is_whole() { r.slide(xs, size, ahead, has, mut out) } else { r.window(xs, size, ahead, mut out) }
+    }
+    if r.how is .Min || r.how is .Max { value_words(r.kind, mut out) }
+}
+/// All up to each row.
+fn Runner.up_to(mut r: Runner, xs: [u64], mut out: [u64]) requires xs.len == out.len {
+    if r.is_whole() {
+        let signed = r.kind is .Int
+        let (low, high) = (r.low, r.high)
+        let over: u64 = 0
+        for i in 0..xs.len {
+            push_wide(mut low, mut high, xs[i], signed)
+            over |= high ^ (if signed { sign(low) } else { 0 })
+            out[i] = low
+        }
+        r.low = low
+        r.high = high
+        r.fits = r.fits && over == 0
+        return
+    }
+    let acc = r.low
+    for i in 0..xs.len {
+        acc = joined(r.how, acc, xs[i])
+        if r.small && r.how is .Sum { acc = std.f64.from_bits(acc).to_f32().to_f64().to_bits() }
+        out[i] = acc
+    }
+    r.low = acc
+}
+/// Which windows have enough values. Their numbers stay in `out` for a mean.
+fn Runner.count(r: Runner, valid: [u8], size: u64, ahead: u64, mut out: [u64], mut has: [u8]) requires out.len == has.len {
+    let n = out.len
+    let count: u64 = 0
+    for t in 0..n + ahead {
+        if t < n { count += if valid.len == 0 { 1 } else { valid[t].to_u64() } }
+        if t >= size && t - size < n { count -= if valid.len == 0 { 1 } else { valid[t - size].to_u64() } }
+        if t < ahead { continue }
+        out[t - ahead] = count
+        if count < r.reach.least { has[t - ahead] = 0 }
+    }
+}
+/// Sums of integers in windows.
+fn Runner.slide(mut r: Runner, xs: [u64], size: u64, ahead: u64, has: [u8], mut out: [u64]) {
+    let signed = r.kind is .Int
+    for t in 0..xs.len + ahead {
+        if t < xs.len { push_wide(mut r.low, mut r.high, xs[t], signed) }
+        if t >= size && t - size < xs.len { take_wide(mut r.low, mut r.high, xs[t - size], signed) }
+        if t < ahead { continue }
+        let i = t - ahead
+        if r.how is .Mean {
+            out[i] = (wide_to_f64(r.low, r.high) / out[i].to_f64()).to_bits()
+            continue
+        }
+        r.fits = r.fits && (has[i] == 0 || i < r.from || i >= r.end || fits_word(r.low, r.high, signed))
+        out[i] = r.low
+    }
+}
+/// Other folds in windows. `back` has the folds from each row of the last whole run to its end.
+fn Runner.window(mut r: Runner, xs: [u64], size: u64, ahead: u64, mut out: [u64]) {
+    let n = xs.len
+    let none = r.nothing()
+    let how = r.how
+    let front = none
+    let within: u64 = 0                      // the place in the run
+    for t in 0..n + ahead {
+        if within == size {
+            base.grow(mut r.back, size, none)
+            let acc = none
+            for k in 0..size {
+                let at = t - 1 - k
+                acc = joined(how, acc, if at < n { xs[at] } else { none })
+                r.back[size - 1 - k] = acc
+            }
+            within = 0
+            front = none
+        }
+        front = joined(how, front, if t < n { xs[t] } else { none })
+        within += 1
+        if t < ahead { continue }
+        let i = t - ahead
+        let x = if within == size || t < size { front } else { joined(how, r.back[within], front) }
+        out[i] = if how is .Mean { (std.f64.from_bits(x) / out[i].to_f64()).to_bits() } else { x }
+    }
+}
+@inline(always)
+fn joined(how: Folding, a: u64, b: u64) -> u64 {
+    match how {
+        .Min => std.num.min(a, b),
+        .Max => std.num.max(a, b),
+        _ => (std.f64.from_bits(a) + std.f64.from_bits(b)).to_bits(),
+    }
+}
+
+/// Words that compare as unsigned numbers the way that the values do, and back. Unlike those of a sort they keep the sign of a zero.
+@overflow(wrap)
+fn order_words(kind: base.Kind, mut xs: [u64]) {
+    let top: u64 = 1 << 63
+    match kind {
+        .Int => for x in mut xs { x ^= top },
+        .Float => for x in mut xs {
+            let y = if std.f64.from_bits(x) != std.f64.from_bits(x) { base.canonical(x) } else { x }
+            x = if y >= top { ~y } else { y | top }
+        },
+        _ => (),
+    }
+}
+@overflow(wrap)
+fn value_words(kind: base.Kind, mut xs: [u64]) {
+    let top: u64 = 1 << 63
+    match kind {
+        .Int => for x in mut xs { x ^= top },
+        .Float => for x in mut xs { x = if x >= top { x ^ top } else { ~x } },
+        _ => (),
+    }
+}
+/// A 128-bit sum goes on by a word, or back.
+@inline(always)
+@overflow(wrap)
+fn push_wide(mut low: u64, mut high: u64, x: u64, signed: bool) {
+    low += x
+    high += (if low < x { 1u64 } else { 0 }) + (if signed { sign(x) } else { 0 })
+}
+@inline(always)
+@overflow(wrap)
+fn take_wide(mut low: u64, mut high: u64, x: u64, signed: bool) {
+    high -= (if low < x { 1u64 } else { 0 }) + (if signed { sign(x) } else { 0 })
+    low -= x
+}
+@inline(always)
+fn fits_word(low: u64, high: u64, signed: bool) -> bool { high == (if signed { sign(low) } else { 0 }) }
+
+/// Which other row each one takes its value from: that many rows before it, the first or the last of its group, or for a row without a value the next
+/// one that has one, on this side and no further away.
+@derive(Copy)
+pub enum Pick { Shift(i64), First, Last, Before(u64), After(u64) }
+
+/// For every row the one it takes its value from, or `base.NOWHERE`. Where it matters which rows have a value, the lane behind the keys says so.
+pub fn picked(how: Pick, c: Course) -> Vec<u32> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if c.g.rows == 0 { return [] }
+    if c.is_plain() {
+        if how is .Shift(by) { return moved(by, c.g.rows) }
+        if how is .Before(_) || how is .After(_) { return filled(how, c)? }
+    }
+    let order = c.order()?
+    let cuts = lots(c.g)
+    let q = base.Queue.of(cuts.len() - 1)
+    let parts = base.in_order(std.tasks.run_workers(q.width()) { _ => pick_groups(how, c, starts_of(c.stacks), order, cuts, q) })?
+    let out: Vec<u32> = Vec.with_capacity(c.g.rows)
+    let units = base.Queue.of(units_of(c.g.rows))
+    for list in base.in_order(std.tasks.run_workers(units.width()) { _ => pick_worker(parts, c.g.rows, units) })? { base.append<u32>(mut out, list) }
+    out
+}
+/// A shift of all rows as they lie.
+fn moved(by: i64, rows: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(rows)
+    let gap = std.num.min(by.unsigned_abs(), rows)
+    if by >= 0 { for _ in 0..gap { out.push(base.NOWHERE) } }
+    for i in 0..rows - gap { out.push((if by >= 0 { i } else { i + gap }).to_u32()) }
+    if by < 0 { for _ in 0..gap { out.push(base.NOWHERE) } }
+    out
+}
+/// Gaps are filled by stacks side by side, once it is known where the last value before each lies.
+fn filled(how: Pick, c: Course) -> Vec<u32> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let starts = starts_of(c.stacks)
+    let down = how is .Before(_)
+    let n = c.stacks.len()
+    let near: Vec<u64> = Vec.filled(n, std.u64.MAX)
+    let last = std.u64.MAX
+    for i in 0..n {
+        let u = if down { i } else { n - 1 - i }
+        near[u] = last
+        let rows = c.stacks[u].rows
+        for k in 0..rows {
+            let r = if down { rows - 1 - k } else { k }
+            if c.stacks[u].keys[0].words[r] == 0 { continue }
+            last = starts[u] + r
+            break
+        }
+    }
+    let q = base.Queue.of(n)
+    let out: Vec<u32> = Vec.with_capacity(c.g.rows)
+    for list in base.in_order(std.tasks.run_workers(q.width()) { _ => gap_worker(how, c.stacks, starts, near, q) })? { base.append<u32>(mut out, list) }
+    out
+}
+fn gap_worker(how: Pick, stacks: [Stack], starts: [u64], near: [u64], q: base.Queue) -> base.Lot<Vec<u32>> needs { base.Caller } {
+    let out = base.Lot.new<Vec<u32>>()
+    let down = how is .Before(_)
+    let most = match how { .Before(k) | .After(k) => k, _ => 0 }
+    while q.take() is .Some(u) {
+        let rows = stacks[u].rows
+        let list: Vec<u32> = Vec.filled(rows, base.NOWHERE)
+        let last = near[u]
+        for k in 0..rows {
+            let r = if down { k } else { rows - 1 - k }
+            let row = starts[u] + r
+            if stacks[u].keys[0].words[r] != 0 { last = row }
+            if last != std.u64.MAX && (if down { row - last } else { last - row }) <= most { list[r] = last.to_u32() }
+        }
+        out.put(q, u, .Ok(move list))
+    }
+    out
+}
+fn pick_groups(how: Pick, c: Course, starts: [u64], order: [u32], cuts: [u64], q: base.Queue) -> base.Lot<Loose> needs { base.Caller } {
+    let out = base.Lot.new<Loose>()
+    while q.take() is .Some(l) {
+        let (from, to) = (c.g.span(cuts[l]).0, c.g.span(cuts[l + 1] - 1).1)
+        let words: Vec<u64> = Vec.filled(to - from, base.NOWHERE.to_u64())
+        for group in cuts[l]..cuts[l + 1] {
+            let (a, b) = c.g.span(group)
+            pick_rows(how, c, starts, order[a..b], mut words.slice_mut(a - from, b - from))
+        }
+        out.put(q, l, .Ok(loose(order[from..to], words, [], units_of(c.g.rows))))
+    }
+    out
+}
+fn pick_rows(how: Pick, c: Course, starts: [u64], rows: [u32], mut out: [u64]) requires rows.len == out.len {
+    let n = rows.len
+    match how {
+        .Shift(by) => {
+            let back = by.unsigned_abs()
+            if back >= n { return }
+            for k in 0..n - back { if by >= 0 { out[k + back] = rows[k].to_u64() } else { out[k] = rows[k + back].to_u64() } }
+        },
+        .First => for k in 0..n { out[k] = rows[0].to_u64() },
+        .Last => for k in 0..n { out[k] = rows[n - 1].to_u64() },
+        .Before(most) | .After(most) => {
+            let gap = std.u64.MAX                  // how far away the last value is
+            for i in 0..n {
+                let k = if how is .Before(_) { i } else { n - 1 - i }
+                let (u, r) = home(starts, rows[k].to_u64())
+                gap = if c.stacks[u].keys[c.by.len()].words[r] != 0 { 0 } else if gap == std.u64.MAX { gap } else { gap + 1 }
+                if gap <= most && gap != std.u64.MAX { out[k] = rows[if how is .Before(_) { k - gap } else { k + gap }].to_u64() }
+            }
+        },
+    }
+}
+fn pick_worker(parts: [Loose], rows: u64, q: base.Queue) -> base.Lot<Vec<u32>> needs { base.Caller } {
+    let out = base.Lot.new<Vec<u32>>()
+    while q.take() is .Some(u) {
+        let list: Vec<u32> = Vec.filled(std.num.min(base.UNIT, rows - u * base.UNIT), 0)
+        for p in parts {
+            let (a, b) = range(p.ends, u)
+            for i in a..b { list[p.rows[i].to_u64()] = p.words[i].to_u32() }
+        }
+        out.put(q, u, .Ok(move list))
+    }
+    out
+}

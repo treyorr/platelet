@@ -233,17 +233,73 @@ class Expr:
 
     # --- Windows
 
-    def over(self, *partition_by: str | Expr | Iterable[str | Expr]) -> Expr:
-        """The expression computed for each group of rows with the same keys, with a result on every row."""
-        return self._then("over", *map(selected, flat(partition_by)))
+    def over(self, *partition_by: str | Expr | Iterable[str | Expr], order_by: str | Expr | Iterable[str | Expr] | None = None,
+             descending: bool = False, nulls_last: bool = False) -> Expr:
+        """The expression computed for each group of rows with the same keys, with a result on every row. Functions that depend on the order of rows
+        take them in the order of `order_by`, or as they lie. Without keys all rows are one group."""
+        order = [] if order_by is None else [selected(v) for v in flat((order_by,))]
+        keys = [selected(v) for v in flat(partition_by) if v is not None]
+        if not keys and not order:
+            raise TypeError("over takes a key, or order_by")
+        return self._then("over", *keys, *order, options=[len(order), a_flag("descending", descending), a_flag("nulls_last", nulls_last)])
 
     def shift(self, n: int = 1, *, fill_value: Any = None) -> Expr:
         """The value `n` rows earlier, or later if `n` is negative."""
         return self._then("shift", value(fill_value), options=[an_int("shift", n)])
 
+    def diff(self, n: int = 1) -> Expr:
+        """The value less the one `n` rows earlier."""
+        return self - self.shift(n)
+
+    def pct_change(self, n: int = 1) -> Expr:
+        """The change since the value `n` rows earlier, as a share of that value."""
+        x = self / 1
+        return (x - x.shift(n)) / x.shift(n)
+
+    def forward_fill(self, limit: int | None = None) -> Expr:
+        """The last value before it wherever there is a null, at most `limit` rows away."""
+        return self._then("forward_fill", options=[None if limit is None else a_length("limit", limit)])
+
+    def backward_fill(self, limit: int | None = None) -> Expr:
+        """The next value after it wherever there is a null, at most `limit` rows away."""
+        return self._then("backward_fill", options=[None if limit is None else a_length("limit", limit)])
+
     def cum_sum(self) -> Expr:
         """The total up to and including each row. A null stays null and adds nothing."""
         return self._then("cum_sum")
+
+    def cum_min(self) -> Expr:
+        """The smallest value up to and including each row. A null stays null."""
+        return self._then("cum_min")
+
+    def cum_max(self) -> Expr:
+        """The largest value up to and including each row. A null stays null."""
+        return self._then("cum_max")
+
+    def cum_count(self) -> Expr:
+        """How many values up to and including each row aren't null."""
+        return self.is_not_null().cum_sum()
+
+    def rolling_sum(self, window_size: int, *, min_samples: int | None = None, center: bool = False) -> Expr:
+        """The total of this row and those before it, `window_size` in all, or of as many on both sides with `center=True`. Null if fewer than
+        `min_samples` of them have a value, which is all of them by default."""
+        return self._rolling("rolling_sum", window_size, min_samples, center)
+
+    def rolling_mean(self, window_size: int, *, min_samples: int | None = None, center: bool = False) -> Expr:
+        """The average of the last `window_size` rows. See `rolling_sum`."""
+        return self._rolling("rolling_mean", window_size, min_samples, center)
+
+    def rolling_min(self, window_size: int, *, min_samples: int | None = None, center: bool = False) -> Expr:
+        """The smallest value of the last `window_size` rows. See `rolling_sum`."""
+        return self._rolling("rolling_min", window_size, min_samples, center)
+
+    def rolling_max(self, window_size: int, *, min_samples: int | None = None, center: bool = False) -> Expr:
+        """The largest value of the last `window_size` rows. See `rolling_sum`."""
+        return self._rolling("rolling_max", window_size, min_samples, center)
+
+    def _rolling(self, name: str, size: int, least: int | None, center: bool) -> Expr:
+        size = an_int("window_size", size)
+        return self._then(name, options=[size, size if least is None else an_int("min_samples", least), a_flag("center", center)])
 
     def rank(self, method: str = "average", *, descending: bool = False) -> Expr:
         """The place in sorted order, from 1. `method` settles ties: "average", "min", "max", "dense" or "ordinal"."""

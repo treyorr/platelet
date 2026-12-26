@@ -162,7 +162,7 @@ fn keys_of(mut f: Flow, mut st: Store, keys: [Node], all: bool) -> Vec<Val> need
     let nodes: Vec<Node> = []
     for k in keys {
         if k is .Call { name, .. } { if name == "alias" { fail base.mismatch("a join key can't have a new name\n  give the column one before: .rename() or .with_columns()") } }
-        nodes.push(spread(k, [])?)
+        nodes.push(spread(k, [], [])?)
     }
     resolve(mut f, mut st, nodes, false)?
     let out: Vec<Val> = []

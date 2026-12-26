@@ -303,3 +303,23 @@ places at a time and no restart. 3M order comments (146 MB) in memory, one threa
 q13 at SF 10: 168.5 to 140.5 ms. The other queries and the core suite are the same.
 
 A look at CPU time per step showed 8.5 to 9.2 of 10 cores busy in all large steps at SF 10, so there is no idle time left to win by better scheduling.
+
+### Windows
+
+New: `over(order_by=...)`, rolling sums, means and extremes, `cum_min`, `cum_max`, `cum_count`, `forward_fill`, `backward_fill`, `diff` and `pct_change`. The first version did
+rows as they lie on one thread, in 110 to 150 ms; lots of rows side by side and buffers that are used again made it 10 to 17. 10M rows, 100,000 groups, ms:
+
+| | platelet | Polars | |
+|---|--:|--:|--:|
+| `cum_sum` | 10 | 6 | 1.66 |
+| `rolling_mean(50)` | 15 | 13 | 1.18 |
+| `rolling_max(50)` | 17 | 3 | 4.80 |
+| `rolling_sum(5000)` of integers | 10 | 5 | 2.31 |
+| `cum_sum` over groups | 111 | 75 | 1.48 |
+| `shift` over groups | 64 | 77 | 0.84 |
+| `cum_sum` over groups, `order_by` | 109 | 150 | 0.73 |
+| `rolling_mean(7)` over groups, `order_by` | 118 | 166 | 0.71 |
+| `cum_sum` over all, `order_by` | 279 | 364 | 0.77 |
+| `first` over groups, `order_by` | 72 | 147 | 0.49 |
+
+Rows as they lie are copied twice on the way, which is most of what is left there. The library grew by 50 KB before compression.

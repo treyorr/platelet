@@ -56,8 +56,8 @@ DIVERGENCES = {
         "these are integers, and rounding shouldn't change direction in 1970",
     ),
     "nan-is-largest": Divergence(
-        "max skips NaN, although NaN sorts and compares above infinity",
-        "max returns NaN when there is one",
+        "max and cum_max skip NaN, although NaN sorts and compares above infinity, and rolling_min returns it",
+        "max, cum_max and rolling_max return NaN when there is one, and minimums only if there is nothing else",
         "one rule everywhere: max agrees with the last row of a sort",
     ),
     "quantile-is-linear": Divergence(

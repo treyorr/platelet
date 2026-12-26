@@ -182,6 +182,11 @@ class _Generator:
                 running.append((f"{column}.cum_sum() % 1000", "int"))
             source, result = rng.choice(running)
             source = f'({source}).over("{rng.choice(self.columns())}")'
+        elif kind == "int" and rng.random() < 0.08:
+            size = rng.choice([1, 2, 5, 100])
+            call = rng.choice(["cum_min()", "cum_max()", "forward_fill()", "backward_fill(2)", f"rolling_{rng.choice(['sum', 'min', 'max'])}({size}, min_samples=1, center={rng.random() < 0.3})"])
+            where = rng.choice(["", f'.over("{rng.choice(self.columns())}")'])
+            source, result = f"({column}.{call}{where}) % 1000", "int"
         elif rng.random() < 0.08:
             source, result = self.aggregate()
         return source, result

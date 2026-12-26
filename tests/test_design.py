@@ -25,7 +25,8 @@ SURFACE = {
     "frame": """select with_columns filter group_by join sort unique head tail slice drop rename collect explain schema
         columns to_dict rows item to_numpy write_parquet write_csv sink_parquet sink_csv lazy __arrow_c_stream__ __arrow_c_schema__ _repr_html_""",
     "expr": """not_ alias cast sum mean min max count len n_unique unique filter std var median quantile first last is_null is_not_null is_nan
-        is_in is_between fill_null fill_nan abs round clip over shift cum_sum rank str dt""",
+        is_in is_between fill_null fill_nan abs round clip over shift diff pct_change forward_fill backward_fill cum_sum cum_min cum_max cum_count
+        rolling_sum rolling_mean rolling_min rolling_max rank str dt""",
     "group_by": "agg len",
     "str": "contains starts_with ends_with replace slice to_lowercase to_uppercase strip_chars len_chars to_date",
     "dt": "year month day hour weekday truncate",
@@ -165,6 +166,8 @@ ORDER_SENSITIVE = {
     "join": lambda pl, t, big: t.select("many", "x").join(big, on="many"),
     "join with many duplicates": lambda pl, t, big: t.select("id", "few").join(t.select("few", "x").head(1000), on="few"),
     "sort with ties": lambda pl, t, big: t.select("id", "few", "f").sort("few", "f"),
+    "rolling and running float sums": lambda pl, t, big: t.select(a=pl.col("x").cum_sum(), b=pl.col("x").rolling_sum(1000), c=pl.col("x").rolling_mean(300_000, min_samples=1)),
+    "windows in order": lambda pl, t, big: t.select(a=pl.col("x").cum_sum().over("few", order_by="f"), b=pl.col("x").rolling_mean(9).over("many", order_by="f")),
     "unique": lambda pl, t, big: t.select("text_few", "f").unique(),
     "unique, first row kept": lambda pl, t, big: t.select("id", "many").unique("many"),
 }

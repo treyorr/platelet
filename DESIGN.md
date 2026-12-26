@@ -63,7 +63,8 @@ bytes, and we read them where they are.
 ```
 alias cast  filter unique  sum mean min max count len n_unique std var median quantile first last
 is_null is_not_null is_nan is_in is_between fill_null fill_nan abs round clip
-over shift cum_sum rank
+over shift diff pct_change forward_fill backward_fill cum_sum cum_min cum_max cum_count rank
+rolling_sum rolling_mean rolling_min rolling_max
 str: contains starts_with ends_with replace replace_all slice to_lowercase to_uppercase strip_chars len_chars to_date
 dt:  year month day hour weekday truncate
 ```
@@ -416,9 +417,16 @@ turns that off.
 
 **Windows.** `over` moves inwards to the aggregates and windows it is around. The rows are numbered by group, in the order in which
 groups first appear; windows with the same keys share the numbers. An aggregate over groups is a group-by whose result is not copied to
-the rows: the numbers are a list of picked rows into it. A shift is a list of picked rows too. Ranks and running sums sort the rows by group
-(ranks by value within it) and bring the results home. Medians, quantiles and counts of different values can't be kept in a group
+the rows: the numbers are a list of picked rows into it. A shift is a list of picked rows too, and so are filled gaps, and `first` and `last`
+with an `order_by`. Ranks and folds of rows sort the rows by group (ranks by value within it) and bring the results home. `order_by` is nothing but more
+keys of that sort, behind the group's number. Medians, quantiles and counts of different values can't be kept in a group
 table as rows come by, so `group_by` uses the same numbers for them, and holds the rows in memory.
+
+**Rolling windows** take three steps per row, whatever their size. Sums of integers are 128 bits wide and let a row go by subtracting it, so a sum that fits is right
+whatever is beside it. That doesn't work for floats, where what was rounded off stays off and a NaN never leaves, nor for the smallest or largest value. There the
+rows are cut into runs as long as the window. A window is then the end of one run, folded from its last row backwards, and the start of the next, folded forwards.
+Rows as they lie are done in lots side by side, each with the rows around it that its windows reach. The lots depend on the number of rows and the size of the
+window and not on the threads, so floats are rounded the same way every time. Running sums of floats are the only ones that one thread does alone.
 
 **Different values** are pairs of a group's number and a value; texts and floats are numbered first. The pairs are split into partitions, and
 a table of each, small enough for the cache, keeps the first of equal ones. Groups that follow each other share a partition, which then

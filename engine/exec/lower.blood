@@ -332,7 +332,7 @@ fn lower_leaf(f: Flow, n: Node, mut out: Vec<Val>) fails { base.Error } {
         .Plan { .. } => fail garbled(),
     })
 }
-fn is_wide(r: Role) -> bool { r is .Rows || r is .Reduce(_) || r is .Over || r is .Shift || r is .CumSum || r is .Rank }
+fn is_wide(r: Role) -> bool { r is .Rows || r is .Reduce(_) || r is .Over || r is .Shift || r is .Rank || r is .Running(_) || r is .Rolling(_) || r is .Filled(_) }
 
 fn lower_call(mut p: Program, g: Function, vals: Vec<Val>, options: [base.Literal]) -> Val fails { base.Error } {
     let shown = g.shown

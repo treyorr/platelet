@@ -4,28 +4,30 @@ namespace exec
 
 /// Moves `over` inwards, to each aggregate and window in it: `(a - b.mean()).over(k)` is `a - b.mean().over(k)`. What `over` is around afterwards
 /// has only row by row arguments, or others of the same form.
-fn spread(n: Node, keys: [Node]) -> Node fails { base.Error } {
-    let .Call { name, args, .. } = n else { return n.clone() }
+fn spread(n: Node, keys: [Node], options: [base.Literal]) -> Node fails { base.Error } {
+    let .Call { name, args, options: own } = n else { return n.clone() }
     let role = function(name)?.role
     if role is .Over {
-        check_over(args, keys)?
-        return spread(args[0], args[1..])?
+        check_over(args, own, keys)?
+        return spread(args[0], args[1..], own)?
     }
     let inner: Vec<Node> = []
-    for a in args { inner.push(spread(a, keys)?) }
-    if is_wide(role) && keys.len() > 0 { over(n, move inner, keys) } else { with_args(n, move inner) }
+    for a in args { inner.push(spread(a, keys, options)?) }
+    if is_wide(role) && keys.len() > 0 { over(n, move inner, keys, options) } else { with_args(n, move inner) }
 }
 @inline(never)
-fn check_over(args: [Node], outer: [Node]) fails { base.Error } {
+fn check_over(args: [Node], options: [base.Literal], outer: [Node]) fails { base.Error } {
     if outer.len() > 0 { fail base.unsupported("over() inside another over() isn't supported yet") }
-    if args.len() < 2 { fail garbled() }
+    if args.len() < 2 || options.len() != 3 { fail garbled() }
+    let .Int(ordered) = options[0] else { fail garbled() }
+    if ordered < 0 || ordered.to_u64() >= args.len() { fail garbled() }
     for k in args[1..] { if has_wide(k)? { fail base.unsupported("the keys of over() can't hold an aggregate yet") } }
 }
 @inline(never)
-fn over(n: Node, move args: Vec<Node>, keys: [Node]) -> Node {
+fn over(n: Node, move args: Vec<Node>, keys: [Node], options: [base.Literal]) -> Node {
     let all: Vec<Node> = [with_args(n, move args)]
     for k in keys { all.push(k.clone()) }
-    .Call { name: "over", args: move all, options: [] }
+    .Call { name: "over", args: move all, options: options.to_vec() }
 }
 fn has_wide(n: Node) -> bool fails { base.Error } {
     let .Call { name, args, .. } = n else { return false }

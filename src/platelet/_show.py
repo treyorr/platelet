@@ -72,6 +72,10 @@ def _call(name: str, args: list[str], options: list[str]) -> str:
     if name == "when":
         out = "".join(f".when({c}).then({v})" for c, v in zip(args[:-1:2], args[1:-1:2]))
         return f"{out[1:]}.otherwise({args[-1]})"
+    if name == "over":
+        n = len(args) - int(options[0])
+        order = [f"order_by=[{', '.join(args[n:])}]"] * (n < len(args)) + [f"{k}=True" for k, v in zip(("descending", "nulls_last"), options[1:]) if v == "True"]
+        return f"{args[0]}.over({', '.join(args[1:n] + order)})"
     if name == "coalesce":
         return f"coalesce({', '.join(args)})"
     given = ", ".join(args[1:] + options)

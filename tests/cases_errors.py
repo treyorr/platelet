@@ -29,6 +29,7 @@ on_sales("no such column", "ColumnNotFoundError", {
     "group_by": (lambda pl, f: f.t.group_by("revenu").agg(pl.col("units").sum()),),
     "agg": (lambda pl, f: f.t.group_by("store").agg(pl.col("revenu").sum()),),
     "over": (lambda pl, f: f.t.select(pl.col("units").sum().over("revenu")),),
+    "over, order_by": (lambda pl, f: f.t.select(pl.col("units").cum_sum().over("store", order_by="revenu")),),
     "sort": (lambda pl, f: f.t.sort("revenu"),),
     "unique": (lambda pl, f: f.t.unique("revenu"),),
     "drop": (lambda pl, f: f.t.drop("revenu"),),
@@ -198,6 +199,8 @@ overflow("sum, negative", lambda pl, f: f.t.select(pl.col("a").sum()), [MIN, -1]
 overflow("sum, unsigned", lambda pl, f: f.t.select(pl.col("a").sum()), [2**64 - 1, 1], pa.uint64())
 overflow("sum by group", lambda pl, f: f.t.group_by("g").agg(pl.col("a").sum()), [MAX, 1])
 overflow("sum over", lambda pl, f: f.t.select(pl.col("a").sum().over("g")), [MAX, 1])
+overflow("rolling_sum", lambda pl, f: f.t.select(pl.col("a").rolling_sum(2)), [0, MAX, 1])
+overflow("cum_sum over", lambda pl, f: f.t.select(pl.col("a").cum_sum().over("g")), [MAX, 1])
 overflow("cum_sum", lambda pl, f: f.t.select(pl.col("a").cum_sum()), [MAX, 1])
 overflow("sum by a total one too large, in 200000 rows", lambda pl, f: f.t.select(pl.col("a").sum()), [MAX] + [0] * 199_997 + [3, -2])
 overflow("a selected value", lambda pl, f: f.t.select(pl.when(pl.col("a") > 1).then(pl.col("a") + 1).otherwise(0)), [1, MAX])
