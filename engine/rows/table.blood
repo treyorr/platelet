@@ -475,10 +475,11 @@ fn Fold.start(f: Fold) -> u64 {
     }
 }
 
-/// Gives new groups their starting state. Integer sums that are `narrow` have one word.
-fn widen<K: std.Copy>(mut g: Groups<K>, cells: [Cell], narrow: [bool]) {
+/// Gives new groups their starting state, except in the cells `but`. Integer sums that are `narrow` have one word.
+fn widen<K: std.Copy>(mut g: Groups<K>, cells: [Cell], narrow: [bool], but: [bool]) {
     for c in 0..cells.len() {
-        let want = g.keys.len() * (if narrow.len() > 0 && narrow[c] { 1 } else { cells[c].fold.width() })
+        if but.len() > 0 && but[c] { continue }
+        let want = g.first.len() * (if narrow.len() > 0 && narrow[c] { 1 } else { cells[c].fold.width() })
         let start: [u64; 64] = [cells[c].fold.start(); 64]
         let have = g.cells[c].len()
         while have < want {

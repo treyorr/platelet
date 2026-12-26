@@ -210,6 +210,7 @@ fn fuse(mut f: Flow, mut g: Flow, st: Store, mut left: Vec<Emit>, mut right: Vec
 }
 /// Below this many rows on both sides the ranges take longer to find than they save.
 const FUSED_FROM: u64 = 16384
+/// The least and the greatest value of each key in each unit.
 @inline(never)
 fn spans_of(f: Flow, st: Store, keys: [Emit], sink: rows.Spans) -> Vec<(u64, u64)> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let units = with_input<Vec<Vec<(u64, u64)>>>(f, st, keys, .Fine) { g, s => try run<rows.HoldWorker<u64>, Vec<(u64, u64)>, rows.Spans>(g, s, sink, 0, s.units()) }?

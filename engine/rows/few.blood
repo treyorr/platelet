@@ -7,10 +7,8 @@ const WAYS: u64 = 8
 
 struct Few {
     ways: Vec<u64>          // by way and group
-    rows: Vec<u64>          // by group: the batch's rows, if they have been counted
-    counted: bool
 }
-fn Few.new() -> Few { Few { ways: Vec.filled(AT_ONCE * WAYS, 0), rows: Vec.filled(AT_ONCE, 0), counted: false } }
+fn Few.new() -> Few { Few { ways: Vec.filled(AT_ONCE * WAYS, 0) } }
 /// Whether a batch of `n` rows with this many groups is worth it. It depends on nothing but the data, as the order of additions changes a sum of floats.
 fn suits_few(n: u64, groups: u64) -> bool { groups <= AT_ONCE && n >= groups * 32 }
 
@@ -57,16 +55,7 @@ fn count_eight(ids: [u32], bits: u64, mut to: [u64]) requires ids.len == 8 requi
 
 /// Adds a batch to one cell, if that is a count or a sum of one word.
 fn Few.fold(mut f: Few, fold: Fold, narrow: bool, ids: [u32], xs: [u64], valid: [u64], groups: u64, mut acc: [u64]) -> bool {
-    if fold is .Rows || (fold is .Count && valid.len() == 0) {
-        if !f.counted {
-            for g in 0..groups { f.rows[g] = 0 }
-            count_few(ids, [], groups, mut f.ways, mut f.rows.view_of_mut())
-            f.counted = true
-        }
-        for g in 0..groups { acc[g] = acc[g].wrapping_add(f.rows[g]) }
-        return true
-    }
-    if fold is .Count { count_few(ids, valid, groups, mut f.ways, mut acc) }
+    if fold is .Rows || fold is .Count { count_few(ids, valid, groups, mut f.ways, mut acc) }
     else if narrow { add_few<AddN>(ids, xs, valid, groups, mut f.ways, mut acc) }
     else if fold is .SumF { add_few<AddF>(ids, xs, valid, groups, mut f.ways, mut acc) }
     else { return false }

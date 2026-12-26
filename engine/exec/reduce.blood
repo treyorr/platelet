@@ -97,6 +97,42 @@ fn group_stage(f: Flow, st: Store, t: Tally) -> base.Table needs { std.sys.Fs, s
 }
 /// Whether keys are words, or none; otherwise they are texts.
 fn one_word(keys: [Val]) -> bool { keys.len() == 0 || (keys.len() == 1 && !(keys[0].ty.kind() is .Text)) }
+/// The range of the only key, if a unit can have a slot for each number in it.
+fn range_of(f: Flow, st: Store, t: Tally) -> Option<rows.Slots> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if t.keys.len() != 1 { return .None }
+    let halves: u64 = 1
+    for c in t.cells {
+        if c.fold is .MinS || c.fold is .MaxS || c.fold is .FirstS || c.fold is .LastS { return .None }
+        halves += match c.fold { .First | .Last => 4, .Moments => 6, _ => 2 }
+    }
+    slots_for(f, st, Emit { op: t.keys[0].op, ty: t.keys[0].ty, nulls: false }, halves)?
+}
+/// The range of a key, if that is an integer of a frame in memory and has few numbers for the rows there are. `halves` says how much a slot takes, in half words:
+/// one for the row that has it first, and what there is to keep of it.
+fn slots_for(f: Flow, st: Store, k: Emit, halves: u64) -> Option<rows.Slots> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if !(f.kind is .Table) || !f.settled() || f.rel.rows < RANGED_FROM { return .None }
+    if !(k.ty.kind() is .Int || k.ty.kind() is .UInt) || k.ty is .Boolean || f.lane_at(k.op) == DEAD { return .None }
+    let signed = k.ty.kind() is .Int
+    let (low, high) = (std.u64.MAX, 0u64)
+    let near: u64 = 0
+    let some = f.clone()
+    for rows in [16384u64, 262144, ALL] {
+        some.rel.rows = std.num.min(rows, f.rel.rows)
+        for r in spans_of(some, st, [k], rows.Spans { signed: [signed] })? {
+            low = std.num.min(low, r.0)
+            high = std.num.max(high, r.1)
+        }
+        // Few numbers are found in an array that fits the nearest cache, which is as fast. Many take longer to combine than rows do.
+        if low > high || high - low < FEW_NUMBERS || high - low >= base.unit_rows(f.rel.rows, .Coarse) * 4 / halves { return .None }
+        // If the first rows have only a part of the numbers, then keys that are alike lie together, and most slots of a unit would stay empty.
+        if near == 0 { near = high - low }
+        if high - low > near * 2 { return .None }
+    }
+    .Some(rows.Slots { low: if signed { low ^ rows.TOP } else { low }, span: high - low + 1 })
+}
+/// With fewer rows there is nothing to win.
+const RANGED_FROM: u64 = 65536
+const FEW_NUMBERS: u64 = 8192
 fn grouped<K: rows.Key + std.Copy + std.Storable>(f: Flow, st: Store, t: Tally) -> Vec<base.Block> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let outs: Vec<Emit> = [Emit { op: k.op, ty: k.ty, nulls: false } for k in t.keys]
     for i in 0..t.values.len() {
@@ -104,8 +140,9 @@ fn grouped<K: rows.Key + std.Copy + std.Storable>(f: Flow, st: Store, t: Tally) 
         for c in t.cells { nulls = nulls && (c.fold is .Count || c.fold is .Rows || c.source != i) }
         outs.push(Emit { nulls, ..t.values[i] })
     }
+    let range = range_of(f, st, t)?
     with_input<Vec<base.Block>>(f, st, outs, if t.keys.len() == 0 { .Fine } else { .Coarse }) { g, s => try {
-        let sink = rows.Group.new<K>([k.ty for k in t.keys], t.values.len(), t.cells, t.outs.clone(), s.total())
+        let sink = rows.Group<K> { range, ..rows.Group.new<K>([k.ty for k in t.keys], t.values.len(), t.cells, t.outs.clone(), s.total()) }
         let parts = run<rows.GroupWorker<K>, rows.Part<K>, rows.Group<K>>(g, s, sink, 0, s.units())?
         rows.finish<K>(sink, move parts)?
     } }?

@@ -717,3 +717,72 @@ def test_groups_of_rows_in_memory_show_their_first_row(pl, different, keys, how)
     del want[0]["first"], got[0]["first"]
     # The lists are too long for pytest to say what differs.
     assert [a == b for a, b in zip(got, want)] == [True, True]
+
+
+@pytest.mark.parametrize("type", [pa.int64(), pa.int16(), pa.uint32(), pa.uint64(), pa.date32()], ids=str)
+@pytest.mark.parametrize("span, n", [(9_000, 70_000), (20_000, 400_000), (30_000, 1_100_000)])
+@pytest.mark.parametrize("nulls", [False, True])
+def test_groups_of_integers_that_lie_close_together(pl, type, span, n, nulls):
+    """Every unit has a slot for each number that a key can be. Groups, their order and every aggregate are as in Polars."""
+    rng = np.random.default_rng(span + n)
+    k = rng.integers(0, span, n)
+    k[k % 7 == 3] //= 2  # some numbers never occur
+    low = {pa.int64(): -(2**63) + 5, pa.int16(): -4_000, pa.uint32(): 2**32 - span, pa.uint64(): 2**64 - span, pa.date32(): -100}[type]
+    k = k.astype("uint64") + np.uint64(low) if type == pa.uint64() else k + low
+    late = np.arange(n) > n // 2
+    t = pa.table({"k": pa.array(k.astype(type.to_pandas_dtype()) if type != pa.date32() else k.astype("int32"), type if type != pa.date32() else pa.int32(), mask=k % 97 == 5 if nulls else None),
+                  "i": rng.integers(-(2**40), 2**40, n), "small": pa.array(rng.integers(-9, 99, n), mask=late & (k % 5 == 0)), "f": pa.array(rng.integers(-99, 99, n) / 4, mask=k % 11 == 1),
+                  "u": pa.array(rng.integers(0, 250, n).astype("uint8"))})
+    t = t.set_column(0, "k", t["k"].cast(type))
+
+    def rows(x):
+        c = x.col
+        asks = [c("i").sum().alias("a"), c("small").sum().alias("b"), c("small").count().alias("c"), c("small").mean().alias("d"), x.len().alias("e"), c("f").sum().alias("g"), c("f").min().alias("h"), c("f").max().alias("i"),
+                c("small").min().alias("j"), c("i").max().alias("l"), c("u").min().alias("m"), c("u").max().alias("n"), c("small").first().alias("o"), c("small").last().alias("p"), c("u").sum().alias("q"), c("f").count().alias("r")]
+        out = []
+        # Many aggregates take more room than the slots may have, so they also come a few at a time.
+        for part in [asks[i:i + 2] for i in range(0, len(asks), 2)] + [asks]:
+            g = x.from_arrow(t).lazy().group_by("k", **({"maintain_order": True} if x is polars else {})).agg(*part)
+            out.append(pa.table(g.collect()).to_pydict())
+        return out
+
+    assert [a == b for a, b in zip(rows(pl), rows(polars), strict=True)] == [True] * 9
+
+
+def test_a_spread_of_close_integers_is_that_of_polars(pl):
+    rng = np.random.default_rng(3)
+    t = pa.table({"k": rng.integers(0, 12_000, 400_000), "f": rng.random(400_000)})
+    got, want = (pa.table(x.from_arrow(t).lazy().group_by("k").agg(x.col("f").std().alias("s"), x.col("f").sum().alias("t")).sort("k").collect()) for x in (pl, polars))
+    assert got["k"].equals(want["k"])
+    for c in "st":
+        np.testing.assert_allclose(got[c].to_numpy(), want[c].to_numpy(), rtol=1e-12)
+
+
+@pytest.mark.parametrize("late", [16_383, 16_384, 30_000, 299_999])
+def test_the_last_of_close_integers_comes_late(pl, late):
+    """All numbers but one have a row after the first batch of each unit."""
+    k = np.arange(300_000) * 7 % 10_000
+    k[late] = 10_000
+    t = pa.table({"k": k, "v": np.arange(300_000)})
+    got, want = (pa.table(x.from_arrow(t).lazy().group_by("k").agg(x.col("v").sum(), x.len().alias("n")).sort("k").collect()).to_pydict() for x in (pl, polars))
+    assert got == want
+
+
+@pytest.mark.parametrize("nulls", [False, True])
+@pytest.mark.parametrize("span, n", [(9_000, 70_000), (40_000, 700_000)])
+def test_windows_over_integers_that_lie_close_together(pl, span, n, nulls):
+    """Rows are numbered by their group with a slot for each number a key can be."""
+    rng = np.random.default_rng(n)
+    k = rng.integers(0, span, n)
+    k[k % 7 == 3] //= 2
+    t = pa.table({"k": pa.array(k.astype("int32") - 5_000, mask=k % 97 == 5 if nulls else None), "v": rng.permutation(n), "w": rng.integers(0, 9, n)})
+
+    def rows(x):
+        c, f = x.col, x.from_arrow(t).lazy()
+        keep = {"maintain_order": True} if x is polars else {}
+        return [pa.table(q.collect()).to_pydict() for q in (
+            f.select("k", c("v").rank("ordinal").over("k").alias("r"), c("v").max().over("k").alias("m"), c("v").shift(1).over("k").alias("s")),
+            f.group_by("k", **keep).agg(c("v").median().alias("m"), c("w").n_unique().alias("u")),
+            f.unique(subset=["k"], keep="first", **keep), f.unique(subset=["k"], keep="last", **keep), f.unique(subset=["k"], keep="none", **keep))]
+
+    assert [a == b for a, b in zip(rows(pl), rows(polars), strict=True)] == [True] * 5

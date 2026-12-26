@@ -28,8 +28,9 @@ pub enum Made {
 pub struct Out { pub name: str, pub ty: base.Type, pub made: Made }
 
 /// Groups by the first lanes, as many as there are `types`. The lanes behind them hold what the cells aggregate. Keys are `u64`
-/// for one key that isn't text, and otherwise views. Without keys there is one group, which exists even without rows.
-pub struct Group<K> { seed: base.Seed, types: Vec<base.Type>, blank: K, cells: Vec<Cell>, outs: Vec<Out>, values: Vec<bool>, texts: bool, part_bits: u64 }
+/// for one key that isn't text, and otherwise views. Without keys there is one group, which exists even without rows. If the only key is an
+/// integer and has a `range`, no key lies outside of it, and no cell is for text.
+pub struct Group<K> { seed: base.Seed, types: Vec<base.Type>, blank: K, cells: Vec<Cell>, outs: Vec<Out>, values: Vec<bool>, texts: bool, part_bits: u64, pub range: Option<Slots> }
 
 /// `lanes` counts those behind the keys. `input` is about how many rows there are before any filter.
 pub fn Group.new<K: Key + std.Copy>(move types: Vec<base.Type>, lanes: u64, cells: [Cell], move outs: Vec<Out>, input: u64) -> Group<K> needs { base.Caller } {
@@ -40,7 +41,7 @@ pub fn Group.new<K: Key + std.Copy>(move types: Vec<base.Type>, lanes: u64, cell
         texts = texts || c.fold.texts()
     }
     let bits = if types.len() == 0 { 0 } else { part_bits(input, if types.len() > 1 { MULTI_PART_ROWS } else { PART_ROWS }) }
-    Group<K> { seed: base.Caller.seed(), types: move types, blank: Key.blank<K>(), cells: cells.to_vec(), outs: move outs, values: move values, texts, part_bits: bits }
+    Group<K> { seed: base.Caller.seed(), types: move types, blank: Key.blank<K>(), cells: cells.to_vec(), outs: move outs, values: move values, texts, part_bits: bits, range: .None }
 }
 /// How many partitions there are for that many rows, as a power of two.
 fn part_bits(input: u64, target: u64) -> u64 {
@@ -90,18 +91,21 @@ pub struct GroupWorker<K> {
     few: Few
     // the unit
     narrow: Vec<bool>            // cells that sum integers, all of them small so far
+    plain: Vec<u64>              // rows of each group
+    shares: Vec<bool>            // cells that count values and have met no null, so that they are `plain`
     groups: Groups<K>
     rest: Rest<K>
     runs: Vec<Run<K>>
     spilling: bool
     hits: u64
+    slots: u64                   // that have rows, if keys have a range
 }
 
 impl<K: Key + std.Copy + std.Storable> base.Sink<GroupWorker<K>, Part<K>> for Group<K> {
     fn start(s: Group<K>) -> GroupWorker<K> {
         GroupWorker<K> {
-            keyed: Keyed.new(s.types.len(), s.seed), loaded: [base.Register.new() for _ in s.values], index: Index.new(), ids: Vec.filled(base.BATCH, 0), few: Few.new(), narrow: []
-            groups: Groups.new<K>(0, s.seed), rest: Rest.new<K>(s.values.len()), runs: [], spilling: false, hits: 0
+            keyed: Keyed.new(s.types.len(), s.seed), loaded: [base.Register.new() for _ in s.values], index: Index.new(), ids: Vec.filled(base.BATCH, 0), few: Few.new(), narrow: [], plain: [], shares: []
+            groups: Groups.new<K>(0, s.seed), rest: Rest.new<K>(s.values.len()), runs: [], spilling: false, hits: 0, slots: 0
         }
     }
     fn open(s: Group<K>, mut w: GroupWorker<K>) {
@@ -110,7 +114,11 @@ impl<K: Key + std.Copy + std.Storable> base.Sink<GroupWorker<K>, Part<K>> for Gr
         w.keyed.open()
         w.spilling = false
         w.hits = 0
+        w.slots = 0
         w.narrow = [s.types.len() > 0 && (c.fold is .SumI || c.fold is .SumU) for c in s.cells]
+        w.plain = []
+        w.shares = [s.types.len() > 0 && (c.fold is .Count || c.fold is .Rows) for c in s.cells]
+        if s.range is .Some(r) { w.groups.first = Vec.filled(r.span + 1, NONE) }
     }
     fn take(s: Group<K>, mut w: GroupWorker<K>, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } {
         let keys = s.types.len()
@@ -122,6 +130,12 @@ impl<K: Key + std.Copy + std.Storable> base.Sink<GroupWorker<K>, Part<K>> for Gr
         if keys == 0 {
             w.hits += n
             return all_rows<K>(s, lanes, n, mut w)?
+        }
+        if s.range is .Some(_) {
+            load_key(lanes[0], n, false, mut w.keyed.columns[0])
+            aggregate<K>(s, lanes, n, mut w)?
+            w.hits += n
+            return
         }
         w.keyed.load(lanes, n, w.spilling)
         if w.spilling {
@@ -135,6 +149,8 @@ impl<K: Key + std.Copy + std.Storable> base.Sink<GroupWorker<K>, Part<K>> for Gr
         w.hits += n
     }
     fn close(s: Group<K>, mut w: GroupWorker<K>) -> Part<K> fails { base.Error } {
+        for c in 0..s.cells.len() { if w.shares[c] { w.groups.cells[c] = w.plain.clone() } }
+        if s.range is .Some(_) { return Part<K> { rows: w.hits, start: 0, heap_id: 0, groups: std.mem.replace(mut w.groups, Groups.new<K>(0, s.seed)), order: [], ends: [], runs: [], reach: .None } }
         for c in 0..s.cells.len() { if w.narrow[c] { w.groups.cells[c] = wide(w.groups.cells[c]) } }
         let groups = std.mem.replace(mut w.groups, Groups.new<K>(0, s.seed))
         end_run<K>(s, mut w)
@@ -186,14 +202,16 @@ fn only_group<K: Key + std.Copy>(mut g: Groups<K>, cells: [Cell]) {
     if g.keys.len() > 0 { return }
     g.keys.push(Key.blank<K>())
     g.first.push(0)
-    widen<K>(mut g, cells, [])
+    widen<K>(mut g, cells, [], [])
 }
 
 /// Adds the loaded batch to the unit's table.
 fn aggregate<K: Key + std.Copy>(s: Group<K>, lanes: [base.Lane], n: u64, mut w: GroupWorker<K>) fails { base.Error } {
     let row = w.hits
     let keys = s.types.len()
-    Keyed.assign<K>(mut w.keyed, lanes, n, row, mut w.groups, mut w.index, mut w.ids.slice_mut(0, n))
+    if s.range is .Some(r) {
+        w.slots = assign_slot(val_words(lanes[0], w.keyed.columns[0], n), key_flags(lanes[0], w.keyed.columns[0]), r, row, w.slots, mut w.groups.first.view_of_mut(), mut w.ids.slice_mut(0, n))
+    } else { Keyed.assign<K>(mut w.keyed, lanes, n, row, mut w.groups, mut w.index, mut w.ids.slice_mut(0, n)) }
     for c in 0..s.cells.len() {
         if w.narrow[c] {
             let x = s.cells[c].source
@@ -205,21 +223,31 @@ fn aggregate<K: Key + std.Copy>(s: Group<K>, lanes: [base.Lane], n: u64, mut w: 
             }
         }
     }
-    widen<K>(mut w.groups, s.cells, w.narrow)
-    let groups = w.groups.keys.len()
-    let few = suits_few(n, groups)
-    w.few.counted = false
+    let groups = w.groups.first.len()
+    let shared = false
     for c in 0..s.cells.len() {
+        if !w.shares[c] { continue }
+        if s.cells[c].fold is .Rows || val_flags(lanes[keys + s.cells[c].source], w.loaded[s.cells[c].source]).len() == 0 {
+            shared = true
+            continue
+        }
+        w.shares[c] = false
+        w.groups.cells[c] = w.plain.clone()
+    }
+    widen<K>(mut w.groups, s.cells, w.narrow, w.shares)
+    let few = suits_few(n, groups)
+    if shared {
+        while w.plain.len() < groups { w.plain.push(0) }
+        if few { count_few(w.ids.view_of()[0..n], [], groups, mut w.few.ways, mut w.plain.view_of_mut()) } else { count_rows(w.ids.view_of()[0..n], [], mut w.plain.view_of_mut()) }
+    }
+    for c in 0..s.cells.len() {
+        if w.shares[c] { continue }
         if few && !s.cells[c].fold.texts() {
             let f = s.cells[c].fold
-            let x = if f is .Rows { 0 } else { s.cells[c].source }
-            let bits: [u64] = if f is .Rows { [] } else { val_flags(lanes[keys + x], w.loaded[x]) }
+            let x = s.cells[c].source
+            let bits = val_flags(lanes[keys + x], w.loaded[x])
             let xs: [u64] = if w.narrow[c] || f is .SumF { val_words(lanes[keys + x], w.loaded[x], n) } else { [] }
             if w.few.fold(f, w.narrow[c], w.ids.view_of()[0..n], xs, bits, groups, mut w.groups.cells[c].view_of_mut()) { continue }
-        }
-        if s.cells[c].fold is .Rows {
-            fold(.Rows, w.ids.view_of()[0..n], [], [], mut w.groups.cells[c].view_of_mut())
-            continue
         }
         let x = s.cells[c].source
         let l = lanes[keys + x]
@@ -294,6 +322,7 @@ pub fn finish<K: Key + std.Copy>(s: Group<K>, move parts: Vec<Part<K>>) -> Vec<b
         groups += p.groups.keys.len()
         spilled = spilled || p.runs.len() > 0
     }
+    if s.range is .Some(r) { return finish_slots<K>(s, r, move parts)? }
     if groups == 0 && !spilled && s.types.len() > 0 { return [] }
     if !spilled && groups <= std.num.max(SERIAL_GROUPS, SERIAL_PER_PART << s.part_bits) {
         let t = merge_all<K>(parts, s.cells, s.seed)

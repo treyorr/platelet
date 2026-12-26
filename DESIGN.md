@@ -404,6 +404,15 @@ combined, and every unit writes its own to the result, which is first-seen order
 Packing several keys is slow, so a unit first numbers the values of each key by itself. The numbers are the digits of a code that finds
 the group in a list, and only a new group is packed. If more than 262,144 codes are possible, the unit packs from there on.
 
+**Integers that lie close together** need no table. If the only key is an integer column in memory, one pass finds its least and greatest value, which takes a tenth of the time that the group-by saves.
+Every unit then has a slot for each number between them, and the units are combined slot by slot, with several additions in one instruction, instead of by looking up every group of every unit. It takes a third of the time with
+60,000 numbers. It is done for more than 8,192 numbers, as fewer fit the array above just as well, and while the slots of a unit don't take more room than two words for each of its rows, since empty slots
+cost as much as others. If the first rows have less than half of the range, then keys that are alike lie together, most slots of a unit would be empty, and it isn't done either.
+
+Numbering the rows by such a key, for windows, medians and `unique`, uses the same slots: a group's number is how many first rows come before its own.
+
+A count of rows is kept once for a unit, and counts of values refer to it until their column has its first null.
+
 Sums of integers are 128 bits wide, so only a result can overflow. As long as a unit's values are below 2^32, 64 bits are enough for the
 unit, and it adds with those.
 

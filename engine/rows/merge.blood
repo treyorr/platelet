@@ -160,7 +160,7 @@ fn merge_groups<K: Key + std.Copy>(x: Part<K>, from: [u32], cells: [Cell], mut m
         let row = x.start.wrapping_add(x.groups.first[i]).to_u64()
         ids.push(if o == x.groups.null { find_null<K>(row, mut g) } else { find<K>(x.groups.keys[i], x.groups.heap, row, mut g, mut m.index.slots.view_of_mut()) })
     }
-    widen<K>(mut g, cells, [])
+    widen<K>(mut g, cells, [], [])
     for c in 0..cells.len() { merge(cells[c].fold, ids, from, x.groups.cells[c], x.groups.heap, mut g.cells[c].view_of_mut(), mut g.heap) }
 }
 
@@ -177,7 +177,7 @@ fn merge_groups_ref<K: Key + std.Copy>(x: Part<K>, from: [u32], heaps: [Vec<u8>]
             find_ref<K>(k, hv, x.heap_id, src_heap, heaps, row, mut g, mut m.index.slots.view_of_mut())
         })
     }
-    widen<K>(mut g, cells, [])
+    widen<K>(mut g, cells, [], [])
     for c in 0..cells.len() { merge(cells[c].fold, ids, from, x.groups.cells[c], src_heap, mut g.cells[c].view_of_mut(), mut g.heap) }
 }
 
@@ -186,7 +186,7 @@ fn merge_rows_ref<K: Key + std.Copy>(r: Rest<K>, heap_id: u32, heaps: [Vec<u8>],
     assign_hashed_ref<K>(r.keys.view_of()[a..b], if Key.slow_hash<K>() { r.hashes.view_of()[a..b] } else { r.hashes.view_of() }, heap_id, heaps, bits_of(r.key_valid, a, b), 0, mut g, mut m.index, mut m.ids.slice_mut(0, b - a))
     // `assign` numbered new groups by their place in this step.
     for i in old..g.keys.len() { g.first[i] = r.rows[a + g.first[i].to_u64()] }
-    widen<K>(mut g, cells, [])
+    widen<K>(mut g, cells, [], [])
     for c in 0..cells.len() {
         if cells[c].fold is .Rows {
             fold(.Rows, m.ids.view_of()[0..b - a], [], [], mut g.cells[c].view_of_mut())

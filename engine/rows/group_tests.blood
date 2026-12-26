@@ -121,7 +121,6 @@ test "a few groups get the same sums and counts from states that take turns" {
                 let want: Vec<u64> = Vec.filled(groups, 7.0f64.to_bits())
                 let got = want.clone()
                 if turn == 1 { fold_rows<AddN>(ids, from, valid, mut want.view_of_mut()) } else { fold(f, ids, from, valid, mut want.view_of_mut()) }
-                few.counted = false
                 assert few.fold(f, turn == 1, ids, from, valid, groups, mut got.view_of_mut())
                 assert got == want
             }
