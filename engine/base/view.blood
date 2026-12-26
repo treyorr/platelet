@@ -98,14 +98,28 @@ pub fn View.less(x: View, xh: [u8], y: View, yh: [u8]) -> bool {
     let py = (y.a >> 32).to_u32().swap_bytes()
     if px != py { return px < py }
     let n = std.num.min(x.len(), y.len())
-    if n > 4 {
-        for i in 4..n {
-            let cx = if x.len() > INLINE { xh[x.at() + i] } else { (x.b >> ((i - 4) * 8)).to_u8() }
-            let cy = if y.len() > INLINE { yh[y.at() + i] } else { (y.b >> ((i - 4) * 8)).to_u8() }
-            if cx != cy { return cx < cy }
-        }
+    let i: u64 = 4
+    while i < n {
+        let (cx, cy) = (x.word(xh, i), y.word(yh, i))
+        if cx != cy { return cx < cy }
+        i += 8
     }
     x.len() < y.len()
+}
+/// The eight bytes from byte `at` on as a number that compares like them. Behind the end there are zeros.
+@inline
+@overflow(wrap)
+pub fn View.word(v: View, heap: [u8], at: u64) -> u64 {
+    let n = v.len()
+    if n <= at { return 0 }
+    if n <= INLINE {
+        let (first, last) = ((v.a >> 32) | (v.b << 32), v.b >> 32)
+        if at >= 8 { return (last >> ((at - 8) * 8)).swap_bytes() }
+        return ((first >> (at * 8)) | ((last << 8) << (56 - at * 8))).swap_bytes()
+    }
+    if n >= at + 8 { return std.bytes.load_u64_le(heap, v.at() + at).swap_bytes() }
+    // The last bytes, with those before them shifted out.
+    (std.bytes.load_u64_le(heap, v.at() + n - 8) >> (64 - (n - at) * 8)).swap_bytes()
 }
 
 /// Moves a view's bytes to another heap.

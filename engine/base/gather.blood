@@ -4,16 +4,35 @@ namespace base
 
 /// The first `rows` rows of these lanes, in blocks of `BLOCK`. Nothing if a block would get too much text, which `Keep` can split.
 pub fn TableScan.save(s: TableScan, lanes: [u64], rows: u64) -> Option<Vec<Block>> needs { std.tasks.Tasks, Caller } fails { Error } {
-    let units = Queue.of((std.num.min(rows, s.total) + BLOCK - 1) / BLOCK)
-    let made = in_order(std.tasks.run_workers(units.width()) { _ => copy_worker(s, lanes, std.num.min(rows, s.total), units) })?
+    let n = std.num.min(rows, s.total)
+    let blocks = (n + BLOCK - 1) / BLOCK
+    // If there are fewer blocks than workers, a column of a block is a task of its own.
+    let step = if blocks < std.tasks.Tasks.width() && n >= SPREAD { 1 } else { std.num.max(lanes.len(), 1) }
+    let tasks = std.num.max(lanes.len(), 1) / step
+    let units = Queue.of(blocks * tasks)
+    let made = in_order(std.tasks.run_workers(units.width()) { _ => copy_worker(s, lanes, n, step, tasks, units) })?
     let out: Vec<Block> = []
-    for b in move made { if move b is .Some(x) { out.push(move x) } else { return .None } }
+    let k: u64 = 0
+    for b in move made {
+        let .Some(x) = move b else { return .None }
+        if k % tasks == 0 { out.push(move x) } else {
+            let Block { cols, .. } = move x
+            for c in move cols { out[k / tasks].cols.push(move c) }
+        }
+        k += 1
+    }
     .Some(move out)
 }
-priv fn copy_worker(s: TableScan, lanes: [u64], rows: u64, q: Queue) -> Lot<Option<Block>> needs { Caller } {
+/// From so many rows on it is worth waking others for a single block.
+const SPREAD: u64 = 8192
+/// Task `i` is lanes `i % tasks * step..` of block `i / tasks`.
+priv fn copy_worker(s: TableScan, lanes: [u64], rows: u64, step: u64, tasks: u64, q: Queue) -> Lot<Option<Block>> needs { Caller } {
     let out = Lot.new<Option<Block>>()
     let at: Vec<Register> = [Register.new() for _ in s.shelves]
-    while q.take() is .Some(u) { out.put(q, u, try copy_unit(s, lanes, u * BLOCK, std.num.min(BLOCK, rows - u * BLOCK), mut at)) }
+    while q.take() is .Some(i) {
+        let (u, l) = (i / tasks, i % tasks * step)
+        out.put(q, i, try copy_unit(s, lanes[l..std.num.min(l + step, lanes.len())], u * BLOCK, std.num.min(BLOCK, rows - u * BLOCK), mut at))
+    }
     out
 }
 priv fn copy_unit(s: TableScan, lanes: [u64], from: u64, n: u64, mut at: Vec<Register>) -> Option<Block> needs { Caller } fails { Error } {

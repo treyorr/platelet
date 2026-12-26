@@ -13,7 +13,7 @@ pub struct Caught { rows: u64, left: Vec<u16>, right: Vec<u32>, ends: Vec<u32>, 
 pub struct TurnWorker { found: Seeker, rows: u64, count: u64, left: Vec<u32>, right: Vec<u32>, lost: Vec<u32> }
 
 /// Pairs that a range should have, so that its part of the result fits the cache, and how many ranges may be dealt to.
-const RANGE_PAIRS: u64 = 65536
+const RANGE_PAIRS: u64 = 16384
 const MANY_RANGES: u64 = 1024
 priv const ROOM: [u32; 16384] = [0; 16384]
 /// The most rows that the left side may have, since ranges have 65,536 at most.

@@ -356,3 +356,27 @@ rows as they lie on one thread, in 110 to 150 ms; lots of rows side by side and 
 | `first` over groups, `order_by` | 72 | 147 | 0.49 |
 
 Rows as they lie are copied twice on the way, which is most of what is left there. The library grew by 50 KB before compression.
+
+### Sorts by text, and stages that kept one core busy
+
+Kept. A timeline of q16 at SF 1 showed 30 ms of CPU time in 7.8 ms, 3.9 of 10 cores, and a final sort of 18,000 rows that took 4 ms of CPU time and 0.9 ms with nearly everything in one
+range. A sort was cut into ranges by the first eight bytes of a text, so names such as `Customer#000000001` were all in one range, which one core sorted, and rows that tied
+in a text compared their bytes again and again. The published suite sorts by numbers only and hid it. Now a text key becomes one of these:
+
+- its rank, if each stack of rows has at most 4,096 different texts and one for four rows. The next keys then fit the same word.
+- else the eight bytes behind those that all texts begin with. If all have the same length and end there, the next keys fit as well.
+
+If all keys fit 64 bits and there is room, the number of the row fills the rest, so that the rows of one frequent value are shared out. 2M rows, medians in ms:
+
+| sorted by | before | after | Polars |
+|---|--:|--:|--:|
+| names with a common beginning | 187 | 15.4 | 44.2 |
+| URLs | 211 | 37.1 | 56.9 |
+| 8 hexadecimal digits | 10.6 | 10.3 | 82.6 |
+| one of 4 texts | 21.4 | 11.9 | 16.4 |
+| one of 4 texts, then a number | 29.3 | 13.4 | 55.8 |
+| one of 2,000 texts, one of 4 | 208 | 19.3 | 72.0 |
+| the same, then a number | 282 | 19.8 | 86.9 |
+
+With that, a result of few blocks is copied a column at a time by several workers, and the pairs of a join and the groups of a numbering are split four times as finely: q16 at SF 1 took
+7.2 ms and takes 6.2. The other queries and the core suite are the same (0.99 and 1.00).

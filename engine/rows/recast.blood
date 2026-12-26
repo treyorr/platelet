@@ -1,0 +1,176 @@
+/// Texts as numbers for a sort. A column with few different texts, such as a city or a status, is sorted by their ranks. Of others, the bytes that all of them
+/// begin with say nothing, so the first word is made of the eight behind those.
+namespace rows
+
+/// What a sort takes for the first word of a text key: numbers by stack, from `low` to `high`, or the words that the stacks have if there are none.
+/// `skip`: so many bytes are the same in all texts. `exact`: equal words are equal texts.
+struct Recast { words: Vec<Vec<u64>>, low: u64, high: u64, skip: u64, exact: bool }
+
+/// The most different texts that are ranked, and the slots to find them in.
+const RANKED: u64 = 4096
+const RANK_SLOTS: u64 = 16384
+
+/// The different texts of a stack: one row of each, and for every row which of them it is.
+struct Kinds { codes: Vec<u32>, firsts: Vec<u32> }
+
+/// Makes better words of the text in key `k`, if there are any.
+fn recast(stacks: [Stack], k: u64) -> Recast needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let q = base.Queue.of(stacks.len())
+    let found = base.in_order(std.tasks.run_workers(q.width()) { _ => kinds_worker(stacks, k, q) })?
+    if rank_all(stacks, k, found) is .Some(ranks) {
+        let units = base.Queue.of(stacks.len())
+        let words = base.in_order(std.tasks.run_workers(units.width()) { _ => ranked_worker(found, ranks, units) })?
+        let most: u64 = 0
+        for r in ranks { for x in r { most = std.num.max(most, x.to_u64()) } }
+        return Recast { words: move words, low: 0, high: most, skip: 0, exact: true }
+    }
+    let (at, row) = first_text(stacks, k)
+    if at == stacks.len() { return Recast { words: [], low: 0, high: 0, skip: 0, exact: false } }
+    let units = base.Queue.of(stacks.len())
+    let common = base.in_order(std.tasks.run_workers(units.width()) { _ => common_worker(stacks, k, at, row, units) })?
+    let all = Common { skip: std.u64.MAX, short: std.u64.MAX, long: 0 }
+    for c in common { all = Common { skip: std.num.min(all.skip, c.skip), short: std.num.min(all.short, c.short), long: std.num.max(all.long, c.long) } }
+    let out = Recast { words: [], low: std.u64.MAX, high: 0, skip: all.skip, exact: all.short == all.long && all.long - all.skip <= 8 }
+    if all.skip == 0 { return out }
+    let again = base.Queue.of(stacks.len())
+    for w in move base.in_order(std.tasks.run_workers(again.width()) { _ => behind_worker(stacks, k, all.skip, again) })? {
+        let Behind { words, low, high } = move w
+        out.low = std.num.min(out.low, low)
+        out.high = std.num.max(out.high, high)
+        out.words.push(move words)
+    }
+    out
+}
+
+fn kinds_worker(stacks: [Stack], k: u64, q: base.Queue) -> base.Lot<Kinds> needs { base.Caller } {
+    let out = base.Lot.new<Kinds>()
+    let table: Vec<u32> = []
+    while q.take() is .Some(u) { out.put(q, u, .Ok(kinds(stacks[u].keys[k], base.Caller.seed(), mut table))) }
+    out
+}
+/// No codes if there are more than `RANKED` different texts, or more than one for four rows.
+@inline(never)
+@overflow(wrap)
+fn kinds(h: Heap, seed: base.Seed, mut table: Vec<u32>) -> Kinds {
+    let n = h.views.len()
+    let out = Kinds { codes: Vec.filled(n, 0), firsts: [] }
+    table = Vec.filled(RANK_SLOTS, 0)
+    for i in 0..n {
+        if h.valid.len() > 0 && h.valid[i] == 0 { continue }
+        let v = h.views[i]
+        let at = base.View.hash(v, h.heap, seed) & (RANK_SLOTS - 1)
+        while table[at] != 0 && !base.View.same(h.views[out.firsts[table[at].to_u64() - 1].to_u64()], h.heap, v, h.heap) { at = (at + 1) & (RANK_SLOTS - 1) }
+        if table[at] == 0 {
+            if out.firsts.len() == RANKED || out.firsts.len() * 4 >= n { return Kinds { codes: [], firsts: [] } }
+            out.firsts.push(i.to_u32())
+            table[at] = out.firsts.len().to_u32()
+        }
+        out.codes[i] = table[at] - 1
+    }
+    out
+}
+/// The rank of each different text of each stack among those of all, unless there are too many.
+fn rank_all(stacks: [Stack], k: u64, found: [Kinds]) -> Option<Vec<Vec<u32>>> needs { base.Caller } {
+    for u in 0..stacks.len() { if stacks[u].rows > 0 && found[u].codes.len() == 0 { return .None } }
+    let seed = base.Caller.seed()
+    let table: Vec<u32> = Vec.filled(RANK_SLOTS, 0)
+    let all: Vec<(u32, u32, u32)> = []       // a stack, a row, and a number
+    let out: Vec<Vec<u32>> = []
+    for u in 0..stacks.len() {
+        let numbers: Vec<u32> = []
+        for r in found[u].firsts {
+            let h = stacks[u].keys[k]
+            let v = h.views[r.to_u64()]
+            let at = base.View.hash(v, h.heap, seed) & (RANK_SLOTS - 1)
+            while table[at] != 0 && !same_there(stacks, k, all[table[at].to_u64() - 1], v, h.heap) { at = (at + 1) & (RANK_SLOTS - 1) }
+            if table[at] == 0 {
+                if all.len() == RANKED { return .None }
+                all.push((u.to_u32(), r, all.len().to_u32()))
+                table[at] = all.len().to_u32()
+            }
+            numbers.push(table[at] - 1)
+        }
+        out.push(move numbers)
+    }
+    all.sort_by { a, b => compare_there(stacks, k, a, b) }
+    let ranks: Vec<u32> = Vec.filled(all.len(), 0)
+    for i in 0..all.len() { ranks[all[i].2.to_u64()] = i.to_u32() }
+    for u in 0..out.len() { for i in 0..out[u].len() { out[u][i] = ranks[out[u][i].to_u64()] } }
+    .Some(move out)
+}
+fn same_there(stacks: [Stack], k: u64, a: (u32, u32, u32), v: base.View, heap: [u8]) -> bool {
+    let h = stacks[a.0.to_u64()].keys[k]
+    base.View.same(h.views[a.1.to_u64()], h.heap, v, heap)
+}
+fn compare_there(stacks: [Stack], k: u64, a: (u32, u32, u32), b: (u32, u32, u32)) -> Ordering {
+    let x = stacks[a.0.to_u64()].keys[k]
+    let y = stacks[b.0.to_u64()].keys[k]
+    if base.View.less(x.views[a.1.to_u64()], x.heap, y.views[b.1.to_u64()], y.heap) { .Less } else { .Greater }
+}
+fn ranked_worker(found: [Kinds], ranks: [Vec<u32>], q: base.Queue) -> base.Lot<Vec<u64>> needs { base.Caller } {
+    let out = base.Lot.new<Vec<u64>>()
+    while q.take() is .Some(u) {
+        let words: Vec<u64> = Vec.filled(found[u].codes.len(), 0)
+        // If all rows are null there are no ranks.
+        if ranks[u].len() > 0 { name_ranks(found[u].codes, ranks[u], mut words.view_of_mut()) }
+        out.put(q, u, .Ok(move words))
+    }
+    out
+}
+@inline(never)
+fn name_ranks(codes: [u32], ranks: [u32], mut out: [u64]) requires codes.len == out.len { for i in 0..codes.len() { out[i] = ranks[codes[i].to_u64()].to_u64() } }
+
+/// Where the first text is that isn't null. The stack is one that doesn't exist if there is none.
+fn first_text(stacks: [Stack], k: u64) -> (u64, u64) {
+    for u in 0..stacks.len() {
+        let h = stacks[u].keys[k]
+        for r in 0..stacks[u].rows { if h.valid.len() == 0 || h.valid[r] != 0 { return (u, r) } }
+    }
+    (stacks.len(), 0)
+}
+/// How many bytes some texts begin with that are those of another one, and the lengths of the shortest and the longest.
+@derive(Copy)
+struct Common { skip: u64, short: u64, long: u64 }
+fn common_worker(stacks: [Stack], k: u64, at: u64, row: u64, q: base.Queue) -> base.Lot<Common> needs { base.Caller } {
+    let out = base.Lot.new<Common>()
+    let like = stacks[at].keys[k]
+    while q.take() is .Some(u) { out.put(q, u, .Ok(in_common(stacks[u].keys[k], like.views[row], like.heap))) }
+    out
+}
+@inline(never)
+@overflow(wrap)
+fn in_common(h: Heap, like: base.View, heap: [u8]) -> Common {
+    let c = Common { skip: like.len(), short: std.u64.MAX, long: 0 }
+    for i in 0..h.views.len() {
+        if h.valid.len() > 0 && h.valid[i] == 0 { continue }
+        let v = h.views[i]
+        c.short = std.num.min(c.short, v.len())
+        c.long = std.num.max(c.long, v.len())
+        c.skip = std.num.min(c.skip, v.len())
+        let p: u64 = 0
+        while p < c.skip {
+            let x = v.word(h.heap, p) ^ like.word(heap, p)
+            if x != 0 {
+                c.skip = std.num.min(c.skip, p + x.leading_zeros() / 8)
+                break
+            }
+            p += 8
+        }
+    }
+    c
+}
+/// The words behind the first bytes, and the least and the greatest of them.
+struct Behind { words: Vec<u64>, low: u64, high: u64 }
+fn behind_worker(stacks: [Stack], k: u64, skip: u64, q: base.Queue) -> base.Lot<Behind> needs { base.Caller } {
+    let out = base.Lot.new<Behind>()
+    while q.take() is .Some(u) {
+        let h = stacks[u].keys[k]
+        let words: Vec<u64> = Vec.filled(h.views.len(), 0)
+        words_behind(h, skip, mut words.view_of_mut())
+        let (low, high) = extent(words, h.valid)
+        out.put(q, u, .Ok(Behind { words: move words, low, high }))
+    }
+    out
+}
+@inline(never)
+fn words_behind(h: Heap, skip: u64, mut out: [u64]) { for i in 0..out.len() { out[i] = h.views[i].word(h.heap, skip) } }

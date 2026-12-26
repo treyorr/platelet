@@ -6,7 +6,7 @@ namespace rows
 /// The sink. Its input is a table in memory without a filter, so that units and rows can be told from each other's numbers.
 @derive(Copy)
 pub struct Number<K> { seed: base.Seed, blank: K, keys: u64, part_bits: u64 }
-pub fn Number.new<K: Key + std.Copy>(keys: u64, input: u64) -> Number<K> needs { base.Caller } { Number<K> { seed: base.Caller.seed(), blank: Key.blank<K>(), keys, part_bits: part_bits(input, PART_ROWS) } }
+pub fn Number.new<K: Key + std.Copy>(keys: u64, input: u64) -> Number<K> needs { base.Caller } { Number<K> { seed: base.Caller.seed(), blank: Key.blank<K>(), keys, part_bits: part_bits(input, if keys > 1 { MULTI_PART_ROWS } else { PART_ROWS }) } }
 
 pub struct NumberWorker<K> { keyed: Keyed, index: Index, batch: Vec<u32>, now: Numbered<K> }
 /// The groups of a unit, and which one each row is in. When the unit is done, keys and counts are in the order of `order`, by partition, so that

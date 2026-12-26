@@ -288,7 +288,7 @@ and are gathered by whichever step reads them next, a batch at a time. Large sor
 after a sort gathers only the columns it tests.
 
 A result that is only picked from tables is written column by column straight to its place, a unit at a time, and not through the
-buffers of a batch. That takes a third off the time of a wide join. If a table lies in blocks of 131,072 rows, as ours do, the number of a row tells its block. Arrow's blocks
+buffers of a batch. If it has fewer blocks than there are workers, each column of a block is a task of its own. That takes a third off the time of a wide join. If a table lies in blocks of 131,072 rows, as ours do, the number of a row tells its block. Arrow's blocks
 have any length, so that has to hold for all of them, and the last may only be shorter.
 
 A sink is a trait. A source can't be one, because Blood's traits are pure and a source reads files. So every source has
@@ -411,10 +411,16 @@ ascending order, so the output is filled in parallel, one chunk at a time.
 
 **Sort.** Every key becomes a number whose unsigned order is the order asked for, nulls and descending included, and as many as fit
 share a word. The rows are cut into ranges of about equal count by their first word, at values found in a sample taken at fixed places,
-and each range is radix-sorted by one worker. A range has 32,768 rows, and down to 2,048 when there are few in all. Rows that tie are ordered by the words after it, and last by position. Text gives
-its first eight bytes, and only ties look at the rest. When there are more rows than the cache holds, up to eight columns of fixed width
-move along with the keys, because gathering them afterwards would read memory at random. A step that keeps only some of the rows
-turns that off.
+and each range is radix-sorted by one worker. A range has 32,768 rows, and down to 2,048 when there are few in all. Rows that tie are
+ordered by the words after it, and last by position. If all keys fit one word, the position fills the bits left, so that the rows of one
+frequent value are shared out as well.
+
+A text key is its rank, if each stack of rows has at most 4,096 different texts and no more than one for four rows. Otherwise it gives
+the eight bytes behind the beginning that all its texts share, and only ties look at the rest. A rank is the whole key, and so are the
+eight bytes if all texts are equally long and end there; then the next keys share the word (`engine/rows/recast.blood`).
+
+When there are more rows than the cache holds, up to eight columns of fixed width move along with the keys, because gathering them
+afterwards would read memory at random. A step that keeps only some of the rows turns that off.
 
 **Windows.** `over` moves inwards to the aggregates and windows it is around. The rows are numbered by group, in the order in which
 groups first appear; windows with the same keys share the numbers. An aggregate over groups is a group-by whose result is not copied to
