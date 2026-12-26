@@ -525,7 +525,11 @@ Everything that a group-by in memory does more than once was looked for, with pr
 | q7 | 45.5 | 38.8 | 0.85 | 0.85 |
 | q8 | 72.2 | 49.1 | 0.68 | 1.01 |
 | q9 | 25.2 | 16.5 | 0.65 | 0.97 |
-| q10 | 206.0 | 177.7 | 0.86 | 0.88 |
+| q6 | 50.4 | 46.6 | 0.93 | 1.00 |
+| q10 | 206.0 | 176.4 | 0.85 | 0.88 |
+| j5 | 146.5 | 121.1 | 0.83 | 1.05 |
+| sort | 42.7 | 30.0 | 0.70 | 0.87 |
+| all 25 | 1035.9 | 887.3 | 0.86 | 0.97 |
 
 - **Keys of rows in memory aren't stored** (q10). A group's first row shows them, and is all that is written.
 - **Close integers have slots** (q5, q8). No unit looks a key up, and units are combined slot by slot.
@@ -533,6 +537,8 @@ Everything that a group-by in memory does more than once was looked for, with pr
 - **A worker's table goes on** (q2, q9) if no aggregate depends on the order of the rows: a quarter of q9 was combining the same 10,000 groups 40 times.
 - **A first look** in a small array (q1, q2, q9) before the index: 2.8 to 1.4 ns for a short text.
 - **Products of 32 bits** (q9) take a fifth of the time of those of 64.
+- **Picks by region** (j5, q6). A pick from a long column read a line of 128 bytes for a value of 8. Regions of 2^15 to 2^17 rows take the same time.
+- **Sorted floats are read back** from the words that they were sorted by (sort), rows get no numbers if all columns move along, and a table with up to three comparisons replaces the tree that finds a range.
 
 Tried and reverted:
 

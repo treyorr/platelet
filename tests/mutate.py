@@ -423,6 +423,11 @@ MUTATIONS = [
     Mutation("region_apart", "a region in three blocks is read as if it were in two", "else if s.starts[b + 2] >= end { take_two", "else if s.starts[b + 2] >= 0 { take_two"),
     Mutation("region_text", "long texts of a table in several blocks come from its first", "if any_text(cols) && cols.len() > 1 { locate(s, picks, mut places) }", ""),
     Mutation("region_none", "rows that are nowhere are the first row", "    find_missing(picks, mut places)\n    flag_more(mut c, 0, n, places)\n    c.rows = n", "    c.rows = n"),
+    Mutation("sort_odd", "a zero that was negative comes back positive", "{ odd |= x ^ base.canonical(x) }", "{ odd |= x ^ x }"),
+    Mutation("sort_late", "odd floats of a batch take the place of those before it", "if w.now.keys[i].raw.len() == 0 { w.now.keys[i].raw = floats_of(w.now.keys[i].words) }", ""),
+    Mutation("cut_behind", "words behind the last cut go to the first ranges", "c.before.push(cuts.len().to_u16())", "c.before.push(0)"),
+    Mutation("cut_low", "words below the first cut go to the last range", "(if x < low { 0 } else { x - low })", "(x - low)"),
+    Mutation("sort_parts", "columns that moved along are looked for in the old table", "        f.rel.parts = [move all]\n", "        f.rel.parts.push(move all)\n"),
     Mutation("shift_side", "a shift up puts the gap first",
              "let (first, second) = if down {", "let (first, second) = if down || lost > 0 {"),
 ]

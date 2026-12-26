@@ -788,6 +788,42 @@ def test_windows_over_integers_that_lie_close_together(pl, span, n, nulls):
     assert [a == b for a, b in zip(rows(pl), rows(polars), strict=True)] == [True] * 5
 
 
+@pytest.mark.parametrize("text", [False, True], ids=["all move along", "a text stays"])
+@pytest.mark.parametrize("down", [False, True])
+@pytest.mark.parametrize("form", ["even", "odd floats", "odd late", "close together", "few", "two scales", "clusters", "ints", "single", "nulls", "two keys"])
+def test_long_sorts_move_columns_along(pl, form, down, text):
+    """The numbers that rows are sorted by are turned back into the key, but for floats that are equal to others with other bits. Rows that are equal stay in order."""
+    n = 600_000
+    rng = np.random.default_rng(n)
+    v = rng.normal(0, 1e3, n)
+    odd = np.array([-0.0, 0.0, np.nan, -np.nan, np.inf, -np.inf])
+    if form == "odd floats": v[::7] = odd[rng.integers(0, 6, len(v[::7]))]
+    elif form == "odd late": v[[40_000, 300_000, n - 3, n - 1]] = -0.0
+    elif form == "close together": v = np.where(rng.random(n) < 0.999, 1 + rng.integers(0, 10**6, n) * 2.0**-52, v * 1e300)
+    elif form == "few": v = rng.integers(0, 3, n) / 2
+    elif form == "two scales": v = np.where(rng.random(n) < 0.5, rng.integers(0, 2**20, n), 2.0**1000 + rng.integers(0, 2**20, n) * 2.0**960)
+    elif form == "clusters": v = rng.integers(0, 14, n) * 2**40 + rng.integers(0, 2**20, n)
+    elif form == "ints": v = rng.integers(-(2**63), 2**63 - 1, n)
+    elif form == "single": v = v.astype(np.float32)
+    mask = rng.random(n) < 0.1 if form == "nulls" else None
+    t = pa.table({"v": pa.array(v, mask=mask, from_pandas=False), "row": np.arange(n), "w": rng.integers(0, 9, n, dtype=np.int32)} | ({"s": pa.array(np.arange(n).astype(str))} if text else {}))
+    by = ["v", "w"] if form == "two keys" else ["v"]
+    got = pa.table(pl.from_arrow(t).lazy().sort(by, descending=down).collect()).combine_chunks()
+
+    # NaN is the largest number, and null comes first.
+    rank = np.where(np.isnan(v), np.inf, v) + 0.0 if v.dtype.kind == "f" else v
+    rank = np.unique(rank, return_inverse=True)[1] * 2 + (np.isnan(v) if v.dtype.kind == "f" else 0)
+    rank = -rank if down else rank
+    if mask is not None: rank[mask] = -(2**62)
+    w = t["w"].to_numpy().astype(np.int64)
+    order = np.lexsort((-w if down else w, rank)) if form == "two keys" else np.argsort(rank, kind="stable")
+    assert np.array_equal(got["row"].to_numpy(), order)
+    want = t.take(pa.array(order)).combine_chunks()
+    bits = {"v": lambda c: c.fill_null(0).to_numpy(zero_copy_only=False).tobytes(), "s": lambda c: c.to_pylist()}
+    assert [c for c in t.column_names if bits.get(c, lambda x: x)(got[c].combine_chunks()) != bits.get(c, lambda x: x)(want[c].combine_chunks())] == []
+    assert got["v"].null_count == want["v"].null_count
+
+
 @pytest.mark.parametrize("how", ["inner", "left"])
 @pytest.mark.parametrize("cuts", [[], [1_000_003, 1_010_000, 1_010_001, 3_000_000]], ids=["one block", "blocks of any length"])
 def test_rows_picked_from_all_over_a_long_table(pl, how, cuts):

@@ -275,17 +275,25 @@ fn sort(mut f: Flow, mut st: Store, args: [Node], options: [base.Literal], found
     if along.len() > MANY { along = [] }
     let carried: Vec<rows.Carried> = []
     for i in along {
-        // An integer is in the key that it is sorted by.
+        // A number is in the key that it is sorted by.
         let ty = f.cols.fields[i].ty
         let lane = keys.len()
-        for k in 0..by.len() { if keys[k].op == f.ops[i] && by[k].ty == ty && (ty.kind() is .Int || ty.kind() is .UInt) { lane = k } }
+        for k in 0..by.len() { if keys[k].op == f.ops[i] && by[k].ty == ty && (ty.kind() is .Int || ty.kind() is .UInt || ty.kind() is .Float) { lane = k } }
         carried.push(rows.Carried { ty, lane })
         if lane == keys.len() { keys.push(Emit { op: f.ops[i], ty, nulls: false }) }
     }
     let stacks = pile(f, st, by, keys)?
-    let rows.Order { rows, blocks } = move rows.order(by, stacks, carried)?
-    f.rel.pick(mut st, move rows)
+    let rows.Order { rows, blocks } = move rows.order(by, stacks, carried, along.len() > 0 && along.len() == live.len())?
     f.numbers = []
+    if along.len() > 0 && along.len() == live.len() {
+        // Nobody asks for a column of the parts that there were.
+        let all = st.add(base.Table { fields: f.fields(along), blocks: move blocks })
+        f.rel.parts = [move all]
+        for c in mut f.rel.cols { c = base.Spot { shelf: 0, column: 0 } }
+        for k in 0..along.len() { f.rel.cols[f.lane_at(f.ops[along[k]])] = base.Spot { shelf: 0, column: k } }
+        return
+    }
+    f.rel.pick(mut st, move rows)
     if along.len() == 0 { return }
     let shelf = f.rel.parts.len()
     let part = st.add(base.Table { fields: f.fields(along), blocks: move blocks })

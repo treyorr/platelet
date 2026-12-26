@@ -299,6 +299,10 @@ A result that is only picked from tables is written column by column straight to
 buffers of a batch. If it has fewer blocks than there are workers, each column of a block is a task of its own. That takes a third off the time of a wide join. If a table lies in blocks of 131,072 rows, as ours do, the number of a row tells its block. Arrow's blocks
 have any length, so that has to hold for all of them, and the last may only be shorter.
 
+**Picks from all over a long column** (`engine/base/regions.blood`) read a line of memory for each value, and have lost the line again when the next one needs it. From a million picks and 32 MB
+of column on, they are sorted by regions of 65,536 rows first. One worker takes all values of a region while it is in its cache, and another puts those of 32,768 rows in their places.
+Whether picks are far apart is seen from a sample of them.
+
 A sink is a trait. A source can't be one, because Blood's traits are pure and a source reads files. So every source has
 the same few functions, and `exec` holds a tag and picks the source once per batch and column, which costs nothing
 measurable. If units fail, the error of the first one in input order is raised, whatever the timing.
@@ -457,6 +461,11 @@ eight bytes if all texts are equally long and end there; then the next keys shar
 
 When there are more rows than the cache holds, up to eight columns of fixed width move along with the keys, because gathering them
 afterwards would read memory at random. A step that keeps only some of the rows turns that off. If a column is itself a key that fits its word, it is read back from there.
+That holds for floats as well, unless some of them are equal and have other bits, as zeros and NaNs can: then those floats are kept beside their words. If all columns
+that anyone needs move along, nobody writes down the numbers of the rows.
+
+A word finds its range in a list of 16,384 pieces of the span between the first cut and the last, and at most three comparisons after it. If more cuts than that are in one
+piece, it goes down a tree instead.
 
 If only the first rows are asked for, up to 16,384 and a sixty-fourth of all, only rows that may be among them are sorted (`engine/rows/front.blood`). So many rows of a sample
 taken over the whole input give a bound to begin with, and each worker lowers its own as it finds better rows. Only the first key is looked at; ties stay in, unless there is
