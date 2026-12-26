@@ -105,7 +105,7 @@ took 44 of it. Import takes 2.4 ms on top of Python.
 
 ### Checks
 
-`tests/mutate.py` plants 165 bugs. The suite catches the 28 that are new on the branch since 137; the others were caught before the last step and are being tried again on it. Two of the 28 survived at first: one had no effect that anyone could see and was replaced, the other showed that no test had a sample that
+`tests/mutate.py` plants 165 bugs, and the suite catches each of them on the engine of the last step. Two of the last 28 survived at first: one had no effect that anyone could see and was replaced, the other showed that no test had a sample that
 misses every small value, and now one has. 18,730 tests pass, and all 22 queries agree with Polars at SF 0.01 and SF 1. One CI run was stopped by the limit of two minutes for a test, in one that runs nothing
 but Polars (`test_polars_passes_the_other_cases_unless_it_loses_a_row`, 9 s here with three threads): it was waiting inside Polars' `collect`. The same commit passed when that job was run again.
 
@@ -117,6 +117,7 @@ add a 128-bit variant to most kernels. Either would use up most of what is left,
 
 ## How to measure
 
+- `tests/mutate.py` for all bugs takes four hours at `-j 4`, and Blood keeps about 170 MB in `~/.cache/blood` for each. With little room on the disk, use `--only` for a dozen at a time.
 - `bench/operators.py` times single operators on 20M rows in memory, on Polars and platelet. `PYTHONPATH` picks another build.
 - `bench/ceiling.py` says how far queries, copies and operators are from what the machine can do at all.
 - `bench/sinks.py polars NAME --dir DIR` compares two builds, or one and Polars, on writing files. It checks that they hold the same rows before it times them.

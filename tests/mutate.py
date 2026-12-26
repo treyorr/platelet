@@ -423,13 +423,14 @@ def suite(copy: Path, *options) -> tuple[list[str], str]:
         raise Unplantable(f"the suite would not test this copy but {used.stdout or used.stderr}")
     # Everything but what Polars has to pass, random pipelines and the tests of the tests.
     files = [str(p) for p in sorted(TESTS.glob("test_*.py"), key=lambda p: (p.stem != "test_parity", p)) if p.stem != "test_judge"]
-    command = [sys.executable, "-m", "pytest", *files, "-q", "--tb=no", "-rfE", "-p", "no:cacheprovider", "-k", "platelet or not test_parity", *options]
+    command = [sys.executable, "-m", "pytest", *files, "-q", "--tb=no", "-rfE", "-p", "no:cacheprovider", f"--basetemp={copy / 'tmp'}",
+               "-k", "platelet or not test_parity", *options]
     try:
         run = subprocess.run(command, cwd=ROOT, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
     except subprocess.TimeoutExpired:
         return [], "hangs"
     finally:
-        for part in ("engine", "build"):  # over 500 MB
+        for part in ("engine", "build", "tmp"):  # over 500 MB, and pytest would keep the files of its last three runs
             shutil.rmtree(copy / part, ignore_errors=True)
     (copy / "suite.log").write_text(run.stdout)
     failed = [line.split(" ", 1)[1].split("] - ")[0].strip() for line in run.stdout.splitlines() if line.startswith(("FAILED ", "ERROR "))]
