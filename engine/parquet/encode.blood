@@ -93,10 +93,11 @@ fn Encoder.pages(mut e: Encoder, c: Whole, mut out: Vec<u8>) -> Written fails { 
     let text = c.ty is .String
     let w = Written { codes: false, values: rows, nulls: c.nulls, dict: 0, data: 0, len: 0, raw: 0, low: .None, high: .None }
     let range = if text || n == 0 { Range { low: 0, high: 0, odd: false } } else { range_of(c.ty, e.words.view_of()[0..n]) }
+    let packed = !(e.codec is .None)
     if c.ty is .Boolean || n == 0 { e.entries.clear() }
-    else if text { w.codes = find_entries<base.View>(e.views.view_of()[0..n], base.NO_VIEW, c.heap, e.seed, mut e.chairs, mut e.entries, mut e.codes) }
-    else if !(c.ty.kind() is .Float) && range.high - range.low < ENTRIES { w.codes = find_near(e.words.view_of()[0..n], of_key(c.ty, range.low), mut e.places, mut e.entries, mut e.codes) }
-    else { w.codes = find_entries<u64>(e.words.view_of()[0..n], 0, c.heap, e.seed, mut e.seats, mut e.entries, mut e.codes) }
+    else if text { w.codes = find_texts(e.views.view_of()[0..n], c.heap, e.seed, packed, mut e.chairs, mut e.entries, mut e.codes) }
+    else if !(c.ty.kind() is .Float) && range.high - range.low < ENTRIES { w.codes = find_near(e.words.view_of()[0..n], of_key(c.ty, range.low), packed, mut e.places, mut e.entries, mut e.codes) }
+    else { w.codes = find_entries<u64>(e.words.view_of()[0..n], 0, c.heap, e.seed, packed, mut e.seats, mut e.entries, mut e.codes) }
     w.codes = w.codes && e.pays(c, n)
     if text { e.text_limits(c, n, mut w) }
     else if n > 0 && !range.odd {

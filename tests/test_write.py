@@ -113,6 +113,51 @@ def test_dictionaries_where_they_pay(tmp_path):
     assert [group.column(i).has_dictionary_page for i in range(4)] == [True, False, True, True]
 
 
+@pytest.mark.parametrize("codec", ["zstd", "uncompressed"])
+def test_which_columns_get_a_dictionary(tmp_path, codec):
+    n = 150_000
+    rng = np.random.default_rng(3)
+    few, many = rng.integers(0, 10_000, n), rng.permutation(n)
+    columns = {
+        "ten thousand": (few * 1_000_003, True),
+        "ten thousand near": (few, True),
+        "different": (many * 1_000_003, False),
+        "sorted fours": (np.arange(n) // 4 * 1_000_003, codec == "uncompressed"),
+        "sorted fours near": (np.arange(n) // 4, codec == "uncompressed"),
+        "sorted hundreds": (np.arange(n) // 100 * 1_000_003, True),
+        "texts": (np.char.add("a text of the number ", few.astype(str)), True),
+        "different texts": (np.char.add("a text of the number ", many.astype(str)), False),
+    }
+    table = pa.table({name: pa.array(values.tolist()) for name, (values, _) in columns.items()})
+    pl.from_arrow(table).write_parquet(tmp_path / "x.parquet", compression=codec)
+    group = pq.read_metadata(tmp_path / "x.parquet").row_group(0)
+    assert group.num_rows == n
+    assert {name: group.column(i).has_dictionary_page for i, name in enumerate(columns)} == {name: has for name, (_, has) in columns.items()}
+    compare(normalise(table), normalise(pq.read_table(tmp_path / "x.parquet")))
+
+
+def test_long_texts_that_share_their_bytes_and_that_do_not(tmp_path):
+    """The writer takes rows with the same bytes for the same text, and has to look where they differ. A text begins as others of its length do."""
+    rng = np.random.default_rng(4)
+    n = 200_000
+    words = [f"word {i:03} of a few" for i in range(300)] + ["short", "", "twelve bytes", "thirteen byte"]
+    s = pa.array([None if x < 0.1 else words[i] for x, i in zip(rng.random(n), rng.integers(0, len(words), n))], pa.large_string())
+    table = pa.table({"s": s, "i": np.arange(n)})
+    pq.write_table(table, tmp_path / "codes.parquet", row_group_size=70_000)
+    pq.write_table(table, tmp_path / "plain.parquet", row_group_size=70_000, use_dictionary=False)
+    for kind in "codes", "plain":
+        scan = pl.scan_parquet(tmp_path / f"{kind}.parquet")
+        for name, query, want in (
+            ("all", scan, table),
+            ("some", scan.filter(pl.col("i") % 3 == 1), table.filter(pa.array(np.arange(n) % 3 == 1))),
+            ("few", scan.filter(pl.col("i") % 701 == 1), table.filter(pa.array(np.arange(n) % 701 == 1))),
+        ):
+            compare(want, to_table(query.collect()))
+            query.sink_parquet(tmp_path / "out.parquet")
+            compare(want, normalise(pq.read_table(tmp_path / "out.parquet")))
+            assert pq.read_metadata(tmp_path / "out.parquet").row_group(0).column(0).has_dictionary_page
+
+
 def test_a_query_streams_into_a_file(tmp_path):
     n = 2_000_000
     table = pa.table({"i": np.arange(n), "k": np.arange(n) % 100, "s": pa.array([f"text {i % 1000}" for i in range(n)])})

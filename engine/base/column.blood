@@ -208,6 +208,24 @@ priv fn pack_words(src: [u64], n: u64, sel: [u64], mut out: [u8]) {
     }
 }
 
+/// Stores rows from `at` on that are entries of a dictionary, whose nulls `r` has. The text of an entry is copied once, for the first row that is it.
+@inline(never)
+@overflow(wrap)
+priv fn Column.append_entries(mut c: Column, at: u64, l: Lane, mut r: Register) {
+    l.load_codes(mut r)
+    let moved: Vec<View> = Vec.filled(l.views.len(), NO_VIEW)
+    let done: Vec<u8> = Vec.filled(l.views.len(), 0)
+    for i in 0..l.kept {
+        if r.nulls && !has(r.valid, i) { continue }
+        let e = r.codes[i].to_u64()
+        if done[e] == 0 {
+            moved[e] = View.keep(l.views[e], l.heap, mut c.heap)
+            done[e] = 1
+        }
+        Cell.set<View>(mut c.data.view_of_mut(), at + i, moved[e])
+    }
+}
+
 /// Appends the rows of a lane that count. A lane at rest in the column's own width is only moved. Everything else
 /// passes through `r`, whose contents are lost.
 pub fn Column.append(mut c: Column, l: Lane, mut r: Register) {
@@ -240,11 +258,12 @@ pub fn Column.append(mut c: Column, l: Lane, mut r: Register) {
         return
     }
     if c.ty is .String {
+        c.data.resize_u8((at + n) * 16, 0)
+        if l.held is .Codes && l.views.len() <= n && !all_inline(l.views) { return c.append_entries(at, l, mut r) }
         // Views in flight that all count are taken from where they are.
         let there = l.held is .Views && l.sel.len() == 0
         if !there { l.load_values(mut r) }
         let views = if there { l.views[0..n] } else { r.views.view_of()[0..n] }
-        c.data.resize_u8((at + n) * 16, 0)
         if !r.nulls && all_inline(views) { store_views(views, mut c.data.slice_mut(at * 16, (at + n) * 16)) }
         else { for i in 0..n { if !r.nulls || has(r.valid, i) { c.put_text(at + i, views[i], l.heap) } } }
         return

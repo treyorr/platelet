@@ -1,9 +1,9 @@
 /// The kernels of the writer: limits, dictionaries and codes.
 namespace parquet
 
-/// The most entries of a dictionary. After `TRIAL` values, one with more than half as many entries is given up.
+/// The most entries of a dictionary, and the values after which `Trial` looks at how many there are.
 const ENTRIES: u64 = 65536
-const TRIAL: u64 = 8192
+const TRIAL: u64 = 16384
 const SIGN: u64 = 0x8000000000000000
 
 /// The least and the greatest of some values, as numbers that sort as the values do. `odd` says that one of them is NaN.
@@ -93,61 +93,126 @@ impl Entry for base.View {
     @inline(always) fn same(x: base.View, y: base.View, heap: [u8]) -> bool { base.View.same(x, heap, y, heap) }
 }
 
+/// Decides whether a dictionary is worth going on with, from how fast new values come.
+@derive(Copy)
+struct Trial { most: u64, next: u64, before: u64 }
+/// Of `n` values. `packed`: their pages will be compressed.
+fn Trial.of(n: u64, packed: bool) -> Trial { Trial { most: if packed { 0 } else { ENTRIES / (n / 64 + 1) }, next: TRIAL, before: 0 } }
+/// Whether value `i` of `n` may be a new entry after `have` others.
+@inline(always)
+fn Trial.another(mut t: Trial, i: u64, have: u64) -> bool { have < ENTRIES && (i < t.next || t.goes_on(i, have)) }
+/// Of `ENTRIES` values in any order, the first `TRIAL` show less than nine tenths as many. In sorted values new ones keep coming as fast as at first. Then their
+/// number at the end can be told, and a codec makes more of the values themselves if each comes less than eight times.
+@inline(never)
+fn Trial.goes_on(mut t: Trial, i: u64, have: u64) -> bool {
+    if t.before == 0 {
+        t.before = have
+        t.next = TRIAL * 2
+        return have <= TRIAL / 10 * 9
+    }
+    t.next = std.u64.MAX
+    have - t.before < t.before / 10 * 9 || have * 8 <= i || have * 64 / i <= t.most
+}
+
 /// Looks for the different values among `xs`. `codes` gets the entry of each, unless there are too many: then a
 /// dictionary doesn't pay, and the answer is false. Entries are in the order they come, whatever the seed, and each is the number of the first value that is it.
 @inline(never)
 @overflow(wrap)
-fn find_entries<T: Entry + std.Copy + std.Storable>(xs: [T], none: T, heap: [u8], seed: base.Seed, mut seats: Vec<Seat<T>>, mut entries: Vec<u32>, mut codes: Vec<u32>) -> bool {
+fn find_entries<T: Entry + std.Copy + std.Storable>(xs: [T], none: T, heap: [u8], seed: base.Seed, packed: bool, mut seats: Vec<Seat<T>>, mut entries: Vec<u32>, mut codes: Vec<u32>) -> bool {
     entries.clear()
     base.grow(mut codes, xs.len(), 0)
-    let size: u64 = 1024
-    let empty = Seat<T> { x: none, code: 0 }
-    seats = Vec.filled(size, empty)
+    seats = Vec.filled(1024, Seat<T> { x: none, code: 0 })
     let out = codes.slice_mut(0, xs.len())
+    let trial = Trial.of(xs.len(), packed)
     for i in 0..xs.len() {
-        let x = xs[i]
-        let at = Entry.hash<T>(x, heap, seed) & (size - 1)
-        while seats[at].code != 0 && !Entry.same<T>(seats[at].x, x, heap) { at = (at + 1) & (size - 1) }
-        let code = seats[at].code
-        if code == 0 {
-            if !another(i, entries.len()) { return false }
-            entries.push(i.to_u32())
-            code = entries.len().to_u32()
-            seats[at] = Seat<T> { x, code }
-            if entries.len() * 2 > size {
-                size *= 4
-                let old = std.mem.take(mut seats)
-                let more: Vec<Seat<T>> = Vec.filled(size, empty)
-                for k in 0..old.len() {
-                    if old[k].code == 0 { continue }
-                    let to = Entry.hash<T>(old[k].x, heap, seed) & (size - 1)
-                    while more[to].code != 0 { to = (to + 1) & (size - 1) }
-                    more[to] = old[k].clone()
-                }
-                seats = move more
-            }
-        }
+        let code = seek<T>(xs[i], i, none, heap, seed, mut trial, mut seats, mut entries)
+        if code == 0 { return false }
         out[i] = code - 1
     }
     entries.len() > 0
 }
-/// Whether value `i` may be a new entry after `have` others.
+/// The code plus one of a value, which is a new entry if it isn't one yet, or zero if there are too many.
 @inline(always)
-fn another(i: u64, have: u64) -> bool { have < ENTRIES && (i >= TRIAL * 2 || have <= TRIAL / 2) }
+@overflow(wrap)
+fn seek<T: Entry + std.Copy + std.Storable>(x: T, i: u64, none: T, heap: [u8], seed: base.Seed, mut trial: Trial, mut seats: Vec<Seat<T>>, mut entries: Vec<u32>) -> u32 {
+    let mask = seats.len() - 1
+    let at = Entry.hash<T>(x, heap, seed) & mask
+    while seats[at].code != 0 && !Entry.same<T>(seats[at].x, x, heap) { at = (at + 1) & mask }
+    let code = seats[at].code
+    if code != 0 { return code }
+    if !trial.another(i, entries.len()) { return 0 }
+    entries.push(i.to_u32())
+    code = entries.len().to_u32()
+    seats[at] = Seat<T> { x, code }
+    if entries.len() * 2 > seats.len() { widen_seats<T>(none, heap, seed, mut seats) }
+    code
+}
+@inline(never)
+@overflow(wrap)
+fn widen_seats<T: Entry + std.Copy + std.Storable>(none: T, heap: [u8], seed: base.Seed, mut seats: Vec<Seat<T>>) {
+    let size = seats.len() * 4
+    let more: Vec<Seat<T>> = Vec.filled(size, Seat<T> { x: none, code: 0 })
+    for k in 0..seats.len() {
+        if seats[k].code == 0 { continue }
+        let to = Entry.hash<T>(seats[k].x, heap, seed) & (size - 1)
+        while more[to].code != 0 { to = (to + 1) & (size - 1) }
+        more[to] = seats[k].clone()
+    }
+    seats = move more
+}
+
+/// Places that remember the code of a view.
+const MEMO: u64 = 1024
+/// The same for text. Rows that come from a dictionary share its bytes, so equal views are equal texts, and most rows need no look at the bytes. That is given up if
+/// it is wrong for one in four.
+@inline(never)
+@overflow(wrap)
+fn find_texts(xs: [base.View], heap: [u8], seed: base.Seed, packed: bool, mut seats: Vec<Seat<base.View>>, mut entries: Vec<u32>, mut codes: Vec<u32>) -> bool {
+    entries.clear()
+    base.grow(mut codes, xs.len(), 0)
+    let empty = Seat<base.View> { x: base.NO_VIEW, code: 0 }
+    seats = Vec.filled(1024, empty)
+    let memo: Vec<Seat<base.View>> = Vec.filled(MEMO, empty)
+    let out = codes.slice_mut(0, xs.len())
+    let trial = Trial.of(xs.len(), packed)
+    let missed: u64 = 0
+    let i: u64 = 0
+    while i < xs.len() && missed <= TRIAL / 4 + i / 4 {
+        let x = xs[i]
+        let at = mix_u64(x.a ^ seed.a, x.b ^ seed.b) & (MEMO - 1)
+        let code = memo[at].code
+        if ((memo[at].x.a ^ x.a) | (memo[at].x.b ^ x.b)) != 0 || code == 0 {
+            code = seek<base.View>(x, i, base.NO_VIEW, heap, seed, mut trial, mut seats, mut entries)
+            if code == 0 { return false }
+            memo[at] = Seat<base.View> { x, code }
+            missed += 1
+        }
+        out[i] = code - 1
+        i += 1
+    }
+    while i < xs.len() {
+        let code = seek<base.View>(xs[i], i, base.NO_VIEW, heap, seed, mut trial, mut seats, mut entries)
+        if code == 0 { return false }
+        out[i] = code - 1
+        i += 1
+    }
+    entries.len() > 0
+}
 
 /// The same for whole numbers that are less than `ENTRIES` above `low`: they find their entry in an array.
 @inline(never)
 @overflow(wrap)
-fn find_near(xs: [u64], low: u64, mut places: Vec<u32>, mut entries: Vec<u32>, mut codes: Vec<u32>) -> bool {
+fn find_near(xs: [u64], low: u64, packed: bool, mut places: Vec<u32>, mut entries: Vec<u32>, mut codes: Vec<u32>) -> bool {
     entries.clear()
     base.grow(mut codes, xs.len(), 0)
     places = Vec.filled(ENTRIES, 0)
     let out = codes.slice_mut(0, xs.len())
+    let trial = Trial.of(xs.len(), packed)
     for i in 0..xs.len() {
         let at = (xs[i] - low) & (ENTRIES - 1)
         let code = places[at]
         if code == 0 {
-            if !another(i, entries.len()) { return false }
+            if !trial.another(i, entries.len()) { return false }
             entries.push(i.to_u32())
             code = entries.len().to_u32()
             places[at] = code

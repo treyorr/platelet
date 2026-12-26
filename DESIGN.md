@@ -531,8 +531,11 @@ an old one stays as it was, and a query may write to the file it reads. The file
 a bad path fails first.
 
 A unit with 98,304 rows or more left is a Parquet row group. Others are joined first, up to 262,144 rows. A column gets a
-dictionary if that takes less room than its values, up to 65,536 entries; one that shows more than 4,096 in its first 16,384
-values isn't tried further. Types are Parquet's logical ones, and Arrow's schema in the footer adds durations and the names
+dictionary if that takes less room than its values, up to 65,536 entries. The first 16,384 values tell whether to go on: drawn from 65,536 at random they would show
+about 14,500 different ones, and a column that shows more is given up. If the next 16,384 bring new values just as fast, the column is sorted or nearly so. Then a codec
+makes more of the values themselves (order keys take 2.5 MB with zstd, and 8.7 MB as codes), unless each comes eight times or more.
+Rows that come from a dictionary share the bytes of its entries: a text is copied once per batch and entry, not per row. So the writer
+finds the code of most texts by their views, without a look at the bytes. Types are Parquet's logical ones, and Arrow's schema in the footer adds durations and the names
 of time zones. Least and greatest values are left out for a column with NaN, about which readers disagree, or with text of more than 128
 bytes; zeros are widened to -0.0 and 0.0. Blood's brotli only decompresses, so we don't write it.
 

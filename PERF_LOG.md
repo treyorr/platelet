@@ -58,6 +58,12 @@ Commit `358088a`, one round of five runs (`bench/pdsh.py`). Warm medians in ms, 
 | csv_filter | 94 | 63 | 0.67 | 0.38 | 138 | 138 |
 | **geomean** | | | **0.80** | **0.55** | | |
 
+### Left out: NDJSON and Decimal
+
+Both were on the list "if the wheel stays comfortably under 2.2 MB". With windows the largest wheel, Linux x86-64, has 2,134,732 bytes. JSON lines need a splitter of their own (a
+key for each value, and values that don't touch), unescaping, and inference over keys that come and go, of the CSV reader only the parsing of numbers can be shared; Decimal would
+add a 128-bit variant to most kernels. Either would use up most of the 65 KB that are left, so neither was begun.
+
 ## How to measure
 
 - `bench/sinks.py polars NAME --dir DIR` compares two builds, or one and Polars, on writing files. It checks that they hold the same rows before it times them.
@@ -223,6 +229,19 @@ Read back by Polars and platelet, the new files take as long as the old ones or 
 
 Tried and dropped: pages of 128 KiB in place of 1 MiB, so that they stay in the L2 cache (no difference); a match finder of our own for text, twice (at best 0.285
 of the size at 370 MB/s, where std has 0.274 at 421).
+
+### Sinks again: text that shares its bytes, and which columns get a dictionary
+
+Copying one column at a time against Polars showed two outliers. `l_shipinstruct`, four texts, took 142 ms of CPU time where Polars took 47: each row's text was copied
+out of the dictionary, and hashed byte by byte to find its code again. `l_suppkey`, 10,000 numbers in any order, got no dictionary, because it showed more than 4,096
+in its first 16,384, and took 48 MB uncompressed where Polars had 15.6.
+
+- A text from a dictionary is copied once per batch, and the writer remembers the codes of views: `l_shipinstruct` 142 to 46 ms of CPU time.
+- The trial of a dictionary asks whether new values become rarer: `l_suppkey` 48 to 14.8 MB, with zstd 145 to 62 ms of CPU time; `l_orderkey` with zstd 5.4 to 2.5 MB, since
+  sorted keys get none any more. The first version gave them one everywhere, 8.7 MB, and was changed.
+
+New / old, two rounds: zstd 0.91, snappy 0.92, lz4 0.95, uncompressed 0.98, numbers 0.87, filter 0.90, join 0.90, group 1.02, CSV 0.99 to 1.02; files 0 to 11% smaller, memory 0.97.
+The core suite is unchanged (0.998). Sums of keys over the new file take 0.6 times as long, in Polars too. Copies stay slower than Polars' without compression (1.06) and level with lz4 (1.01).
 
 ### CSV: columns into cells, cells into rows
 
