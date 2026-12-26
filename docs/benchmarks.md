@@ -1,9 +1,10 @@
 # Benchmarks
 
-platelet is faster than Polars in 23 of 25 queries, and faster than pandas in all 18 that have a pandas version.
+platelet is faster than Polars in all 25 queries, and faster than pandas in all 18 that have a pandas version.
 
 The 25 queries are scans, filters, group-bys, single joins and sorts on generated data, one or two tables at a time, on one Apple M4. Queries that
-join many tables have [a section of their own](#pds-h-queries-that-join-many-tables), where platelet and Polars are about even. Nothing here was measured on Linux.
+join many tables have [a section of their own](#pds-h-queries-that-join-many-tables), where it is faster in all 22. Copying
+whole files is [where Polars still wins some](#writing-files). Nothing here was measured on Linux.
 
 Against pandas 3.1.2 and Polars 2.2.0 with its streaming engine, on an Apple M4 with 10 cores and 16 GB, macOS 27, Python 3.13, 10 threads each. A time is the
 median of 25 warm runs, five in each of five fresh processes that took turns, one process at a time. Memory is the most that the process ever held, its input
@@ -11,39 +12,39 @@ included. The pandas queries are the fastest spelling we found for each, and sev
 
 | 10 million rows | pandas | Polars | platelet | vs. pandas | vs. Polars | pandas, peak | Polars, peak | platelet, peak |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|
-| Parquet: filter, group by 1,000 integers | 48.2 ms | 13.7 ms | 6.7 ms | 7.2x | 2.06x | 692 MiB | 461 MiB | 134 MiB |
-| … by 100 strings | 37.5 ms | 14.8 ms | 6.2 ms | 6.0x | 2.39x | 547 MiB | 447 MiB | 132 MiB |
-| … by nearly unique integers | 245.4 ms | 53.2 ms | 30.7 ms | 8.0x | 1.73x | 1,903 MiB | 678 MiB | 405 MiB |
-| … on a file that Polars wrote |  | 17.1 ms | 13.7 ms |  | 1.25x |  | 431 MiB | 125 MiB |
-| … with 10% nulls |  | 15.0 ms | 10.1 ms |  | 1.48x |  | 446 MiB | 145 MiB |
-| Parquet: filter on a sorted column | 7.9 ms | 6.4 ms | 1.5 ms | 5.4x | 4.36x | 242 MiB | 182 MiB | 100 MiB |
-| Parquet: 50M rows, all columns, group by | 526.6 ms | 156.7 ms | 96.8 ms | 5.4x | 1.62x | 3,132 MiB | 1,670 MiB | 197 MiB |
-| CSV: group by 1,000 integers | 166.2 ms | 95.6 ms | 59.4 ms | 2.8x | 1.61x | 1,910 MiB | 812 MiB | 154 MiB |
-| Group by, q1: sum by 100 strings | 67.7 ms | 8.9 ms | 6.2 ms | 10.9x | 1.43x | 2,028 MiB | 2,413 MiB | 2,625 MiB |
-| q2: sum by two strings | 164.4 ms | 23.7 ms | 15.9 ms | 10.3x | 1.49x | 2,304 MiB | 2,515 MiB | 2,681 MiB |
-| q3: sum, mean by 100,000 strings | 200.8 ms | 69.6 ms | 41.5 ms | 4.8x | 1.68x | 2,027 MiB | 2,734 MiB | 3,157 MiB |
-| q4: three means by 100 integers |  | 8.6 ms | 7.9 ms |  | 1.09x |  | 2,399 MiB | 2,631 MiB |
-| q5: three sums by 100,000 integers | 116.7 ms | 46.3 ms | 38.6 ms | 3.0x | 1.20x | 2,175 MiB | 2,611 MiB | 3,139 MiB |
-| q6: median, sd by two integers |  | 75.0 ms | 54.6 ms |  | 1.37x |  | 2,963 MiB | 3,134 MiB |
-| q7: max - min by 100,000 strings | 176.0 ms | 66.3 ms | 42.4 ms | 4.2x | 1.56x | 2,028 MiB | 2,698 MiB | 3,167 MiB |
-| q8: two largest per group |  | 94.8 ms | 77.2 ms |  | 1.23x |  | 2,780 MiB | 3,095 MiB |
-| q9: r squared by a string and an integer |  | 27.9 ms | 30.5 ms |  | **0.91x** |  | 2,562 MiB | 2,762 MiB |
-| q10: sum, count by all six keys |  | 247.3 ms | 295.0 ms |  | **0.84x** |  | 4,763 MiB | 4,595 MiB |
-| Join, j1: small table | 217.6 ms | 30.1 ms | 26.7 ms | 8.2x | 1.13x | 2,470 MiB | 3,876 MiB | 3,252 MiB |
-| j2: medium table | 266.3 ms | 38.7 ms | 30.3 ms | 8.8x | 1.27x | 2,706 MiB | 4,286 MiB | 3,428 MiB |
-| j3: medium table, left join | 221.0 ms | 32.8 ms | 13.7 ms | 16.1x | 2.39x | 2,143 MiB | 3,830 MiB | 2,685 MiB |
-| j4: medium table, on strings | 577.7 ms | 47.3 ms | 36.4 ms | 15.9x | 1.30x | 3,257 MiB | 4,182 MiB | 3,362 MiB |
-| j5: table of the same size | 1,375.0 ms | 311.3 ms | 144.8 ms | 9.5x | 2.15x | 4,981 MiB | 4,990 MiB | 4,762 MiB |
-| Sort by a float | 1,067.5 ms | 52.7 ms | 41.9 ms | 25.5x | 1.26x | 1,790 MiB | 1,945 MiB | 2,280 MiB |
-| Filter half the rows, compute a column | 18.0 ms | 6.0 ms | 4.9 ms | 3.6x | 1.21x | 1,720 MiB | 1,589 MiB | 1,602 MiB |
+| Parquet: filter, group by 1,000 integers | 47.8 ms | 13.4 ms | 6.6 ms | 7.3x | 2.03x | 687 MiB | 455 MiB | 135 MiB |
+| … by 100 strings | 38.3 ms | 14.6 ms | 6.1 ms | 6.3x | 2.40x | 560 MiB | 441 MiB | 132 MiB |
+| … by nearly unique integers | 252.7 ms | 54.8 ms | 34.9 ms | 7.2x | 1.57x | 1,894 MiB | 668 MiB | 408 MiB |
+| … on a file that Polars wrote |  | 17.2 ms | 13.9 ms |  | 1.24x |  | 450 MiB | 128 MiB |
+| … with 10% nulls |  | 15.0 ms | 9.8 ms |  | 1.52x |  | 440 MiB | 147 MiB |
+| Parquet: filter on a sorted column | 8.2 ms | 6.4 ms | 1.2 ms | 6.6x | 5.23x | 250 MiB | 180 MiB | 113 MiB |
+| Parquet: 50M rows, all columns, group by | 555.2 ms | 165.4 ms | 96.6 ms | 5.7x | 1.71x | 3,129 MiB | 1,616 MiB | 197 MiB |
+| CSV: group by 1,000 integers | 169.9 ms | 99.7 ms | 57.8 ms | 2.9x | 1.72x | 1,934 MiB | 811 MiB | 152 MiB |
+| Group by, q1: sum by 100 strings | 68.7 ms | 8.9 ms | 4.5 ms | 15.3x | 1.99x | 2,023 MiB | 2,391 MiB | 2,361 MiB |
+| q2: sum by two strings | 167.3 ms | 25.1 ms | 12.4 ms | 13.5x | 2.03x | 2,297 MiB | 2,530 MiB | 2,421 MiB |
+| q3: sum, mean by 100,000 strings | 201.4 ms | 71.5 ms | 44.8 ms | 4.5x | 1.60x | 2,033 MiB | 2,728 MiB | 2,959 MiB |
+| q4: three means by 100 integers |  | 8.8 ms | 5.7 ms |  | 1.53x |  | 2,385 MiB | 2,359 MiB |
+| q5: three sums by 100,000 integers | 118.2 ms | 47.4 ms | 37.8 ms | 3.1x | 1.25x | 2,183 MiB | 2,642 MiB | 2,858 MiB |
+| q6: median, sd by two integers |  | 79.1 ms | 49.6 ms |  | 1.59x |  | 2,951 MiB | 2,854 MiB |
+| q7: max - min by 100,000 strings | 176.9 ms | 71.2 ms | 45.6 ms | 3.9x | 1.56x | 2,034 MiB | 2,714 MiB | 2,992 MiB |
+| q8: two largest per group |  | 100.4 ms | 74.4 ms |  | 1.35x |  | 2,771 MiB | 2,786 MiB |
+| q9: r squared by a string and an integer |  | 28.6 ms | 24.9 ms |  | 1.15x |  | 2,552 MiB | 2,479 MiB |
+| q10: sum, count by all six keys |  | 279.6 ms | 210.3 ms |  | 1.33x |  | 4,600 MiB | 4,491 MiB |
+| Join, j1: small table | 219.2 ms | 32.2 ms | 28.8 ms | 7.6x | 1.12x | 2,407 MiB | 3,893 MiB | 3,030 MiB |
+| j2: medium table | 269.0 ms | 42.6 ms | 31.9 ms | 8.4x | 1.33x | 2,714 MiB | 4,272 MiB | 3,236 MiB |
+| j3: medium table, left join | 223.4 ms | 34.7 ms | 13.3 ms | 16.7x | 2.60x | 2,162 MiB | 3,733 MiB | 2,501 MiB |
+| j4: medium table, on strings | 587.5 ms | 49.8 ms | 36.1 ms | 16.3x | 1.38x | 3,259 MiB | 4,176 MiB | 3,179 MiB |
+| j5: table of the same size | 1,434.1 ms | 366.7 ms | 215.8 ms | 6.6x | 1.70x | 4,146 MiB | 4,463 MiB | 4,230 MiB |
+| Sort by a float | 1,084.8 ms | 54.3 ms | 42.6 ms | 25.5x | 1.28x | 1,818 MiB | 1,948 MiB | 2,130 MiB |
+| Filter half the rows, compute a column | 18.3 ms | 6.2 ms | 5.1 ms | 3.6x | 1.22x | 1,757 MiB | 1,604 MiB | 1,461 MiB |
 
 ## What to know about these numbers
 
-- **Polars is faster in q9 and q10.** q9 is the square of a correlation. Polars has `corr`, and platelet computes it from sums. In q10 nearly every row is a group of its own.
-- Polars is also ahead in the first run of a new process in four queries: q9, q10, j1 and j2.
-- Queries on files take platelet 12% to 60% of the memory that Polars takes, and 6% to 42% of what pandas takes.
-- Data that is in memory already is another matter. Grouping and sorting it takes platelet up to 20% more than Polars, and up to 56% more than pandas. In the
-  joins platelet needs less than Polars, and up to 32% more than pandas.
+- Polars is ahead in the first run of a new process in two queries: j1 and j2. The lead of platelet is smallest in j1 and q9.
+- Queries on files take platelet 12% to 63% of the memory that Polars takes, and 6% to 45% of what pandas takes.
+- Data that is in memory already is another matter. Grouping and sorting it takes platelet up to 10% more than Polars, and up to 47% more than pandas. In the
+  joins platelet needs less than Polars, and up to 26% more than pandas.
+- j5 needs more memory than this machine had free, so its times vary: the slowest of the 25 runs took 501 ms on platelet and 677 ms on Polars.
 - pandas runs most of these queries on one thread. It reads the CSV file with `engine="pyarrow"`, which is its fastest; its C engine takes about five times
   as long and less than half the memory.
 - The joins and q10 need several gigabytes. When another process held gigabytes too, and this machine began to swap, joins that write most of their
@@ -61,43 +62,64 @@ Memory is for scale factor 10. The last line has sums, and the geometric means o
 
 | | Polars, SF 1 | platelet | ratio | Polars, SF 10 | platelet | ratio | Polars, peak | platelet, peak | ratio |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| q1 | 40.7 ms | 39.0 ms | 0.96 | 388 ms | 346 ms | 0.89 | 1,345 MiB | 181 MiB | 0.13 |
-| q2 | 6.1 ms | 5.5 ms | 0.91 | 37 ms | 36 ms | 0.98 | 416 MiB | 139 MiB | 0.33 |
-| q3 | 26.7 ms | 27.6 ms | **1.03** | 245 ms | 217 ms | 0.89 | 856 MiB | 249 MiB | 0.29 |
-| q4 | 12.8 ms | 14.8 ms | **1.16** | 111 ms | 118 ms | **1.06** | 799 MiB | 186 MiB | 0.23 |
-| q5 | 26.0 ms | 30.9 ms | **1.19** | 286 ms | 263 ms | 0.92 | 944 MiB | 330 MiB | 0.35 |
-| q6 | 17.0 ms | 14.2 ms | 0.83 | 153 ms | 121 ms | 0.79 | 792 MiB | 135 MiB | 0.17 |
-| q7 | 28.9 ms | 31.0 ms | **1.07** | 307 ms | 265 ms | 0.86 | 999 MiB | 331 MiB | 0.33 |
-| q8 | 33.3 ms | 33.1 ms | 0.99 | 339 ms | 287 ms | 0.85 | 1,136 MiB | 218 MiB | 0.19 |
-| q9 | 40.9 ms | 49.5 ms | **1.21** | 418 ms | 448 ms | **1.07** | 1,209 MiB | 752 MiB | 0.62 |
-| q10 | 40.0 ms | 51.2 ms | **1.28** | 336 ms | 304 ms | 0.90 | 1,268 MiB | 917 MiB | 0.72 |
-| q11 | 6.7 ms | 5.7 ms | 0.86 | 46 ms | 38 ms | 0.83 | 691 MiB | 556 MiB | 0.80 |
-| q12 | 13.3 ms | 13.6 ms | **1.02** | 109 ms | 98 ms | 0.90 | 713 MiB | 164 MiB | 0.23 |
-| q13 | 29.6 ms | 33.3 ms | **1.13** | 290 ms | 291 ms | 1.00 | 1,252 MiB | 955 MiB | 0.76 |
-| q14 | 24.0 ms | 21.6 ms | 0.90 | 216 ms | 175 ms | 0.81 | 908 MiB | 298 MiB | 0.33 |
-| q15 | 18.1 ms | 16.9 ms | 0.93 | 203 ms | 187 ms | 0.92 | 930 MiB | 291 MiB | 0.31 |
-| q16 | 7.5 ms | 9.4 ms | **1.25** | 44 ms | 44 ms | 0.98 | 403 MiB | 246 MiB | 0.61 |
-| q17 | 18.1 ms | 15.8 ms | 0.87 | 151 ms | 130 ms | 0.86 | 801 MiB | 147 MiB | 0.18 |
-| q18 | 32.4 ms | 35.9 ms | **1.11** | 359 ms | 384 ms | **1.07** | 1,712 MiB | 1,277 MiB | 0.75 |
-| q19 | 24.8 ms | 26.6 ms | **1.07** | 216 ms | 203 ms | 0.94 | 858 MiB | 166 MiB | 0.19 |
-| q20 | 24.5 ms | 17.0 ms | 0.70 | 270 ms | 165 ms | 0.61 | 1,383 MiB | 186 MiB | 0.13 |
-| q21 | 35.4 ms | 38.3 ms | **1.08** | 450 ms | 371 ms | 0.82 | 1,270 MiB | 1,424 MiB | **1.12** |
-| q22 | 9.3 ms | 11.0 ms | **1.18** | 48 ms | 53 ms | **1.10** | 411 MiB | 213 MiB | 0.52 |
-| all | 516 ms | 542 ms | **1.02** | 5,025 ms | 4,544 ms | 0.90 | | | 0.35 |
+| q1 | 41.2 ms | 22.9 ms | 0.56 | 391 ms | 200 ms | 0.51 | 1,307 MiB | 171 MiB | 0.13 |
+| q2 | 6.0 ms | 4.8 ms | 0.79 | 38 ms | 23 ms | 0.61 | 386 MiB | 138 MiB | 0.36 |
+| q3 | 27.6 ms | 20.4 ms | 0.74 | 247 ms | 164 ms | 0.66 | 855 MiB | 248 MiB | 0.29 |
+| q4 | 12.7 ms | 8.7 ms | 0.68 | 112 ms | 73 ms | 0.66 | 823 MiB | 179 MiB | 0.22 |
+| q5 | 26.1 ms | 22.6 ms | 0.87 | 291 ms | 195 ms | 0.67 | 925 MiB | 318 MiB | 0.34 |
+| q6 | 17.0 ms | 10.3 ms | 0.60 | 156 ms | 91 ms | 0.58 | 739 MiB | 130 MiB | 0.18 |
+| q7 | 28.8 ms | 22.1 ms | 0.77 | 310 ms | 197 ms | 0.64 | 944 MiB | 344 MiB | 0.36 |
+| q8 | 33.5 ms | 24.2 ms | 0.72 | 344 ms | 218 ms | 0.63 | 1,081 MiB | 206 MiB | 0.19 |
+| q9 | 41.3 ms | 38.3 ms | 0.93 | 423 ms | 361 ms | 0.85 | 1,190 MiB | 721 MiB | 0.61 |
+| q10 | 40.2 ms | 30.3 ms | 0.76 | 341 ms | 241 ms | 0.71 | 1,269 MiB | 802 MiB | 0.63 |
+| q11 | 6.6 ms | 3.1 ms | 0.47 | 47 ms | 21 ms | 0.45 | 714 MiB | 157 MiB | 0.22 |
+| q12 | 13.2 ms | 9.4 ms | 0.71 | 110 ms | 72 ms | 0.66 | 692 MiB | 164 MiB | 0.24 |
+| q13 | 29.8 ms | 18.3 ms | 0.62 | 291 ms | 138 ms | 0.47 | 1,285 MiB | 709 MiB | 0.55 |
+| q14 | 23.7 ms | 15.7 ms | 0.66 | 216 ms | 137 ms | 0.63 | 908 MiB | 254 MiB | 0.28 |
+| q15 | 17.8 ms | 13.7 ms | 0.77 | 205 ms | 147 ms | 0.71 | 933 MiB | 287 MiB | 0.31 |
+| q16 | 7.5 ms | 7.3 ms | 0.98 | 44 ms | 32 ms | 0.73 | 400 MiB | 239 MiB | 0.60 |
+| q17 | 17.7 ms | 11.5 ms | 0.65 | 153 ms | 96 ms | 0.63 | 808 MiB | 142 MiB | 0.18 |
+| q18 | 32.3 ms | 18.0 ms | 0.56 | 359 ms | 143 ms | 0.40 | 1,680 MiB | 641 MiB | 0.38 |
+| q19 | 25.0 ms | 18.3 ms | 0.73 | 217 ms | 155 ms | 0.71 | 819 MiB | 165 MiB | 0.20 |
+| q20 | 24.7 ms | 13.5 ms | 0.55 | 274 ms | 122 ms | 0.45 | 1,400 MiB | 188 MiB | 0.13 |
+| q21 | 35.4 ms | 23.4 ms | 0.66 | 457 ms | 226 ms | 0.49 | 1,282 MiB | 584 MiB | 0.46 |
+| q22 | 9.5 ms | 5.2 ms | 0.54 | 48 ms | 36 ms | 0.76 | 415 MiB | 201 MiB | 0.48 |
+| all | 518 ms | 362 ms | 0.68 | 5,074 ms | 3,091 ms | 0.61 | | | 0.30 |
 
-- At scale factor 10, platelet is faster in 17 of 22 queries, and takes about a third of the memory. At scale factor 1 it is faster in 9 of 22.
-- q10 at scale factor 1 is the worst: it takes platelet 1.3 times as long.
-- q21 is the one query for which platelet takes more memory than Polars.
-- Same machine and versions as above. Medians of 12 warm runs, four in each of three fresh processes. The time includes the scan, and the files are in the page cache.
+- platelet is faster in all 22 queries at both scale factors, and takes less memory in each. At scale factor 10 it takes less than a third.
+- q16 at scale factor 1 is a tie: 7.3 ms and 7.5 ms are closer than two runs of one library are. q9 is the next closest.
+- Same machine and versions as above. Medians of 15 warm runs, five in each of three fresh processes. The time includes the scan, and the files are in the page cache.
 - These aren't TPC-H results, and can't be compared with any: the data and the rules differ.
+
+## Writing files
+
+The table `lineitem` of PDS-H at scale factor 1, six million rows, read from Parquet and written by `sink_parquet` or `sink_csv` as it is, or after a filter, a join or a group-by. The
+files go to a RAM disk, as the SSD of this machine is slower than either library and slows down when it gets warm. Medians of 15 warm runs, as above.
+
+| | Polars | platelet | ratio | peak memory, ratio | file, Polars | file, platelet |
+|---|--:|--:|--:|--:|--:|--:|
+| Parquet copy, zstd | 301 ms | 252 ms | 0.84 | 0.67 | 160 MiB | 143 MiB |
+| Parquet copy, snappy | 209 ms | 196 ms | 0.94 | 0.71 | 223 MiB | 196 MiB |
+| Parquet copy, lz4 | 221 ms | 230 ms | **1.04** | 0.66 | 232 MiB | 202 MiB |
+| Parquet copy, uncompressed | 159 ms | 170 ms | **1.07** | 0.72 | 435 MiB | 348 MiB |
+| Parquet, six columns of numbers | 104 ms | 72 ms | 0.69 | 0.52 | 74 MiB | 66 MiB |
+| Parquet, filter | 76 ms | 57 ms | 0.75 | 0.71 | 27 MiB | 23 MiB |
+| Parquet, join | 115 ms | 76 ms | 0.66 | 0.89 | 50 MiB | 40 MiB |
+| Parquet, group-by | 44 ms | 27 ms | 0.61 | 0.39 | 10 MiB | 9 MiB |
+| CSV copy | 304 ms | 198 ms | 0.65 | 0.40 | 717 MiB | 717 MiB |
+| CSV, six columns of numbers | 105 ms | 64 ms | 0.61 | 0.35 | 238 MiB | 238 MiB |
+| CSV, filter | 94 ms | 62 ms | 0.66 | 0.38 | 138 MiB | 138 MiB |
+| all, geometric mean | | | 0.76 | 0.55 | | |
+
+- Polars is faster at copying all columns with lz4 or without compression, by 4% and 7%. platelet's files are 13% and 20% smaller there.
 
 ## Size and import
 
 | | pandas | Polars | platelet |
 |---|--:|--:|--:|
 | Download | 17.1 MB | 46.6 MB | 2.0 MB |
-| Installed | 65.1 MB | 155.1 MB | 4.1 MB |
-| `import`, on top of starting Python | 210 ms | 76 ms | 2 ms |
+| Installed | 65.1 MB | 155.1 MB | 4.5 MB |
+| `import`, on top of starting Python | 219 ms | 81 ms | 2 ms |
 
 pandas is counted with NumPy and its other requirements, but without pyarrow, which it needs for Parquet: another 38.8 MB to download.
 Its import time includes pyarrow, which pandas loads where it is installed.
@@ -117,3 +139,9 @@ python bench/pdsh.py --sf 10
 
 This one downloads the queries of PDS-H and generates the data the first time, which needs `tpchgen-cli`. Its numbers above are from
 [bench/pdsh-sf1.json](../bench/pdsh-sf1.json) and [bench/pdsh-sf10.json](../bench/pdsh-sf10.json).
+
+```
+python bench/sinks.py polars now --rounds 3 --dir DIR
+```
+
+This one writes files into `DIR`, and uses the tables that the one before has made.
