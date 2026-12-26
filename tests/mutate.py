@@ -433,6 +433,11 @@ MUTATIONS = [
     Mutation("sort_parts", "columns that moved along are looked for in the old table", "        f.rel.parts = [move all]\n", "        f.rel.parts.push(move all)\n"),
     Mutation("shift_side", "a shift up puts the gap first",
              "let (first, second) = if down {", "let (first, second) = if down || lost > 0 {"),
+    Mutation("loose_ends", "a join mixes its rows up in front of an aggregate that asks for the first", "if r is .First || r is .Last { return false }", ""),
+    Mutation("loose_ties", "a join mixes its rows up in front of a sort that leaves ties", "for x in keys { if !by.contains(x) { return false } }", ""),
+    Mutation("loose_made", "a new column with a key's name passes for the key", "for a in args { if keys.contains(name_of(a)?) { return false } }", ""),
+    Mutation("loose_zero", "a group shows another zero than its first row has", "if found[k].fields[place_of(found[k].fields, n)].ty.kind() is .Float { return false }", ""),
+    Mutation("loose_cut", "a join mixes its rows up in front of a slice", '"drop" => (), "join" => if keys', '"drop" | "slice" => (), "join" => if keys'),
     # Two rows seldom have the same hash by chance, so these make some that do.
     Mutation("hash_trust", "rows with the same hash are taken to have the same keys",
              "if same.contains(false) { .None }", "if false { .None }", ((HASHED, HASHED + "\n        for i in 0..n / 2 { w.hashes[i * 2] = w.hashes[i * 2 + 1] }"),)),

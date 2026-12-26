@@ -533,6 +533,10 @@ at most one has no list for the left. The lists' length is counted before they a
 than a `u32` can number fails with `UnsupportedError` at once. When joins follow each other, the lists of the earlier ones are
 rewritten through the new ones, in parallel pieces of 65,536 rows.
 
+**An order that nobody sees** isn't kept (`engine/exec/loose.blood`). A small left side is found by the rows of the large right one, and the pairs are then put in the order of the left. After that, whatever
+is read from the large side is read from all over it. If a `group_by` without `first` or `last` follows, and then a `sort` by all of its keys, no one can tell in which order the rows came, and
+the pairs stay as the large side has them. The same goes for a `select` of such aggregates. Only the last bits of a float sum may tell the two orders apart, and which one it is depends on the plan and never on the threads.
+
 **Out of core.** Scans, filters, projections and low-cardinality aggregates run in memory that doesn't grow with
 the input. High-cardinality group-by, join builds and sort hold their data, and `explain()` says so. We
 don't spill to disk yet; Polars does.

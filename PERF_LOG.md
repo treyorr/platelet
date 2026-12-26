@@ -540,6 +540,8 @@ Everything that a group-by in memory does more than once was looked for, with pr
 - **Picks by region** (j5, q6). A pick from a long column read a line of 128 bytes for a value of 8. Regions of 2^15 to 2^17 rows take the same time.
 - **Keys that seldom repeat are grouped by hash** (q10), and every pair of rows with the same hash is compared afterwards. Two or three such keys take 0.57 to 0.69 of the time.
   With keys that come twice it is even, and with five times 1.4 times slower, so a sample decides: 1,024 rows first, then as many that 16 pairs or so would show.
+- **Joins keep no order that nobody sees** (PDS-H q9 0.85 at SF 10 and 0.90 at SF 1, q7 and q8 0.97, q16 0.94). A small left side was joined to a large right one, and the pairs were then put in the
+  order of the left, so that the large table was read from all over it later on. Doing the same if the small side has keys twice made q14 1.10 times slower, so that stays as it was.
 - **Sorted floats are read back** from the words that they were sorted by (sort), rows get no numbers if all columns move along, and a table with up to three comparisons replaces the tree that finds a range.
 
 Tried and reverted:

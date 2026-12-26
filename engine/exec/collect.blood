@@ -111,6 +111,7 @@ fn Run.of(nodes: [Node], mut st: Store, want: Wanted, mut out: Vec<Flow>) -> Run
         found[i].links = move l
         i += 1
     }
+    for k in 1..nodes.len() { if nodes[k] is .Call { name, .. } { if name == "join" { found[k].loose = hides_order(nodes, found, k)? } } }
     st.numbered += nodes.len()
     out.push(start(nodes[0], mut st)?)
     Run { found: move found, wants: move wants }
@@ -120,11 +121,11 @@ fn Run.of(nodes: [Node], mut st: Store, want: Wanted, mut out: Vec<Flow>) -> Run
 fn dry_run(nodes: [Node], given: [Given]) -> Vec<Found> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let none = Store.new(true, given, [])
     let f = start(nodes[0], mut none)?
-    let out: Vec<Found> = [Found { fields: f.cols.fields.clone(), single: false, held: false, cut: false, first: ALL, links: Links.none() }]
+    let out: Vec<Found> = [Found { fields: f.cols.fields.clone(), single: false, held: false, cut: false, first: ALL, links: Links.none(), loose: false }]
     for i in 1..nodes.len() {
         none.held = false
         let single = apply(mut f, mut none, nodes[i], Wanted.new(true), Found.none())?
-        out.push(Found { fields: f.cols.fields.clone(), single, held: none.held, cut: i + 1 < nodes.len() && cuts(nodes[i + 1]), first: first_of(nodes[i + 1..]), links: Links.none() })
+        out.push(Found { fields: f.cols.fields.clone(), single, held: none.held, cut: i + 1 < nodes.len() && cuts(nodes[i + 1]), first: first_of(nodes[i + 1..]), links: Links.none(), loose: false })
     }
     out
 }

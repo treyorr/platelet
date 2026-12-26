@@ -857,6 +857,42 @@ def test_long_sorts_move_columns_along(pl, form, down, text):
     assert got["v"].null_count == want["v"].null_count
 
 
+@pytest.mark.parametrize("n", [3_000, 400_000])
+def test_joins_whose_order_nobody_sees(pl, n):
+    """A small left side is joined in the order of the large right one, if a group_by and a sort by its keys follow. Whoever can tell gets the left side's order."""
+    rng = np.random.default_rng(n)
+    few = n // 10
+    left = pa.table({"k": rng.permutation(few * 2)[:few], "a": rng.integers(0, 9, few), "z": np.where(rng.random(few) < 0.5, 0.0, -0.0)})
+    right = pa.table({"k": rng.integers(0, few * 2, n), "b": rng.integers(0, 7, n), "v": rng.integers(0, 1000, n), "f": rng.normal(0, 1, n).round(3)})
+
+    def results(x):
+        c = x.col
+        keep, group = ({"maintain_order": "left_right"}, {"maintain_order": True}) if x is polars else ({}, {})
+        j = x.from_arrow(left).lazy().join(x.from_arrow(right).lazy(), on="k", how="inner", **keep)
+        total = [c("v").sum().alias("s"), x.len().alias("n"), c("v").max().alias("m")]
+        ends = [c("v").first().alias("first"), c("k").last().alias("last")]
+        s = {"maintain_order": True} if x is polars else {}
+        hidden = [
+            j.group_by("a", "b", **group).agg(*total).sort("b", "a", **s),
+            j.filter(c("v") > 100).with_columns((c("v") + c("a")).alias("w")).group_by("a", **group).agg(*total, c("w").min(), c("f").mean()).sort("a", **s),
+            j.group_by(c("a").alias("x"), "b", **group).agg(*total).rename({"b": "y"}).select(c("y").alias("q"), "x", "s").sort("x", "q", descending=[True, False], **s),
+            j.select(c("v").sum(), c("b").n_unique()),
+        ]
+        seen = [
+            j, j.group_by("a", "b", **group).agg(*total), j.group_by("a", "b", **group).agg(*total).sort("b", **s), j.group_by("a", "b", **group).agg(*total, *ends).sort("a", "b", **s),
+            j.group_by("a", "b", **group).agg(*total).with_columns((c("a") % 2).alias("a")).sort("a", "b", **s), j.group_by("a", "b", **group).agg(*total).slice(3, 5).sort("a", "b", **s),
+            j.slice(5, n // 20).group_by("a", **group).agg(*total).sort("a", **s), j.with_columns(c("v").cum_sum().alias("v")).group_by("a", **group).agg(*total).sort("a", **s),
+            j.unique(subset=["a"], keep="first", **s).group_by("a", **group).agg(*total).sort("a", **s), j.sort("b", **s).group_by("a", **group).agg(*ends).sort("a", **s),
+            j.select(c("v").first(), c("k").last()), j.group_by("z", **group).agg(*total).with_columns((1.0 / c("z")).alias("side")).sort("z", **s),
+        ]
+        return [pa.table(q.collect()) for q in hidden + seen]
+
+    got, want = results(pl), results(polars)
+    for a, b in zip(got, want, strict=True):
+        assert a.column_names == b.column_names and a.num_rows == b.num_rows
+    assert [i for i, (a, b) in enumerate(zip(got, want)) if any(not np.allclose(a[x].to_numpy(), b[x].to_numpy(), rtol=1e-9, atol=1e-9) for x in a.column_names)] == []
+
+
 @pytest.mark.parametrize("how", ["inner", "left"])
 @pytest.mark.parametrize("cuts", [[], [1_000_003, 1_010_000, 1_010_001, 3_000_000]], ids=["one block", "blocks of any length"])
 def test_rows_picked_from_all_over_a_long_table(pl, how, cuts):

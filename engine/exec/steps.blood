@@ -17,15 +17,15 @@ fn Wanted.reads(mut w: Wanted, n: Node) {
 
 /// What checking a step found out, for running it: the columns after it, and whether it answers one row whatever comes in,
 /// whether an expression in it needs all rows in memory, whether the next step may leave most rows out, how many of the first rows later steps look at,
-/// and which later joins have a say in this one.
-struct Found { fields: Vec<base.Field>, single: bool, held: bool, cut: bool, first: u64, links: Links }
-fn Found.none() -> Found { Found { fields: [], single: false, held: false, cut: false, first: ALL, links: Links.none() } }
+/// which later joins have a say in this one, and whether later steps hide the order of its rows.
+struct Found { fields: Vec<base.Field>, single: bool, held: bool, cut: bool, first: u64, links: Links, loose: bool }
+fn Found.none() -> Found { Found { fields: [], single: false, held: false, cut: false, first: ALL, links: Links.none(), loose: false } }
 
 fn apply(mut f: Flow, mut st: Store, step: Node, want: Wanted, found: Found) -> bool needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let .Call { name, args, options } = step else { fail garbled() }
     f.forget()
     // Steps with other frames in them come back here, see `evaluate`.
-    if name == "join" { join(mut f, mut st, args, options, want, found.links)? }
+    if name == "join" { join(mut f, mut st, args, options, want, found.links, found.loose)? }
     else if name == "concat" { concat(mut f, mut st, args, want)? }
     else { return apply_alone(mut f, mut st, step, want, found)? }
     false
