@@ -67,6 +67,11 @@ The full table is in `docs/benchmarks.md`.
 
 CI at `08575ed`: Linux x86-64 2,137,672 bytes, Linux arm64 2,033,957, macOS arm64 2,025,586, of 2,200,000. Import takes 2.5 ms on top of Python.
 
+### Checks
+
+`tests/mutate.py` plants 137 bugs, and the suite catches each. One, `hoarded`, survived at first: the bound on bytes that wait for the disk, new on this branch, made up for it, so
+it now takes that bound away too. 18,576 tests pass, and all 22 queries agree with Polars at SF 0.01 and SF 1.
+
 ### Left out: NDJSON and Decimal
 
 Both were on the list "if the wheel stays comfortably under 2.2 MB". With windows the largest wheel, Linux x86-64, has 2,134,732 bytes. JSON lines need a splitter of their own (a
