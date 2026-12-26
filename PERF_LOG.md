@@ -318,6 +318,19 @@ format: 2,185,058 to 2,109,256 bytes on Linux x86-64, and 2,076,972 to 1,999,494
 Blood can't build a library for C with a profile (PGO). std's fork is compiled for each kind of worker (137 KB); a version on top of `par_for_chunks_mut` would be a third of
 that, but the thread that called may then not run a worker itself, and it is the one that has to notice Ctrl-C.
 
+Then Linux x86-64 was at 2,155,681 again. Blood gives Clang its LLVM IR as text, so a script in place of Clang (`small_cc.py`) can set LLVM's `minsize optsize` on single functions.
+Which groups are worth it, for the macOS library compressed with gzip (2,097,453 bytes at first), with the time of PDS-H at SF 0.01, where a query takes 1.3 ms and noise is 0.7%:
+
+| for size | bytes | SF 0.01 |
+|---|--:|--:|
+| the parser of regular expressions, Parquet's footer, std's profiler and system calls | 2,062,290 | 1.01 |
+| those, the bindings, std's tasks, pools and locks (kept) | 1,998,136 | 1.02 |
+| those, and the planner at `optsize` | 1,986,821 | 1.025 |
+| those, and the planner at `minsize` | 1,943,190 | 1.03 |
+
+What was kept costs about 25 µs per query, and nothing that can be measured at SF 1 (1.004) or in the core suite (0.998). The matcher of regular expressions was up to 30% slower for size, and
+writing gzip 17%, so both stay at `-O3`.
+
 ### Search for text
 
 Kept. A quarter of the CPU time of q13 was `std.bytes.find` over order comments, at 2.4 GB/s a core. It compares two bytes of the literal, and prose is full of places where those
