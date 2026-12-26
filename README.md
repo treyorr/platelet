@@ -42,8 +42,8 @@ Oslo        2     11.6
 
 | | | | |
 |---|---|--:|--:|
-| **15x less memory** | group a 50M-row Parquet file | pandas 3,129 MiB | **platelet 197 MiB** |
-| **25x faster** | sort 10M rows | pandas 1,084.8 ms | **platelet 42.6 ms** |
+| **15x less memory** | group a 50M-row Parquet file | pandas 3,132 MiB | **platelet 198 MiB** |
+| **25x faster** | sort 10M rows | pandas 1,081.1 ms | **platelet 42.6 ms** |
 | **5x faster** | filter a sorted column in a 10M-row Parquet file | Polars 6.4 ms | **platelet 1.2 ms** |
 | **23x smaller** | download | Polars 46.6 MB | **platelet 2.0 MB** |
 
@@ -51,8 +51,8 @@ It beats Polars' streaming engine in all 25 queries, and pandas in all 18 that h
 that is in memory already, platelet often takes more than the others. Measured on an Apple M4. [All results, the method and the caveats](https://github.com/treyorr/platelet/blob/main/docs/benchmarks.md)
 
 The 25 queries are scans, filters, group-bys, single joins and sorts on generated data, one or two tables at a time, on one Apple M4. In the 22 queries
-of PDS-H, which join up to eight tables, platelet takes 0.61 times as long as Polars on 2.6 GB of Parquet, in the geometric mean, and 0.30 times the memory. On
-0.25 GB it takes 0.68 times as long, with one query a tie. Polars is up to 7% faster at copying whole Parquet files with lz4 or without compression. [Every result is
+of PDS-H, which join up to eight tables, platelet takes 0.61 times as long as Polars on 2.6 GB of Parquet, in the geometric mean, and 0.29 times the memory. On
+0.25 GB it takes 0.68 times as long. Taken one at a time on data in memory, Polars is still faster in 40 of 84 operators, in 16 of them by 10% at most. [Every result is
 listed](https://github.com/treyorr/platelet/blob/main/docs/benchmarks.md#pds-h-queries-that-join-many-tables), losses included.
 
 ## What you get
