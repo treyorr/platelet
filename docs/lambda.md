@@ -24,7 +24,7 @@ pip install \
   --implementation cp --python-version 3.13 \
   --only-binary=:all: \
   --target package \
-  "platelet>=0.1.0"
+  "platelet>=0.2.0"
 
 cp lambda_function.py package/
 cd package && zip -r ../function.zip .

@@ -100,14 +100,12 @@ These are in Polars but not in platelet:
 | `pl.Utf8` | `pl.String` |
 | `df.group_by("a").sum()` | `df.group_by("a").agg(pl.col("b").sum())` |
 | `expr.value_counts()` | `df.group_by("a").len()` |
-| `expr.diff()` | `pl.col("a") - pl.col("a").shift(1)` |
 | `expr.pow(2)`, `expr ** 2` | `pl.col("a") * pl.col("a")` |
 | `expr.map_elements(f)` | expressions |
-| `a.join(b, on="k", how="right")` | `b.join(a, on="k", how="left")` |
 | `pl.from_pandas(df)` | `pl.from_arrow(df)` |
 | `df.to_pandas()`, `df.to_arrow()` | `pyarrow.table(df).to_pandas()`, `pyarrow.table(df)` |
 | `pl.from_dicts(rows)` | `pl.DataFrame({"a": [row["a"] for row in rows]})` |
 
-There are also no lists, structs, `Decimal` or `Categorical`, no `pivot`, `unpivot` or `explode`, no SQL, and no JSON files. If a query needs one of these, use Polars or DuckDB for that step. Both read a platelet frame as Arrow, as [Databases](databases.md) shows.
+There are also no lists, structs, `Decimal` or `Categorical`, no `pivot` or `explode`, no SQL, and no JSON files. If a query needs one of these, use Polars or DuckDB for that step. Both read a platelet frame as Arrow, as [Databases](databases.md) shows.
 
 If a name isn't in the [API reference](reference.md), it doesn't exist.
