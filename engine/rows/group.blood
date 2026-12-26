@@ -1,5 +1,5 @@
 /// Group-by, as a sink. Each unit becomes one `Part`: a small group table, plus partitioned rows if its keys turned
-/// out to be mostly distinct. `finish` combines the parts in unit order, so nothing in the result, float sums
+/// out to be mostly distinct. A worker keeps its table for all of its units if no aggregate depends on the order of the rows. `finish` combines the parts in unit order, so nothing in the result, float sums
 /// included, depends on the number of threads.
 namespace rows
 
@@ -30,18 +30,20 @@ pub struct Out { pub name: str, pub ty: base.Type, pub made: Made }
 /// Groups by the first lanes, as many as there are `types`. The lanes behind them hold what the cells aggregate. Keys are `u64`
 /// for one key that isn't text, and otherwise views. Without keys there is one group, which exists even without rows. If the only key is an
 /// integer and has a `range`, no key lies outside of it, and no cell is for text. If there is a `catalog`, the range is that of its slots.
-pub struct Group<K> { seed: base.Seed, types: Vec<base.Type>, blank: K, cells: Vec<Cell>, outs: Vec<Out>, values: Vec<bool>, texts: bool, part_bits: u64, range: Option<Slots>, catalog: [Catalog<K>] }
+pub struct Group<K> { seed: base.Seed, types: Vec<base.Type>, blank: K, cells: Vec<Cell>, outs: Vec<Out>, values: Vec<bool>, texts: bool, exact: bool, part_bits: u64, range: Option<Slots>, catalog: [Catalog<K>] }
 
 /// `lanes` counts those behind the keys. `input` is about how many rows there are before any filter.
 pub fn Group.new<K: Key + std.Copy>(move types: Vec<base.Type>, lanes: u64, cells: [Cell], move outs: Vec<Out>, input: u64, range: Option<Slots>, catalog: [Catalog<K>]) -> Group<K> from { catalog } needs { base.Caller } {
     let values: Vec<bool> = Vec.filled(lanes, false)
     let texts = false
+    let exact = types.len() > 0
     for c in cells {
         if !(c.fold is .Rows) && !(c.fold is .Count) { values[c.source] = true }
         texts = texts || c.fold.texts()
+        exact = exact && c.fold.exact()
     }
     let bits = if types.len() == 0 { 0 } else { part_bits(input, if types.len() > 1 { MULTI_PART_ROWS } else { PART_ROWS }) }
-    Group<K> { seed: base.Caller.seed(), types: move types, blank: Key.blank<K>(), cells: cells.to_vec(), outs: move outs, values: move values, texts, part_bits: bits, range, catalog }
+    Group<K> { seed: base.Caller.seed(), types: move types, blank: Key.blank<K>(), cells: cells.to_vec(), outs: move outs, values: move values, texts, exact, part_bits: bits, range, catalog }
 }
 /// How many partitions there are for that many rows, as a power of two.
 fn part_bits(input: u64, target: u64) -> u64 {
@@ -73,7 +75,11 @@ struct Part<K> {
     runs: Vec<Run<K>>       // the rows that aren't in a group yet
     reach: Option<Reach>
     more: Vec<Groups<K>>    // groups that the catalog doesn't have, if there is one
+    eras: Vec<Era>          // the units that `groups` are of, if not only this one
 }
+/// Part of the rows that a table was made of, which a unit has: from row `from` of the table on, until that of the next one.
+@derive(Copy)
+struct Era { unit: u64, from: u32 }
 /// Where a unit starts among all selected rows, modulo 2^32, and how many of them it has.
 @derive(Copy)
 struct Extent { start: u32, rows: u64 }
@@ -101,22 +107,56 @@ pub struct GroupWorker<K> {
     hits: u64
     slots: u64                   // that have rows, if keys have a range
     more: Groups<K>              // keys that the catalog doesn't have
+    // the table, if it is for several units
+    keeps: bool                  // whether to try
+    kept: bool                   // it goes on in the next unit
+    before: u64                  // rows of the units before
+    had: u64                     // groups from them
+    eras: Vec<Era>
+}
+/// A kept table is handed over after so many rows, as sums of small integers fit one word for twice as many.
+const KEEP_ROWS: u64 = 1u64 << 29
+/// Or with so much text.
+const KEEP_HEAP: u64 = 1u64 << 26
+/// Whether the unit's table goes on in the next one: rows have to repeat the groups, and units those of others.
+fn goes_on<K: std.Copy>(s: Group<K>, w: GroupWorker<K>) -> bool {
+    let groups = w.groups.keys.len()
+    let rows = w.before + w.hits
+    s.exact && s.range is .None && w.keeps && !w.spilling && !(w.index.mode is .Rising) && rows < KEEP_ROWS && w.groups.heap.len() < KEEP_HEAP
+        && groups * 16 <= rows && (w.had == 0 || (groups - w.had) * 2 <= w.had)
+}
+/// Takes the table out of the worker, with sums as wide as they have to be.
+fn hand_over<K: std.Copy + std.Storable>(s: Group<K>, mut w: GroupWorker<K>) -> Groups<K> {
+    for c in 0..s.cells.len() {
+        if w.shares[c] { w.groups.cells[c] = w.plain.clone() }
+        if w.narrow[c] && s.range is .None { w.groups.cells[c] = wide(w.groups.cells[c]) }
+    }
+    std.mem.replace(mut w.groups, Groups.new<K>(0, s.seed))
 }
 
 impl<K: Key + std.Copy + std.Storable> base.Sink<GroupWorker<K>, Part<K>> for Group<K> {
     fn start(s: Group<K>) -> GroupWorker<K> {
         GroupWorker<K> {
             keyed: Keyed.new(s.types.len(), s.seed), loaded: [base.Register.new() for _ in s.values], index: Index.new(), ids: Vec.filled(base.BATCH, 0), few: Few.new(), narrow: [], plain: [], shares: []
-            groups: Groups.new<K>(0, s.seed), rest: Rest.new<K>(s.values.len()), runs: [], spilling: false, hits: 0, slots: 0, more: Groups.new<K>(0, s.seed)
+            groups: Groups.new<K>(0, s.seed), rest: Rest.new<K>(s.values.len()), runs: [], spilling: false, hits: 0, slots: 0, more: Groups.new<K>(0, s.seed), keeps: true, kept: false, before: 0, had: 0, eras: []
         }
     }
-    fn open(s: Group<K>, mut w: GroupWorker<K>) {
-        w.groups = Groups.new<K>(s.cells.len(), s.seed)
-        reset_index(mut w.index, 0)
-        w.keyed.open()
+    fn open(s: Group<K>, mut w: GroupWorker<K>, unit: u64) {
         w.spilling = false
         w.hits = 0
         w.slots = 0
+        if w.kept {
+            w.keyed.go_on()
+            w.had = w.groups.keys.len()
+            w.eras.push(Era { unit, from: w.before.to_u32() })
+            return
+        }
+        w.before = 0
+        w.had = 0
+        w.eras = [Era { unit, from: 0 }]
+        w.groups = Groups.new<K>(s.cells.len(), s.seed)
+        reset_index(mut w.index, 0)
+        w.keyed.open()
         w.narrow = [s.types.len() > 0 && (c.fold is .SumI || c.fold is .SumU) for c in s.cells]
         w.plain = []
         w.shares = [s.types.len() > 0 && (c.fold is .Count || c.fold is .Rows) for c in s.cells]
@@ -147,25 +187,39 @@ impl<K: Key + std.Copy + std.Storable> base.Sink<GroupWorker<K>, Part<K>> for Gr
         }
         else {
             aggregate<K>(s, lanes, n, mut w)?
-            w.spilling = !s.texts && !(w.index.mode is .Rising) && mostly_distinct(w.hits + n, w.groups.keys.len(), expected)
+            w.spilling = !s.texts && !(w.index.mode is .Rising) && mostly_distinct(w.hits + n, w.groups.keys.len() - w.had, expected)
         }
         w.hits += n
     }
     fn close(s: Group<K>, mut w: GroupWorker<K>) -> Part<K> fails { base.Error } {
-        for c in 0..s.cells.len() { if w.shares[c] { w.groups.cells[c] = w.plain.clone() } }
+        if goes_on<K>(s, w) {
+            w.kept = true
+            w.before += w.hits
+            return Part<K> { rows: w.hits, start: 0, heap_id: 0, groups: Groups.new<K>(0, s.seed), order: [], ends: [], runs: [], reach: .None, more: [], eras: [] }
+        }
+        w.kept = false
+        let groups = hand_over<K>(s, mut w)
         if s.range is .Some(r) {
-            let p = Part<K> { rows: w.hits, start: 0, heap_id: 0, groups: std.mem.replace(mut w.groups, Groups.new<K>(0, s.seed)), order: [], ends: [], runs: [], reach: .None, more: [] }
+            let p = Part<K> { rows: w.hits, start: 0, heap_id: 0, groups: move groups, order: [], ends: [], runs: [], reach: .None, more: [], eras: [] }
             if w.more.keys.len() > 0 { split_slots<K>(s, r.span + 1, std.mem.replace(mut w.more, Groups.new<K>(0, s.seed)), mut p) }
             return p
         }
-        for c in 0..s.cells.len() { if w.narrow[c] { w.groups.cells[c] = wide(w.groups.cells[c]) } }
-        let groups = std.mem.replace(mut w.groups, Groups.new<K>(0, s.seed))
         end_run<K>(s, mut w)
-        let reach: Option<Reach> = if w.runs.len() == 0 && !s.texts { reach_of<K>(groups, s.types) } else { .None }
+        let eras: Vec<Era> = if w.eras.len() > 1 { std.mem.take(mut w.eras) } else { [] }
+        // Other units may have other keys, but the next one can still be like them if this was only too long.
+        if eras.len() > 1 && w.before + w.hits < KEEP_ROWS { w.keeps = false }
+        let reach: Option<Reach> = if w.runs.len() == 0 && !s.texts && eras.len() == 0 { reach_of<K>(groups, s.types) } else { .None }
         // Units whose keys ascend are likely to have groups of their own, and then nothing asks for partitions.
         let none: Vec<u32> = []
         let (order, ends) = if w.index.mode is .Rising { (none.clone(), move none) } else { partition_groups(groups, s.part_bits) }
-        Part<K> { rows: w.hits, start: 0, heap_id: 0, groups: move groups, order: move order, ends: move ends, runs: std.mem.take(mut w.runs), reach, more: [] }
+        Part<K> { rows: w.hits, start: 0, heap_id: 0, groups: move groups, order: move order, ends: move ends, runs: std.mem.take(mut w.runs), reach, more: [], eras: move eras }
+    }
+    fn rest(s: Group<K>, mut w: GroupWorker<K>) -> Option<Part<K>> {
+        if !w.kept { return .None }
+        w.kept = false
+        let groups = hand_over<K>(s, mut w)
+        let (order, ends) = partition_groups(groups, s.part_bits)
+        .Some(Part<K> { rows: 0, start: 0, heap_id: 0, groups: move groups, order: move order, ends: move ends, runs: [], reach: .None, more: [], eras: std.mem.take(mut w.eras) })
     }
 }
 
@@ -214,7 +268,7 @@ fn only_group<K: Key + std.Copy>(mut g: Groups<K>, cells: [Cell]) {
 
 /// Adds the loaded batch to the unit's table.
 fn aggregate<K: Key + std.Copy>(s: Group<K>, lanes: [base.Lane], n: u64, mut w: GroupWorker<K>) fails { base.Error } {
-    let row = w.hits
+    let row = w.before + w.hits
     let keys = s.types.len()
     if s.catalog.len() > 0 {
         let r = w.keyed.columns[0]

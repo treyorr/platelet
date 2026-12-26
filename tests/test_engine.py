@@ -788,6 +788,67 @@ def test_windows_over_integers_that_lie_close_together(pl, span, n, nulls):
     assert [a == b for a, b in zip(rows(pl), rows(polars), strict=True)] == [True] * 5
 
 
+def test_products_at_the_edge_of_32_bits(pl):
+    """Small integers are multiplied several at a time. One that doesn't fit 32 bits is enough for the slow way, wherever it is."""
+    edge = [2**31 - 1, 2**31, -(2**31), -(2**31) - 1, 2**32 - 1, 2**32, -(2**32), 0, 1, -1]
+    for at in (0, 70, 999):
+        for x in edge:
+            for y in (3, -3, 2**30, -(2**30)):
+                a, b = np.arange(1000) - 500, np.arange(1000) % 7 - 3
+                a[at], b[at] = x, y
+                t = pl.from_arrow(pa.table({"a": a, "b": b, "u": np.abs(a).astype(np.uint64), "w": np.abs(b).astype(np.uint64)}))
+                c = pl.col
+                got = pa.table(t.select((c("a") * c("b")).alias("p"), (c("b") * c("a")).alias("q"), (c("a") * y).alias("r"), (y * c("b")).alias("s"), (c("u") * c("w")).alias("t")))
+                want = [a * b, b * a, a * y, y * b, np.abs(a).astype(np.uint64) * np.abs(b).astype(np.uint64)]
+                assert [np.array_equal(got[i].to_numpy(), w) for i, w in enumerate(want)] == [True] * 5, (at, x, y)
+
+
+@pytest.mark.parametrize("groups", [3, 200, 600, 5000])
+def test_few_groups_of_texts(pl, groups):
+    """With few groups a key is compared with the last one that had its place, which says nothing about long texts, and never finds the null key."""
+    rng = np.random.default_rng(groups)
+    names = [None, "", "a", "a" * 12, "a" * 13, "b" + "a" * 12, "a" * 12 + "b"] + [f"{'long and ' * (i % 3)}{i}" for i in range(groups)]
+    k = pa.array([names[i] for i in rng.integers(0, len(names), 60_000)])
+    t = pa.table({"k": k, "n": pa.array(rng.integers(0, groups, 60_000) * 2**40, mask=rng.random(60_000) < 0.1), "v": rng.integers(-99, 99, 60_000) / 8})
+    for by in (["k"], ["n"], ["k", "n"]):
+        got, want = (pa.table(x.from_arrow(t).lazy().group_by(by, **({"maintain_order": True} if x is polars else {})).agg(x.col("v").sum(), x.len().alias("c")).collect()).to_pydict() for x in (pl, polars))
+        assert [c for c in want if got[c] != want[c]] == []
+
+
+@pytest.mark.parametrize("keys", [["a", "b"], ["a"], ["b", "d"], ["long"], ["wide"]], ids="-".join)
+@pytest.mark.parametrize("late", ["never", "a few", "many", "all different"])
+def test_groups_that_workers_keep_from_unit_to_unit(pl, tmp_path, keys, late):
+    """Without floats a worker has one table for all its units, until these are too different. The order of the groups doesn't show who had which unit."""
+    rng = np.random.default_rng(3)
+    n, half = 1_200_000, 700_000
+    a, b, wide = rng.integers(0, 40, n), rng.integers(0, 30, n), rng.integers(0, 900, n) * 1_000_003
+    if late == "a few":
+        rows = half + rng.choice(n - half, 60, replace=False)
+        a[rows], b[rows], wide[rows] = rng.integers(40, 90, 60), rng.integers(30, 60, 60), rng.integers(0, 50, 60) - 60
+    elif late == "many":
+        a[half:] += rng.integers(0, 400, n - half)
+        wide[half:] += rng.integers(0, 9, n - half)
+    elif late == "all different":
+        a[half:], wide[half:] = np.arange(half, n), np.arange(half, n) * 77
+    big = rng.integers(-9, 9, n)
+    big[half:] *= 2**48
+    t = pa.table({"a": pa.array([f"a{i}" for i in a], mask=a == 41), "b": pa.array(b, mask=(b == 7) & (np.arange(n) > half)), "d": pa.array(b % 7, pa.int32()), "wide": wide,
+                  "long": [f"a text that has no room beside its length, {i}" for i in a], "v": pa.array(rng.integers(-99, 99, n), mask=(b == 3) & (np.arange(n) % 5 == 0)), "big": big})
+    # Row groups are units, which have dictionaries of their own.
+    pq.write_table(t, tmp_path / "t.parquet", row_group_size=15_000)
+
+    def rows(x, only):
+        c = x.col
+        f = x.scan_parquet(tmp_path / "t.parquet")
+        if only: f = f.filter(c("v") > 90)
+        aggs = [c("v").sum().alias("s"), (c("big") // 16).sum().alias("t"), c("v").count().alias("c"), x.len().alias("n"), c("v").min().alias("l"), c("big").max().alias("m")]
+        return pa.table(f.group_by(keys, **({"maintain_order": True} if x is polars else {})).agg(*aggs).collect()).to_pydict()
+
+    for only in (False, True):
+        got, want = rows(pl, only), rows(polars, only)
+        assert [k for k in want if got[k] != want[k]] == []
+
+
 @pytest.mark.parametrize("nulls", [False, True])
 @pytest.mark.parametrize("late", [0, 300, 40_000], ids=["all known", "some come late", "many come late"])
 @pytest.mark.parametrize("form", ["short", "long", "sparse", "float"])

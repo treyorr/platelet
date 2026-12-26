@@ -52,7 +52,7 @@ fn run_unit<W, P, S: base.Sink<W, P>>(g: Stage, s: Input, sink: S, unit: u64, ma
     let seen: u64 = 0
     let hits: u64 = 0
     c.open(s, unit)?
-    base.Sink.open<S>(sink, mut w)
+    base.Sink.open<S>(sink, mut w, unit)
     loop {
         if base.Caller.stopped() { fail base.stopped() }
         let n = c.next(s)?
@@ -80,11 +80,12 @@ fn worker<W, P, S: base.Sink<W, P>>(g: Stage, s: Input, sink: S, first: u64, mar
     let m = g.machine()
     let w = base.Sink.start<S>(sink)
     while units.take() is .Some(i) { out.put(units, i, try run_unit<W, P, S>(g, s, sink, first + i, if marks.len() > 0 { marks[i..i + 1] } else { marks }, mut c, mut m, mut w)) }
+    if base.Sink.rest<S>(sink, mut w) is .Some(x) { out.add(move x) }
     c.leave()
     out
 }
 
-/// What the sink made of units `from..to`, in order.
+/// What the sink made of units `from..to`, in order, and behind it what workers kept to themselves.
 fn run<W, P, S: base.Sink<W, P>>(g: Stage, s: Input, sink: S, from: u64, to: u64) -> Vec<P> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let units = base.Queue.of(to - from)
     let opened: Vec<parquet.Opened> = []

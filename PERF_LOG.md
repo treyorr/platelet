@@ -510,3 +510,33 @@ Polars still wins 40 of the 84, 16 of them by 10% at most. The large ones are `r
 fix: the variance of values above 1e154 was NaN.
 
 New time / old time elsewhere: SF 0.01 1.000, SF 1 1.001, SF 10 0.996, core suite 0.998, with the same memory. The library grew by 40 KB compressed.
+
+### The core suite: slots, shared tables, tables that go on
+
+Everything that a group-by in memory does more than once was looked for, with profiles of q1 to q10. New time / old time (`bench/ab.py`, against `0b293e0`):
+
+| | before | after | ratio | memory |
+|---|--:|--:|--:|--:|
+| q1 | 4.6 | 3.1 | 0.68 | 1.01 |
+| q2 | 12.3 | 7.5 | 0.61 | 0.99 |
+| q3 | 44.4 | 38.7 | 0.87 | 0.85 |
+| q4 | 5.8 | 4.9 | 0.84 | 1.00 |
+| q5 | 38.1 | 21.0 | 0.55 | 0.86 |
+| q7 | 45.5 | 38.8 | 0.85 | 0.85 |
+| q8 | 72.2 | 49.1 | 0.68 | 1.01 |
+| q9 | 25.2 | 16.5 | 0.65 | 0.97 |
+| q10 | 206.0 | 177.7 | 0.86 | 0.88 |
+
+- **Keys of rows in memory aren't stored** (q10). A group's first row shows them, and is all that is written.
+- **Close integers have slots** (q5, q8). No unit looks a key up, and units are combined slot by slot.
+- **A table from a sample** (q3, q7). All units look keys up in one table, instead of giving up their own and sorting rows by hash.
+- **A worker's table goes on** (q2, q9) if no aggregate depends on the order of the rows: a quarter of q9 was combining the same 10,000 groups 40 times.
+- **A first look** in a small array (q1, q2, q9) before the index: 2.8 to 1.4 ns for a short text.
+- **Products of 32 bits** (q9) take a fifth of the time of those of 64.
+
+Tried and reverted:
+
+- Copying picks run by run instead of one by one in `gather`: j1 to j4 1.00, j5 1.03. Joins already copy at 85 of the 107 GB/s that memory allows.
+- All the state of a slot side by side, added in runs of 512 rows: q5 1.01, q3 and q7 1.00 to 1.03. Later columns became nearly free, but the first touch of a slot costs 8 ns: ten workers with 3 MB of slots each overflow the L2 cache either way.
+- The table from a sample for several keys: q2 1.40, q9 1.17. Numbers of combined values are quicker to look up.
+- Moving selected rows together two at a time, with a select instead of a chain: filter 0.99 to 1.00, spike 0.98, PDS-H 1.00. Memory and starting the workers are what is left there.

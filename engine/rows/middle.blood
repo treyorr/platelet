@@ -10,7 +10,7 @@ fn Zones.new(low: u64, high: u64) -> Zones { Zones { low, high, below: 0, at_low
 
 impl base.Sink<ZoneWorker, Zones> for Middle {
     fn start(s: Middle) -> ZoneWorker { ZoneWorker { loaded: base.Register.new(), kept: [], now: Zones.new(s.low, s.high) } }
-    fn open(s: Middle, mut w: ZoneWorker) { w.now = Zones.new(s.low, s.high) }
+    fn open(s: Middle, mut w: ZoneWorker, unit: u64) { w.now = Zones.new(s.low, s.high) }
     fn take(s: Middle, mut w: ZoneWorker, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } {
         lanes[0].load(mut w.loaded)
         rank_words(lanes[0].ty.kind(), mut w.loaded.words.slice_mut(0, n))

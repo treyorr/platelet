@@ -19,7 +19,7 @@ fn Stack.new(keys: u64) -> Stack { Stack { rows: 0, keys: [Heap { words: [], val
 
 impl base.Sink<PileWorker, Vec<Stack>> for Pile {
     fn start(s: Pile) -> PileWorker { PileWorker { loaded: base.Register.new(), now: Stack.new(0), full: [] } }
-    fn open(s: Pile, mut w: PileWorker) { w.now = Stack.new(0) }
+    fn open(s: Pile, mut w: PileWorker, unit: u64) { w.now = Stack.new(0) }
     fn take(s: Pile, mut w: PileWorker, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } {
         let most = base.BLOCK * 2
         for l in lanes { if l.ty.kind() is .Text { most = base.BLOCK } }

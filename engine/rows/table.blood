@@ -8,6 +8,10 @@ pub trait Key {
     fn hash(k: Self, heap: [u8], seed: base.Seed) -> u64;
     /// Whether hashing costs more than keeping the 8 bytes it gives.
     fn slow_hash() -> bool;
+    /// A place among `1 << NEAREST` that is quicker to compute than a hash.
+    fn nearest(k: Self) -> u64;
+    /// Whether two keys are the same without a look at their heaps. Not every key that is the same is `alike`.
+    fn alike(a: Self, b: Self) -> bool;
     fn same(a: Self, ah: [u8], b: Self, bh: [u8]) -> bool;
     fn same_ref(a: Self, heaps: [Vec<u8>], b: Self, bh: [u8]) -> bool;
     fn tag(k: Self, heap_id: u32) -> Self from {};
@@ -51,6 +55,11 @@ impl Key for u64 {
     @inline(always)
     fn slow_hash() -> bool { false }
     @inline(always)
+    @overflow(wrap)
+    fn nearest(k: u64) -> u64 { (k * SPREAD) >> (64 - NEAREST) }
+    @inline(always)
+    fn alike(a: u64, b: u64) -> bool { a == b }
+    @inline(always)
     fn same(a: u64, ah: [u8], b: u64, bh: [u8]) -> bool { a == b }
     @inline(always)
     fn same_ref(a: u64, heaps: [Vec<u8>], b: u64, bh: [u8]) -> bool { a == b }
@@ -81,6 +90,12 @@ impl Key for base.View {
     fn hash(k: base.View, heap: [u8], seed: base.Seed) -> u64 { base.View.hash(k, heap, seed) }
     @inline(always)
     fn slow_hash() -> bool { true }
+    @inline(always)
+    @overflow(wrap)
+    fn nearest(k: base.View) -> u64 { ((k.a + k.b * SPREAD) * SPREAD) >> (64 - NEAREST) }
+    // A long one says where it is in its heap, which differs from heap to heap.
+    @inline(always)
+    fn alike(a: base.View, b: base.View) -> bool { a.a == b.a && a.b == b.b && (a.a & 0xffffffff) <= base.INLINE }
     @inline(always)
     fn same(a: base.View, ah: [u8], b: base.View, bh: [u8]) -> bool { base.View.same(a, ah, b, bh) }
     @inline(always)
@@ -135,16 +150,18 @@ fn Groups.new<K: std.Copy>(cells: u64, seed: base.Seed) -> Groups<K> { Groups<K>
 /// index is needed at all, and none is made.
 const DIRECT_MAX: u64 = 65536
 const DIRECT_CAP: u64 = 131072
-struct Index { slots: Vec<u64>, direct: Vec<u32>, direct_low: u64, direct_mask: u64, mode: Way }
+struct Index { slots: Vec<u64>, near: Vec<u32>, by_near: bool, direct: Vec<u32>, direct_low: u64, direct_mask: u64, mode: Way }
 @derive(Copy, Eq)
 enum Way { Open, Rising, Direct, Hashed }
-fn Index.new() -> Index { Index { slots: [], direct: [], direct_low: 0, direct_mask: 0, mode: .Open } }
+fn Index.new() -> Index { Index { slots: [], near: [], by_near: true, direct: [], direct_low: 0, direct_mask: 0, mode: .Open } }
 
 /// Clears the index and sizes it for `groups` groups at no more than half load.
 fn reset_index(mut ix: Index, groups: u64) {
     let want: u64 = 1024
     while want < groups * 2 { want *= 2 }
     if ix.slots.len() != want { ix.slots = Vec.filled(want, 0) } else { for s in mut ix.slots { s = 0 } }
+    ix.near.clear()
+    ix.by_near = true
     ix.mode = if groups == 0 { .Open } else { .Hashed }
 }
 
@@ -373,7 +390,59 @@ fn find_null<K: Key + std.Copy>(row: u64, mut g: Groups<K>) -> u32 {
 @inline(never)
 fn assign<K: Key + std.Copy>(keys: [K], heap: [u8], valid: [u64], row: u64, mut g: Groups<K>, mut ix: Index, mut out: [u32]) requires keys.len == out.len {
     reserve_index<K>(mut ix, g, keys.len())
-    assign_slots<K>(keys, heap, valid, row, mut g, mut ix.slots.view_of_mut(), mut out)
+    let done: u64 = 0
+    if ix.by_near {
+        done = assign_near<K>(keys, heap, valid, row, mut g, mut ix, mut out)
+        if done == keys.len() { return }
+        ix.by_near = false
+    }
+    let n = keys.len()
+    let rest: Vec<u64> = if valid.len() == 0 || done == 0 { [] } else { shifted(valid, done, n - done) }
+    assign_slots<K>(keys[done..n], heap, if done == 0 { valid } else { rest.view_of() }, row.wrapping_add(done), mut g, mut ix.slots.view_of_mut(), mut out[done..n])
+}
+fn shifted(bits: [u64], from: u64, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(base.words(n), 0)
+    for i in 0..n { if set(bits, from + i) { out[i >> 6] |= 1u64 << (i & 63) } }
+    out
+}
+
+/// As long as there are few groups, each key is compared with the last one that had its place in a small array. That takes half as long as the index does.
+/// Goes on until that finds too few of them, and answers where.
+const NEAREST: u64 = 12
+const NEAR_KEYS: u64 = 512
+const SPREAD: u64 = 0x9E3779B97F4A7C15
+fn assign_near<K: Key + std.Copy>(keys: [K], heap: [u8], valid: [u64], row: u64, mut g: Groups<K>, mut ix: Index, mut out: [u32]) -> u64 requires keys.len == out.len {
+    let n = keys.len()
+    if ix.near.len() == 0 { ix.near = Vec.filled(1u64 << NEAREST, 0) }
+    let (i, missed) = (0u64, 0u64)
+    loop {
+        i = look_near<K>(keys, valid, g.keys, g.null, ix.near, i, mut out)
+        if i >= n { return n }
+        missed += 1
+        if g.keys.len() > NEAR_KEYS || missed > NEAR_KEYS + n / 8 { return i }
+        if valid.len() != 0 && !set(valid, i) { out[i] = find_null<K>(row.wrapping_add(i), mut g) } else {
+            out[i] = find<K>(keys[i], heap, row.wrapping_add(i), mut g, mut ix.slots.view_of_mut())
+            ix.near[Key.nearest<K>(keys[i])] = out[i]
+        }
+        i += 1
+    }
+}
+@inline(never)
+@overflow(wrap)
+fn look_near<K: Key + std.Copy>(keys: [K], valid: [u64], known: [K], null: u32, near: [u32], from: u64, mut out: [u32]) -> u64 requires keys.len == out.len {
+    if known.len() == 0 { return from }
+    for i in from..keys.len() {
+        if valid.len() != 0 && !set(valid, i) {
+            if null == NONE { return i }
+            out[i] = null
+            continue
+        }
+        let id = near[Key.nearest<K>(keys[i])]
+        // The null key's group shows some key too, but no place leads there.
+        if !Key.alike<K>(known[id.to_u64()], keys[i]) || id == null { return i }
+        out[i] = id
+    }
+    keys.len()
 }
 
 @inline(never)
@@ -460,6 +529,13 @@ fn Fold.width(f: Fold) -> u64 {
         .SumI | .SumU | .First | .Last => 2,
         .MinS | .MaxS | .FirstS | .LastS | .Moments => 3,
         _ => 1,
+    }
+}
+/// Whether the state doesn't depend on the order of the rows. That of floats does, of NaN even for the least and the greatest.
+fn Fold.exact(f: Fold) -> bool {
+    match f {
+        .Rows | .Count | .SumI | .SumU | .MinI | .MaxI | .MinU | .MaxU => true,
+        _ => false,
     }
 }
 fn Fold.texts(f: Fold) -> bool { f is .MinS || f is .MaxS || f is .FirstS || f is .LastS }

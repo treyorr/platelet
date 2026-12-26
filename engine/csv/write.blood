@@ -40,7 +40,7 @@ impl base.Sink<WriteWorker, Vec<Vec<u8>>> for Write {
             cells: Vec.zeroed_u8(size), lens: Vec.zeroed_u8(s.fields.len() * CELLS), slow: base.Slow.new(),
         }
     }
-    fn open(s: Write, mut w: WriteWorker) { w.at = 0 }
+    fn open(s: Write, mut w: WriteWorker, unit: u64) { w.at = 0 }
     fn take(s: Write, mut w: WriteWorker, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } {
         for i in 0..lanes.len() { lanes[i].load(mut w.columns[i]) }
         let from: u64 = 0

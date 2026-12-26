@@ -16,7 +16,7 @@ fn Numbered.new<K: std.Copy>(seed: base.Seed) -> Numbered<K> { Numbered<K> { gro
 
 impl<K: Key + std.Copy + std.Storable> base.Sink<NumberWorker<K>, Numbered<K>> for Number<K> {
     fn start(s: Number<K>) -> NumberWorker<K> { NumberWorker<K> { keyed: Keyed.new(s.keys, s.seed), index: Index.new(), batch: Vec.filled(base.BATCH, 0), now: Numbered.new<K>(s.seed) } }
-    fn open(s: Number<K>, mut w: NumberWorker<K>) {
+    fn open(s: Number<K>, mut w: NumberWorker<K>, unit: u64) {
         w.now = Numbered.new<K>(s.seed)
         reset_index(mut w.index, 0)
         w.keyed.open()

@@ -26,10 +26,14 @@ fn Keyed.new(keys: u64, seed: base.Seed) -> Keyed {
     let digits: Vec<Digit> = [Digit { words: Groups.new<u64>(0, seed), views: Groups.new<base.View>(0, seed), index: Index.new(), known: Known.none(), ids: [], cap: 1 } for _ in 0..keys if keys > 1]
     Keyed { columns: [base.Register.new() for _ in 0..keys + 1], known: Known.none(), digits: move digits, seen: [], codes: [], batch: [], packs: false }
 }
-/// Forgets the groups.
-fn Keyed.open(mut k: Keyed) {
+/// Begins a unit that adds to the same groups. It may have other dictionaries, even at the same place.
+fn Keyed.go_on(mut k: Keyed) {
     k.known.dict = 0
     for d in mut k.digits { d.known.dict = 0 }
+}
+/// Forgets the groups.
+fn Keyed.open(mut k: Keyed) {
+    k.go_on()
     for x in mut k.seen { x = NONE }
     k.codes.clear()
 }

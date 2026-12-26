@@ -383,7 +383,8 @@ at most 64 groups, each has eight states that rows take in turns within a batch,
 the order in which floats are added, so it depends on the number of rows and groups alone.
 
 **Expressions** compile to a short program over batch registers. An operation that can fail
-reports the rows where it did, and they count only if the row is still selected and `when/then` chose that branch.
+reports the rows where it did, and they count only if the row is still selected and `when/then` chose that branch. Integers that fit 32 bits, which
+one pass finds out as it multiplies, are multiplied several at a time; no processor of ours does that with 64 bits.
 
 **Group-by.** A single key that isn't text is a word, and a single text a view. Several keys are packed into one text of a few bytes
 per value, so there are two kinds of tables whatever the keys. A unit aggregates into its own small table. If its keys turn out mostly
@@ -416,6 +417,14 @@ Before, a unit with that many keys gave up its table and sorted its rows by the 
 finds clearly more keys than the first made likely, some are rare or come late, and it isn't done.
 
 Numbering the rows by such a key, for windows, medians and `unique`, uses the same slots: a group's number is how many first rows come before its own.
+
+**Tables that go on.** Counts, sums of integers, and the least and greatest integer are the same in whatever order the rows come. If a group-by asks for nothing else, a worker keeps its table for the next unit it
+gets, and hands it over at the end. With 10,000 groups in 40 units, combining the units was a quarter of the work. The table remembers which rows were whose, so a group's first row is known by its unit as before,
+and nothing shows who had which unit. It is handed over early if fewer than 16 rows a group have come, if a unit brings half as many new groups as there were, or if it has to be given up. Sums of floats depend on the
+order, and are still made unit by unit.
+
+**The first look.** As long as a table has at most 512 groups, a key is compared with the last one that had its place in an array of 4,096 before the index is asked. That needs a cheaper hash, no tag and
+no loop, and takes half as long. Long texts are left to the index.
 
 A count of rows is kept once for a unit, and counts of values refer to it until their column has its first null.
 

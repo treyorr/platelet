@@ -34,7 +34,7 @@ fn ranges_of(left: u64, shift: u64) -> u64 { ((left + (1u64 << shift)) - 1) >> s
 
 impl<K: Key + std.Copy + std.Storable> base.Sink<TurnWorker, Caught> for Turn<K> {
     fn start(s: Turn<K>) -> TurnWorker { TurnWorker { found: Seeker.new(), rows: 0, count: 0, left: [], right: [], lost: [] } }
-    fn open(s: Turn<K>, mut w: TurnWorker) {
+    fn open(s: Turn<K>, mut w: TurnWorker, unit: u64) {
         w.rows = 0
         w.count = 0
         w.lost.clear()

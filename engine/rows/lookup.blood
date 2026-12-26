@@ -63,7 +63,7 @@ fn load_keys(types: [base.Type], nulls_equal: bool, lanes: [base.Lane], n: u64, 
 
 impl<K: Key + std.Copy + std.Storable> base.Sink<HoldWorker<K>, Held<K>> for Hold<K> {
     fn start(s: Hold<K>) -> HoldWorker<K> { HoldWorker<K> { loaded: [base.Register.new() for _ in 0..s.types.len() + 1], now: Held.new<K>() } }
-    fn open(s: Hold<K>, mut w: HoldWorker<K>) { w.now = Held.new<K>() }
+    fn open(s: Hold<K>, mut w: HoldWorker<K>, unit: u64) { w.now = Held.new<K>() }
     fn take(s: Hold<K>, mut w: HoldWorker<K>, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } {
         let direct = s.types.len() == 1 && key_direct(lanes[0])
         let k = if direct { 0 } else { load_keys(s.types, s.nulls_equal, lanes, n, mut w.loaded) }
@@ -141,7 +141,7 @@ fn spread_of(xs: [u64], valid: [u64], flip: u64) -> (u64, u64) {
 pub struct Spans { pub signed: Vec<bool> }
 impl base.Sink<HoldWorker<u64>, Vec<(u64, u64)>> for Spans {
     fn start(s: Spans) -> HoldWorker<u64> { HoldWorker<u64> { loaded: [base.Register.new()], now: Held.new<u64>() } }
-    fn open(s: Spans, mut w: HoldWorker<u64>) { w.now.bits = [if i % 2 == 0 { std.u64.MAX } else { 0 } for i in 0..s.signed.len() * 2] }
+    fn open(s: Spans, mut w: HoldWorker<u64>, unit: u64) { w.now.bits = [if i % 2 == 0 { std.u64.MAX } else { 0 } for i in 0..s.signed.len() * 2] }
     fn take(s: Spans, mut w: HoldWorker<u64>, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } {
         for i in 0..lanes.len() {
             let direct = key_direct(lanes[i])
@@ -641,7 +641,7 @@ fn Met.new() -> Met { Met { rows: 0, out: 0, left: [], right: [], hits: [] } }
 
 impl<K: Key + std.Copy + std.Storable> base.Sink<ProbeWorker, Met> for Probe<K> {
     fn start(s: Probe<K>) -> ProbeWorker { ProbeWorker { found: Seeker.new(), rows: Vec.filled(base.BATCH, 0), others: Vec.filled(base.BATCH, 0), now: Met.new() } }
-    fn open(s: Probe<K>, mut w: ProbeWorker) { w.now = Met.new() }
+    fn open(s: Probe<K>, mut w: ProbeWorker, unit: u64) { w.now = Met.new() }
     fn take(s: Probe<K>, mut w: ProbeWorker, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } {
         seek_lanes<K>(s.index[0], s.types, s.nulls_equal, lanes, n, mut w.found)
         let from = w.now.rows

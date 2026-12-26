@@ -17,7 +17,7 @@ pub struct FrontWorker {
 
 impl base.Sink<FrontWorker, Ahead> for Front {
     fn start(s: Front) -> FrontWorker { FrontWorker { loaded: base.Register.new(), bound: s.bound, full: false, nulls: false, best: [], row: 0, rows: [] } }
-    fn open(s: Front, mut w: FrontWorker) { w.row = 0 }
+    fn open(s: Front, mut w: FrontWorker, unit: u64) { w.row = 0 }
     fn take(s: Front, mut w: FrontWorker, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } {
         lanes[0].load(mut w.loaded)
         let text = lanes[0].ty.kind() is .Text

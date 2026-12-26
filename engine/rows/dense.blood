@@ -140,7 +140,7 @@ pub struct Slotted { ids: Vec<u32>, first: Vec<u32>, counts: Vec<u32> }
 
 impl base.Sink<SlotWorker, Slotted> for NumberSlots {
     fn start(s: NumberSlots) -> SlotWorker { SlotWorker { loaded: base.Register.new(), batch: Vec.filled(base.BATCH, 0), slots: 0, now: Slotted { ids: [], first: [], counts: [] } } }
-    fn open(s: NumberSlots, mut w: SlotWorker) {
+    fn open(s: NumberSlots, mut w: SlotWorker, unit: u64) {
         w.slots = 0
         w.now = Slotted { ids: [], first: Vec.filled(s.range.span + 1, NONE), counts: Vec.filled(s.range.span + 1, 0) }
     }
