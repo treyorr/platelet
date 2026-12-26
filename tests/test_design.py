@@ -23,7 +23,7 @@ SURFACE = {
         Boolean Int8 Int16 Int32 Int64 UInt8 UInt16 UInt32 UInt64 Float32 Float64 String Date Datetime Duration
         PlateletError ColumnNotFoundError TypeMismatchError DuplicateColumnError OverflowError CastError ParseError EngineError""",
     "frame": """select with_columns filter group_by join sort unique head tail slice drop rename collect explain schema
-        columns to_dict rows item to_numpy write_parquet write_csv sink_parquet sink_csv lazy __arrow_c_stream__ __arrow_c_schema__ _repr_html_""",
+        columns to_dict rows item to_numpy write_parquet write_csv sink_parquet sink_csv unpivot describe lazy __arrow_c_stream__ __arrow_c_schema__ _repr_html_""",
     "expr": """not_ alias cast sum mean min max count len n_unique unique filter std var median quantile first last is_null is_not_null is_nan
         is_in is_between fill_null fill_nan abs round clip over shift diff pct_change forward_fill backward_fill cum_sum cum_min cum_max cum_count
         rolling_sum rolling_mean rolling_min rolling_max rank str dt""",
@@ -55,6 +55,34 @@ def test_surface(pl, owner, name):
 def test_left_out(pl, name):
     pl.DataFrame
     assert not hasattr(pl, name)
+
+
+def test_describe(pl):
+    from datetime import date, datetime
+
+    f = pl.DataFrame({"i": [1, 2, None], "x": [1.5, 2.5, 5.0], "s": ["b", "a", None], "b": [True, False, True], "d": [date(2024, 1, 1), date(2024, 1, 4), None]})
+    got = f.describe().to_dict()
+    assert got.pop("statistic") == ["count", "null_count", "mean", "std", "min", "25%", "50%", "75%", "max"]
+    assert got == {
+        "i": [2.0, 1.0, 1.5, 0.5**0.5, 1.0, 1.25, 1.5, 1.75, 2.0], "x": [3.0, 0.0, 3.0, pytest.approx(3.25**0.5), 1.5, 2.0, 2.5, 3.75, 5.0],
+        "s": ["2", "1", None, None, "a", None, None, None, "b"], "b": [3.0, 0.0, 2 / 3, None, 0.0, None, None, None, 1.0],
+        "d": ["2", "1", str(datetime(2024, 1, 2, 12)), None, "2024-01-01", str(datetime(2024, 1, 1, 18)), str(datetime(2024, 1, 2, 12)), str(datetime(2024, 1, 3, 6)), "2024-01-04"]}
+    # What doesn't depend on how a quantile is found is what Polars says.
+    assert f.describe(None).to_dict() == polars.DataFrame(f).describe(percentiles=None).to_dict(as_series=False)
+    assert f.head(0).describe(0.5).to_dict()["i"] == [0.0, 0.0, None, None, None, None, None]
+    assert f.describe([0.999, 0.1, 0.1]).to_dict()["statistic"][5:7] == ["10%", "99.9%"]
+    for bad, error in ((pl.DataFrame({"statistic": [1]}), pl.DuplicateColumnError), (pl.DataFrame(), TypeError)):
+        with pytest.raises(error):
+            bad.describe()
+
+
+def test_unpivot(pl):
+    f = pl.DataFrame({"a": [1, 2], "s": ["x", "y"], "variable": [3, 4]})
+    assert f.unpivot(["variable", "a"], index="s", variable_name="v").rows() == [("x", "variable", 3), ("y", "variable", 4), ("x", "a", 1), ("y", "a", 2)]
+    for call, error in ((lambda: f.unpivot(["a", "s"]), pl.TypeMismatchError), (lambda: f.unpivot("zz"), pl.ColumnNotFoundError), (lambda: f.unpivot([1]), TypeError),
+                        (lambda: f.unpivot([]), ValueError), (lambda: f.unpivot("a", index="variable"), pl.DuplicateColumnError)):
+        with pytest.raises(error):
+            call()
 
 
 def test_there_is_one_frame(pl):

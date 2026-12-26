@@ -265,12 +265,14 @@ class _Generator:
             return "f = f.head(10)"
         left = self.rng.choice(candidates)
         right = self.rng.choice([c for c, kind in KINDS.items() if kind == self.schema[left]])
-        how = self.rng.choice(["inner", "left", "full", "semi", "anti"])
+        how = self.rng.choice(["inner", "left", "right", "full", "semi", "anti"])
         key, value = self.name(), self.name()
         payload = self.rng.choice(list(KINDS))
-        if how == "full":
+        if how == "right":
+            del self.schema[left]
+        if how in ("right", "full"):
             self.schema[key] = KINDS[right]
-        if how in ("inner", "left", "full"):
+        if how in ("inner", "left", "right", "full"):
             self.schema[value] = KINDS[payload]
         return (f'f = f.join(r.select(pl.col("{right}").alias("{key}"), pl.col("{payload}").alias("{value}")), '
                 f'left_on="{left}", right_on="{key}", how="{how}")')

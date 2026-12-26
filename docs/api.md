@@ -2,7 +2,7 @@
 
 It is the parts of the Polars API that analytical queries are made of, under the same names. `help(pl.scan_parquet)` and the like describe each function.
 
-**Frames** `select` `with_columns` `filter` `group_by().agg` `group_by().len` `join` `sort` `unique` `head` `tail` `slice` `drop` `rename` `collect` `explain` `schema` `columns` `height`
+**Frames** `select` `with_columns` `filter` `group_by().agg` `group_by().len` `join` `sort` `unique` `head` `tail` `slice` `drop` `rename` `collect` `explain` `schema` `columns` `height` `unpivot` `describe`
 `to_dict` `rows` `item` `to_numpy` `write_parquet` `write_csv` `sink_parquet` `sink_csv`
 
 **Input** `DataFrame(dict)` `scan_parquet` `scan_csv` `read_parquet` `read_csv` `from_arrow` (a table of any library that hands out Arrow streams, such as
@@ -106,6 +106,6 @@ Where platelet gives another answer than Polars 2.2.0, it is on purpose:
   spills, so use it for those when the data is larger than memory.
 - Lists, structs, `Decimal` and `Categorical`. A Parquet file may have such columns as long as the query doesn't touch them.
 - `filter` of an expression outside an aggregate, and `first()` or `last()` of one.
-- Right joins (swap the frames), `over()` inside `over()`, and joins on conditions other than equality.
+- `over()` inside `over()`, and joins on conditions other than equality.
 - Files in cloud storage (fetch the bytes and pass those), files that lack some of the columns, JSON, and Parquet files with brotli compression (reading works, writing doesn't).
 - `Series`, SQL and Python functions on rows aren't planned.

@@ -161,11 +161,6 @@ DIVERGENCES = {
         "TypeMismatchError",
         "0.1 as Float32 isn't 0.1 as Float64, so the join would quietly find almost nothing",
     ),
-    "no-right-join": Divergence(
-        'how="right" keeps the rows of the other frame',
-        'UnsupportedError, with a hint to start from the other frame and use how="left"',
-        "it is a left join written backwards",
-    ),
     "errors-at-the-call": Divergence(
         "a wrong name or type raises at collect()",
         "it raises in the method that was called wrongly",

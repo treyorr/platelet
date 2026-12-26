@@ -44,6 +44,7 @@ as a table.
 ```
 select  with_columns  filter  group_by(...).agg  group_by(...).len  join  sort  unique  head  tail  slice
 drop  rename  collect  explain  schema  columns  to_dict  rows  item  to_numpy
+unpivot  describe
 write_parquet  write_csv  sink_parquet  sink_csv
 ```
 
@@ -112,7 +113,7 @@ is a column name, keyword arguments included: `select(total="revenue")` renames.
 - A bare column in `agg` raises: there is no list type to return.
 - An inner or left join drops each right key that is a plain column. Polars does so only if all keys of both sides are.
 - Join keys of two float widths raise: 0.1 as `Float32` never equals 0.1 as `Float64`.
-- `how="right"` raises, with the hint to swap the frames.
+- `unpivot` needs a column, since there is no type for no values, and refuses numbers beside text.
 - A broken `validate` raises at `collect()` and names the keys. Null keys count only with `nulls_equal`.
 - Timestamps in milliseconds are read as microseconds. Nanoseconds are too if nothing is lost, and raise `CastError` otherwise.
 - CSV values with leading zeros are text.

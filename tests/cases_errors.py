@@ -116,7 +116,7 @@ on_sales("join", "TypeMismatchError", {
 }, polars="SchemaError")
 error("join/keys in different time zones", lambda pl, f: f.t.join(f.u, on="a"), "TypeMismatchError", '"a"', "UTC", polars="SchemaError",
       tables={"t": {"a": pa.array([1], pa.timestamp("us", "UTC"))}, "u": {"a": pa.array([1], pa.timestamp("us"))}})
-error("join/a right join", lambda pl, f: f.t.join(f.u.select("store"), on="store", how="right"), "UnsupportedError", 'how="left"', tables=SALES, diverges="no-right-join")
+error("join/a right join that validates", lambda pl, f: f.t.join(f.u.select("store"), on="store", how="right", validate="1:m"), "UnsupportedError", 'how="left"', tables=SALES, polars="ComputeError")
 error("join/keys are floats of different widths", lambda pl, f: f.t.join(f.u, on="a"), "TypeMismatchError", '"a"', "Float32", "Float64", diverges="join-float-widths",
       tables={"t": {"a": pa.array([0.1], pa.float32())}, "u": {"a": [0.1]}})
 error("join/UInt64 with signed", lambda pl, f: f.t.join(f.u, on="a"), "TypeMismatchError", '"a"', "UInt64", "Int64", diverges="no-int128",

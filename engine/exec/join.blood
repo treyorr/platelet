@@ -30,8 +30,7 @@ fn Joined.of(args: [Node], options: [base.Literal], left: [base.Field], right: [
         "semi" => .Some(.Semi),
         "anti" => .Some(.Anti),
         "cross" => .None,
-        "right" => fail base.unsupported("platelet has no right joins yet\n  join the other way around: other.join(this, how=\"left\")"),
-        _ => fail value_error("how is \"inner\", \"left\", \"full\", \"semi\", \"anti\" or \"cross\", not \"$how\""),
+        _ => fail value_error("how is \"inner\", \"left\", \"right\", \"full\", \"semi\", \"anti\" or \"cross\", not \"$how\""),
     }
     if validate != "m:m" && validate != "1:m" && validate != "m:1" && validate != "1:1" { fail value_error("validate is \"m:m\", \"1:m\", \"m:1\" or \"1:1\", not \"$validate\"") }
     let keys = args.len() / 2

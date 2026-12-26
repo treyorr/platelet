@@ -160,7 +160,7 @@ class DataFrame:
     def join(self, other: DataFrame, on: str | Expr | Iterable[str | Expr] | None = None, how: str = "inner", *,
              left_on: str | Expr | Iterable[str | Expr] | None = None, right_on: str | Expr | Iterable[str | Expr] | None = None,
              suffix: str = "_right", nulls_equal: bool = False, validate: str = "m:m") -> DataFrame:
-        """The rows of both frames whose keys match. `how` is "inner", "left", "full", "semi", "anti" or "cross"."""
+        """The rows of both frames whose keys match. `how` is "inner", "left", "right", "full", "semi", "anti" or "cross"."""
         if not isinstance(other, DataFrame):
             raise refuse("join", "a DataFrame", other)
         if on is not None and (left_on is not None or right_on is not None):
@@ -168,8 +168,20 @@ class DataFrame:
         left, right = ([] if k is None else [selected(x) for x in flat([k])] for k in ((left_on, right_on) if on is None else (on, on)))
         if len(left) != len(right):
             raise ValueError(f"join needs as many keys on the left as on the right, not {len(left)} and {len(right)}")
+        if how == "right":
+            from ._shape import right_join
+
+            return right_join(self, other, left, right, suffix, a_flag("nulls_equal", nulls_equal), a_text("validate", validate))
         options = [a_text("how", how), a_text("suffix", suffix), a_flag("nulls_equal", nulls_equal), a_text("validate", validate)]
         return self._then("join", [other._as_node(), *left, *right], options, [other])
+
+    def unpivot(self, on: str | Iterable[str] | None = None, *, index: str | Iterable[str] | None = None, variable_name: str = "variable",
+                value_name: str = "value") -> DataFrame:
+        """The columns `on` below each other: a row for each of their values, with the name of its column and the columns `index`. Without `on`, all
+        columns that aren't in `index`."""
+        from ._shape import unpivot
+
+        return unpivot(self, on, index, a_text("variable_name", variable_name), a_text("value_name", value_name))
 
     # --- Running it
 
@@ -180,6 +192,13 @@ class DataFrame:
     def collect(self) -> DataFrame:
         """Run the query. The result holds its data, in memory."""
         return self if self._data is not None else DataFrame._of(_engine.collect(_plan.many(self._steps)))
+
+    def describe(self, percentiles: float | Iterable[float] | None = (0.25, 0.5, 0.75)) -> DataFrame:
+        """For each column how many values and nulls it has, their mean, standard deviation, smallest and largest value, and these quantiles. It runs
+        the query."""
+        from ._shape import describe
+
+        return describe(self, percentiles)
 
     def __arrow_c_stream__(self, requested_schema: object = None) -> object:
         """The data as an Arrow C stream, for `pa.table(frame)`, `polars.from_arrow(frame)` and others. It has the types of the frame,

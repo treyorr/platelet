@@ -215,7 +215,22 @@ DataFrame.join(
 ) -> DataFrame
 ```
 
-The rows of both frames whose keys match. `how` is "inner", "left", "full", "semi", "anti" or "cross".
+The rows of both frames whose keys match. `how` is "inner", "left", "right", "full", "semi", "anti" or "cross".
+
+### `DataFrame.unpivot`
+
+```python
+DataFrame.unpivot(
+    on: str | Iterable[str] | None = None,
+    *,
+    index: str | Iterable[str] | None = None,
+    variable_name: str = 'variable',
+    value_name: str = 'value',
+) -> DataFrame
+```
+
+The columns `on` below each other: a row for each of their values, with the name of its column and the columns `index`. Without `on`, all
+columns that aren't in `index`.
 
 ### `DataFrame.lazy`
 
@@ -232,6 +247,17 @@ DataFrame.collect() -> DataFrame
 ```
 
 Run the query. The result holds its data, in memory.
+
+### `DataFrame.describe`
+
+```python
+DataFrame.describe(
+    percentiles: float | Iterable[float] | None = (0.25, 0.5, 0.75),
+) -> DataFrame
+```
+
+For each column how many values and nulls it has, their mean, standard deviation, smallest and largest value, and these quantiles. It runs
+the query.
 
 ### `DataFrame.__arrow_c_stream__`
 
