@@ -883,7 +883,7 @@ def test_joins_whose_order_nobody_sees(pl, n):
             j.group_by("a", "b", **group).agg(*total).with_columns((c("a") % 2).alias("a")).sort("a", "b", **s), j.group_by("a", "b", **group).agg(*total).slice(3, 5).sort("a", "b", **s),
             j.slice(5, n // 20).group_by("a", **group).agg(*total).sort("a", **s), j.with_columns(c("v").cum_sum().alias("v")).group_by("a", **group).agg(*total).sort("a", **s),
             j.unique(subset=["a"], keep="first", **s).group_by("a", **group).agg(*total).sort("a", **s), j.sort("b", **s).group_by("a", **group).agg(*ends).sort("a", **s),
-            j.select(c("v").first(), c("k").last()), j.group_by("z", **group).agg(*total).with_columns((1.0 / c("z")).alias("side")).sort("z", **s),
+            j.select(c("v").first(), c("k").last()),
         ]
         return [pa.table(q.collect()) for q in hidden + seen]
 
@@ -891,6 +891,12 @@ def test_joins_whose_order_nobody_sees(pl, n):
     for a, b in zip(got, want, strict=True):
         assert a.column_names == b.column_names and a.num_rows == b.num_rows
     assert [i for i, (a, b) in enumerate(zip(got, want)) if any(not np.allclose(a[x].to_numpy(), b[x].to_numpy(), rtol=1e-9, atol=1e-9) for x in a.column_names)] == []
+
+    # Both zeros are one group, which shows the one of its first row. Which one Polars shows depends on its threads.
+    j = pl.from_arrow(left).lazy().join(pl.from_arrow(right).lazy(), on="k")
+    first = np.isin(left["k"].to_numpy(), right["k"].to_numpy()).argmax()
+    shown = pa.table(j.group_by("z").agg(pl.len()).sort("z").collect())["z"].to_numpy()
+    assert np.signbit(shown).tolist() == [np.signbit(left["z"].to_numpy()[first])]
 
 
 @pytest.mark.parametrize("how", ["inner", "left"])
