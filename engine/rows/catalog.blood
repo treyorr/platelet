@@ -1,0 +1,89 @@
+/// Group-bys whose keys are looked up in one table that all units share. If a look at some rows finds nearly every key that there is, those keys get a slot each,
+/// as integers that lie close together do. Units then neither make tables of their own, which others have to look up again, nor sort their rows by key.
+namespace rows
+
+/// Keys that were found before the rows are gone through, each once. The place of a key is its slot.
+pub struct Catalog<K> { groups: Groups<K>, index: Index }
+
+/// `sides` have no key twice.
+pub fn Catalog.of<K: Key + std.Copy>(sides: [Held<K>]) -> Catalog<K> needs { base.Caller } fails { base.Error } {
+    let c = Catalog<K> { groups: Groups.new<K>(0, base.Caller.seed()), index: Index.new() }
+    for h in sides { Key.store<K>(h.keys, h.heap, mut c.groups.keys, mut c.groups.heap) }
+    check_heap(c.groups.heap.len())?
+    c.groups.heap.resize_u8(c.groups.heap.len() + base.SLACK, 0)
+    reserve_index<K>(mut c.index, c.groups, 0)
+    build_index<K>(mut c.index, c.groups, c.index.slots.len())
+    c
+}
+pub fn Catalog.count<K>(c: Catalog<K>) -> u64 { c.groups.keys.len() }
+
+/// Writes the slot of each key. Behind those of the catalog is that of the null key, and then come those of the keys in `more`, which only this unit knows.
+fn seek_slots<K: Key + std.Copy>(keys: [K], heap: [u8], valid: [u64], c: Catalog<K>, mut more: Groups<K>, mut ix: Index, mut out: [u32]) requires keys.len == out.len {
+    let from: u64 = 0
+    while from < keys.len() {
+        from = seek_known<K>(keys, heap, valid, c.groups, c.index.slots, from, mut out)
+        if from == keys.len() { return }
+        reserve_index<K>(mut ix, more, 1)
+        let id = find<K>(keys[from], heap, 0, mut more, mut ix.slots.view_of_mut())
+        out[from] = (c.groups.keys.len() + 1).to_u32() + id
+        from += 1
+    }
+}
+/// Goes on until a key isn't in the catalog, and answers which.
+@inline(never)
+@overflow(wrap)
+fn seek_known<K: Key + std.Copy>(keys: [K], heap: [u8], valid: [u64], g: Groups<K>, slots: [u64], from: u64, mut out: [u32]) -> u64 requires keys.len == out.len && slots.len > 0 {
+    let mask = slots.len() - 1
+    let null = g.keys.len().to_u32()
+    let known = g.keys.view_of()
+    let its = g.heap.view_of()
+    let seed = g.seed
+    for i in from..keys.len() {
+        if valid.len() != 0 && !set(valid, i) {
+            out[i] = null
+            continue
+        }
+        let key = keys[i]
+        let hv = Key.hash<K>(key, heap, seed)
+        let tag = hv << 32
+        let h = (hv >> 32) & mask
+        loop {
+            let s = slots[h]
+            if s == 0 { return i }
+            if ((s ^ tag) >> 32) == 0 && Key.same<K>(known[(s & 0xffffffff) - 1], its, key, heap) {
+                out[i] = ((s & 0xffffffff) - 1).to_u32()
+                break
+            }
+            h = (h + 1) & mask
+        }
+    }
+    keys.len()
+}
+
+/// Splits what a unit has behind the slots that all units know from the rest, as a table of its own.
+fn split_slots<K: Key + std.Copy>(s: Group<K>, slots: u64, move more: Groups<K>, mut p: Part<K>) {
+    more.first = p.groups.first.slice(slots, p.groups.first.len())
+    more.cells = []
+    for c in 0..s.cells.len() {
+        let w = if p.groups.first.len() == 0 { 1 } else { p.groups.cells[c].len() / p.groups.first.len() }
+        let rest = p.groups.cells[c].slice(slots * w, p.groups.cells[c].len())
+        p.groups.cells[c].truncate(slots * w)
+        more.cells.push(if w < s.cells[c].fold.width() { wide(rest) } else { move rest })
+    }
+    p.groups.first.truncate(slots)
+    p.order = [i.to_u32() for i in 0..more.keys.len()]
+    p.ends = [more.keys.len().to_u32()]
+    p.more.push(move more)
+}
+/// The groups that aren't in the catalog. They are few, so one worker combines them.
+fn merge_more<K: Key + std.Copy>(s: Group<K>, mut parts: Vec<Part<K>>) -> Table<K> {
+    let heaps: Vec<Vec<u8>> = []
+    let some: Vec<Part<K>> = []
+    for p in mut parts {
+        let g = p.more.pop() ?? Groups.new<K>(s.cells.len(), s.seed)
+        heaps.push(std.mem.take(mut g.heap))
+        some.push(Part<K> { rows: p.rows, start: p.start, heap_id: some.len().to_u32(), groups: move g, order: std.mem.take(mut p.order), ends: std.mem.take(mut p.ends), runs: [], reach: .None, more: [] })
+    }
+    let m = Merger { index: Index.new(), ids: Vec.filled(STEP, 0) }
+    merge_partition<K>(some, heaps, 0, s.cells, s.seed, mut m)
+}

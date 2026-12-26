@@ -86,7 +86,7 @@ fn reduce_all(mut f: Flow, mut st: Store, asked: [Val], calls: [Node]) -> Reduce
         let g = f.clone()
         g.rel.pick(mut st, move rows)
         st.add(keep(g, st, [Emit { op: k.op, ty: k.ty, nulls: false } for k in keys], t.fields, ALL)?)
-    } else { st.add(group_stage(f, st, t)?) }
+    } else { st.add(group_stage(f, mut st, t)?) }
     out.rel.rows = first.count()
     let k = keys.len() - by_row.len()
     out.rel.cols = key_spots(asked.len(), briefs, by_row)

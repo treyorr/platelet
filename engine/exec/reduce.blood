@@ -91,20 +91,75 @@ fn no_reduce(shown: str, v: Val) -> base.Error {
 }
 
 /// One row for each group of the rows that are left, in the order in which they first appear.
-fn group_stage(f: Flow, st: Store, t: Tally) -> base.Table needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    let blocks = if one_word(t.keys) { grouped<u64>(f, st, t)? } else { grouped<base.View>(f, st, t)? }
+fn group_stage(f: Flow, mut st: Store, t: Tally) -> base.Table needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let blocks = if one_word(t.keys) { grouped<u64>(f, mut st, t)? } else { grouped<base.View>(f, mut st, t)? }
     base.Table { fields: t.fields.clone(), blocks: move blocks }
 }
 /// Whether keys are words, or none; otherwise they are texts.
 fn one_word(keys: [Val]) -> bool { keys.len() == 0 || (keys.len() == 1 && !(keys[0].ty.kind() is .Text)) }
-/// The range of the only key, if a unit can have a slot for each number in it.
-fn range_of(f: Flow, st: Store, t: Tally) -> Option<rows.Slots> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    if t.keys.len() != 1 { return .None }
-    let halves: u64 = 1
+/// How much a slot takes, in half words: one for the row that has it first, and what there is to keep of it. Texts can't be in slots, for which the answer is 0.
+fn slot_size(t: Tally) -> u64 {
+    let (halves, counts) = (1u64, 0u64)
     for c in t.cells {
-        if c.fold is .MinS || c.fold is .MaxS || c.fold is .FirstS || c.fold is .LastS { return .None }
-        halves += match c.fold { .First | .Last => 4, .Moments => 6, _ => 2 }
+        match c.fold {
+            .MinS | .MaxS | .FirstS | .LastS => return 0,
+            // Most often no column has nulls, and then one count will do.
+            .Rows | .Count => counts = 2,
+            .First | .Last => halves += 4,
+            .Moments => halves += 6,
+            _ => halves += 2,
+        }
     }
+    halves + counts
+}
+/// The keys of a frame in memory, if some of the rows have nearly all of them, and not too many for a unit to have a slot for each.
+fn catalog_of<K: rows.Key + std.Copy + std.Storable>(f: Flow, mut st: Store, t: Tally, halves: u64) -> Option<rows.Catalog<K>> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if t.keys.len() != 1 || !(f.kind is .Table) || !f.settled() || f.rel.rows < CATALOG_FROM { return .None }
+    // Texts would have to be copied from the catalog.
+    for o in t.outs { if o.made is .Key(_) && o.ty.kind() is .Text { return .None } }
+    // A number is quicker to look up in tables of a unit's own than a text, so it takes fewer of them for that to be worth it.
+    let text: u64 = if t.keys[0].ty.kind() is .Text { 1 } else { 0 }
+    let most = std.num.min(base.unit_rows(f.rel.rows, .Coarse) * (2 + text) / halves, f.rel.rows / (128 - text * 78))
+    let keys: Vec<Emit> = [Emit { op: k.op, ty: k.ty, nulls: false } for k in t.keys]
+    let some = f.clone()
+    let count: u64 = 0
+    // A short look rules most frames out, though it can't tell well how many keys there are.
+    for (look, low, high) in [(2048u64, FEW_NUMBERS * 3 / 4, most * 2), (16384, FEW_NUMBERS, most)] {
+        some.rel.rows = look
+        count = likely(numbered<K>(some, st, keys)?.firsts.len(), look)
+        if count < low || count > high { return .None }
+    }
+    // With five looks for each key, one of 150 is missed.
+    some.rel.rows = std.num.min(count * 5, f.rel.rows / 4)
+    let rows.Ids { firsts, .. } = numbered<K>(some, st, keys)?
+    // If there are more than it seemed, some keys are much rarer than others, or come later.
+    if likely(firsts.len(), some.rel.rows) > count + count / 4 { return .None }
+    some = f.clone()
+    some.rel.pick(mut st, move firsts)
+    let sink = rows.Hold.new<K>([k.ty for k in t.keys], false, .Rows)
+    .Some(rows.Catalog.of<K>(with_input<Vec<rows.Held<K>>>(some, st, keys, .Coarse) { g, s => try { run<rows.HoldWorker<K>, rows.Held<K>, rows.Hold<K>>(g, s, sink, 0, s.units())? } }?)?)
+}
+/// How many keys there are, if `rows` rows have `found` of them and all are as likely.
+fn likely(found: u64, rows: u64) -> u64 {
+    let (low, high) = (found, found * 256)
+    while low + 1 < high {
+        let mid = low + (high - low) / 2
+        // The part of the keys that no row has is `(1 - 1 / mid) ^ rows`.
+        let (missed, power) = (1.0f64, 1.0 - 1.0 / mid.to_f64())
+        let left = rows
+        while left > 0 {
+            if left & 1 == 1 { missed *= power }
+            power *= power
+            left >>= 1
+        }
+        if mid.to_f64() * (1.0 - missed) < found.to_f64() { low = mid } else { high = mid }
+    }
+    high
+}
+const CATALOG_FROM: u64 = 1048576
+/// The range of the only key, if a unit can have a slot for each number in it.
+fn range_of(f: Flow, st: Store, t: Tally, halves: u64) -> Option<rows.Slots> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if t.keys.len() != 1 { return .None }
     slots_for(f, st, Emit { op: t.keys[0].op, ty: t.keys[0].ty, nulls: false }, halves)?
 }
 /// The range of a key, if that is an integer of a frame in memory and has few numbers for the rows there are. `halves` says how much a slot takes, in half words:
@@ -133,16 +188,20 @@ fn slots_for(f: Flow, st: Store, k: Emit, halves: u64) -> Option<rows.Slots> nee
 /// With fewer rows there is nothing to win.
 const RANGED_FROM: u64 = 65536
 const FEW_NUMBERS: u64 = 8192
-fn grouped<K: rows.Key + std.Copy + std.Storable>(f: Flow, st: Store, t: Tally) -> Vec<base.Block> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+fn grouped<K: rows.Key + std.Copy + std.Storable>(f: Flow, mut st: Store, t: Tally) -> Vec<base.Block> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let outs: Vec<Emit> = [Emit { op: k.op, ty: k.ty, nulls: false } for k in t.keys]
     for i in 0..t.values.len() {
         let nulls = true
         for c in t.cells { nulls = nulls && (c.fold is .Count || c.fold is .Rows || c.source != i) }
         outs.push(Emit { nulls, ..t.values[i] })
     }
-    let range = range_of(f, st, t)?
+    let halves = slot_size(t)
+    let range = if halves == 0 { Option<rows.Slots>.None } else { range_of(f, st, t, halves)? }
+    let catalog: Vec<rows.Catalog<K>> = []
+    if halves > 0 && range is .None { if move catalog_of<K>(f, mut st, t, halves)? is .Some(c) { catalog.push(move c) } }
+    if catalog.len() > 0 { range = .Some(rows.Slots { low: 0, span: catalog[0].count() }) }
     with_input<Vec<base.Block>>(f, st, outs, if t.keys.len() == 0 { .Fine } else { .Coarse }) { g, s => try {
-        let sink = rows.Group<K> { range, ..rows.Group.new<K>([k.ty for k in t.keys], t.values.len(), t.cells, t.outs.clone(), s.total()) }
+        let sink = rows.Group.new<K>([k.ty for k in t.keys], t.values.len(), t.cells, t.outs.clone(), s.total(), range, catalog)
         let parts = run<rows.GroupWorker<K>, rows.Part<K>, rows.Group<K>>(g, s, sink, 0, s.units())?
         rows.finish<K>(sink, move parts)?
     } }?

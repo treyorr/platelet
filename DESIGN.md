@@ -409,6 +409,12 @@ Every unit then has a slot for each number between them, and the units are combi
 60,000 numbers. It is done for more than 8,192 numbers, as fewer fit the array above just as well, and while the slots of a unit don't take more room than two words for each of its rows, since empty slots
 cost as much as others. If the first rows have less than half of the range, then keys that are alike lie together, most slots of a unit would be empty, and it isn't done either.
 
+**Keys that some rows tell.** Other single keys, texts above all, get slots too if a look at the first rows finds nearly all of them. How often keys repeat among 16,384 rows says about how many there are;
+a second look, with five rows for each, collects them in one table, which all units look keys up in. One that isn't there belongs to the unit alone, and is combined with those of the others the usual way.
+Before, a unit with that many keys gave up its table and sorted its rows by the hash of their keys, which writes every key and value twice. Texts of 28 bytes and 30,000 keys now take 0.28 of the time, short ones
+0.45, and other integers 0.6. It is done from 2^20 rows on, for more than 8,192 keys, and up to one key for 50 rows if it is a text or 128 if it isn't: with more, the tables of all processors outgrow their caches. If the second look
+finds clearly more keys than the first made likely, some are rare or come late, and it isn't done.
+
 Numbering the rows by such a key, for windows, medians and `unique`, uses the same slots: a group's number is how many first rows come before its own.
 
 A count of rows is kept once for a unit, and counts of values refer to it until their column has its first null.

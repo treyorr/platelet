@@ -786,3 +786,28 @@ def test_windows_over_integers_that_lie_close_together(pl, span, n, nulls):
             f.unique(subset=["k"], keep="first", **keep), f.unique(subset=["k"], keep="last", **keep), f.unique(subset=["k"], keep="none", **keep))]
 
     assert [a == b for a, b in zip(rows(pl), rows(polars), strict=True)] == [True] * 5
+
+
+@pytest.mark.parametrize("nulls", [False, True])
+@pytest.mark.parametrize("late", [0, 300, 40_000], ids=["all known", "some come late", "many come late"])
+@pytest.mark.parametrize("form", ["short", "long", "sparse", "float"])
+def test_groups_of_keys_that_some_rows_tell(pl, form, late, nulls):
+    """A look at some rows finds the keys, of which all units then share a table. Keys that come later belong to the units that have them, and to more than one."""
+    rng = np.random.default_rng(late)
+    n = 1_300_000
+    k = rng.integers(0, 9_000, n)
+    if late:
+        rows = np.flatnonzero((np.arange(n) > n // 2) & (rng.random(n) < 0.05))
+        k[rows] = 10_000 + rng.integers(0, late, len(rows))
+    values = {"short": lambda: pa.array([f"k{i}" for i in range(50_000)]), "long": lambda: pa.array([f"a key that is long, {i}" for i in range(50_000)]),
+              "sparse": lambda: pa.array(np.arange(50_000) * 1_000_003 - 7), "float": lambda: pa.array(np.where(np.arange(50_000) == 9, np.nan, np.arange(50_000) / 8 - 1))}[form]()
+    t = pa.table({"k": values.take(pa.array(k, mask=k % 97 == 5 if nulls else None)), "i": rng.integers(-(2**40), 2**40, n), "small": pa.array(rng.integers(-9, 99, n), mask=(np.arange(n) > n // 2) & (k % 5 == 0)),
+                  "f": pa.array(rng.integers(-99, 99, n) / 4, mask=k % 11 == 1)})
+
+    def rows(x):
+        c = x.col
+        asks = ([c("i").sum().alias("a"), c("small").count().alias("c"), x.len().alias("e")], [c("small").sum().alias("b"), c("f").min().alias("h")], [c("small").last().alias("p"), c("f").sum().alias("g")], [c("i").max().alias("l"), c("f").max().alias("i")])
+        # NaN isn't equal to itself, but its text is.
+        return [repr(pa.table(x.from_arrow(t).lazy().group_by("k", **({"maintain_order": True} if x is polars else {})).agg(*a).collect()).to_pydict()) for a in asks]
+
+    assert [a == b for a, b in zip(rows(pl), rows(polars), strict=True)] == [True] * 4

@@ -13,10 +13,11 @@ const SLOTS_AT_ONCE: u64 = 8192
 fn assign_slot(keys: [u64], valid: [u64], r: Slots, row: u64, had: u64, mut first: [u32], mut out: [u32]) -> u64 requires keys.len == out.len {
     distances(keys, r.low, mut out)
     if valid.len() > 0 { for i in 0..out.len() { if !set(valid, i) { out[i] = r.span.to_u32() } } }
-    // Once every slot has a row there is nothing to note.
-    if had == first.len() || (valid.len() == 0 && had == r.span && first[r.span] == NONE) { return had }
-    had + note_first(out, row, mut first)
+    if (valid.len() == 0 && had == r.span && first[r.span] == NONE) { return had }
+    note_all(out, row, had, mut first)
 }
+/// Notes which row has a slot first, unless every slot has a row.
+fn note_all(ids: [u32], row: u64, had: u64, mut first: [u32]) -> u64 { if had == first.len() { had } else { had + note_first(ids, row, mut first) } }
 @inline(never)
 @overflow(wrap)
 fn distances(keys: [u64], low: u64, mut out: [u32]) requires keys.len == out.len { for i in 0..keys.len() { out[i] = ((keys[i] - low) & 0xffffffff).to_u32() } }
@@ -36,12 +37,15 @@ fn note_first(ids: [u32], row: u64, mut first: [u32]) -> u64 {
 
 /// Combines the slots of all units.
 fn finish_slots<K: Key + std.Copy>(s: Group<K>, r: Slots, move parts: Vec<Part<K>>) -> Vec<base.Block> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
-    let some = false
-    for p in parts { some = some || p.rows > 0 }
-    if !some { return [] }
+    let rows: u64 = 0
+    for p in parts { rows += p.rows }
+    if rows == 0 { return [] }
     let slots = r.span + 1
     let split = base.Queue.of((slots + SLOTS_AT_ONCE - 1) / SLOTS_AT_ONCE)
     let tables = base.in_order(std.tasks.run_workers(split.width()) { _ => slot_worker<K>(s, r, parts, split) })?
+    let some = false
+    for p in parts { some = some || p.more.len() > 0 }
+    if some { tables.push(merge_more<K>(s, mut parts)) }
     // The groups of a single table are in order already.
     if tables.len() == 1 {
         for u in 0..parts.len() {
@@ -104,7 +108,8 @@ fn merge_slots<K: Key + std.Copy>(s: Group<K>, r: Slots, parts: [Part<K>], a: u6
         if slot == r.span {
             t.groups.null = t.groups.keys.len().to_u32()
             t.groups.keys.push(Key.blank<K>())
-        } else { t.groups.keys.push(Key.of_number<K>(r.low.wrapping_add(slot))) }
+        } else if s.catalog.len() > 0 { t.groups.keys.push(Key.tag<K>(s.catalog[0].groups.keys[slot], 0)) }
+        else { t.groups.keys.push(Key.of_number<K>(r.low.wrapping_add(slot))) }
         t.groups.first.push((x.0 & 0xffffffff).to_u32())
     }
     while t.ends.len() < parts.len() { t.ends.push(t.groups.first.len().to_u32()) }
