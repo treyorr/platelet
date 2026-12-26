@@ -21,7 +21,7 @@ body:
     id: version
     attributes:
       label: platelet version & Python version
-      placeholder: "e.g. platelet 0.1.0a1, Python 3.13.1"
+      placeholder: "e.g. platelet 0.1.0, Python 3.13.1"
     validations:
       required: true
   - type: input

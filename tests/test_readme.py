@@ -13,7 +13,7 @@ from harness import import_platelet
 
 ROOT = Path(__file__).parent.parent
 # and how many outputs each shows
-PAGES = {"README.md": 1, "docs/api.md": 2, "docs/start.md": 9, "docs/lambda.md": 0, "docs/databases.md": 6}
+PAGES = {"README.md": 1, "docs/api.md": 2, "docs/start.md": 9, "docs/lambda.md": 0, "docs/databases.md": 6, "docs/agents.md": 2}
 # A block after such a comment needs something that the tests don't have.
 NOT_RUN = r"<!-- not run\b[^>]*-->\n```python\n.*?```"
 
@@ -110,6 +110,29 @@ def test_lambda_examples(tmp_path, monkeypatch, capsys):
     ]
     with pytest.raises(FileNotFoundError):
         scope["daily"]({"bucket": "shop", "prefix": "none/"}, None)
+
+
+def test_what_agents_should_write_instead():
+    """In the table of docs/agents.md, platelet has nothing that the left side writes, and runs what the right side does."""
+    import pyarrow
+
+    pl = import_platelet()
+    df = pl.DataFrame({"a": [1, 2, None], "b": [3, 4, 5], "k": [1, 1, 2]})
+    scope = {"pl": pl, "df": df, "a": df, "b": df, "n": 1, "expr": pl.col("a"), "f": abs, "rows": [{"a": 1}], "pyarrow": pyarrow}
+    table = (ROOT / "docs/agents.md").read_text(encoding="utf-8").partition("| Polars | platelet |\n|---|---|\n")[2].partition("\n\n")[0]
+    tried = 0
+    for left, right in (line.strip("| ").split(" | ") for line in table.splitlines()):
+        for code in re.findall("`(.+?)`", left):
+            with pytest.raises((AttributeError, TypeError, pl.PlateletError)):
+                eval(code, scope)
+            tried += 1
+        for code in re.findall("`(.+?)`", right):
+            value = eval(code, scope)
+            if isinstance(value, type(pl.col("a"))):
+                df.select(value).collect()
+            elif isinstance(value, pl.DataFrame):
+                value.collect()
+    assert tried > 20
 
 
 def test_reference_is_up_to_date(tmp_path):

@@ -5,15 +5,21 @@
   "license": "MIT",
   "scripts": {
     "build": "node build.mjs",
+    "docs": "vitepress dev",
     "images": "node build.mjs --images",
     "example": "cd src && PYTHONPATH=../../src ../../.venv/bin/python prompt.py example.py > example.txt",
     "preview": "python3 -m http.server 4173 --bind 127.0.0.1 --directory dist"
   },
   "devDependencies": {
+    "@fontsource-variable/inter": "6.0.0",
     "@fontsource/commit-mono": "5.3.1",
     "@fontsource/gloock": "5.3.1",
     "esbuild": "0.28.2",
     "playwright-core": "1.66.1",
-    "subset-font": "2.10.0"
+    "subset-font": "2.10.0",
+    "vitepress": "1.6.4"
+  },
+  "overrides": {
+    "vite": "6.4.6"
   }
 }

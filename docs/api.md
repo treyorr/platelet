@@ -1,4 +1,4 @@
-# API
+# API at a glance
 
 It is the parts of the Polars API that analytical queries are made of, under the same names. `help(pl.scan_parquet)` and the like describe each function.
 

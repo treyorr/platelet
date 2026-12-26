@@ -1,0 +1,113 @@
+# Coding agents
+
+platelet has the core of the Polars API, but not all of it, so an agent that writes Polars from memory gets some calls wrong. This page is what it needs to know.
+
+Point your agent at [llms.txt](https://platelet.dev/llms.txt), which holds the rules below and links to every page. [llms-full.txt](https://platelet.dev/llms-full.txt) has all the docs in one file. Each page of these docs is also there as Markdown, at its address with `.md`, such as [docs/api.md](https://platelet.dev/docs/api.md).
+
+## Install
+
+```sh
+uv add platelet        # or: pip install platelet
+```
+
+It needs Python 3.10 or later, on macOS 15 or later with Apple silicon, or on Linux with glibc 2.28 or later (x86-64-v3 or arm64). There is no build for Windows, Intel Macs or Alpine. platelet has no dependencies, and needs neither pyarrow nor NumPy.
+
+## A typical query
+
+Build one chain, and end it with `collect()` or with a write. Name results with keywords or `alias()`.
+
+```python
+import platelet as pl
+
+pl.DataFrame({
+    "store": ["north", "south", "north", "south"],
+    "units": [3, 5, None, 2],
+    "price": [4.0, 2.5, 9.0, 10.0],
+}).write_parquet("sales.parquet")
+
+(
+    pl.scan_parquet("sales.parquet")
+    .filter(pl.col("units").is_not_null(), pl.col("price") < 20)
+    .with_columns(
+        revenue=pl.col("units") * pl.col("price"),
+        size=pl.when(pl.col("units") >= 3).then("big").otherwise("small"),
+    )
+    .group_by("store")
+    .agg(
+        pl.len().alias("sales"),
+        pl.col("revenue").sum(),
+        big=pl.col("units").filter(pl.col("size") == "big").sum(),
+    )
+    .sort("revenue", descending=True)
+    .collect()
+)
+```
+
+```
+platelet.DataFrame: 2 rows x 4 columns
+store   sales  revenue    big
+String  Int64  Float64  Int64
+------  -----  -------  -----
+south       2     32.5      5
+north       1     12.0      3
+```
+
+A window function gives every row the result of its group:
+
+```python
+sales = pl.scan_parquet("sales.parquet")
+
+share = pl.col("price") / pl.col("price").sum().over("store")
+sales.select("store", "price", share=share.round(2)).rows()
+```
+
+```
+[('north', 4.0, 0.31), ('south', 2.5, 0.2), ('north', 9.0, 0.69), ('south', 10.0, 0.8)]
+```
+
+## Rules
+
+- There is one frame class, `pl.DataFrame`, and it is always lazy. `read_parquet` and `scan_parquet` are the same function, and `lazy()` does nothing.
+- Names and types are checked when a method is called. The work happens in `collect()`, `rows()`, `to_dict()`, `item()`, `height` and the `write_` methods.
+- Call `collect()` once and keep the result if you use it more than once. A frame that isn't collected runs its query each time.
+- For files, start with `scan_parquet` or `scan_csv` and filter early. Only the columns and row groups that are needed get read.
+- For a result larger than memory, end with `write_parquet` or `write_csv`, without `collect()`.
+- Combine conditions with `&`, `|` and `~`, and put each comparison in parentheses. Or pass several conditions to `filter`.
+- Test for nulls with `is_null()` and `is_not_null()`, not with `== None`.
+- Text in `select`, `group_by`, `sort` and `pl.coalesce` names a column. In `then`, `otherwise`, `fill_null` and comparisons it is a value.
+- Types don't convert by themselves. Write `cast(pl.Float64)` and the like, with a type of platelet, not with `str` or `int`.
+- Integers that overflow raise `pl.OverflowError`. Cast to a wider type first.
+- Rows keep their order, and groups come out in the order in which they first appear. Sort only if you need another one.
+- Python functions can't run on rows. Use expressions.
+- There is no network access. Fetch the file, and pass its bytes to `scan_parquet`.
+- An error says how to fix the query. Read the whole message. All errors about data or a query are a `pl.PlateletError`.
+
+## What to write instead
+
+These are in Polars but not in platelet:
+
+| Polars | platelet |
+|---|---|
+| `df["a"]`, `pl.Series` | `df.select("a").to_dict()["a"]` |
+| `df.to_dicts()`, `df.iter_rows()` | `df.rows(named=True)`, `df.rows()` |
+| `df.shape`, `df.width` | `df.height`, `len(df.columns)` |
+| `df.collect_schema()`, `df.dtypes` | `df.schema` |
+| `df.limit(n)` | `df.head(n)` |
+| `df.drop_nulls("a")` | `df.filter(pl.col("a").is_not_null())` |
+| `df.collect(engine="streaming")` | `df.collect()` |
+| `pl.col("a", "b")`, `pl.all()` | each column by its name |
+| `pl.count()` | `pl.len()` |
+| `pl.Utf8` | `pl.String` |
+| `df.group_by("a").sum()` | `df.group_by("a").agg(pl.col("b").sum())` |
+| `expr.value_counts()` | `df.group_by("a").len()` |
+| `expr.diff()` | `pl.col("a") - pl.col("a").shift(1)` |
+| `expr.pow(2)`, `expr ** 2` | `pl.col("a") * pl.col("a")` |
+| `expr.map_elements(f)` | expressions |
+| `a.join(b, on="k", how="right")` | `b.join(a, on="k", how="left")` |
+| `pl.from_pandas(df)` | `pl.from_arrow(df)` |
+| `df.to_pandas()`, `df.to_arrow()` | `pyarrow.table(df).to_pandas()`, `pyarrow.table(df)` |
+| `pl.from_dicts(rows)` | `pl.DataFrame({"a": [row["a"] for row in rows]})` |
+
+There are also no lists, structs, `Decimal` or `Categorical`, no `pivot`, `unpivot` or `explode`, no SQL, and no JSON files. If a query needs one of these, use Polars or DuckDB for that step. Both read a platelet frame as Arrow, as [Databases](databases.md) shows.
+
+If a name isn't in the [API reference](reference.md), it doesn't exist.

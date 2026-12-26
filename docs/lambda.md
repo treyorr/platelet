@@ -24,7 +24,7 @@ pip install \
   --implementation cp --python-version 3.13 \
   --only-binary=:all: \
   --target package \
-  "platelet>=0.1.0a1"
+  "platelet>=0.1.0"
 
 cp lambda_function.py package/
 cd package && zip -r ../function.zip .
@@ -32,8 +32,7 @@ cd package && zip -r ../function.zip .
 
 For `x86_64`, use `--platform manylinux_2_28_x86_64`. Change `--python-version` to match the runtime.
 
-Version 0.1.0a1 on PyPI has a wheel for macOS only, so this needs a newer release. Keep the `>=`: without it, pip can install the empty
-placeholder 0.0.1a0.
+Keep the `>=`: without it, pip can install the empty placeholder 0.0.1a0 where no newer wheel fits.
 
 `boto3` is part of the Python runtime. AWS recommends that you ship your own copy, to control its version.
 
