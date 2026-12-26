@@ -103,7 +103,7 @@ fn one_block(c: ColumnView) -> TableView from { c } { TableView { width: 1, rows
 fn listed(t: TableView, ty: Type) -> Vec<str> {
     let layout = Layout.of(t.rows)
     let shelves = [Shelf.of(layout, 1, t.cols, false, NONE)]
-    let s = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], shelves[0].starts[t.rows.len()], false)
+    let s = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], shelves[0].starts[t.rows.len()], .Coarse, [])
     let c = s.cursor()
     let r = Register.new()
     let out: Vec<str> = []
@@ -144,7 +144,7 @@ test "columns are passed along with and without a filter" {
         let t = one_block(c.view())
         let layout = Layout.of(t.rows)
         let shelves = [Shelf.of(layout, 1, t.cols, false, NONE)]
-        let scan = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], 300, false)
+        let scan = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], 300, .Coarse, [])
         let w = scan.cursor()
         w.open(scan, 0)
         assert w.next(scan) == 300
@@ -180,10 +180,13 @@ fn sum_worker(s: TableScan, q: Queue) -> Lot<u64> needs { Caller } {
 }
 
 test "small inputs have small units" {
-    assert unit_rows(UNIT * 8) == UNIT
-    assert unit_rows(UNIT * 8 - 1) == UNIT / 2
-    assert unit_rows(1000000) == 65536
-    assert unit_rows(0) == UNIT / 8
+    assert unit_rows(UNIT * 8, .Coarse) == UNIT
+    assert unit_rows(UNIT * 8 - 1, .Coarse) == UNIT / 2
+    assert unit_rows(1000000, .Coarse) == 65536
+    assert unit_rows(0, .Coarse) == UNIT / 8
+    assert unit_rows(UNIT * 32, .Fine) == UNIT
+    assert unit_rows(3000000, .Fine) == 65536
+    assert table_unit(100000) == 8192 && table_unit(200000) == 16384 && table_unit(1000000) == 65536 && table_unit(0) == 8192
 }
 
 test "workers share a scan of borrowed memory" {
@@ -195,7 +198,7 @@ test "workers share a scan of borrowed memory" {
         let t = one_block(v)
         let layout = Layout.of(t.rows)
         let shelves = [Shelf.of(layout, 1, t.cols, false, NONE)]
-        let s = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], n, false)
+        let s = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], n, .Coarse, [])
         let q = Queue.of(s.units())
         let parts = in_order(std.tasks.run_workers(q.width()) { _ => sum_worker(s, q) })?
         assert parts.len() == 9
@@ -220,6 +223,20 @@ test "the first failure in order wins" {
     assert text == "earlier"
 }
 
+test "bits move to any place and back" {
+    let bits: Vec<u64> = [0xF0F0_1234_5678_9ABCu64, 0x0FED_CBA9_8765_4321, 0x5A5A_5A5A_5A5A_5A5A]
+    for at in [0u64, 1, 63, 64, 100] {
+        for n in [1u64, 63, 64, 65, 130, 192] {
+            let out: Vec<u64> = Vec.filled(6, 0)
+            put_bits(bits, n, at, mut out)
+            let back: Vec<u64> = Vec.filled(3, 0)
+            let set = shift_bits(out, at, n, mut back)
+            assert set == count_bits(out)
+            for i in 0..n { assert has(back, i) == has(bits, i) }
+        }
+    }
+}
+
 test "a seed changes every hash" {
     let (short, none) = view_of_text("ab")
     let (long, heap) = view_of_text("a text that needs a heap")
@@ -238,7 +255,7 @@ test "rows are picked from several blocks" {
             let picks: Vec<u32> = [99, 0, NOWHERE, 1, 7, 99, if one { 50 } else { 100 }]
             let layout = Layout.of(t.rows)
             let shelves = [Shelf.of(layout, 1, t.cols, true, picks)]
-            let s = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], picks.len(), false)
+            let s = TableScan.of(shelves, [Spot { shelf: 0, column: 0 }], picks.len(), .Coarse, [])
             let c = s.cursor()
             let r = Register.new()
             c.open(s, 0)
@@ -259,6 +276,8 @@ layer Listening: Caller {
     fn seed() -> Seed { Seed.of(1) }
     fn stopped() -> bool { false }
     fn listens() -> bool { true }
+    fn clock() -> u64 { 0 }
+    fn peak() -> u64 { 0 }
 }
 test "nobody waits for what a trapped worker had taken" {
     provide { std.tasks.PoolTasks, Listening } {
@@ -282,5 +301,50 @@ test "a line gives in order what comes in any" {
     l.waiting.push((0, "a"))
     let all = ""
     while l.take() is .Some(x) { all.push(x) }
-    assert all == "abc" && l.next == 3 && !l.full(3, 1)
+    assert all == "abc" && l.passed() == 3 && !l.full(3, 1)
+}
+
+test "a second selection is spread over the first" {
+    let some: Vec<u64> = [std.u64.MAX, 0, 0x8000000000000001, 0x5555555555555555, 0xFFFFFFFF00000000, 0x7FFFFFFFFFFFFFFF, 0x0123456789ABCDEF, std.u64.MAX, 0xFEDCBA9876543210, 1]
+    for turn in 0u64..64 {
+        let sel: Vec<u64> = [x.rotate_left(turn) for x in some]
+        let hits: Vec<u64> = [0x9E3779B97F4A7C15u64.rotate_left((turn * 7 + i * 11) & 63) for i in 0u64..10]
+        let out = sel.clone()
+        narrow(mut out.view_of_mut(), hits)
+        let k: u64 = 0
+        for i in 0u64..640 {
+            assert has(out, i) == (has(sel, i) && has(hits, k))
+            if has(sel, i) { k += 1 }
+        }
+    }
+}
+
+test "days have the same date by both ways" {
+    for (from, step) in [(-12699430i64, 1i64), (-719600, 1), (-800, 1), (2932800, 1), (987300570, 1), (-12699422, 200003)] {
+        for i in 0..5000 {
+            let day = from + i.to_i64() * step
+            assert civil(day) == far_civil(day)
+        }
+    }
+    assert civil(0) == (1970, 1, 1)
+    assert civil(11016) == (2000, 2, 29)
+}
+
+test "cells hold what is pushed" {
+    let words: Vec<u64> = [0, 1, 9, 10, 12345678, 99999999, 100000000, 4294967295, 9999999999999999, 10000000000000000, std.u64.MAX, 1u64 << 63]
+    for x in words.clone() { words.push(0u64.wrapping_sub(x)) }
+    let floats: Vec<u64> = [x.to_bits() for x in [0.0f64, -0.0, 1.0, 0.0001, 0.00005, 0.05, 99999999999.9999, 1e11, 17954.55, 0.1 + 0.2, 1e300, 123456.789, 5e-324]]
+    let slow = Slow.new()
+    let raw = ""
+    for (ty, xs) in [(Type.UInt64, words.clone()), (Type.Int64, words.clone()), (Type.Float64, floats.clone())] {
+        let cells: Vec<u8> = Vec.zeroed_u8(cell_size(ty) * xs.len())
+        let lens: Vec<u8> = Vec.zeroed_u8(xs.len())
+        spell(ty, xs, ' ', "", mut cells, mut lens, mut slow)
+        for i in 0..xs.len() {
+            let want = std.bytes.Bytes.new()
+            match ty { .UInt64 => want.push_u64(xs[i]), .Int64 => want.push_i64(xs[i].to_i64()), _ => push_float(mut want, std.f64.from_bits(xs[i]), false, mut raw) }
+            let at = i * cell_size(ty)
+            assert cells.view_of()[at..at + lens[i].to_u64()] == want.view_of()
+        }
+    }
 }

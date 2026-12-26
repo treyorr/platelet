@@ -18,6 +18,8 @@ struct Flow {
     made: Vec<Val>                   // what aggregates and windows came to in this step
     done: std.SecureMap<str, u64>    // which one, by `node_key`
     outside: Option<Columns>         // columns that only aggregates can use here
+    unfiltered: Vec<u64>             // the lines of the log that wait for the number of rows of the source
+    filtered: Vec<u64>               // and of those that pass all tests
 }
 const DEAD: u64 = 18446744073709551615
 const ALL: u64 = 18446744073709551615
@@ -25,7 +27,7 @@ const ALL: u64 = 18446744073709551615
 fn Flow.new(kind: Kind, move cols: Columns, move rel: Rel) -> Flow needs { base.Caller } {
     let f = Flow {
         kind, file: File.none(), rel: move rel, width: cols.fields.len(), had: 0, share: 1.0, cols: move cols, ops: [], prog: Program.new(), tests: [], numbers: [], made: []
-        done: std.SecureMap.with_key<str, u64>(base.Caller.seed().key()), outside: .None
+        done: std.SecureMap.with_key<str, u64>(base.Caller.seed().key()), outside: .None, unfiltered: [], filtered: []
     }
     f.all_lanes()
     f
@@ -58,35 +60,58 @@ fn Flow.lane_at(f: Flow, op: u64) -> u64 { if f.prog.ops[op].act is .Lane(x) { x
 /// Whether all rows are in memory, so that every column has all of them.
 fn Flow.settled(f: Flow) -> bool { f.kind is .Nothing || (f.kind is .Table && f.tests.len() == 0) }
 
-/// Opens the source and runs `work` on it. Units are to be `full` where each makes a block or a row group, and otherwise as many as suit the input.
-fn with_input<T>(f: Flow, st: Store, outs: [Emit], full: bool, work: (Stage, Input) -> Result<T, base.Error>) -> T needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+/// Opens the source and runs `work` on it. `grain` says how it is cut.
+/// Every `T` has its own copy of this function, so what doesn't depend on it is in others.
+fn with_input<T>(f: Flow, st: Store, outs: [Emit], grain: base.Grain, work: (Stage, Input) -> Result<T, base.Error>) -> T needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let g = Stage.of(f.prog, f.tests, outs)
+    let meter = Meter.of(st)
     if f.kind is .Parquet || f.kind is .Csv {
         let sources = f.file.open(st)?
         let done = try {
-            let files = Files.read(f.file, sources)?
-            if (Schema { grouped: false, fields: files.fields(0) }).encode() != f.file.schema {
-                let (what, them) = if sources.len() == 1 { (f.file.shown(), "it was scanned: its columns are different now\n  scan it again") } else { ("the files", "they were scanned: their columns are different now\n  scan them again") }
-                fail base.Error { class: "ParseError", text: "$what changed after $them" }
-            }
-            files.project(g.columns, g.filter.bounds, full)?
-            let s = Input { indexes: st.indexes, kind: f.kind, files: move files, table: base.TableScan.of([], [], 0, full) }
-            work(g, s)?
+            let all: Vec<Files> = [read_files(f, sources, g, grain)?]
+            work(g, Input { indexes: st.indexes, kind: f.kind, files: all, opened: [], table: base.TableScan.of([], [], 0, grain, []), meter })?
         }
         close_all(sources)
+        tell_lines(meter, f, st)
         return (move done)?
     }
-    let layouts: Vec<base.Layout> = [base.Layout.of(p.rows) for p in f.rel.parts]
-    let ends: Vec<u64> = [0]
-    let all: Vec<(Piece, u64)> = []
-    for p in f.rel.parts {
-        for i in 0..p.pieces.len() { all.push((p.pieces[i], p.rows[i / p.width])) }
-        ends.push(all.len())
+    let layouts = layouts_of(f)
+    let views = views_of(f, st)
+    let shelves = shelves_of(f, st, layouts, views)
+    let spots: Vec<base.Spot> = [f.rel.cols[c] for c in g.columns]
+    let done = work(g, Input { indexes: st.indexes, kind: .Table, table: base.TableScan.of(shelves, spots, f.rel.rows, grain, g.valued), files: [], opened: [], meter })?
+    tell_lines(meter, f, st)
+    move done
+}
+@inline(never)
+fn read_files(f: Flow, sources: [base.Source], g: Stage, grain: base.Grain) -> Files from { sources } needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let files = Files.read(f.file, sources)?
+    if (Schema { grouped: false, fields: files.fields(0) }).encode() != f.file.schema {
+        let (what, them) = if sources.len() == 1 { (f.file.shown(), "it was scanned: its columns are different now\n  scan it again") } else { ("the files", "they were scanned: their columns are different now\n  scan them again") }
+        fail base.Error { class: "ParseError", text: "$what changed after $them" }
     }
-    let views: Vec<base.ColumnView> = [piece_view(st, x.0, x.1) for x in all]
-    let shelves: Vec<base.Shelf> = [base.Shelf.of(layouts[i], f.rel.parts[i].width, views.view_of()[ends[i]..ends[i + 1]], f.rel.parts[i].picked is .Some(_), picks_of(st, f.rel.parts[i])) for i in 0..layouts.len()]
-    let s = Input { indexes: st.indexes, kind: .Table, table: base.TableScan.of(shelves, [f.rel.cols[c] for c in g.columns], f.rel.rows, full), files: Files.none([]) }
-    work(g, s)?
+    files.project(g.columns, g.filter.bounds, grain)?
+    files
+}
+@inline(never)
+fn layouts_of(f: Flow) -> Vec<base.Layout> { [base.Layout.of(p.rows) for p in f.rel.parts] }
+/// The blocks' columns, part after part.
+@inline(never)
+fn views_of(f: Flow, st: Store) -> Vec<base.ColumnView> from { f, st } {
+    let views: Vec<base.ColumnView> = []
+    for p in f.rel.parts { for i in 0..p.pieces.len() { views.push(piece_view(st, p.pieces[i], p.rows[i / p.width])) } }
+    views
+}
+@inline(never)
+fn shelves_of(f: Flow, st: Store, layouts: [base.Layout], views: [base.ColumnView]) -> Vec<base.Shelf> from { f, st, layouts, views } {
+    let shelves: Vec<base.Shelf> = []
+    let at: u64 = 0
+    for i in 0..layouts.len() {
+        let end = at + f.rel.parts[i].pieces.len()
+        shelves.push(base.Shelf.of(layouts[i], f.rel.parts[i].width, views[at..end], f.rel.parts[i].picked is .Some(_), picks_of(st, f.rel.parts[i])))
+        at = end
+    }
+    shelves
 }
 
 /// Refuses columns of types that platelet doesn't have, which a file may hold as long as no one reads them.
@@ -99,7 +124,7 @@ fn keep(f: Flow, st: Store, outs: [Emit], fields: Vec<base.Field>, limit: u64) -
     check_types(fields)?
     let plain = f.kind is .Table && f.tests.len() == 0
     for e in outs { plain = plain && f.prog.ops[e.op].act is .Lane(_) && f.prog.ops[e.op].ty == e.ty }
-    let blocks = with_input<Vec<base.Block>>(f, st, outs, f.kind is .Table && f.tests.len() == 0) { g, s => try {
+    let blocks = with_input<Vec<base.Block>>(f, st, outs, if f.kind is .Table && f.tests.len() == 0 { .Full } else { .Fine }) { g, s => try {
         if plain {
             let lanes: Vec<u64> = [if g.prog.ops[e.op].act is .Lane(x) { g.place[x] } else { 0 } for e in outs]
             if move s.table.save(lanes, limit)? is .Some(done) { return .Ok(move done) }
@@ -126,7 +151,7 @@ fn keep(f: Flow, st: Store, outs: [Emit], fields: Vec<base.Field>, limit: u64) -
     base.Table { fields: fields.clone(), blocks: move blocks }
 }
 
-fn Flow.emits(f: Flow, which: [u64]) -> Vec<Emit> { [Emit { op: f.ops[i], ty: f.cols.fields[i].ty } for i in which] }
+fn Flow.emits(f: Flow, which: [u64]) -> Vec<Emit> { [Emit { op: f.ops[i], ty: f.cols.fields[i].ty, nulls: false } for i in which] }
 fn Flow.fields(f: Flow, which: [u64]) -> Vec<base.Field> { [f.cols.fields[i].clone() for i in which] }
 
 /// Runs what is left to do, so that every column that someone wants lies in memory, of all rows or the first `limit`.
@@ -175,6 +200,8 @@ fn Flow.restart(mut f: Flow) needs { base.Caller } {
     f.tests = []
     f.had = 0
     f.numbers = []
+    f.unfiltered = []
+    f.filtered = []
     f.forget()
     f.all_lanes()
 }

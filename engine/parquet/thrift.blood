@@ -1,7 +1,7 @@
 /// Thrift compact protocol, as far as Parquet needs it. Reads never pass the end of `b`.
 namespace parquet
 
-@inline
+@inline(always)
 @overflow(wrap)
 fn varint(b: [u8], mut p: u64) -> u64 fails { Bad } {
     let r: u64 = 0
@@ -17,7 +17,7 @@ fn varint(b: [u8], mut p: u64) -> u64 fails { Bad } {
     }
 }
 
-@inline
+@inline(always)
 @overflow(wrap)
 fn zigzag(b: [u8], mut p: u64) -> i64 fails { Bad } {
     let n = varint(b, mut p)?
@@ -25,12 +25,14 @@ fn zigzag(b: [u8], mut p: u64) -> i64 fails { Bad } {
 }
 
 /// A size or count, which must not be negative.
+@inline(always)
 fn size(b: [u8], mut p: u64) -> u64 fails { Bad } {
     let n = zigzag(b, mut p)?
     if n < 0 { fail .Thrift }
     n.to_u64()
 }
 
+@inline(always)
 fn advance(b: [u8], mut p: u64, n: u64) fails { Bad } {
     if n > b.len() - p { fail .Truncated }
     p += n
@@ -44,7 +46,7 @@ fn binary(b: [u8], mut p: u64) -> [u8] from { b } fails { Bad } {
 }
 
 /// Next field's wire type, or `.None` at the end of the struct. `id` starts at zero.
-@inline
+@inline(always)
 fn field(b: [u8], mut p: u64, mut id: i64) -> Option<u8> fails { Bad } {
     if p >= b.len() { fail .Truncated }
     let h = b[p]
@@ -69,8 +71,22 @@ fn list(b: [u8], mut p: u64) -> (u8, u64) fails { Bad } {
     (h & 15, n)
 }
 
+/// Goes past a value. A large footer is mostly statistics that are left alone at first, so what is in a struct is passed here without a call, and
+/// the place stays in a register.
 fn skip(b: [u8], mut p: u64, ty: u8, depth: u64) fails { Bad } {
     if depth > 16 { fail .Thrift }
+    let q = p
+    if ty != 12 { skip_flat(b, mut q, ty, depth)? }
+    else {
+        let id: i64 = 0
+        while field(b, mut q, mut id)? is .Some(t) { if t == 12 || t == 9 || t == 10 { skip_deep(b, mut q, t, depth + 1)? } else { skip_flat(b, mut q, t, depth)? } }
+    }
+    p = q
+}
+@inline(never)
+fn skip_deep(b: [u8], mut p: u64, ty: u8, depth: u64) fails { Bad } { skip(b, mut p, ty, depth)? }
+@inline(always)
+fn skip_flat(b: [u8], mut p: u64, ty: u8, depth: u64) fails { Bad } {
     match ty {
         1 | 2 => (),
         3 => advance(b, mut p, 1)?,
@@ -79,15 +95,12 @@ fn skip(b: [u8], mut p: u64, ty: u8, depth: u64) fails { Bad } {
         },
         7 => advance(b, mut p, 8)?,
         8 => {
-            let _ = binary(b, mut p)?
+            let n = varint(b, mut p)?
+            advance(b, mut p, n)?
         },
         9 | 10 => {
             let (et, n) = list(b, mut p)?
-            for _ in 0..n { if et <= 2 { advance(b, mut p, 1)? } else { skip(b, mut p, et, depth + 1)? } }
-        },
-        12 => {
-            let id: i64 = 0
-            while field(b, mut p, mut id)? is .Some(t) { skip(b, mut p, t, depth + 1)? }
+            for _ in 0..n { if et <= 2 { advance(b, mut p, 1)? } else { skip_deep(b, mut p, et, depth + 1)? } }
         },
         _ => fail .Thrift,
     }

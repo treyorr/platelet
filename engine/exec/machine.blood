@@ -2,9 +2,10 @@
 /// rows count.
 namespace exec
 
-/// An operation as a column of this type. The type may be wider than the operation's own, which is the same in flight.
+/// An operation as a column of this type. The type may be wider than the operation's own, which is the same in flight. `nulls` says that only that matters:
+/// which values are null.
 @derive(Copy, Eq, Hash)
-struct Emit { op: u64, ty: base.Type }
+struct Emit { op: u64, ty: base.Type, nulls: bool }
 
 /// What a pipeline does between its source and its sink.
 struct Stage {
@@ -15,6 +16,8 @@ struct Stage {
     tests: Vec<u64>             // Booleans that have to hold as well
     needs: Vec<Vec<u64>>        // by test: the operations to run for it, in order
     alone: Vec<Option<u64>>     // by test: the lane it reads, if it is one
+    asked: Vec<bool>            // by lane: whether a test reads it
+    valued: Vec<bool>           // by lane: whether anyone reads its values, and not only which are null
     outs: Vec<Emit>             // what the sink gets
     rest: Vec<u64>              // the operations to run for that
 }
@@ -36,9 +39,15 @@ fn Stage.of(prog: Program, tests: [u64], outs: [Emit]) -> Stage {
     let (filter, slow) = Filter.of(prog, tests, place)
     let needs: Vec<Vec<u64>> = [steps(prog, [t]) for t in slow]
     let alone: Vec<Option<u64>> = [only_lane(prog, ops, place) for ops in needs]
+    let asked: Vec<bool> = [false for _ in columns]
+    for l in filter.leaves { asked[l.lane] = true }
+    for ops in needs { for i in ops { if prog.ops[i].act is .Lane(x) { asked[place[x]] = true } } }
     let made: Vec<u64> = [e.op for e in outs if !raw(prog, e)]
     let rest = steps(prog, made)
-    Stage { prog: prog.clone(), columns: move columns, place: move place, filter: move filter, tests: move slow, needs: move needs, alone: move alone, outs: outs.to_vec(), rest: move rest }
+    let valued = asked.clone()
+    for i in rest { if prog.ops[i].act is .Lane(x) { valued[place[x]] = true } }
+    for e in outs { if !e.nulls { if prog.ops[e.op].act is .Lane(x) { valued[place[x]] = true } } }
+    Stage { prog: prog.clone(), columns: move columns, place: move place, filter: move filter, tests: move slow, needs: move needs, alone: move alone, asked: move asked, valued: move valued, outs: outs.to_vec(), rest: move rest }
 }
 fn steps(prog: Program, roots: [u64]) -> Vec<u64> {
     let used: Vec<bool> = prog.reach(roots)
@@ -68,7 +77,7 @@ fn Stage.machine(g: Stage) -> Machine {
     Machine {
         slots: [Slot { r: base.Register.new(), bad: scalar.Bad.new(), turn: 0 } for _ in g.prog.ops], loaded: [false for _ in g.columns], turn: 0, rows: 0, kept: 0
         sel: Vec.filled(base.words(base.BATCH) + 1, 0), masks: Vec.filled(deep * base.words(base.BATCH), 0), verdicts: [Verdicts { dict: 0, table: [] } for _ in g.filter.leaves]
-        answers: [Answers { dict: 0, table: [] } for _ in g.tests], entries: Entries.new(), scratch: base.Register.new(), seeker: rows.Seeker.new()
+        answers: [Answers { dict: 0, table: [], null: false } for _ in g.tests], entries: Entries.new(), scratch: base.Register.new(), seeker: rows.Seeker.new()
     }
 }
 fn Machine.begin(mut m: Machine, rows: u64) {
@@ -129,7 +138,7 @@ fn fill(g: Stage, s: Input, c: Cursor, m: Machine, i: u64, mut r: base.Register,
         .Seek { index, keys } => {
             for k in keys { no_bad(g, s, c, m, k.op)? }
             let lanes: Vec<base.Lane> = [loaded(g, s, c, m, k) for k in keys]
-            s.indexes[index].seek(lanes, n, mut seeker, mut r.codes)
+            if s.indexes[index].only_marks() { s.indexes[index].mark(lanes, n, mut seeker, mut r.words) } else { s.indexes[index].seek(lanes, n, mut seeker, mut r.codes) }
             r.rows = n
             r.nulls = false
         },
@@ -137,7 +146,10 @@ fn fill(g: Stage, s: Input, c: Cursor, m: Machine, i: u64, mut r: base.Register,
             base.grow(mut r.words, base.words(base.BATCH) + 1, 0)
             r.rows = n
             r.nulls = false
-            mark_met(m.slots[row].r.codes.view_of()[0..n], lost, mut r.words)
+            if g.prog.ops[row].act is .Seek { index, .. } && s.indexes[index].only_marks() {
+                let marks = m.slots[row].r.words.view_of()
+                for w in 0..base.words(n) { r.words[w] = if lost { ~marks[w] & base.low_bits(n - w * 64) } else { marks[w] } }
+            } else { mark_met(m.slots[row].r.codes.view_of()[0..n], lost, mut r.words) }
         },
     }
 }
@@ -151,6 +163,10 @@ fn mark_met(found: [u32], lost: bool, mut out: [u64]) {
         out[w] = m
     }
 }
+/// Whether the index knows no rows, only which keys there are.
+fn Index.only_marks(x: Index) -> bool { x.words.len() > 0 && x.words[0].only_marks() }
+/// Which of a batch of keys there are, a bit each.
+fn Index.mark(x: Index, lanes: [base.Lane], n: u64, mut w: rows.Seeker, mut out: Vec<u64>) { rows.mark_rows<u64>(x.words[0], x.types, x.nulls_equal, lanes, n, mut w, mut out) }
 /// The rows of a batch of keys.
 fn Index.seek(x: Index, lanes: [base.Lane], n: u64, mut w: rows.Seeker, mut out: Vec<u32>) {
     if x.words.len() > 0 { rows.seek_rows<u64>(x.words[0], x.types, x.nulls_equal, lanes, n, mut w, mut out) }

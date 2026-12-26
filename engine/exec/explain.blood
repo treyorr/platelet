@@ -81,9 +81,16 @@ fn show_with(n: Node, parts: [str]) -> str {
             if parts.len() == 2 && shown.len() <= 2 { return "(${parts[0]} $shown ${parts[1]})" }
             if parts.len() == 0 { return "$shown()" }
             let rest: Vec<str> = parts[1..].to_vec()
-            for o in options { rest.push(shown_literal(o)) }
+            if name == "over" { rest = shown_over(parts, options) } else { for o in options { rest.push(shown_literal(o)) } }
             "${parts[0]}.$shown(${std.text.join(rest, ", ")})"
         },
         .Plan { .. } => "",
     }
+}
+fn shown_over(parts: [str], options: [base.Literal]) -> Vec<str> {
+    let ordered = if options[0] is .Int(n) { n.to_u64() } else { 0 }
+    let cut = parts.len() - std.num.min(ordered, parts.len() - 1)
+    let out: Vec<str> = parts[1..cut].to_vec()
+    if cut < parts.len() { out.push("order_by ${std.text.join(parts[cut..].to_vec(), ", ")}${if options[1] is .Bool(true) { " descending" } else { "" }}${if options[2] is .Bool(true) { ", nulls last" } else { "" }}") }
+    out
 }

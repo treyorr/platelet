@@ -181,8 +181,9 @@ Number.new<K: Key>(keys, input) -> Number<K> needs C    implements Sink<NumberWo
 number<K>(s, parts: [Numbered<K>]) -> Ids needs T, C !  the group of each row, in first-seen order, and where each group begins once rows are sorted by it
 distinct<K>(s, parts: [Numbered<K>], stays: Stays) -> Vec<u32> needs T, C !      the first or last row of each group, or those that are alone
 struct Grouping { ids: [u32], starts: [u32], rows }     what `number` answered; without starts, all rows are one group
-shifted(by: i64, g: Grouping) -> Vec<u32> needs T, C !  for each row the one so many rows before it in its group, or NOWHERE
-rank(ties, by: By, g, stacks: [Stack])   running_sum(ty, g, stacks)   quantile(q, by, to: Type, g, stacks) -> blocks of one column
+Course { g: Grouping, by: [By], stacks: [Stack] }           the rows of each group in the order of the first keys of `stacks`, or as they lie
+picked(how: Pick, c: Course) -> Vec<u32> needs T, C !       the row that each takes its value from, or NOWHERE. Pick: Shift First Last Before After
+rank(ties, keys: [By], g, stacks: [Stack])   folded(how: Folding, reach: Around, from: Type, to: Type, c: Course)   quantile(q, by, to: Type, g, stacks) -> blocks of one column
 
 Hold.new<K: Key>(types: [Type], nulls_equal: bool) -> Hold<K>                    implements Sink<HoldWorker<K>, Held<K>>: one side's keys, a lane each
 lookup<K>(s: Hold<K>, sides: [Held<K>], lists: bool) -> Lookup<K> needs T, C !   the index; without lists, only whether a key is there
@@ -286,7 +287,9 @@ choice    when(condition, value, .., otherwise)     as many pairs as there are b
 type      cast(x; type name, strict, time zone or empty)
 reduce    len()   count sum mean min max n_unique median first last (x)   std var (x; ddof)   quantile(x; q)
 many      filter(x, condition)     only inside an aggregate   unique(x)     only as all of a select
-window    over(x, key..)   shift(x, fill or null; n)   cum_sum(x)   rank(x; method, descending)
+window    over(x, key.., order..; how many order, descending, nulls last)   shift(x, fill or null; n)   rank(x; method, descending)
+          cum_sum cum_min cum_max (x)   rolling_sum rolling_mean rolling_min rolling_max (x; size, least, center)
+          forward_fill backward_fill (x; limit or null)
 text      str.contains(x; pattern, literal)   str.starts_with str.ends_with (x; text)
           str.replace str.replace_all (x; pattern, value, literal)   str.slice(x; offset, length or null)
           str.to_lowercase str.to_uppercase str.len_chars (x)   str.strip_chars(x; characters or null)

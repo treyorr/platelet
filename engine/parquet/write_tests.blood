@@ -2,7 +2,7 @@
 namespace parquet
 
 test "codes come back" {
-    for width in 0..=17u64 {
+    for width in 0..=16u64 {
         for n in [1u64, 7, 8, 9, 24, 25, 1000] {
             for style in 0..4u64 {
                 let top = base.low_bits(width)

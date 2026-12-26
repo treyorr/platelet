@@ -100,6 +100,7 @@ static int is_main_thread(void) { return 0; }
 #endif
 static uint64_t me(void) { return (uint64_t)(uintptr_t)pthread_self(); }
 
+uint64_t plc_clock(void) { return now(); }
 int plc_listens(uint64_t call) { return ((Call *)(uintptr_t)call)->caller == me(); }
 
 /* The query that gives up because all of them together went over the limit. The others go on, with the memory that it frees. */
@@ -253,16 +254,6 @@ static PyObject *check(PyObject *Py_UNUSED(module), PyObject *args) {
     return answer(status, &r);
 }
 
-static PyObject *explain(PyObject *Py_UNUSED(module), PyObject *args) {
-    PyObject *plan;
-    if (!PyArg_ParseTuple(args, "S", &plan)) return NULL;
-    Reply r = {0};
-    int status = pl_explain(BYTES(view(plan)), TO(&r));
-    PyObject *bytes = answer(status, &r), *out = bytes ? PyUnicode_FromEncodedObject(bytes, "utf-8", "replace") : NULL;
-    Py_XDECREF(bytes);
-    return out;
-}
-
 /* A Frame for a handle, or the error that came instead of one. */
 static PyObject *wrap(uint64_t handle, Reply *r) {
     if (!handle) return fail(r);
@@ -272,26 +263,53 @@ static PyObject *wrap(uint64_t handle, Reply *r) {
     return (PyObject *)f;
 }
 
-static PyObject *collect(PyObject *Py_UNUSED(module), PyObject *args) {
-    PyObject *arg;
-    if (!PyArg_ParseTuple(args, "S", &arg)) return NULL;
-    Bytes plan = view(arg);
+static PyObject *text(int status, Reply *r) {
+    PyObject *bytes = answer(status, r), *out = bytes ? PyUnicode_FromEncodedObject(bytes, "utf-8", "replace") : NULL;
+    Py_XDECREF(bytes);
+    return out;
+}
+
+static PyObject *explain(PyObject *Py_UNUSED(module), PyObject *args) {
+    PyObject *plan;
+    if (!PyArg_ParseTuple(args, "S", &plan)) return NULL;
     Reply r = {0};
-    Call call = {.looked = now(), .caller = is_main_thread() ? me() : 0};
-    call.thread = PyEval_SaveThread();
-    uint64_t handle = pl_collect(BYTES(plan), TO(&call), TO(&r));
-    if (call.stop && handle) pl_frame_free(handle);
-    uint64_t self = TO(&call);
+    return text(pl_explain(BYTES(view(plan)), TO(&r)), &r);
+}
+
+static Call begin(void) { return (Call){.looked = now(), .caller = is_main_thread() ? me() : 0, .thread = PyEval_SaveThread()}; }
+
+/* Whether a query ran to its end. If not, an exception is set, and the reply is gone. */
+static int ended(Call *c, Reply *r) {
+    uint64_t self = TO(c);
     atomic_compare_exchange_strong(&gives_up, &self, 0);
-    PyEval_RestoreThread(call.thread);
-    if (call.stop) {
-        free(r.data);
-        if (!PyErr_Occurred()) /* what a signal handler raised */
-            raise("MemoryLimitError", PyUnicode_FromFormat("%zu MB were in use when the query stopped, and the limit is %zu MB\n"
-                "  this counts all frames that are alive; see set_memory_limit", call.in_use / 1000000, call.limit / 1000000));
-        return NULL;
-    }
-    return wrap(handle, &r);
+    PyEval_RestoreThread(c->thread);
+    if (!c->stop) return 1;
+    free(r->data);
+    if (!PyErr_Occurred()) /* what a signal handler raised */
+        raise("MemoryLimitError", PyUnicode_FromFormat("%zu MB were in use when the query stopped, and the limit is %zu MB\n"
+            "  this counts all frames that are alive; see set_memory_limit", c->in_use / 1000000, c->limit / 1000000));
+    return 0;
+}
+
+static PyObject *collect(PyObject *Py_UNUSED(module), PyObject *args) {
+    PyObject *plan;
+    if (!PyArg_ParseTuple(args, "S", &plan)) return NULL;
+    Bytes b = view(plan);
+    Reply r = {0};
+    Call call = begin();
+    uint64_t handle = pl_collect(BYTES(b), TO(&call), TO(&r));
+    if (call.stop && handle) pl_frame_free(handle);
+    return ended(&call, &r) ? wrap(handle, &r) : NULL;
+}
+
+static PyObject *analyze(PyObject *Py_UNUSED(module), PyObject *args) {
+    PyObject *plan;
+    if (!PyArg_ParseTuple(args, "S", &plan)) return NULL;
+    Bytes b = view(plan);
+    Reply r = {0};
+    Call call = begin();
+    int status = pl_analyze(BYTES(b), TO(&call), TO(&r));
+    return ended(&call, &r) ? text(status, &r) : NULL;
 }
 
 static PyObject *import(struct ArrowArrayStream stream) {
@@ -361,6 +379,7 @@ static PyMethodDef methods[] = {
     {"scan", scan, METH_VARARGS, "scan(source) -> the schema of the file that a source node names"},
     {"check", check, METH_VARARGS, "check(schema, step) -> the schema after the step"},
     {"explain", explain, METH_VARARGS, "explain(plan) -> how it would run, as text"},
+    {"analyze", analyze, METH_VARARGS, "analyze(plan) -> how it ran, as text"},
     {"collect", collect, METH_VARARGS, "collect(plan) -> Frame"},
     {"from_arrow", from_arrow, METH_O, "from_arrow(capsule) -> Frame over the memory of an Arrow C stream"},
     {"from_batch", from_batch, METH_VARARGS, "from_batch(schema, array) -> Frame over the memory of an Arrow array of structs"},

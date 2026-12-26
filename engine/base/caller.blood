@@ -34,6 +34,10 @@ pub shareable service Caller {
     fn stopped() -> bool
     /// Whether this is the caller's thread and has to keep asking while others work.
     fn listens() -> bool
+    /// Nanoseconds since some time in the past.
+    fn clock() -> u64
+    /// The most bytes that the engine had in use since this was last asked.
+    fn peak() -> u64
 }
 
 /// A caller that never stops anything, for tests and for calls that are short.
@@ -41,4 +45,6 @@ pub layer Alone(raw: u64): Caller {
     fn seed() -> Seed { Seed.of(raw) }
     fn stopped() -> bool { false }
     fn listens() -> bool { false }
+    fn clock() -> u64 { 0 }
+    fn peak() -> u64 { 0 }
 }

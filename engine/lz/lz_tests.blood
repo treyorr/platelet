@@ -1,0 +1,96 @@
+namespace lz
+
+fn noise(mut x: u64) -> u64 {
+    x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    x >> 24
+}
+/// Packs, and reads that back with the library.
+fn check_page(src: [u8], at: u64, width: u64, mut s: Packer) -> u64 {
+    let small = s.pack(src, at, width).to_vec()
+    let back = lz4.decompress_block(small, src.len()) catch { _ => [] }
+    assert back.view_of() == src
+    small.len()
+}
+
+test "every length comes back" {
+    let s = Packer.new()
+    let x: u64 = 1
+    for n in 0..700 {
+        let few: Vec<u8> = [(noise(mut x) % 3).to_u8() for _ in 0..n]
+        let same: Vec<u8> = Vec.filled(n, 7)
+        for width in [0u64, 4, 8] {
+            for at in 0..5 {
+                if at > n { break }
+                check_page(few, at, width, mut s)
+                check_page(same, at, width, mut s)
+            }
+        }
+    }
+}
+
+test "numbers of any shape come back" {
+    let s = Packer.new()
+    let x: u64 = 9
+    for shape in 0..8 {
+        let page: Vec<u8> = [2, 0, 0, 0, 1]
+        for i in 0..40000 {
+            let r = noise(mut x)
+            page.push_u64_le(match shape {
+                0 => r % 200000,
+                1 => i * 1000 + r % 1000,
+                2 => i / 4,
+                3 => r,
+                4 => (r % 100000).to_f64().to_bits(),
+                5 => if (i / 5000) % 2 == 0 { r } else { 5 },
+                6 => 0,
+                _ => (r % 7) << 56,
+            })
+        }
+        let size = check_page(page, 5, 8, mut s)
+        check_page(page, 5, 4, mut s)
+        check_page(page, 0, 0, mut s)
+        // Random numbers can't get smaller, and take one byte more for 255.
+        assert size <= page.len() + page.len() / 255 + 16
+        if shape == 0 { assert size * 100 < page.len() * 56 }
+        if shape == 2 { assert size * 100 < page.len() * 25 }
+        if shape == 6 { assert size < 2000 }
+    }
+}
+
+test "a match reaches back 65535 bytes and no further" {
+    let s = Packer.new()
+    let x: u64 = 3
+    for gap in 65500..65580 {
+        // The only match there is.
+        let mark: Vec<u8> = [(200 + i).to_u8() for i in 0u64..32]
+        let page: Vec<u8> = mark.clone()
+        while page.len() < gap { page.push((noise(mut x) % 200).to_u8()) }
+        page.push_bytes(mark)
+        while page.len() < gap + 200 { page.push((noise(mut x) % 200).to_u8()) }
+        check_page(page, 0, 0, mut s)
+        check_page(page, gap % 8, 8, mut s)
+        check_page(page, gap % 4, 4, mut s)
+    }
+}
+
+test "text comes back" {
+    let s = Packer.new()
+    let x: u64 = 5
+    let words = ["carefully ", "final ", "deposits ", "sleep ", "quickly ", "among the ", "ironic ", "pending accounts "]
+    let page = std.bytes.Bytes.new()
+    for _ in 0..30000 {
+        page.push_str(words[noise(mut x) % 8])
+        if noise(mut x) % 9 == 0 { page.push_u32_le((noise(mut x) % 90).to_u32()) }
+    }
+    let size = check_page(page, 0, 0, mut s)
+    assert size * 100 < page.len() * 50
+    // Matches of any length up to some hundreds, and literals between them.
+    let runs: Vec<u8> = []
+    for n in 0..600 {
+        for _ in 0..n { runs.push(65) }
+        for _ in 0..(n * 7) % 300 { runs.push((noise(mut x) & 255).to_u8()) }
+    }
+    check_page(runs, 0, 0, mut s)
+    check_page(runs, 3, 4, mut s)
+    let _ = check_page(runs, 3, 8, mut s)
+}

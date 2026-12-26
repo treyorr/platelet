@@ -7,11 +7,15 @@ LD_PRELOAD=$(clang -print-file-name=libclang_rt.asan-x86_64.so).
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import sysconfig
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import small_cc  # noqa: E402
 
 try:
     from hatchling.builders.hooks.plugin.interface import BuildHookInterface
@@ -48,6 +52,15 @@ def _drop_hashes(library):
     library.write_bytes(names.sub(lambda found: b"0" * len(found[0]), library.read_bytes()))
 
 
+def _small_cc(work, cc):
+    """A program for BLOOD_CC, which can't have arguments."""
+    # Blood keeps what it compiled by the text of the compiler, if that is a script.
+    script = work / "cc"
+    script.write_text(f'#!/bin/sh\n# {small_cc.mark()}\nexec {shlex.quote(sys.executable)} {shlex.quote(str(ROOT / "small_cc.py"))} {shlex.quote(cc)} "$@"\n')
+    script.chmod(0o755)
+    return script
+
+
 def build():
     machine = os.uname().machine
     if sys.platform == "darwin" and machine == "arm64":
@@ -66,6 +79,8 @@ def build():
     # The packages that Blood ships outside its std store, as engine/package.lock pins them. A machine that has them does nothing.
     subprocess.run([blood, "pkg", "fetch"], cwd=ROOT / "engine", env=env, check=True)
     sanitize = os.environ.get("PLATELET_SANITIZE") == "1"
+    if not sanitize:
+        env["BLOOD_CC"] = str(_small_cc(work, cc))
     subprocess.run(
         [blood, "build", "platelet.ffi", *(["--asan"] if sanitize else []), "--emit", "staticlib", "--emit-header", str(work / "platelet_ffi.h"), "-o", str(work / "libplatelet.a")],
         cwd=ROOT / "engine", env=env, check=True)

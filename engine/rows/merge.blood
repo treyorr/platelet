@@ -95,7 +95,7 @@ fn scatter_by<T: std.Copy>(part: [u16], xs: [T], start: [u32], mut out: [T]) req
 
 /// The final groups of one partition, or of everything. `ends[u]` counts the groups first seen in
 /// units up to `u`.
-struct Table<K> { groups: Groups<K>, ends: Vec<u32> }
+struct Table<K> { groups: Groups<K>, ends: Vec<u32>, alike: Vec<Alike> }
 
 struct Merger { index: Index, ids: Vec<u32> }
 const STEP: u64 = 4096
@@ -106,7 +106,7 @@ fn range(ends: [u32], p: u64) -> (u64, u64) {
 }
 
 /// Merges partition `p` of every part, in file order, referencing key heaps zero-copy via `heaps`.
-fn merge_partition<K: Key + std.Copy>(parts: [Part<K>], heaps: [Vec<u8>], p: u64, cells: [Cell], seed: base.Seed, mut m: Merger) -> Table<K> {
+fn merge_partition<K: Key + std.Copy>(parts: [Part<K>], heaps: [Vec<u8>], p: u64, cells: [Cell], seed: base.Seed, hashed: bool, mut m: Merger) -> Table<K> {
     let most: u64 = 0
     for x in parts {
         let (a, b) = range(x.ends, p)
@@ -117,55 +117,142 @@ fn merge_partition<K: Key + std.Copy>(parts: [Part<K>], heaps: [Vec<u8>], p: u64
         }
     }
     reset_index(mut m.index, most)
-    let t = Table<K> { groups: Groups.new<K>(cells.len(), seed), ends: Vec.with_capacity(parts.len()) }
+    let t = Table<K> { groups: Groups.new<K>(cells.len(), seed), ends: Vec.with_capacity(parts.len()), alike: [] }
+    let seen: Vec<u32> = Vec.with_capacity(if hashed { most } else { 0 })
     t.groups.keys = Vec.with_capacity(most)
     t.groups.first = Vec.with_capacity(most)
     for c in 0..cells.len() { t.groups.cells[c] = Vec.with_capacity(most * cells[c].fold.width()) }
     for x in parts {
         let (a, b) = range(x.ends, p)
-        merge_groups_ref(x, x.order.view_of()[a..b], heaps, cells, mut m, mut t.groups)
+        if x.eras.len() == 0 {
+            let ids = merge_groups_ref(x, x.order.view_of()[a..b], heaps, cells, mut m, mut t.groups)
+            if hashed {
+                let firsts: Vec<u32> = [x.groups.first[i.to_u64()] for i in x.order.view_of()[a..b]]
+                note_alike(ids, firsts, x.start, mut seen, mut t.alike)
+            }
+        }
         for r in x.runs {
             let (c, d) = range(r.ends, p)
             let i = c
             while i < d {
                 let to = std.num.min(i + STEP, d)
                 merge_rows_ref(r.rows, r.heap_id, heaps, i, to, cells, mut m, mut t.groups)
+                if hashed { note_alike(m.ids.view_of()[0..to - i], r.rows.rows.view_of()[i..to], x.start, mut seen, mut t.alike) }
                 i = to
             }
         }
         t.ends.push(t.groups.keys.len().to_u32())
     }
-    t
+    if !any_kept<K>(parts) { return t }
+    let at = seen_at<K>(t)
+    for x in parts {
+        if x.eras.len() == 0 { continue }
+        let (a, b) = range(x.ends, p)
+        let from = x.order.view_of()[a..b]
+        let ids = merge_groups_ref(x, from, heaps, cells, mut m, mut t.groups)
+        sooner(x.eras, x.groups.first, from, ids, mut at)
+    }
+    in_turn<K>(move t, at, cells, parts.len())
 }
 
-/// Merges whole group tables one after another, which leaves the groups in first-seen order.
+fn any_kept<K: std.Copy>(parts: [Part<K>]) -> bool {
+    for x in parts { if x.eras.len() > 0 { return true } }
+    false
+}
+/// Where each group has its first row: the unit in the high half, and the row in the low one.
+fn seen_at<K: std.Copy>(t: Table<K>) -> Vec<u64> {
+    let at: Vec<u64> = Vec.with_capacity(t.groups.first.len())
+    for u in 0..t.ends.len() {
+        let (a, b) = range(t.ends, u)
+        for i in a..b { at.push(u << 32 | t.groups.first[i].to_u64()) }
+    }
+    at
+}
+/// Notes the first rows of groups that a worker kept for several units. The groups `from` of its table are `ids` here, and in the order of those rows.
+fn sooner(eras: [Era], first: [u32], from: [u32], ids: [u32], mut at: Vec<u64>) {
+    let e: u64 = 0
+    for i in 0..ids.len() {
+        let row = first[from[i].to_u64()]
+        while e + 1 < eras.len() && eras[e + 1].from <= row { e += 1 }
+        let x = eras[e].unit << 32 | (row - eras[e].from).to_u64()
+        let id = ids[i].to_u64()
+        if id < at.len() { at[id] = std.num.min(at[id], x) } else { at.push(x) }
+    }
+}
+/// Puts groups in the order of their first rows, which `seen_at` tells.
+fn in_turn<K: Key + std.Copy>(move t: Table<K>, at: [u64], cells: [Cell], units: u64) -> Table<K> {
+    // Of the same type as in `merge_slots`: every type that is sorted takes 15 KB of code.
+    let turn: Vec<(u64, u64)> = [(at[i], i) for i in 0..at.len()]
+    turn.sort()
+    let g = Groups.new<K>(cells.len(), t.groups.seed)
+    g.heap = std.mem.take(mut t.groups.heap)
+    let ends: Vec<u32> = []
+    let from: Vec<u32> = [x.1.to_u32() for x in turn]
+    g.keys = Vec.filled(turn.len(), Key.blank<K>())
+    base.gather<K>(t.groups.keys, from, mut g.keys.view_of_mut())
+    g.first.reserve(turn.len())
+    for x in turn {
+        while ends.len() < x.0 >> 32 { ends.push(g.first.len().to_u32()) }
+        if x.1 == t.groups.null.to_u64() { g.null = g.first.len().to_u32() }
+        g.first.push((x.0 & 0xffffffff).to_u32())
+    }
+    while ends.len() < units { ends.push(g.keys.len().to_u32()) }
+    for c in 0..cells.len() {
+        let w = cells[c].fold.width()
+        g.cells[c].reserve(turn.len() * w)
+        for x in turn { for k in 0..w { g.cells[c].push(t.groups.cells[c][x.1 * w + k]) } }
+    }
+    Table<K> { groups: move g, ends: move ends, alike: [] }
+}
+
+/// Merges whole group tables one after another, which leaves the groups in first-seen order. Their first rows count from that of the first unit.
 fn merge_all<K: Key + std.Copy>(parts: [Part<K>], cells: [Cell], seed: base.Seed) -> Table<K> {
     let m = Merger { index: Index.new(), ids: Vec.filled(STEP, 0) }
     reset_index(mut m.index, 0)
-    let t = Table<K> { groups: Groups.new<K>(cells.len(), seed), ends: [] }
+    let t = Table<K> { groups: Groups.new<K>(cells.len(), seed), ends: [], alike: [] }
     for x in parts {
         let ids: Vec<u32> = [i.to_u32() for i in 0..x.groups.keys.len()]
-        merge_groups(x, ids, cells, mut m, mut t.groups)
+        if x.eras.len() == 0 { let _ = merge_groups(x, ids, cells, mut m, mut t.groups) }
+        t.ends.push(t.groups.keys.len().to_u32())
     }
-    t.ends.push(t.groups.keys.len().to_u32())
+    if any_kept<K>(parts) {
+        for u in 0..parts.len() {
+            let (a, b) = range(t.ends, u)
+            for i in a..b { t.groups.first[i] = t.groups.first[i].wrapping_sub(parts[u].start) }
+        }
+        let at = seen_at<K>(t)
+        for x in parts {
+            if x.eras.len() == 0 { continue }
+            let from: Vec<u32> = [i.to_u32() for i in 0..x.groups.keys.len()]
+            let ids = merge_groups(x, from, cells, mut m, mut t.groups)
+            sooner(x.eras, x.groups.first, from, ids, mut at)
+        }
+        t = in_turn<K>(move t, at, cells, parts.len())
+        for u in 0..parts.len() {
+            let (a, b) = range(t.ends, u)
+            for i in a..b { t.groups.first[i] = t.groups.first[i].wrapping_add(parts[u].start) }
+        }
+    }
+    t.ends = [t.groups.keys.len().to_u32()]
     t
 }
 
-fn merge_groups<K: Key + std.Copy>(x: Part<K>, from: [u32], cells: [Cell], mut m: Merger, mut g: Groups<K>) {
-    if from.len() == 0 { return }
+fn merge_groups<K: Key + std.Copy>(x: Part<K>, from: [u32], cells: [Cell], mut m: Merger, mut g: Groups<K>) -> Vec<u32> {
+    if from.len() == 0 { return [] }
     reserve_index<K>(mut m.index, g, from.len())
     let ids: Vec<u32> = Vec.with_capacity(from.len())
     for o in from {
         let i = o.to_u64()
-        let row = x.groups.first[i].to_u64()
+        let row = x.start.wrapping_add(x.groups.first[i]).to_u64()
         ids.push(if o == x.groups.null { find_null<K>(row, mut g) } else { find<K>(x.groups.keys[i], x.groups.heap, row, mut g, mut m.index.slots.view_of_mut()) })
     }
-    widen<K>(mut g, cells, [])
+    widen<K>(mut g, cells, [], [])
     for c in 0..cells.len() { merge(cells[c].fold, ids, from, x.groups.cells[c], x.groups.heap, mut g.cells[c].view_of_mut(), mut g.heap) }
+    ids
 }
 
-fn merge_groups_ref<K: Key + std.Copy>(x: Part<K>, from: [u32], heaps: [Vec<u8>], cells: [Cell], mut m: Merger, mut g: Groups<K>) {
-    if from.len() == 0 { return }
+fn merge_groups_ref<K: Key + std.Copy>(x: Part<K>, from: [u32], heaps: [Vec<u8>], cells: [Cell], mut m: Merger, mut g: Groups<K>) -> Vec<u32> {
+    if from.len() == 0 { return [] }
     let src_heap = heaps[x.heap_id.to_u64()].view_of()
     let ids: Vec<u32> = Vec.with_capacity(from.len())
     for o in from {
@@ -177,8 +264,9 @@ fn merge_groups_ref<K: Key + std.Copy>(x: Part<K>, from: [u32], heaps: [Vec<u8>]
             find_ref<K>(k, hv, x.heap_id, src_heap, heaps, row, mut g, mut m.index.slots.view_of_mut())
         })
     }
-    widen<K>(mut g, cells, [])
+    widen<K>(mut g, cells, [], [])
     for c in 0..cells.len() { merge(cells[c].fold, ids, from, x.groups.cells[c], src_heap, mut g.cells[c].view_of_mut(), mut g.heap) }
+    ids
 }
 
 fn merge_rows_ref<K: Key + std.Copy>(r: Rest<K>, heap_id: u32, heaps: [Vec<u8>], a: u64, b: u64, cells: [Cell], mut m: Merger, mut g: Groups<K>) {
@@ -186,7 +274,7 @@ fn merge_rows_ref<K: Key + std.Copy>(r: Rest<K>, heap_id: u32, heaps: [Vec<u8>],
     assign_hashed_ref<K>(r.keys.view_of()[a..b], if Key.slow_hash<K>() { r.hashes.view_of()[a..b] } else { r.hashes.view_of() }, heap_id, heaps, bits_of(r.key_valid, a, b), 0, mut g, mut m.index, mut m.ids.slice_mut(0, b - a))
     // `assign` numbered new groups by their place in this step.
     for i in old..g.keys.len() { g.first[i] = r.rows[a + g.first[i].to_u64()] }
-    widen<K>(mut g, cells, [])
+    widen<K>(mut g, cells, [], [])
     for c in 0..cells.len() {
         if cells[c].fold is .Rows {
             fold(.Rows, m.ids.view_of()[0..b - a], [], [], mut g.cells[c].view_of_mut())
@@ -210,8 +298,14 @@ fn bits_of(flags: Vec<u8>, a: u64, b: u64) -> Vec<u64> {
 @derive(Copy)
 struct Span { from: u64, to: u64, rows: u64 }
 
+/// The most rows for a block of a result with this many. Workers fill a block each, so a small result has smaller ones, for all of them to help.
+fn block_rows(total: u64) -> u64 { std.num.clamp(total / 32, 16384, base.BLOCK) }
+
 fn spans<K: std.Copy>(tables: [Table<K>], units: u64) -> Vec<Span> {
     let out: Vec<Span> = []
+    let total: u64 = 0
+    for t in tables { total += t.groups.keys.len() }
+    let most = block_rows(total)
     let s = Span { from: 0, to: 0, rows: 0 }
     for u in 0..units {
         let n: u64 = 0
@@ -219,7 +313,7 @@ fn spans<K: std.Copy>(tables: [Table<K>], units: u64) -> Vec<Span> {
             let (a, b) = range(t.ends, u)
             n += b - a
         }
-        if s.rows > 0 && s.rows + n > base.BLOCK {
+        if s.rows > 0 && s.rows + n > most {
             out.push(Span { from: s.from, to: u, rows: s.rows })
             s = Span { from: u, to: u, rows: 0 }
         }
@@ -232,7 +326,7 @@ fn spans<K: std.Copy>(tables: [Table<K>], units: u64) -> Vec<Span> {
 /// Fills one block. A group's place is the number of groups first seen before it, counted in a bitmap
 /// over the unit's selected rows. Output rows are tiled into L2/DTLB-resident bands because each partition's
 /// `places` are monotonically increasing, keeping every scatter write inside a single 64-128 KiB band.
-fn fill_block<K: Key + std.Copy>(q: Group<K>, tables: [Table<K>], heaps: [Vec<u8>], unit_rows: [u64], s: Span) -> base.Block fails { base.Error } {
+fn fill_block<K: Key + std.Copy>(q: Group<K>, tables: [Table<K>], heaps: [Vec<u8>], units: [Extent], s: Span) -> base.Block fails { base.Error } {
     let out = base.Block { rows: s.rows, cols: [base.Column.sized(o.ty, s.rows) for o in q.outs] }
     let band: u64 = 2048
     let handled: Vec<bool> = Vec.filled(q.outs.len(), false)
@@ -256,7 +350,7 @@ fn fill_block<K: Key + std.Copy>(q: Group<K>, tables: [Table<K>], heaps: [Vec<u8
     let seg_end: Vec<u64> = Vec.filled(nt, 0)
     let total: u64 = 0
     for u in s.from..s.to {
-        let bits: Vec<u64> = Vec.filled(base.words(unit_rows[u]), 0)
+        let bits: Vec<u64> = Vec.filled(base.words(units[u].rows), 0)
         for ti in 0..nt {
             let (a, b) = range(tables[ti].ends, u)
             base_a[ti] = a
@@ -295,7 +389,7 @@ fn fill_block<K: Key + std.Copy>(q: Group<K>, tables: [Table<K>], heaps: [Vec<u8
                 count += c - cur[ti]
             }
             if count > 0 {
-                if q.types.len() > 1 {
+                if handled.contains(true) {
                     for ti in 0..nt {
                         let c0 = cur[ti]
                         let c1 = seg_end[ti]
@@ -317,7 +411,7 @@ fn fill_block<K: Key + std.Copy>(q: Group<K>, tables: [Table<K>], heaps: [Vec<u8
                         let c1 = seg_end[ti]
                         if c1 > c0 {
                             let off = base_off[ti]
-                            put_column(q.outs[o], q.types.len(), tables[ti].groups, heaps, base_a[ti] + c0, base_a[ti] + c1, places.view_of()[off + c0..off + c1], mut out.cols[o])?
+                            put_column(q.outs[o], q.types.len(), tables[ti].groups, heaps, units[u].start, base_a[ti] + c0, base_a[ti] + c1, places.view_of()[off + c0..off + c1], mut out.cols[o])?
                         }
                     }
                 }
@@ -445,13 +539,13 @@ fn fill_all<K: Key + std.Copy>(q: Group<K>, tables: [Table<K>]) -> base.Block fa
     let at: Vec<u32> = [i.to_u32() for i in 0..n]
     let no_heaps: Vec<Vec<u8>> = []
     for o in 0..q.outs.len() {
-        if q.outs[o].ty.kind() is .Text { put_texts<K>(q.outs[o], q.types.len(), tables, no_heaps, 0, at, 0, mut out.cols[o])? } else { put_column(q.outs[o], q.types.len(), g, no_heaps, 0, n, at, mut out.cols[o])? }
+        if q.outs[o].ty.kind() is .Text { put_texts<K>(q.outs[o], q.types.len(), tables, no_heaps, 0, at, 0, mut out.cols[o])? } else { put_column(q.outs[o], q.types.len(), g, no_heaps, 0, 0, n, at, mut out.cols[o])? }
     }
     out
 }
 
-/// Finishes groups `a..b` for an output that isn't text, and writes them to rows `at` of its column.
-fn put_column<K: Key + std.Copy>(o: Out, keys: u64, g: Groups<K>, heaps: [Vec<u8>], a: u64, b: u64, at: [u32], mut c: base.Column) fails { base.Error } {
+/// Finishes groups `a..b` for an output that isn't text, and writes them to rows `at` of its column. Their first rows count from `start`.
+fn put_column<K: Key + std.Copy>(o: Out, keys: u64, g: Groups<K>, heaps: [Vec<u8>], start: u32, a: u64, b: u64, at: [u32], mut c: base.Column) fails { base.Error } {
     let xs: Vec<u64> = []
     let gone: Vec<u32> = []        // rows that are null
     match o.made {
@@ -467,6 +561,7 @@ fn put_column<K: Key + std.Copy>(o: Out, keys: u64, g: Groups<K>, heaps: [Vec<u8
             if z >= a && z < b { c.set_null(at[z - a].to_u64()) }
             return
         },
+        .Row => for i in a..b { xs.push(start.wrapping_add(g.first[i]).to_u64()) },
         .Cell(x) => {
             c.put(g.cells[x].view_of()[a..b], at)
             return

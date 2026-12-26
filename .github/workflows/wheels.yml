@@ -36,9 +36,10 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           python -m venv "$RUNNER_TEMP/build"
-          "$RUNNER_TEMP/build/bin/pip" install -q build==1.6.1
+          "$RUNNER_TEMP/build/bin/pip" install -q build==1.6.1 zopfli==0.4.3
           "$RUNNER_TEMP/build/bin/python" -m build -o "$RUNNER_TEMP/built" .
           mkdir dist && cp "$RUNNER_TEMP"/built/*.whl dist/
+          "$RUNNER_TEMP/build/bin/python" .github/scripts/squeeze.py dist/*.whl
 
       # In a manylinux container, for the glibc floor. The script also tries the wheel there.
       - name: Build the sdist and a wheel

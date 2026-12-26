@@ -5,7 +5,7 @@ namespace base
 pub fn pour<W, P, S: Sink<W, P>>(t: TableView, sink: S) -> Vec<P> needs { std.tasks.Tasks, Caller } fails { Error } {
     let l = Layout.of(t.rows)
     let shelves: Vec<Shelf> = [Shelf.of(l, t.width, t.cols, false, [])]
-    let s = TableScan.of(shelves, [Spot { shelf: 0, column: i } for i in 0..t.width], total(t), true)
+    let s = TableScan.of(shelves, [Spot { shelf: 0, column: i } for i in 0..t.width], total(t), .Full, [])
     let units = Queue.of(s.units())
     in_order(std.tasks.run_workers(units.width()) { _ => pour_worker<W, P, S>(s, sink, units) })?
 }
@@ -13,7 +13,7 @@ pub fn pour<W, P, S: Sink<W, P>>(t: TableView, sink: S) -> Vec<P> needs { std.ta
 pub fn pour_here<W, P, S: Sink<W, P>>(t: TableView, sink: S) -> Vec<P> needs { Caller } fails { Error } {
     let l = Layout.of(t.rows)
     let shelves: Vec<Shelf> = [Shelf.of(l, t.width, t.cols, false, [])]
-    let s = TableScan.of(shelves, [Spot { shelf: 0, column: i } for i in 0..t.width], total(t), true)
+    let s = TableScan.of(shelves, [Spot { shelf: 0, column: i } for i in 0..t.width], total(t), .Full, [])
     let c = s.cursor()
     let w = Sink.start<S>(sink)
     let out: Vec<P> = []
@@ -30,11 +30,12 @@ fn pour_worker<W, P, S: Sink<W, P>>(s: TableScan, sink: S, units: Queue) -> Lot<
     let c = s.cursor()
     let w = Sink.start<S>(sink)
     while units.take() is .Some(i) { out.put(units, i, try pour_unit<W, P, S>(s, sink, i, mut c, mut w)) }
+    if Sink.rest<S>(sink, mut w) is .Some(x) { out.add(move x) }
     out
 }
 fn pour_unit<W, P, S: Sink<W, P>>(s: TableScan, sink: S, unit: u64, mut c: TableCursor, mut w: W) -> P needs { Caller } fails { Error } {
     c.open(s, unit)
-    Sink.open<S>(sink, mut w)
+    Sink.open<S>(sink, mut w, unit)
     loop {
         if Caller.stopped() { fail stopped() }
         let n = c.next(s)

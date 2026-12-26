@@ -137,5 +137,15 @@ for how in ("inner", "left", "full", "semi", "anti"):
         t.select("id", "skewed").head(5).join(t.select("skewed", "x"), on="skewed", how=how)))
     large(f"join {how}, one huge key on the left", lambda pl, t, how=how: (
         t.select("id", "skewed").join(t.select("skewed", "x").head(5), on="skewed", how=how)))
+# The left side is the smaller one, and no key is in it twice.
+for how in ("inner", "left", "full"):
+    large(f"join {how}, one row each on the left", lambda pl, t, how=how: (
+        t.group_by("many").agg(pl.col("id").min().alias("first")).sort("first").head(90_000).join(t.select("many", "x", "id"), on="many", how=how)))
+    large(f"join {how}, one row each for a text on the left", lambda pl, t, how=how: (
+        t.group_by("text_many").agg(pl.col("id").min().alias("first")).sort("first").tail(200_000).join(t.select("text_many", "x"), on="text_many", how=how)))
+    large(f"join {how}, few rows on the left", lambda pl, t, how=how: (
+        t.group_by("few").agg(pl.len().cast(pl.Int64).alias("n")).sort("few").tail(20).join(t.select("few", "id"), on="few", how=how)))
+    large(f"join {how}, one row each for two keys on the left", lambda pl, t, how=how: (
+        t.filter(pl.col("f") < 20).select("id", "many", "few").join(t.select("id", "few", "x").filter(pl.col("few") < 40), on=["id", "few"], how=how)))
 large("join, two keys", lambda pl, t: t.select("id", "many", "text_many").join(t.select("many", "text_many", "x", "text_few").tail(500_000), on=["many", "text_many"], how="left"))
 large("join, columns of every kind", lambda pl, t: t.select("id", "v").join(t.filter(pl.col("f") < 60), on="id", how="left"))

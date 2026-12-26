@@ -14,6 +14,16 @@ struct Page { row: u64, at: u64, raw: u64 }
 
 /// The data pages of a chunk that have rows, and its dictionary page. Empty for a chunk that no one had to look into.
 struct Pages { data: Vec<Page>, dict: Option<(PageHead, u64)> }
+/// The page that has a row.
+fn Pages.holds(p: Pages, row: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = p.data.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if p.data[mid].row <= row { lo = mid } else { hi = mid }
+    }
+    lo
+}
 
 /// Reads all page headers of a chunk of `rows` rows.
 fn list_pages(mut w: Window, src: base.Source, c: Chunk, rows: u64) -> Pages needs { std.sys.Fs } fails { Bad } {

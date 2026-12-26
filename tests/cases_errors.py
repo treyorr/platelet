@@ -29,6 +29,7 @@ on_sales("no such column", "ColumnNotFoundError", {
     "group_by": (lambda pl, f: f.t.group_by("revenu").agg(pl.col("units").sum()),),
     "agg": (lambda pl, f: f.t.group_by("store").agg(pl.col("revenu").sum()),),
     "over": (lambda pl, f: f.t.select(pl.col("units").sum().over("revenu")),),
+    "over, order_by": (lambda pl, f: f.t.select(pl.col("units").cum_sum().over("store", order_by="revenu")),),
     "sort": (lambda pl, f: f.t.sort("revenu"),),
     "unique": (lambda pl, f: f.t.unique("revenu"),),
     "drop": (lambda pl, f: f.t.drop("revenu"),),
@@ -115,7 +116,7 @@ on_sales("join", "TypeMismatchError", {
 }, polars="SchemaError")
 error("join/keys in different time zones", lambda pl, f: f.t.join(f.u, on="a"), "TypeMismatchError", '"a"', "UTC", polars="SchemaError",
       tables={"t": {"a": pa.array([1], pa.timestamp("us", "UTC"))}, "u": {"a": pa.array([1], pa.timestamp("us"))}})
-error("join/a right join", lambda pl, f: f.t.join(f.u.select("store"), on="store", how="right"), "UnsupportedError", 'how="left"', tables=SALES, diverges="no-right-join")
+error("join/a right join that validates", lambda pl, f: f.t.join(f.u.select("store"), on="store", how="right", validate="1:m"), "UnsupportedError", 'how="left"', tables=SALES, polars="ComputeError")
 error("join/keys are floats of different widths", lambda pl, f: f.t.join(f.u, on="a"), "TypeMismatchError", '"a"', "Float32", "Float64", diverges="join-float-widths",
       tables={"t": {"a": pa.array([0.1], pa.float32())}, "u": {"a": [0.1]}})
 error("join/UInt64 with signed", lambda pl, f: f.t.join(f.u, on="a"), "TypeMismatchError", '"a"', "UInt64", "Int64", diverges="no-int128",
@@ -198,6 +199,8 @@ overflow("sum, negative", lambda pl, f: f.t.select(pl.col("a").sum()), [MIN, -1]
 overflow("sum, unsigned", lambda pl, f: f.t.select(pl.col("a").sum()), [2**64 - 1, 1], pa.uint64())
 overflow("sum by group", lambda pl, f: f.t.group_by("g").agg(pl.col("a").sum()), [MAX, 1])
 overflow("sum over", lambda pl, f: f.t.select(pl.col("a").sum().over("g")), [MAX, 1])
+overflow("rolling_sum", lambda pl, f: f.t.select(pl.col("a").rolling_sum(2)), [0, MAX, 1])
+overflow("cum_sum over", lambda pl, f: f.t.select(pl.col("a").cum_sum().over("g")), [MAX, 1])
 overflow("cum_sum", lambda pl, f: f.t.select(pl.col("a").cum_sum()), [MAX, 1])
 overflow("sum by a total one too large, in 200000 rows", lambda pl, f: f.t.select(pl.col("a").sum()), [MAX] + [0] * 199_997 + [3, -2])
 overflow("a selected value", lambda pl, f: f.t.select(pl.when(pl.col("a") > 1).then(pl.col("a") + 1).otherwise(0)), [1, MAX])

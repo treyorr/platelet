@@ -79,12 +79,50 @@ def test_every_type_and_encoding(tmp_path, encoding, pages, size):
     compare(in_micros(TABLE), read(path))
 
 
+# Files with few row groups have their pages opened before the scan, and units are cut inside pages.
+MANY = pa.concat_tables([TABLE] * 9).combine_chunks().append_column("at", pa.array(np.arange(9 * N)))
+
+
+@pytest.mark.parametrize("pages", ["1.0", "2.0"])
+@pytest.mark.parametrize("encoding", ENCODINGS)
+@pytest.mark.parametrize("groups", [17_000, 10**6])
+def test_units_that_share_pages(tmp_path, encoding, pages, groups):
+    path = tmp_path / "f.parquet"
+    pq.write_table(MANY, path, data_page_version=pages, data_page_size=1 << 16, row_group_size=groups, **ENCODINGS[encoding])
+    want = in_micros(MANY)
+    compare(want, read(path))
+    # A test of one column first, whose rows decide which pages of the others are opened.
+    for low, high in ((0, 60_000), (20_000, 20_010), (16_383, 33_000), (44_990, 10**9)):
+        got = pl.read_parquet(path).filter((pl.col("at") >= low) & (pl.col("at") < high)).collect()
+        compare(want[low:high], to_table(got))
+
+
 @pytest.mark.parametrize("pages", ["1.0", "2.0"])
 @pytest.mark.parametrize("codec", ["none", "snappy", "gzip", "zstd", "lz4", "brotli"])
 def test_every_codec(tmp_path, codec, pages):
     path = tmp_path / "f.parquet"
     pq.write_table(TABLE, path, compression=codec, data_page_version=pages)
     compare(in_micros(TABLE), read(path))
+
+
+@pytest.mark.parametrize("level", [-7, 1, 3, 9, 19, 22])
+def test_zstd_of_every_level(tmp_path, level):
+    """Levels differ in the kinds of blocks, tables and distances they use. Pages of a megabyte have several blocks."""
+    rng = np.random.default_rng(level + 7)
+    n = 300_000
+    words = [f"{w} {w * 7 % 1000:x}" for w in range(3000)]
+    table = pa.table({
+        "noise": rng.integers(-(2**63), 2**63 - 1, n),
+        "near": np.cumsum(rng.integers(0, 9, n)),
+        "price": rng.integers(0, 10**6, n) / 100,
+        "same": np.full(n, 7),
+        "period": np.tile(np.arange(13), n // 13 + 1)[:n],
+        "flag": pa.array(rng.random(n) < 0.02),
+        "text": [words[i] for i in rng.zipf(1.3, n) % 3000],
+    })
+    path = tmp_path / "f.parquet"
+    pq.write_table(table, path, compression="zstd", compression_level=level, use_dictionary=False, row_group_size=n)
+    compare(in_micros(table), read(path))
 
 
 @pytest.mark.parametrize("codec", ["uncompressed", "snappy", "gzip", "zstd", "lz4", "brotli"])
@@ -248,25 +286,29 @@ SMALL = {
 }
 
 
+@pytest.mark.parametrize("rows", [200, 40_000])
 @pytest.mark.parametrize("name", SMALL)
-def test_damaged_files_fail_with_a_typed_error(tmp_path, name):
+def test_damaged_files_fail_with_a_typed_error(tmp_path, name, rows):
     """In a process of its own, so that a crash is a failure and not the end of the suite."""
     columns, options = SMALL[name]
     good = tmp_path / "good.parquet"
-    pq.write_table(TABLE.select(columns)[:200], good, **options)
+    # The larger ones have small pages, so that the damage hits their headers too, and they are opened before the scan.
+    pq.write_table(MANY.select(columns)[:rows], good, **options, **({} if rows == 200 else {"data_page_size": 2000, "write_batch_size": 200}))
+    times = 400 if rows == 200 else 100
     code = DAMAGE.format(tests=str(Path(__file__).parent))
-    done = subprocess.run([sys.executable, "-c", code, str(good), str(tmp_path / "bad.parquet"), str(random.Random(name).randrange(10**6)), "400"],
+    done = subprocess.run([sys.executable, "-c", code, str(good), str(tmp_path / "bad.parquet"), str(random.Random(name).randrange(10**6)), str(times)],
                           capture_output=True, text=True, timeout=120)
     assert done.returncode == 0, (done.returncode, done.stderr[-3000:])
     read_, refused = map(int, done.stdout.split())
-    assert refused > 100
+    assert refused > (100 if rows == 200 else 10)
 
 
-def test_keys_that_are_numbers_in_one_row_group_and_codes_in_the_next(tmp_path):
+@pytest.mark.parametrize("step", [1, -1])
+def test_keys_that_are_numbers_in_one_row_group_and_codes_in_the_next(tmp_path, step):
     """Both are in one unit. The groups that were found by their number have to be found again in a dictionary, or `last` is wrong. They are few,
-    because a larger index would be built anew."""
+    because a larger index would be built anew. Keys that ascend at first have no index at all until then."""
     few = np.arange(300) % 40 + 280
-    keys = np.concatenate([np.arange(300), few, np.arange(300), few + 10]).astype("u2")
+    keys = np.concatenate([np.arange(300)[::step], few, np.arange(300)[::step], few + 10]).astype("u2")
     polars.DataFrame({"k": keys, "i": np.arange(len(keys))}).write_parquet(tmp_path / "x.parquet", row_group_size=300)
     meta = pq.read_metadata(tmp_path / "x.parquet")
     assert [meta.row_group(i).column(0).has_dictionary_page for i in range(4)] == [False, True, False, True]

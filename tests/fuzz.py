@@ -182,6 +182,11 @@ class _Generator:
                 running.append((f"{column}.cum_sum() % 1000", "int"))
             source, result = rng.choice(running)
             source = f'({source}).over("{rng.choice(self.columns())}")'
+        elif kind == "int" and rng.random() < 0.08:
+            size = rng.choice([1, 2, 5, 100])
+            call = rng.choice(["cum_min()", "cum_max()", "forward_fill()", "backward_fill(2)", f"rolling_{rng.choice(['sum', 'min', 'max'])}({size}, min_samples=1, center={rng.random() < 0.3})"])
+            where = rng.choice(["", f'.over("{rng.choice(self.columns())}")'])
+            source, result = f"({column}.{call}{where}) % 1000", "int"
         elif rng.random() < 0.08:
             source, result = self.aggregate()
         return source, result
@@ -260,12 +265,14 @@ class _Generator:
             return "f = f.head(10)"
         left = self.rng.choice(candidates)
         right = self.rng.choice([c for c, kind in KINDS.items() if kind == self.schema[left]])
-        how = self.rng.choice(["inner", "left", "full", "semi", "anti"])
+        how = self.rng.choice(["inner", "left", "right", "full", "semi", "anti"])
         key, value = self.name(), self.name()
         payload = self.rng.choice(list(KINDS))
-        if how == "full":
+        if how == "right":
+            del self.schema[left]
+        if how in ("right", "full"):
             self.schema[key] = KINDS[right]
-        if how in ("inner", "left", "full"):
+        if how in ("inner", "left", "right", "full"):
             self.schema[value] = KINDS[payload]
         return (f'f = f.join(r.select(pl.col("{right}").alias("{key}"), pl.col("{payload}").alias("{value}")), '
                 f'left_on="{left}", right_on="{key}", how="{how}")')

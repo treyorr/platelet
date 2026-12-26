@@ -121,7 +121,7 @@ case("group_by/negative zero in two keys", lambda pl, f: f.t.group_by("a", "g").
 
 # --- Joins ---------------------------------------------------------------------------------------
 
-for how in ("inner", "left", "full", "semi", "anti"):
+for how in ("inner", "left", "right", "full", "semi", "anti"):
     frame(f"join {how}/int key", lambda pl, f, how=how: f.t.select("id", "k", "i").join(f.r, on="k", how=how), shapes=SHAPES)
     frame(f"join {how}/string key", lambda pl, f, how=how: f.t.select("id", "s").join(f.r, on="s", how=how))
     frame(f"join {how}/two keys", lambda pl, f, how=how: f.t.select("id", "k", "s").join(f.r, on=["k", "s"], how=how))
@@ -130,6 +130,14 @@ for how in ("inner", "left", "full", "semi", "anti"):
     frame(f"join {how}/empty right", lambda pl, f, how=how: f.t.select("id", "k").join(f.r.head(0), on="k", how=how))
     frame(f"join {how}/no key matches",
           lambda pl, f, how=how: f.t.select("id", "k").join(f.r.filter(pl.col("k") == 77), on="k", how=how))
+frame("join/right, other names", lambda pl, f: f.t.select("id", "k", "i").join(f.r, left_on="k", right_on="i", how="right"))
+frame("join/right, a suffix", lambda pl, f: f.t.select("id", "k", "i").join(f.r, on="k", how="right", suffix="_r"))
+# Polars mixes the rows of the columns when it streams, so they are sorted. test_design.py has the order.
+for name, columns, on, index in (("integers", ["id", "i", "k"], ["i", "k"], "id"), ("integers and floats", ["id", "s", "i", "x"], ["x", "i"], ["id", "s"]), ("one", ["s", "i"], "s", None),
+                                 ("all but the index", ["b", "i", "ts", "k", "s"], None, ["ts", "s", "b"]), ("all", ["d", "k"], "d", None), ("text twice", ["s", "id"], ["s", "s"], "s")):
+    frame(f"unpivot/{name}", lambda pl, f, columns=columns, on=on, index=index: f.t.select(columns).unpivot(on, index=index).sort("variable"))
+frame("unpivot/integers of two widths", lambda pl, f: f.t.unpivot(["i32", "i"], index="id").sort("variable"))
+frame("unpivot/names, and a filter after", lambda pl, f: f.t.unpivot(["i", "k"], index="id", variable_name="which", value_name="what").filter(pl.col("what") > 0).sort("which"))
 frame("join cross", lambda pl, f: f.t.select("id", "k").join(f.r, how="cross"))
 frame("join/left_on, right_on", lambda pl, f: f.t.select("id", "k").join(f.r, left_on="k", right_on="i", how="left"))
 frame("join/suffix", lambda pl, f: f.t.select("k", "i").join(f.r, on="k", suffix="_r"), shapes=("65",))
@@ -139,7 +147,7 @@ frame("join/self", lambda pl, f: f.t.select("id", "i").join(f.t.select("id", "j"
 case("join/zeros and NaNs match", lambda pl, f: f.t.join(f.u, on="a", how="left"),
      tables={"t": {"a": [0.0, -0.0, NAN, 1.0, None]}, "u": {"a": [-0.0, NAN, None], "w": [1, 2, 3]}})
 
-HOWS = ("inner", "left", "full", "semi", "anti")
+HOWS = ("inner", "left", "right", "full", "semi", "anti")
 for how in HOWS:
     frame(f"join {how}/empty left", lambda pl, f, how=how: f.t.select("id", "k").head(0).join(f.r, on="k", how=how), shapes=("65",))
     frame(f"join {how}/both empty", lambda pl, f, how=how: f.t.select("id", "s").head(0).join(f.r.head(0), on="s", how=how), shapes=("65",))

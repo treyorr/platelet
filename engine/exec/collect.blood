@@ -91,9 +91,12 @@ fn from_given(move g: Given, mut st: Store) -> Flow needs { base.Caller } {
 fn evaluate(nodes: [Node], mut st: Store, want: Wanted, mut out: Vec<Flow>) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let r = Run.of(nodes, mut st, want, mut out)?
     let k = out.len() - 1
+    st.source_line(nodes, r, mut out[k])?
     for i in 1..nodes.len() {
         prune(mut out[k], r.wants[i - 1])
+        let was = st.begin_step(nodes, i, r)?
         let _ = apply(mut out[k], mut st, nodes[i], r.wants[i], r.found[i])?
+        st.end_step(was, mut out[k], nodes[i])
     }
     prune(mut out[k], want)
 }
@@ -103,6 +106,13 @@ struct Run { found: Vec<Found>, wants: Vec<Wanted> }
 fn Run.of(nodes: [Node], mut st: Store, want: Wanted, mut out: Vec<Flow>) -> Run needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let found = dry_run(nodes, st.frames)?
     let wants = needs_of(nodes[1..], found, want)?
+    let i: u64 = 0
+    for l in move links_of(nodes, found, wants, st.numbered)? {
+        found[i].links = move l
+        i += 1
+    }
+    for k in 1..nodes.len() { if nodes[k] is .Call { name, .. } { if name == "join" { found[k].loose = hides_order(nodes, found, k)? } } }
+    st.numbered += nodes.len()
     out.push(start(nodes[0], mut st)?)
     Run { found: move found, wants: move wants }
 }
@@ -111,16 +121,30 @@ fn Run.of(nodes: [Node], mut st: Store, want: Wanted, mut out: Vec<Flow>) -> Run
 fn dry_run(nodes: [Node], given: [Given]) -> Vec<Found> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let none = Store.new(true, given, [])
     let f = start(nodes[0], mut none)?
-    let out: Vec<Found> = [Found { fields: f.cols.fields.clone(), single: false, held: false, cut: false }]
+    let out: Vec<Found> = [Found { fields: f.cols.fields.clone(), single: false, held: false, cut: false, first: ALL, links: Links.none(), loose: false }]
     for i in 1..nodes.len() {
         none.held = false
         let single = apply(mut f, mut none, nodes[i], Wanted.new(true), Found.none())?
-        out.push(Found { fields: f.cols.fields.clone(), single, held: none.held, cut: i + 1 < nodes.len() && cuts(nodes[i + 1]) })
+        out.push(Found { fields: f.cols.fields.clone(), single, held: none.held, cut: i + 1 < nodes.len() && cuts(nodes[i + 1]), first: first_of(nodes[i + 1..]), links: Links.none(), loose: false })
     }
     out
 }
 
 fn cuts(step: Node) -> bool { if step is .Call { name, .. } { name == "slice" || name == "tail" || name == "filter" } else { false } }
+
+/// How many of the first rows these steps look at.
+fn first_of(steps: [Node]) -> u64 {
+    for s in steps {
+        let .Call { name, args, options } = s else { return ALL }
+        if name == "slice" && options.len() == 2 {
+            if options[0] is .Int(from) { if options[1] is .Int(n) { if from >= 0 && n >= 0 && n.to_u64() < ALL - from.to_u64() { return from.to_u64() + n.to_u64() } } }
+            return ALL
+        }
+        if name == "select" { for a in args { if bare_name(a) is .None { return ALL } } }
+        else if name != "rename" && name != "drop" { return ALL }
+    }
+    ALL
+}
 
 /// Adds the frame that a step refers to, with the columns of it that are wanted.
 @inline(never)

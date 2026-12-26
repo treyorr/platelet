@@ -15,7 +15,9 @@ enum Role {
     Contains, StartsWith, EndsWith, Replace, ReplaceAll, Slice, Lower, Upper, Strip, LenChars, ToDate
     Part(scalar.Part), Truncate
     Rows, Reduce(Reduce)
-    Over, Shift, CumSum, Rank
+    Over, Shift, Rank
+    Running(rows.Folding), Rolling(rows.Folding)      // of all rows up to each, and of some around it
+    Filled(bool)                    // nulls take the value before them, or if not, the one after
     Filter, Unique                  // where.blood
 }
 @derive(Copy, Eq)
@@ -89,9 +91,17 @@ fn function(name: str) -> Function fails { base.Error } {
         "n_unique" => (.Reduce(.Unique), 1, 0, "n_unique"),
         "filter" => (.Filter, 2, 0, "filter"),
         "unique" => (.Unique, 1, 0, "unique"),
-        "over" => (.Over, 2, 0, "over"),
+        "over" => (.Over, 2, 3, "over"),
         "shift" => (.Shift, 2, 1, "shift"),
-        "cum_sum" => (.CumSum, 1, 0, "cum_sum"),
+        "cum_sum" => (.Running(.Sum), 1, 0, "cum_sum"),
+        "cum_min" => (.Running(.Min), 1, 0, "cum_min"),
+        "cum_max" => (.Running(.Max), 1, 0, "cum_max"),
+        "rolling_sum" => (.Rolling(.Sum), 1, 3, "rolling_sum"),
+        "rolling_mean" => (.Rolling(.Mean), 1, 3, "rolling_mean"),
+        "rolling_min" => (.Rolling(.Min), 1, 3, "rolling_min"),
+        "rolling_max" => (.Rolling(.Max), 1, 3, "rolling_max"),
+        "forward_fill" => (.Filled(true), 1, 1, "forward_fill"),
+        "backward_fill" => (.Filled(false), 1, 1, "backward_fill"),
         "rank" => (.Rank, 1, 2, "rank"),
         _ => fail base.unsupported("platelet can't compute \"$name\" yet"),
     }

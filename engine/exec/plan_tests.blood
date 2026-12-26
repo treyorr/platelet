@@ -89,3 +89,16 @@ test "a schema survives the trip" {
     let back = Schema.decode(s.encode())?
     assert back.grouped && back.fields[0].shown() == "Datetime(Europe/Oslo)" && back.fields[1].shown() == "List" && back.fields[1].ty is .Other
 }
+
+test "codes get the verdicts of their entries, with small and large dictionaries" {
+    for entries in [5u64, 65536, 70001] {
+        let table = Vec.zeroed_u8(table_size(entries))
+        for i in 0..entries { table[i] = if i % 3 == 1 || i % 7 == 0 { 1 } else { 0 } }
+        for n in [0u64, 1, 63, 64, 200] {
+            let codes: Vec<u32> = [(entries - 1 - i * 331 % entries).to_u32() for i in 0..n]
+            let out: Vec<u64> = Vec.filled(base.words(n) + 1, 0)
+            test_codes(codes, table, mut out.view_of_mut())
+            for i in 0..n { assert base.has(out, i) == (table[codes[i].to_u64()] == 1) }
+        }
+    }
+}

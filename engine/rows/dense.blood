@@ -1,0 +1,225 @@
+/// Group-bys by one integer whose range is known and small. The distance of a key from the least one is its group in every unit, so no unit looks a key up,
+/// and the units are combined slot by slot, several at a time, without looking one up either.
+namespace rows
+
+/// The least key, and how many numbers there are from it to the greatest. The slot behind them is that of the null key.
+@derive(Copy)
+pub struct Slots { pub low: u64, pub span: u64 }
+
+/// So many slots one worker combines.
+const SLOTS_AT_ONCE: u64 = 8192
+
+/// Writes the slot of each key, and notes the row that has one first. Answers how many slots have rows now.
+fn assign_slot(keys: [u64], valid: [u64], r: Slots, row: u64, had: u64, mut first: [u32], mut out: [u32]) -> u64 requires keys.len == out.len {
+    distances(keys, r.low, mut out)
+    if valid.len() > 0 { for i in 0..out.len() { if !set(valid, i) { out[i] = r.span.to_u32() } } }
+    if (valid.len() == 0 && had == r.span && first[r.span] == NONE) { return had }
+    note_all(out, row, had, mut first)
+}
+/// Notes which row has a slot first, unless every slot has a row.
+fn note_all(ids: [u32], row: u64, had: u64, mut first: [u32]) -> u64 { if had == first.len() { had } else { had + note_first(ids, row, mut first) } }
+@inline(never)
+@overflow(wrap)
+fn distances(keys: [u64], low: u64, mut out: [u32]) requires keys.len == out.len { for i in 0..keys.len() { out[i] = ((keys[i] - low) & 0xffffffff).to_u32() } }
+@inline(never)
+@overflow(wrap)
+fn note_first(ids: [u32], row: u64, mut first: [u32]) -> u64 {
+    let more: u64 = 0
+    for i in 0..ids.len() {
+        // Without a branch, as nobody can foresee which row has a key first. No row has the number `NONE`, which is the greatest.
+        let s = ids[i].to_u64()
+        let old = first[s]
+        first[s] = std.num.min(old, ((row + i) & 0xffffffff).to_u32())
+        more += if old == NONE { 1 } else { 0 }
+    }
+    more
+}
+
+/// Combines the slots of all units.
+fn finish_slots<K: Key + std.Copy>(s: Group<K>, r: Slots, move parts: Vec<Part<K>>) -> Vec<base.Block> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let rows: u64 = 0
+    for p in parts { rows += p.rows }
+    if rows == 0 { return [] }
+    let slots = r.span + 1
+    let split = base.Queue.of((slots + SLOTS_AT_ONCE - 1) / SLOTS_AT_ONCE)
+    let tables = base.in_order(std.tasks.run_workers(split.width()) { _ => slot_worker<K>(s, r, parts, split) })?
+    let some = false
+    for p in parts { some = some || p.more.len() > 0 }
+    if some { tables.push(merge_more<K>(s, mut parts)) }
+    // The groups of a single table are in order already.
+    if tables.len() == 1 {
+        for u in 0..parts.len() {
+            let (a, b) = range(tables[0].ends, u)
+            for i in a..b { tables[0].groups.first[i] = tables[0].groups.first[i].wrapping_add(parts[u].start) }
+        }
+        return [fill_all<K>(s, tables)?]
+    }
+    let units: Vec<Extent> = [Extent { start: p.start, rows: p.rows } for p in parts]
+    parts = []
+    let blocks = spans<K>(tables, units.len())
+    let fill = base.Queue.of(blocks.len())
+    base.in_order(std.tasks.run_workers(fill.width()) { _ => fill_worker<K>(s, tables, [], units, blocks, fill) })?
+}
+fn slot_worker<K: Key + std.Copy>(s: Group<K>, r: Slots, parts: [Part<K>], q: base.Queue) -> base.Lot<Table<K>> needs { base.Caller } {
+    let out = base.Lot.new<Table<K>>()
+    while q.take() is .Some(p) { out.put(q, p, .Ok(merge_slots<K>(s, r, parts, p * SLOTS_AT_ONCE, std.num.min((p + 1) * SLOTS_AT_ONCE, r.span + 1)))) }
+    out
+}
+
+/// The groups of slots `a..b`, in first-seen order.
+fn merge_slots<K: Key + std.Copy>(s: Group<K>, r: Slots, parts: [Part<K>], a: u64, b: u64) -> Table<K> {
+    let n = b - a
+    let t = Table<K> { groups: Groups.new<K>(s.cells.len(), s.seed), ends: [], alike: [] }
+    // The unit that has a slot first in the high half, and its row there in the low one.
+    let at: Vec<u64> = Vec.filled(n, std.u64.MAX)
+    let all: Vec<Vec<u64>> = [Vec.filled(n * c.fold.width(), c.fold.start()) for c in s.cells]
+    let to: Vec<u32> = [i.to_u32() for i in 0..n]
+    let from: Vec<u32> = [(a + i).to_u32() for i in 0..n]
+    for u in 0..parts.len() {
+        if parts[u].rows == 0 { continue }
+        let g = parts[u].groups
+        first_units(g.first.view_of()[a..b], u << 32, mut at.view_of_mut())
+        for c in 0..s.cells.len() {
+            let f = s.cells[c].fold
+            let w = g.cells[c].len() / (r.span + 1)
+            let xs = g.cells[c].view_of()[a * w..b * w]
+            match f {
+                .Rows | .Count => step_slots<AddN>(xs, mut all[c].view_of_mut()),
+                .SumF => step_slots<AddF>(xs, mut all[c].view_of_mut()),
+                .MinI => step_slots<LeastI>(xs, mut all[c].view_of_mut()),
+                .MaxI => step_slots<MostI>(xs, mut all[c].view_of_mut()),
+                .MinU => step_slots<LeastU>(xs, mut all[c].view_of_mut()),
+                .MaxU => step_slots<MostU>(xs, mut all[c].view_of_mut()),
+                .MinF => step_slots<LeastF>(xs, mut all[c].view_of_mut()),
+                .MaxF => step_slots<MostF>(xs, mut all[c].view_of_mut()),
+                .SumI | .SumU if w == 1 => add_narrow(xs, mut all[c].view_of_mut()),
+                _ => {
+                    let none: Vec<u8> = []
+                    merge(f, to, from, g.cells[c], [], mut all[c].view_of_mut(), mut none)
+                },
+            }
+        }
+    }
+    let found: Vec<(u64, u64)> = [(at[i], i) for i in 0..n if at[i] != std.u64.MAX]
+    found.sort()
+    for x in found {
+        while t.ends.len() < x.0 >> 32 { t.ends.push(t.groups.first.len().to_u32()) }
+        let slot = a + x.1
+        if slot == r.span {
+            t.groups.null = t.groups.keys.len().to_u32()
+            t.groups.keys.push(Key.blank<K>())
+        } else if s.catalog.len() > 0 { t.groups.keys.push(Key.tag<K>(s.catalog[0].groups.keys[slot], 0)) }
+        else { t.groups.keys.push(Key.of_number<K>(r.low.wrapping_add(slot))) }
+        t.groups.first.push((x.0 & 0xffffffff).to_u32())
+    }
+    while t.ends.len() < parts.len() { t.ends.push(t.groups.first.len().to_u32()) }
+    for c in 0..s.cells.len() {
+        let w = s.cells[c].fold.width()
+        t.groups.cells[c].reserve(found.len() * w)
+        for x in found { for k in 0..w { t.groups.cells[c].push(all[c][x.1 * w + k]) } }
+    }
+    t
+}
+@inline(never)
+@overflow(wrap)
+fn first_units(first: [u32], unit: u64, mut at: [u64]) requires first.len == at.len {
+    for i in 0..first.len() { at[i] = std.num.min(at[i], if first[i] == NONE { std.u64.MAX } else { unit | first[i].to_u64() }) }
+}
+/// A slot without rows has the state that every group starts with, which changes no other.
+@inline(never)
+fn step_slots<S: Step>(xs: [u64], mut acc: [u64]) requires xs.len == acc.len { for i in 0..xs.len() { acc[i] = Step.step<S>(acc[i], xs[i]) } }
+@inline(never)
+fn add_narrow(xs: [u64], mut acc: [u64]) { for i in 0..xs.len() { add_wide(mut acc, i, xs[i], sign(xs[i])) } }
+
+/// Numbers the groups of rows as `Number` does, if the only key is such an integer.
+@derive(Copy)
+pub struct NumberSlots { pub range: Slots }
+pub struct SlotWorker { loaded: base.Register, batch: Vec<u32>, slots: u64, now: Slotted }
+/// The slot of each row of a unit. For each slot, the unit's first row there and how many it has.
+pub struct Slotted { ids: Vec<u32>, first: Vec<u32>, counts: Vec<u32> }
+
+impl base.Sink<SlotWorker, Slotted> for NumberSlots {
+    fn start(s: NumberSlots) -> SlotWorker { SlotWorker { loaded: base.Register.new(), batch: Vec.filled(base.BATCH, 0), slots: 0, now: Slotted { ids: [], first: [], counts: [] } } }
+    fn open(s: NumberSlots, mut w: SlotWorker, unit: u64) {
+        w.slots = 0
+        w.now = Slotted { ids: [], first: Vec.filled(s.range.span + 1, NONE), counts: Vec.filled(s.range.span + 1, 0) }
+    }
+    fn take(s: NumberSlots, mut w: SlotWorker, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } {
+        load_key(lanes[0], n, false, mut w.loaded)
+        let row = w.now.ids.len()
+        w.slots = assign_slot(val_words(lanes[0], w.loaded, n), key_flags(lanes[0], w.loaded), s.range, row, w.slots, mut w.now.first.view_of_mut(), mut w.batch.slice_mut(0, n))
+        count_slots(w.batch.view_of()[0..n], mut w.now.counts.view_of_mut())
+        base.append<u32>(mut w.now.ids, w.batch.view_of()[0..n])
+    }
+    fn close(s: NumberSlots, mut w: SlotWorker) -> Slotted fails { base.Error } { std.mem.replace(mut w.now, Slotted { ids: [], first: [], counts: [] }) }
+}
+@inline(never)
+fn count_slots(ids: [u32], mut counts: [u32]) { for i in ids { counts[i.to_u64()] = counts[i.to_u64()].wrapping_add(1) } }
+
+/// The first row of each slot among all rows, or `NONE`, and how many rows it has.
+struct Found { first: Vec<u32>, counts: Vec<u32> }
+fn found_worker(parts: [Slotted], starts: [u32], slots: u64, q: base.Queue) -> base.Lot<Found> needs { base.Caller } {
+    let out = base.Lot.new<Found>()
+    while q.take() is .Some(p) {
+        let (a, b) = (p * SLOTS_AT_ONCE, std.num.min((p + 1) * SLOTS_AT_ONCE, slots))
+        let f = Found { first: Vec.filled(b - a, NONE), counts: Vec.filled(b - a, 0) }
+        for u in 0..parts.len() { add_slots(parts[u].first.view_of()[a..b], parts[u].counts.view_of()[a..b], starts[u], mut f.first.view_of_mut(), mut f.counts.view_of_mut()) }
+        out.put(q, p, .Ok(move f))
+    }
+    out
+}
+@inline(never)
+@overflow(wrap)
+fn add_slots(first: [u32], counts: [u32], start: u32, mut to: [u32], mut all: [u32]) requires first.len == counts.len requires to.len == first.len requires all.len == first.len {
+    for i in 0..first.len() {
+        to[i] = std.num.min(to[i], if first[i] == NONE { NONE } else { first[i] + start })
+        all[i] += counts[i]
+    }
+}
+
+pub fn number_slots(s: NumberSlots, parts: [Slotted]) -> Ids needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let slots = s.range.span + 1
+    let starts: Vec<u32> = []
+    let rows: u64 = 0
+    for p in parts {
+        starts.push(rows.to_u32())
+        rows += p.ids.len()
+    }
+    let split = base.Queue.of((slots + SLOTS_AT_ONCE - 1) / SLOTS_AT_ONCE)
+    let found = base.in_order(std.tasks.run_workers(split.width()) { _ => found_worker(parts, starts, slots, split) })?
+    // A group's number is how many of the first rows come before its own.
+    let bits: Vec<u64> = Vec.filled(base.words(rows), 0)
+    for f in found { for x in f.first { if x != NONE { bits[(x >> 6).to_u64()] |= 1u64 << (x & 63).to_u64() } } }
+    let before: Vec<u32> = Vec.with_capacity(bits.len())
+    let groups: u64 = 0
+    for w in bits {
+        before.push(groups.to_u32())
+        groups += w.popcount()
+    }
+    let names: Vec<u32> = Vec.with_capacity(slots)
+    let counts: Vec<u32> = Vec.filled(groups, 0)
+    let out = Ids { ids: Vec.filled(rows, 0), firsts: Vec.filled(groups, 0), starts: Vec.with_capacity(groups + 1) }
+    for f in found {
+        for i in 0..f.first.len() {
+            let x = f.first[i]
+            if x == NONE {
+                names.push(0)
+                continue
+            }
+            let w = (x >> 6).to_u64()
+            let g = before[w] + (bits[w] & ((1u64 << (x & 63).to_u64()) - 1)).popcount().to_u32()
+            names.push(g)
+            out.firsts[g.to_u64()] = x
+            counts[g.to_u64()] = f.counts[i]
+        }
+    }
+    let at: u32 = 0
+    out.starts.push(0)
+    for c in counts {
+        at += c
+        out.starts.push(at)
+    }
+    if rows > 0 { std.tasks.par_for_chunks_mut(mut out.ids.view_of_mut(), parts[0].ids.len()) { u, mut to => base.gather<u32>(names, parts[u].ids, mut to) } }
+    if base.Caller.stopped() { fail base.stopped() }
+    out
+}

@@ -87,10 +87,11 @@ The number of rows. Runs the query unless the frame is collected.
 ### `DataFrame.explain`
 
 ```python
-DataFrame.explain() -> str
+DataFrame.explain(*, analyze: bool = False) -> str
 ```
 
-The plan that `collect()` would run, without running it.
+The plan that `collect()` would run, without running it. With `analyze=True` it runs, and each step comes with the milliseconds that it took,
+the rows that it left, and the most memory that was in use meanwhile. The result is thrown away.
 
 ### `DataFrame.select`
 
@@ -214,7 +215,22 @@ DataFrame.join(
 ) -> DataFrame
 ```
 
-The rows of both frames whose keys match. `how` is "inner", "left", "full", "semi", "anti" or "cross".
+The rows of both frames whose keys match. `how` is "inner", "left", "right", "full", "semi", "anti" or "cross".
+
+### `DataFrame.unpivot`
+
+```python
+DataFrame.unpivot(
+    on: str | Iterable[str] | None = None,
+    *,
+    index: str | Iterable[str] | None = None,
+    variable_name: str = 'variable',
+    value_name: str = 'value',
+) -> DataFrame
+```
+
+The columns `on` below each other: a row for each of their values, with the name of its column and the columns `index`. Without `on`, all
+columns that aren't in `index`.
 
 ### `DataFrame.lazy`
 
@@ -231,6 +247,17 @@ DataFrame.collect() -> DataFrame
 ```
 
 Run the query. The result holds its data, in memory.
+
+### `DataFrame.describe`
+
+```python
+DataFrame.describe(
+    percentiles: float | Iterable[float] | None = (0.25, 0.5, 0.75),
+) -> DataFrame
+```
+
+For each column how many values and nulls it has, their mean, standard deviation, smallest and largest value, and these quantiles. It runs
+the query.
 
 ### `DataFrame.__arrow_c_stream__`
 
@@ -583,10 +610,16 @@ The value, or the bound that it exceeds.
 ### `Expr.over`
 
 ```python
-Expr.over(*partition_by: str | Expr | Iterable[str | Expr]) -> Expr
+Expr.over(
+    *partition_by: str | Expr | Iterable[str | Expr],
+    order_by: str | Expr | Iterable[str | Expr] | None = None,
+    descending: bool = False,
+    nulls_last: bool = False,
+) -> Expr
 ```
 
-The expression computed for each group of rows with the same keys, with a result on every row.
+The expression computed for each group of rows with the same keys, with a result on every row. Functions that depend on the order of rows
+take them in the order of `order_by`, or as they lie. Without keys all rows are one group.
 
 ### `Expr.shift`
 
@@ -596,6 +629,38 @@ Expr.shift(n: int = 1, *, fill_value: Any = None) -> Expr
 
 The value `n` rows earlier, or later if `n` is negative.
 
+### `Expr.diff`
+
+```python
+Expr.diff(n: int = 1) -> Expr
+```
+
+The value less the one `n` rows earlier.
+
+### `Expr.pct_change`
+
+```python
+Expr.pct_change(n: int = 1) -> Expr
+```
+
+The change since the value `n` rows earlier, as a share of that value.
+
+### `Expr.forward_fill`
+
+```python
+Expr.forward_fill(limit: int | None = None) -> Expr
+```
+
+The last value before it wherever there is a null, at most `limit` rows away.
+
+### `Expr.backward_fill`
+
+```python
+Expr.backward_fill(limit: int | None = None) -> Expr
+```
+
+The next value after it wherever there is a null, at most `limit` rows away.
+
 ### `Expr.cum_sum`
 
 ```python
@@ -603,6 +668,83 @@ Expr.cum_sum() -> Expr
 ```
 
 The total up to and including each row. A null stays null and adds nothing.
+
+### `Expr.cum_min`
+
+```python
+Expr.cum_min() -> Expr
+```
+
+The smallest value up to and including each row. A null stays null.
+
+### `Expr.cum_max`
+
+```python
+Expr.cum_max() -> Expr
+```
+
+The largest value up to and including each row. A null stays null.
+
+### `Expr.cum_count`
+
+```python
+Expr.cum_count() -> Expr
+```
+
+How many values up to and including each row aren't null.
+
+### `Expr.rolling_sum`
+
+```python
+Expr.rolling_sum(
+    window_size: int,
+    *,
+    min_samples: int | None = None,
+    center: bool = False,
+) -> Expr
+```
+
+The total of this row and those before it, `window_size` in all, or of as many on both sides with `center=True`. Null if fewer than
+`min_samples` of them have a value, which is all of them by default.
+
+### `Expr.rolling_mean`
+
+```python
+Expr.rolling_mean(
+    window_size: int,
+    *,
+    min_samples: int | None = None,
+    center: bool = False,
+) -> Expr
+```
+
+The average of the last `window_size` rows. See `rolling_sum`.
+
+### `Expr.rolling_min`
+
+```python
+Expr.rolling_min(
+    window_size: int,
+    *,
+    min_samples: int | None = None,
+    center: bool = False,
+) -> Expr
+```
+
+The smallest value of the last `window_size` rows. See `rolling_sum`.
+
+### `Expr.rolling_max`
+
+```python
+Expr.rolling_max(
+    window_size: int,
+    *,
+    min_samples: int | None = None,
+    center: bool = False,
+) -> Expr
+```
+
+The largest value of the last `window_size` rows. See `rolling_sum`.
 
 ### `Expr.rank`
 

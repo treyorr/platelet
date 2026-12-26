@@ -19,6 +19,11 @@ fn pair_hash(id: u32, word: u64, seed: base.Seed) -> u64 { mix(word ^ seed.a, se
 @overflow(wrap)
 fn PairPlan.part(d: PairPlan, start: u32) -> u64 { (start.to_u64() * d.scale) >> 32 }
 
+/// Gives floats that are equal the same bits.
+pub fn unify_floats(mut stacks: Vec<Stack>) needs { std.tasks.Tasks } {
+    std.tasks.par_for_chunks_mut(mut stacks.view_of_mut(), 1) { _, mut s => for x in mut s[0].keys[0].words { x = base.canonical(x) } }
+}
+
 /// How many different values each group has, with null as one of them. A value is what a row of the only key of `stacks` has, or its number in
 /// `numbers` if there are any.
 pub fn different(g: Grouping, stacks: [Stack], numbers: [u32]) -> Vec<base.Block> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {

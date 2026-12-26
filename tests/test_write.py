@@ -45,6 +45,20 @@ def test_every_type_and_codec(tmp_path, codec):
     assert file.schema_arrow.field("zone").type.tz == "America/New_York"
 
 
+@pytest.mark.parametrize("codec", ["lz4", "zstd", "snappy"])
+def test_numbers_and_texts_of_every_shape(tmp_path, codec):
+    """Matches of any length, any number of bytes between them, and far apart, as another library reads them."""
+    rng = np.random.default_rng(7)
+    rows = 90_000
+    noise = rng.integers(0, 2**62, rows)
+    gaps = [bytes(rng.integers(33, 127, i % 40).astype("u1")).decode() + "the same end of a text, of which some is left out"[: 4 + i % 45] for i in range(rows)]
+    check_parquet(pa.table({
+        "near": noise % 200_000, "far": rng.integers(0, 9000, rows) * 104_729, "sums": np.cumsum(noise % 1000), "prices": (noise % 10_000_000) / 100, "round": np.round(rng.normal(size=rows), 2),
+        "half": np.where(np.arange(rows) % 9000 < 4000, noise, 5), "high": (noise % 30_000) << 40, "noise": noise, "small": (noise % 100_000).astype("i4"), "f32": (noise % 70_000 / 8).astype("f4"),
+        "gaps": gaps, "numbered": [f"Customer#{x:09d}" for x in noise % 10**9],
+    }), tmp_path / "x.parquet", compression=codec)
+
+
 def test_types_without_the_arrow_schema(tmp_path):
     """What a reader makes of the file that doesn't know Arrow's own schema."""
     frame(TABLE).write_parquet(tmp_path / "x.parquet")
@@ -65,6 +79,25 @@ def test_every_size(tmp_path, rows):
         "bool": pa.array(rng.random(rows) < 0.5, mask=some), "text": pa.array([f"{i} is a number" for i in range(rows)], mask=some),
         "f32": pa.array(rng.random(rows).astype("f4"), mask=some), "i8": pa.array(rng.integers(-128, 128, rows).astype("i1"), mask=some),
     }), tmp_path / "x.parquet")
+
+
+@pytest.mark.parametrize("seed", range(24))
+def test_numbers_of_every_shape(tmp_path, seed):
+    """Pages of numbers have a zstd encoder of our own, so libzstd has to read what it makes."""
+    rng = np.random.default_rng(seed)
+    rows = [1, 5, 30, 1000, 20_000, 70_000, 200_000, 300_000][seed % 8]
+    columns = {}
+    for i, kind in enumerate(["i4", "i8", "f4", "f8", "u4", "u8"]):
+        high = int(rng.choice([2, 300, 70_000, 2**31 - 1]))
+        whole = rng.integers(0, high, rows)
+        shape = [
+            whole, np.sort(whole), rng.random(rows) * high, np.round(rng.random(rows) * high, 2), np.arange(rows) * 3, rng.normal(0, 1, rows) * high / 9,
+            np.repeat(whole, 50)[:rows], np.tile(whole[:97], rows // 97 + 1)[:rows], np.where(rng.random(rows) < 0.01, whole, 7),
+        ][(seed + i * 2) % 9]
+        with np.errstate(all="ignore"):
+            values = np.asarray(shape).astype(kind)
+        columns[kind] = pa.array(values, mask=rng.random(rows) < rng.choice([0, 0.1, 0.9]))
+    check_parquet(pa.table(columns), tmp_path / "x.parquet")
 
 
 def test_statistics(tmp_path):
@@ -92,6 +125,51 @@ def test_dictionaries_where_they_pay(tmp_path):
                                    "late": pa.array(np.where(np.arange(n) < 50_000, 1, np.arange(n)))}), tmp_path / "x.parquet")
     group = file.metadata.row_group(0)
     assert [group.column(i).has_dictionary_page for i in range(4)] == [True, False, True, True]
+
+
+@pytest.mark.parametrize("codec", ["zstd", "uncompressed"])
+def test_which_columns_get_a_dictionary(tmp_path, codec):
+    n = 150_000
+    rng = np.random.default_rng(3)
+    few, many = rng.integers(0, 10_000, n), rng.permutation(n)
+    columns = {
+        "ten thousand": (few * 1_000_003, True),
+        "ten thousand near": (few, True),
+        "different": (many * 1_000_003, False),
+        "sorted fours": (np.arange(n) // 4 * 1_000_003, codec == "uncompressed"),
+        "sorted fours near": (np.arange(n) // 4, codec == "uncompressed"),
+        "sorted hundreds": (np.arange(n) // 100 * 1_000_003, True),
+        "texts": (np.char.add("a text of the number ", few.astype(str)), True),
+        "different texts": (np.char.add("a text of the number ", many.astype(str)), False),
+    }
+    table = pa.table({name: pa.array(values.tolist()) for name, (values, _) in columns.items()})
+    pl.from_arrow(table).write_parquet(tmp_path / "x.parquet", compression=codec)
+    group = pq.read_metadata(tmp_path / "x.parquet").row_group(0)
+    assert group.num_rows == n
+    assert {name: group.column(i).has_dictionary_page for i, name in enumerate(columns)} == {name: has for name, (_, has) in columns.items()}
+    compare(normalise(table), normalise(pq.read_table(tmp_path / "x.parquet")))
+
+
+def test_long_texts_that_share_their_bytes_and_that_do_not(tmp_path):
+    """The writer takes rows with the same bytes for the same text, and has to look where they differ. A text begins as others of its length do."""
+    rng = np.random.default_rng(4)
+    n = 200_000
+    words = [f"word {i:03} of a few" for i in range(300)] + ["short", "", "twelve bytes", "thirteen byte"]
+    s = pa.array([None if x < 0.1 else words[i] for x, i in zip(rng.random(n), rng.integers(0, len(words), n))], pa.large_string())
+    table = pa.table({"s": s, "i": np.arange(n)})
+    pq.write_table(table, tmp_path / "codes.parquet", row_group_size=70_000)
+    pq.write_table(table, tmp_path / "plain.parquet", row_group_size=70_000, use_dictionary=False)
+    for kind in "codes", "plain":
+        scan = pl.scan_parquet(tmp_path / f"{kind}.parquet")
+        for name, query, want in (
+            ("all", scan, table),
+            ("some", scan.filter(pl.col("i") % 3 == 1), table.filter(pa.array(np.arange(n) % 3 == 1))),
+            ("few", scan.filter(pl.col("i") % 701 == 1), table.filter(pa.array(np.arange(n) % 701 == 1))),
+        ):
+            compare(want, to_table(query.collect()))
+            query.sink_parquet(tmp_path / "out.parquet")
+            compare(want, normalise(pq.read_table(tmp_path / "out.parquet")))
+            assert pq.read_metadata(tmp_path / "out.parquet").row_group(0).column(0).has_dictionary_page
 
 
 def test_a_query_streams_into_a_file(tmp_path):
@@ -261,6 +339,12 @@ def test_csv_texts_and_separators(tmp_path):
             assert again["s"].to_pylist() == texts
     same_csv(table, tmp_path, include_header=False)
     same_csv(table.slice(0, 0), tmp_path)
+
+
+def test_csv_texts_of_every_length(tmp_path):
+    """Text is searched 16 bytes at a time, and up to twelve bytes lie in the column itself."""
+    texts = [x[:at] + odd + x[at + 1:] for n in [1, 2, 11, 12, 13, 15, 16, 17, 31, 32, 33, 40] for x in ["x" * n] for at in {0, n // 2, n - 1} for odd in 'x,"\n\r']
+    same_csv(pa.table({"s": texts, "n": range(len(texts)), "t": texts[::-1]}), tmp_path)
 
 
 def test_numbers_that_hold_the_separator_are_quoted(tmp_path):

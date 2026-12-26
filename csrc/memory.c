@@ -60,6 +60,7 @@ static int32_t cold[CLASSES];         /* the same for blocks whose pages the ker
 static size_t hot_bytes, most_hot;
 static _Atomic size_t live;           /* bytes in use. Changed with the lock, read without */
 static size_t most_live;              /* the most since freed blocks last became cold */
+static size_t peak;                   /* the most in use since `plc_peak` was called */
 static _Atomic size_t limit = SIZE_MAX;
 static uint32_t forks;
 static uint64_t last;                 /* when a large block was last taken or freed */
@@ -317,12 +318,20 @@ static void fit(int c) {
 /* Counts a block of class `c` that comes with new pages. */
 static void count(int c) {
     live += bytes_of(c);
+    if (live > peak) peak = live;
     if (live > most_live) most_live = live;
     fit(c);
 }
 
 size_t plc_in_use(void) { return atomic_load_explicit(&live, memory_order_relaxed); }
 size_t plc_limit(void) { return atomic_load_explicit(&limit, memory_order_relaxed); }
+uint64_t plc_peak(void) {
+    lock_pool();
+    uint64_t most = peak;
+    peak = live;
+    unlock_pool();
+    return most;
+}
 int plc_set_limit(size_t bytes) {
     lock_pool();
     limit = bytes;
@@ -368,6 +377,7 @@ static void *take(size_t n, int zeroed) {
     if (was_hot) {
         hot_bytes -= bytes_of(c);
         live += bytes_of(c);
+        if (live > peak) peak = live;
     } else if (s) {
         count(c);
     }
@@ -482,5 +492,6 @@ void *realloc(void *p, size_t n) {
 #else
 size_t plc_in_use(void) { return 0; }
 size_t plc_limit(void) { return SIZE_MAX; }
+uint64_t plc_peak(void) { return 0; }
 int plc_set_limit(size_t bytes) { return bytes == SIZE_MAX; }
 #endif

@@ -1,5 +1,6 @@
-/// What needs the rows of a group in order: ranks, running sums, shifts and quantiles. The rows are sorted by group first, and by value
-/// within it where that matters. Results for rows are found in that order, and then brought back to where the rows are.
+/// What needs the rows of a group in order: ranks and quantiles here, and in roll.blood what looks at the rows before and after each. The rows are
+/// sorted by group first, and by value within it where that matters. Results for rows are found in that order, and then brought back to where the
+/// rows are.
 namespace rows
 
 /// Rows that belong together: the group of each row, and where the rows of each group begin once they are sorted by it. Without `starts`
@@ -64,9 +65,10 @@ fn home_worker(parts: [Loose], ty: base.Type, rows: u64, q: base.Queue) -> base.
 @derive(Copy, Eq)
 pub enum Ties { Average, Min, Max, Dense, Ordinal }
 
-/// The rank of every row in its group by the only key of `stacks`, from 1 on. Null has none, and must come last.
-pub fn rank(ties: Ties, by: By, g: Grouping, stacks: [Stack]) -> Vec<base.Block> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
-    let keys: [By; 1] = [by]
+/// The rank of every row in its group by the first key of `stacks`, from 1 on. Null has none, and must come last. The keys after it only settle the
+/// order of equal rows.
+pub fn rank(ties: Ties, keys: [By], g: Grouping, stacks: [Stack]) -> Vec<base.Block> needs { std.tasks.Tasks, base.Caller } fails { base.Error } requires keys.len() > 0 {
+    let by = keys[0]
     let order = sorted(keys, stacks, g.ids, g.count())?
     let from: Vec<u64> = [0]
     for o in order { from.push(from[from.len() - 1] + o.len()) }
@@ -156,152 +158,6 @@ fn rank_worker(ties: Ties, by: By, g: Grouping, stacks: [Stack], starts: [u64], 
             group += 1
         }
         out.put(q, r, .Ok(loose(order[r], words.view_of()[0..n], valid, units_of(g.rows))))
-    }
-    out
-}
-
-/// The sum of each row and those before it in its group, which the only lane of `stacks` has as it is. Null adds nothing and stays null.
-/// Answers nothing if an integer doesn't fit.
-pub fn running_sum(ty: base.Type, g: Grouping, stacks: [Stack]) -> Option<Vec<base.Block>> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
-    if g.starts.len() == 0 {
-        let out: Vec<base.Block> = []
-        let sum: u64 = 0
-        for s in stacks {
-            if base.Caller.stopped() { fail base.stopped() }
-            let words: Vec<u64> = Vec.filled(s.rows, 0)
-            let at: Vec<u32> = [i.to_u32() for i in 0..s.rows]
-            if !sums(ty, s.keys[0].words, s.keys[0].valid, mut sum, mut words.view_of_mut()) { return .None }
-            let c = base.Column.sized(ty, s.rows)
-            c.put(words, at)
-            if s.keys[0].valid.len() > 0 { for i in 0..s.rows { if s.keys[0].valid[i] == 0 { c.set_null(i) } } }
-            out.push(base.Block { rows: s.rows, cols: [move c] })
-        }
-        return .Some(move out)
-    }
-    let order = sorted([], stacks, g.ids, g.count())?
-    let from: Vec<u64> = [0]
-    for o in order { from.push(from[from.len() - 1] + o.len()) }
-    let q = base.Queue.of(order.len())
-    let parts = base.in_order(std.tasks.run_workers(q.width()) { _ => sum_worker(ty, g, stacks, starts_of(stacks), order, from, q) })?
-    let all: Vec<Loose> = []
-    for p in move parts { if move p is .Some(x) { all.push(move x) } else { return .None } }
-    .Some(gathered(all, ty, g.rows)?)
-}
-/// Groups are in one range as a whole here, since they are all that the rows were sorted by.
-fn sum_worker(ty: base.Type, g: Grouping, stacks: [Stack], starts: [u64], order: [Vec<u32>], from: [u64], q: base.Queue) -> base.Lot<Option<Loose>> needs { base.Caller } {
-    let out = base.Lot.new<Option<Loose>>()
-    let nulls = false
-    for s in stacks { if s.rows > 0 { nulls = nulls || s.keys[0].valid.len() > 0 } }
-    while q.take() is .Some(r) {
-        let n = order[r].len()
-        let xs: Vec<u64> = Vec.with_capacity(n)
-        let valid: Vec<u8> = []
-        for row in order[r] {
-            let (u, i) = home(starts, row.to_u64())
-            xs.push(stacks[u].keys[0].words[i])
-            if nulls { valid.push(if stacks[u].keys[0].valid.len() == 0 { 1 } else { stacks[u].keys[0].valid[i] }) }
-        }
-        let words: Vec<u64> = Vec.filled(n, 0)
-        let fits = true
-        let i: u64 = 0
-        let group = if n > 0 { g.group_at(from[r]) } else { 0 }
-        while i < n && fits {
-            let stop = g.span(group).1 - from[r]
-            let sum: u64 = 0
-            fits = sums(ty, xs.view_of()[i..stop], if nulls { valid.view_of()[i..stop] } else { valid.view_of()[0..0] }, mut sum, mut words.slice_mut(i, stop))
-            i = stop
-            group += 1
-        }
-        let made: Option<Loose> = if fits { .Some(loose(order[r], words, valid, units_of(g.rows))) } else { .None }
-        out.put(q, r, .Ok(move made))
-    }
-    out
-}
-/// Goes on with a sum over `xs`. False if it doesn't fit.
-@inline(never)
-fn sums(ty: base.Type, xs: [u64], valid: [u8], mut sum: u64, mut out: [u64]) -> bool requires xs.len == out.len {
-    let kind = ty.kind()
-    if kind is .Float {
-        let small = ty is .Float32
-        let acc = std.f64.from_bits(sum)
-        for i in 0..xs.len() {
-            if valid.len() == 0 || valid[i] != 0 {
-                acc = acc + std.f64.from_bits(xs[i])
-                if small { acc = acc.to_f32().to_f64() }
-            }
-            out[i] = acc.to_bits()
-        }
-        sum = acc.to_bits()
-        return true
-    }
-    let bad: u64 = 0
-    for i in 0..xs.len() {
-        let x = if valid.len() == 0 || valid[i] != 0 { xs[i] } else { 0 }
-        let next = sum.wrapping_add(x)
-        bad |= if kind is .UInt { if next < sum { 1u64 << 63 } else { 0 } } else { (sum ^ next) & (x ^ next) }
-        sum = next
-        out[i] = next
-    }
-    bad >> 63 == 0
-}
-
-/// For every row the one `by` rows before it in its group, or `base.NOWHERE`.
-pub fn shifted(by: i64, g: Grouping) -> Vec<u32> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
-    let back = by.unsigned_abs()
-    let out: Vec<u32> = Vec.with_capacity(g.rows)
-    if g.starts.len() == 0 {
-        let gap = std.num.min(back, g.rows)
-        if by >= 0 { for _ in 0..gap { out.push(base.NOWHERE) } }
-        for i in 0..g.rows - gap { out.push((if by >= 0 { i } else { i + gap }).to_u32()) }
-        if by < 0 { for _ in 0..gap { out.push(base.NOWHERE) } }
-        return out
-    }
-    let stacks: Vec<Stack> = []
-    let left = g.rows
-    while left > 0 {
-        let n = std.num.min(left, base.UNIT)
-        stacks.push(Stack { rows: n, keys: [] })
-        left -= n
-    }
-    let order = sorted([], stacks, g.ids, g.count())?
-    let from: Vec<u64> = [0]
-    for o in order { from.push(from[from.len() - 1] + o.len()) }
-    let q = base.Queue.of(order.len())
-    let parts = base.in_order(std.tasks.run_workers(q.width()) { _ => shift_worker(by >= 0, back, g, order, from, q) })?
-    let units = base.Queue.of(stacks.len())
-    for list in base.in_order(std.tasks.run_workers(units.width()) { _ => pick_worker(parts, g.rows, units) })? { base.append<u32>(mut out, list) }
-    out
-}
-fn shift_worker(down: bool, back: u64, g: Grouping, order: [Vec<u32>], from: [u64], q: base.Queue) -> base.Lot<Loose> needs { base.Caller } {
-    let out = base.Lot.new<Loose>()
-    while q.take() is .Some(r) {
-        let n = order[r].len()
-        let words: Vec<u64> = Vec.filled(n, base.NOWHERE.to_u64())
-        let i: u64 = 0
-        let group = if n > 0 { g.group_at(from[r]) } else { 0 }
-        while i < n {
-            let stop = g.span(group).1 - from[r]
-            if back < stop - i {
-                for k in i..stop - back {
-                    if down { words[k + back] = order[r][k].to_u64() } else { words[k] = order[r][k + back].to_u64() }
-                }
-            }
-            i = stop
-            group += 1
-        }
-        out.put(q, r, .Ok(loose(order[r], words, [], units_of(g.rows))))
-    }
-    out
-}
-fn pick_worker(parts: [Loose], rows: u64, q: base.Queue) -> base.Lot<Vec<u32>> needs { base.Caller } {
-    let out = base.Lot.new<Vec<u32>>()
-    while q.take() is .Some(u) {
-        let list: Vec<u32> = Vec.filled(std.num.min(base.UNIT, rows - u * base.UNIT), 0)
-        for p in parts {
-            let (a, b) = range(p.ends, u)
-            for i in a..b { list[p.rows[i].to_u64()] = p.words[i].to_u32() }
-        }
-        out.put(q, u, .Ok(move list))
     }
     out
 }

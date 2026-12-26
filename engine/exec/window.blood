@@ -1,4 +1,4 @@
-/// What needs rows in groups or in order: `over`, shifts, running sums, ranks, quantiles, counts of different values, and `unique`. All of it is
+/// What needs rows in groups or in order: `over`, shifts, running and rolling folds, ranks, quantiles, counts of different values, and `unique`. All of it is
 /// for rows in memory. Results are columns beside the ones that are there.
 namespace exec
 
@@ -10,18 +10,22 @@ struct Numbering { keys: Vec<u64>, list: u64, firsts: Vec<u32>, starts: Vec<u32>
 fn number(mut f: Flow, mut st: Store, keys: [Val]) -> u64 needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let ops: Vec<u64> = [k.op for k in keys]
     for i in 0..f.numbers.len() { if f.numbers[i].keys == ops { return i } }
-    let outs: Vec<Emit> = [Emit { op: k.op, ty: k.ty } for k in keys]
-    let made = if one_word(keys) { numbered<u64>(f, st, outs)? } else { numbered<base.View>(f, st, outs)? }
+    let outs: Vec<Emit> = [Emit { op: k.op, ty: k.ty, nulls: false } for k in keys]
+    let range: Option<rows.Slots> = if keys.len() == 1 { slots_for(f, st, outs[0], 2)? } else { .None }
+    let made = if range is .Some(r) { numbered_slots(f, st, outs, rows.NumberSlots { range: r })? } else if one_word(keys) { numbered<u64>(f, st, outs)? } else { numbered<base.View>(f, st, outs)? }
     let rows.Ids { ids, firsts, starts } = move made
     f.numbers.push(Numbering { keys: move ops, list: st.list(move ids), firsts: move firsts, starts: move starts })
     f.numbers.len() - 1
 }
 fn numbered<K: rows.Key + std.Copy + std.Storable>(f: Flow, st: Store, outs: [Emit]) -> rows.Ids needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    with_input<rows.Ids>(f, st, outs, false) { g, s => try {
+    with_input<rows.Ids>(f, st, outs, .Coarse) { g, s => try {
         let sink = rows.Number.new<K>(outs.len(), f.rel.rows)
         let parts = run<rows.NumberWorker<K>, rows.Numbered<K>, rows.Number<K>>(g, s, sink, 0, s.units())?
         rows.number<K>(sink, parts)?
     } }?
+}
+fn numbered_slots(f: Flow, st: Store, outs: [Emit], sink: rows.NumberSlots) -> rows.Ids needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    with_input<rows.Ids>(f, st, outs, .Coarse) { g, s => try { rows.number_slots(sink, run<rows.SlotWorker, rows.Slotted, rows.NumberSlots>(g, s, sink, 0, s.units())?)? } }?
 }
 /// All rows are one group if there is no numbering.
 fn grouping(f: Flow, st: Store, at: Option<u64>) -> rows.Grouping from { f, st } {
@@ -31,7 +35,7 @@ fn grouping(f: Flow, st: Store, at: Option<u64>) -> rows.Grouping from { f, st }
 
 /// The keys of a sort, and lanes that go along.
 fn pile(f: Flow, st: Store, by: [rows.By], outs: [Emit]) -> Vec<rows.Stack> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    with_input<Vec<rows.Stack>>(f, st, outs, false) { g, s => try {
+    with_input<Vec<rows.Stack>>(f, st, outs, .Coarse) { g, s => try {
         let sink = rows.Pile { by: by.to_vec() }
         let out: Vec<rows.Stack> = []
         for part in move run<rows.PileWorker, Vec<rows.Stack>, rows.Pile>(g, s, sink, 0, s.units())? { for x in move part { out.push(move x) } }
@@ -50,43 +54,55 @@ fn Flow.attach(mut f: Flow, move part: Part, column: u64, field: base.Field) -> 
 struct Reduced { fields: Vec<base.Field>, rel: Rel }
 
 /// Computes aggregates, whose arguments are known. Those that aren't running need the rows to be in memory.
-fn reduce_all(mut f: Flow, mut st: Store, keys: [Val], calls: [Node]) -> Reduced needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+fn reduce_all(mut f: Flow, mut st: Store, asked: [Val], calls: [Node]) -> Reduced needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let shown = Tally.new(asked)
+    shown.show_keys([])
+    let out = Reduced { fields: shown.fields.clone(), rel: Rel.none() }
+    let keys = asked.to_vec()
+    let briefs = abridge(mut f, mut st, mut keys)?
+    let by_row = if st.dry { [] } else { shown_by_row(f, keys, briefs.len()) }
     let t = Tally.new(keys)
-    t.show_keys()
-    let out = Reduced { fields: t.fields.clone(), rel: Rel.none() }
     let later: Vec<u64> = []
-    for i in 0..calls.len() {
-        if is_running(calls[i])? {
-            tally(mut f, mut t, calls[i])?
-            out.fields.push(t.fields[t.fields.len() - 1].clone())
-        } else {
-            later.push(i)
-            out.fields.push(late_field(mut f, calls[i])?)
-        }
-    }
-    if st.dry { return out }
+    for i in 0..calls.len() { if !is_running(calls[i])? { later.push(i) } }
     // If nothing is computed as rows come by, all rows are numbered anyway, and the first one of each group has its keys. Zeros of two signs are
     // one key, so a float isn't just what the first row has.
     let by_number = keys.len() > 0 && later.len() == calls.len() && calls.len() > 0
     for k in keys { by_number = by_number && !(k.ty.kind() is .Float) }
+    if by_number { by_row.clear() }
+    t.show_keys(by_row)
+    for i in 0..calls.len() {
+        if !later.contains(i) {
+            tally(mut f, mut t, calls[i])?
+            out.fields.push(t.fields[t.fields.len() - 1].clone())
+        } else {
+            out.fields.push(late_field(mut f, calls[i])?)
+        }
+    }
+    if st.dry { return out }
+    if by_row.len() > 0 { t.out("", .UInt32, "", .Row) }
     let first = if by_number {
         let at = number(mut f, mut st, keys)?
         let rows = f.numbers[at].firsts.clone()
         let g = f.clone()
         g.rel.pick(mut st, move rows)
-        st.add(keep(g, st, [Emit { op: k.op, ty: k.ty } for k in keys], t.fields, ALL)?)
-    } else { st.add(group_stage(f, st, t)?) }
+        st.add(keep(g, st, [Emit { op: k.op, ty: k.ty, nulls: false } for k in keys], t.fields, ALL)?)
+    } else { st.add(group_stage(f, mut st, t)?) }
     out.rel.rows = first.count()
-    let k = keys.len()
-    out.rel.cols = [base.Spot { shelf: 0, column: i } for i in 0..k]
+    let k = keys.len() - by_row.len()
+    out.rel.cols = key_spots(asked.len(), briefs, by_row)
     out.rel.parts.push(move first)
+    if by_row.len() > 0 { pick_keys(f, mut st, keys, by_row, mut out.rel, t.fields.len() - 1) }
+    for i in 0..briefs.len() {
+        let part = briefs[i].show(f, mut st, out.rel.parts[0], k - briefs.len() + i)
+        out.rel.parts.push(move part)
+    }
     for i in 0..calls.len() {
         if !later.contains(i) {
             out.rel.cols.push(base.Spot { shelf: 0, column: k })
             k += 1
             continue
         }
-        let made = late(mut f, mut st, keys, calls[i], out.fields[keys.len() + i])?
+        let made = late(mut f, mut st, keys, calls[i], out.fields[asked.len() + i])?
         let part = st.add(move made)
         out.rel.cols.push(base.Spot { shelf: out.rel.parts.len(), column: 0 })
         out.rel.parts.push(move part)
@@ -122,43 +138,108 @@ fn late(mut f: Flow, mut st: Store, keys: [Val], n: Node, field: base.Field) -> 
     let x = moment(mut f.prog, as_number(mut f.prog, v))
     let at: Option<u64> = if keys.len() == 0 { .None } else { .Some(number(mut f, mut st, keys)?) }
     let by = rows.By { ty: x.ty, down: false, last: true }
-    let e = Emit { op: x.op, ty: x.ty }
+    let e = Emit { op: x.op, ty: x.ty, nulls: false }
+    if at is .None && f.rel.rows >= MIDDLE {
+        if move middle(mut f, mut st, e, share_of(n)?, field)? is .Some(t) { return t }
+    }
     let stacks = pile(f, st, [by], [e, e])?
     base.Table { fields: [field.clone()], blocks: rows.quantile(share_of(n)?, by, field.ty, grouping(f, st, at), stacks)? }
 }
-/// Texts and floats are numbered first, because equal ones can have different bits.
+/// More rows than this aren't sorted to find one of them.
+const MIDDLE: u64 = 262144
+const MIDDLE_SAMPLE: u64 = 65536
+/// A quantile of all rows. A sample says between which two values it lies, almost surely, and only those between them are sorted. If it says so wrongly, there is no answer.
+@inline(never)
+fn middle(mut f: Flow, mut st: Store, e: Emit, q: f64, field: base.Field) -> Option<base.Table> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let all = f.rel.clone()
+    let step = all.rows / MIDDLE_SAMPLE
+    f.rel.pick(mut st, [(i * step).to_u32() for i in 0..all.rows / step])
+    let sample = zones(f, st, e, 0, std.u64.MAX)?
+    f.rel = move all
+    let some = sample.count()
+    if some < 4096 { return .None }
+    let near = (q * (some - 1).to_f64()).to_u64()
+    // Four times the deviation that the rank of a value in a sample has at most.
+    let off = 2 * (some.to_f64().sqrt().to_u64() + 4)
+    let low = if near < off { 0 } else { sample.at(near - off) ?? 0 }
+    let high = if near + off >= some { std.u64.MAX } else { sample.at(near + off) ?? std.u64.MAX }
+    let z = zones(f, st, e, low, high)?
+    if z.count() == 0 { return .None }
+    let .Some(word) = z.between(q, e.ty, field.ty) else { return .None }
+    let c = base.Column.sized(field.ty, 1)
+    c.put([word], [0])
+    .Some(base.Table { fields: [field.clone()], blocks: [base.Block { rows: 1, cols: [move c] }] })
+}
+fn zones(f: Flow, st: Store, e: Emit, low: u64, high: u64) -> rows.Zones needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    with_input<rows.Zones>(f, st, [e], .Coarse) { g, s => try { rows.Zones.join(run<rows.ZoneWorker, rows.Zones, rows.Middle>(g, s, rows.Middle { low, high }, 0, s.units())?, low, high) } }?
+}
+/// Texts are numbered first, because equal ones can have different bits. So can floats, but those get the bits of one of them.
 fn count_different(mut f: Flow, mut st: Store, keys: [Val], v: Val, field: base.Field) -> base.Table needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let at: Option<u64> = if keys.len() == 0 { .None } else { .Some(number(mut f, mut st, keys)?) }
+    if at is .None && v.ty.kind() is .Text {
+        let found = different<base.View>(f, st, [Emit { op: v.op, ty: v.ty, nulls: false }], .First)?.len()
+        let c = base.Column.sized(field.ty, 1)
+        c.put([found], [0])
+        return base.Table { fields: [field.clone()], blocks: [base.Block { rows: 1, cols: [move c] }] }
+    }
     let stacks: Vec<rows.Stack> = []
     let list: u64 = 0
-    if v.ty.kind() is .Text || v.ty.kind() is .Float { list = f.numbers[number(mut f, mut st, [v.clone()])?].list } else { stacks = pile(f, st, [], [Emit { op: v.op, ty: v.ty }])? }
+    if v.ty.kind() is .Text { list = f.numbers[number(mut f, mut st, [v.clone()])?].list } else { stacks = pile(f, st, [], [Emit { op: v.op, ty: v.ty, nulls: false }])? }
+    if v.ty.kind() is .Float { rows.unify_floats(mut stacks) }
     base.Table { fields: [field.clone()], blocks: rows.different(grouping(f, st, at), stacks, st.picks[list])? }
 }
 
-/// Computes these windows, each of them `over` something or a function that looks at other rows by itself.
+/// What stands in `over`, or a function that looks at other rows by itself: the function, the keys of its groups, and those that order the rows of each.
+struct Window { of: Node, by: Vec<Node>, order: Vec<Node>, down: bool, last: bool }
+fn Window.of(n: Node) -> Window fails { base.Error } {
+    let .Call { name, args, options } = n else { fail garbled() }
+    if name != "over" { return Window { of: n.clone(), by: [], order: [], down: false, last: false } }
+    if options.len() != 3 { fail garbled() }
+    let .Int(ordered) = options[0] else { fail garbled() }
+    let .Bool(down) = options[1] else { fail garbled() }
+    let .Bool(last) = options[2] else { fail garbled() }
+    let cut = args.len() - ordered.to_u64()
+    Window { of: args[0].clone(), by: args.view_of()[1..cut].to_vec(), order: args.view_of()[cut..].to_vec(), down, last }
+}
+/// Whether it is an aggregate of the rows of a group in any order.
+fn Window.is_total(w: Window) -> bool fails { base.Error } {
+    if !is_reduce(w.of)? { return false }
+    let .Call { name, .. } = w.of else { return true }
+    w.order.len() == 0 || !(name == "first" || name == "last")
+}
+
+/// Computes these windows.
 fn windows(mut f: Flow, mut st: Store, nodes: [Node]) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let all: Vec<Window> = []
+    for n in nodes { all.push(Window.of(n)?) }
     let done: Vec<bool> = [false for _ in nodes]
     for i in 0..nodes.len() {
         if done[i] { continue }
-        let inner = under_over(nodes[i])
-        let by = keys_over(nodes[i])
+        let order = ordering(mut f, all[i])?
+        let total = all[i].is_total()?
         let keys: Vec<Val> = []
-        for k in 0..by.len() {
-            let v = lower(mut f, by[k])?
+        for k in 0..all[i].by.len() {
+            let v = lower(mut f, all[i].by[k])?
             keys.push(typed(mut f.prog, v)?)
         }
-        if !is_reduce(inner)? {
-            let at: Option<u64> = if by.len() == 0 || st.dry { .None } else { .Some(number(mut f, mut st, keys)?) }
-            let v = window(mut f, mut st, inner, at)?
+        if !total {
+            let at: Option<u64> = if keys.len() == 0 || st.dry { .None } else { .Some(number(mut f, mut st, keys)?) }
+            let v = window(mut f, mut st, all[i].of, at, order)?
             f.remember(node_key(nodes[i]), move v)
             continue
+        }
+        // All rows are a group too, which has a result for each of them.
+        if keys.len() == 0 {
+            let v = lower(mut f, .Value(.Int(0)))?
+            keys.push(typed(mut f.prog, v)?)
         }
         // Aggregates over the same keys are computed together.
         let calls: Vec<Node> = []
         let which: Vec<u64> = []
         for j in i..nodes.len() {
-            if !done[j] && is_reduce(under_over(nodes[j]))? && same_nodes(keys_over(nodes[j]), by) {
-                calls.push(under_over(nodes[j]))
+            if !done[j] && all[j].is_total()? && same_nodes(all[j].by, all[i].by) {
+                if j > i { let _ = ordering(mut f, all[j])? }
+                calls.push(all[j].of.clone())
                 which.push(j)
                 done[j] = true
             }
@@ -178,8 +259,6 @@ fn windows(mut f: Flow, mut st: Store, nodes: [Node]) needs { std.sys.Fs, std.ta
         }
     }
 }
-fn under_over(n: Node) -> Node { if n is .Call { name, args, .. } { if name == "over" { return args[0].clone() } }; n.clone() }
-fn keys_over(n: Node) -> Vec<Node> { if n is .Call { name, args, .. } { if name == "over" { return args.view_of()[1..].to_vec() } }; [] }
 fn same_nodes(a: [Node], b: [Node]) -> bool {
     if a.len() != b.len() { return false }
     for i in 0..a.len() { if node_key(a[i]) != node_key(b[i]) { return false } }
@@ -197,23 +276,75 @@ fn is_running(n: Node) -> bool fails { base.Error } {
     !(role is .Reduce(.Median) || role is .Reduce(.Quantile) || role is .Reduce(.Unique))
 }
 
+/// The keys that order the rows of a group.
+struct Ordering { by: Vec<rows.By>, keys: Vec<Emit> }
+fn ordering(mut f: Flow, w: Window) -> Ordering fails { base.Error } {
+    let out = Ordering { by: [], keys: [] }
+    for i in 0..w.order.len() {
+        let v = lower(mut f, w.order[i])?
+        let x = typed(mut f.prog, v)?
+        if x.ty is .Other { fail base.unsupported("column \"${x.about}\" has a type that platelet can't sort yet") }
+        out.by.push(rows.By { ty: x.ty, down: w.down, last: w.last })
+        out.keys.push(Emit { op: x.op, ty: x.ty, nulls: false })
+    }
+    out
+}
+/// Those keys, and more lanes behind them.
+fn Ordering.pile(o: Ordering, f: Flow, st: Store, more: [Emit]) -> Vec<rows.Stack> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if o.by.len() + more.len() == 0 { return rows.blank(f.rel.rows) }
+    let outs = o.keys.clone()
+    for m in more { outs.push(m) }
+    pile(f, st, o.by, outs)?
+}
+
 /// A function that looks at the rows around each one, in the groups of numbering `at`.
-fn window(mut f: Flow, mut st: Store, n: Node, at: Option<u64>) -> Val needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+fn window(mut f: Flow, mut st: Store, n: Node, at: Option<u64>, order: Ordering) -> Val needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let .Call { name, args, options } = n else { fail garbled() }
     let role = called(name, args, options)?.role
     let v = lower(mut f, args[0])?
     let x = typed(mut f.prog, v)?
-    if role is .Shift { return shift(mut f, mut st, x, args[1], options, at)? }
-    if role is .CumSum {
-        let .Some(ty) = reduced(.Sum, x.ty) else { fail no_reduce("cum_sum", x) }
-        let field = base.Field { name: x.about.clone(), ty, note: "" }
-        if st.dry { return f.add_lane(field, x.about) }
-        let y = as_number(mut f.prog, x)
-        let stacks = pile(f, st, [], [Emit { op: y.op, ty: y.ty }])?
-        let .Some(blocks) = rows.running_sum(ty, grouping(f, st, at), stacks)? else { fail base.Error { class: "OverflowError", text: "a sum in cum_sum of ${x.shown()} doesn't fit ${ty.name()}" } }
-        let part = st.add(base.Table { fields: [field.clone()], blocks: move blocks })
-        return f.attach(move part, 0, field)
+    match role {
+        .Shift => shift(mut f, mut st, x, args[1], options, at, order)?,
+        .Reduce(.First) => pick(mut f, mut st, x, .First, [], at, order)?,
+        .Reduce(.Last) => pick(mut f, mut st, x, .Last, [], at, order)?,
+        .Filled(before) => {
+            let most = match options[0] { .Null => std.u64.MAX, .Int(k) => std.num.max(k, 0i64).to_u64(), _ => fail garbled() }
+            let has = lower(mut f, call("is_not_null", [args[0].clone()]))?
+            let y = typed(mut f.prog, has)?
+            pick(mut f, mut st, x, if before { .Before(most) } else { .After(most) }, [Emit { op: y.op, ty: y.ty, nulls: false }], at, order)?
+        },
+        .Running(how) => fold(mut f, mut st, name, x, how, rows.Around { size: 0, ahead: 0, least: 0 }, at, order)?,
+        .Rolling(how) => fold(mut f, mut st, name, x, how, reach_of(options)?, at, order)?,
+        _ => rank(mut f, mut st, x, options, at, order)?,
     }
+}
+fn reach_of(options: [base.Literal]) -> rows.Around fails { base.Error } {
+    let .Int(size) = options[0] else { fail garbled() }
+    let .Int(least) = options[1] else { fail garbled() }
+    let .Bool(center) = options[2] else { fail garbled() }
+    if size < 1 { fail base.Error { class: "ValueError", text: "window_size must be at least 1, not $size" } }
+    if least < 1 || least > size { fail base.Error { class: "ValueError", text: "min_samples must be from 1 to window_size, which is $size, not $least" } }
+    let n = size.to_u64()
+    rows.Around { size: n, ahead: if center { (n - 1) / 2 } else { 0 }, least: least.to_u64() }
+}
+@inline(never)
+fn fold(mut f: Flow, mut st: Store, name: str, x: Val, how: rows.Folding, reach: rows.Around, at: Option<u64>, order: Ordering) -> Val needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let adds = how is .Sum || how is .Mean
+    let time = x.ty is .Date || x.ty is .Datetime || x.ty is .Duration
+    if (!adds && (x.ty.kind() is .Text || x.ty is .Other)) || (how is .Mean && time) { fail base.unsupported("$name of ${x.shown()} isn't supported yet") }
+    let made: Option<base.Type> = if adds { reduced(if how is .Sum { .Sum } else { .Mean }, x.ty) } else { .Some(x.ty) }
+    let .Some(ty) = made else { fail no_reduce(name, x) }
+    let field = base.Field { name: x.about.clone(), ty, note: if adds { "" } else { x.note.clone() } }
+    if st.dry { return f.add_lane(field, x.about) }
+    let y = if adds { as_number(mut f.prog, x) } else { x.clone() }
+    let stacks = order.pile(f, st, [Emit { op: y.op, ty: y.ty, nulls: false }])?
+    let course = rows.Course { g: grouping(f, st, at), by: order.by, stacks }
+    let .Some(blocks) = rows.folded(how, reach, y.ty, ty, course)? else { fail base.Error { class: "OverflowError", text: "a sum in $name of ${x.shown()} doesn't fit ${ty.name()}" } }
+    let part = st.add(base.Table { fields: [field.clone()], blocks: move blocks })
+    f.attach(move part, 0, field)
+}
+@inline(never)
+fn rank(mut f: Flow, mut st: Store, x: Val, options: [base.Literal], at: Option<u64>, order: Ordering) -> Val needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let .Text(method) = options[0] else { fail garbled() }
     let .Bool(down) = options[1] else { fail garbled() }
     let ties: rows.Ties = match method {
@@ -223,14 +354,22 @@ fn window(mut f: Flow, mut st: Store, n: Node, at: Option<u64>) -> Val needs { s
     if x.ty is .Other { fail base.unsupported("column \"${x.about}\" has a type that platelet can't rank yet") }
     let field = base.Field.of(x.about, if ties is .Average { .Float64 } else { .Int64 })
     if st.dry { return f.add_lane(field, x.about) }
-    let by = rows.By { ty: x.ty, down, last: true }
-    let stacks = pile(f, st, [by], [Emit { op: x.op, ty: x.ty }])?
+    let by: Vec<rows.By> = [rows.By { ty: x.ty, down, last: true }]
+    let keys: Vec<Emit> = [Emit { op: x.op, ty: x.ty, nulls: false }]
+    if ties is .Ordinal {
+        for i in 0..order.by.len() {
+            by.push(order.by[i])
+            keys.push(order.keys[i])
+        }
+    }
+    let stacks = pile(f, st, by, keys)?
     let part = st.add(base.Table { fields: [field.clone()], blocks: rows.rank(ties, by, grouping(f, st, at), stacks)? })
     f.attach(move part, 0, field)
 }
 
 /// Picks other rows of a column. What fills the gaps is a row of its own behind the others.
-fn shift(mut f: Flow, mut st: Store, x: Val, with: Node, options: [base.Literal], at: Option<u64>) -> Val needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+@inline(never)
+fn shift(mut f: Flow, mut st: Store, x: Val, with: Node, options: [base.Literal], at: Option<u64>, order: Ordering) -> Val needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let .Int(n) = options[0] else { fail garbled() }
     let fill = lower(mut f, with)?
     let .Some(l) = fill.lit else { fail base.unsupported("shift can only fill with a value, not with ${fill.shown()}") }
@@ -240,7 +379,13 @@ fn shift(mut f: Flow, mut st: Store, x: Val, with: Node, options: [base.Literal]
     }
     let field = base.Field { name: x.about.clone(), ty: y.ty, note: y.note.clone() }
     if st.dry { return f.add_lane(field, x.about) }
-    let list = rows.shifted(n, grouping(f, st, at))?
+    if at is .None && order.by.len() == 0 {
+        let part = column_part(f, mut st, y, field)?
+        let gap = gap_part(f, mut st, z, field, std.num.min(n.unsigned_abs(), f.rel.rows))
+        return f.attach(moved(mut st, move part, move gap, n >= 0), 0, field)
+    }
+    let stacks = order.pile(f, st, [])?
+    let list = rows.picked(.Shift(n), rows.Course { g: grouping(f, st, at), by: order.by, stacks })?
     let part = column_part(f, mut st, y, field)?
     if f.prog.ops[z.op].act is .Constant { word, text, null } {
         if !(l is .Null) && !null {
@@ -258,6 +403,50 @@ fn shift(mut f: Flow, mut st: Store, x: Val, with: Node, options: [base.Literal]
     part.picked = .Some(st.list(move list))
     f.attach(move part, 0, field)
 }
+/// So many rows of the constant `z`.
+fn gap_part(f: Flow, mut st: Store, z: Val, field: base.Field, rows: u64) -> Part {
+    let blocks: Vec<base.Block> = []
+    let left = rows
+    while left > 0 {
+        let n = std.num.min(left, base.BLOCK)
+        let c = base.Column.sized(field.ty, n)
+        if f.prog.ops[z.op].act is .Constant { word, text, null: false } {
+            if field.ty.kind() is .Text {
+                let (v, heap) = base.view_of_text(text)
+                for i in 0..n { c.put_text(i, v, heap) }
+            } else {
+                let words: Vec<u64> = Vec.filled(n, word)
+                let places: Vec<u32> = [i.to_u32() for i in 0..n]
+                c.put(words, places)
+            }
+        } else { for i in 0..n { c.set_null(i) } }
+        blocks.push(base.Block { rows: n, cols: [move c] })
+        left -= n
+    }
+    st.add(base.Table { fields: [field.clone()], blocks: move blocks })
+}
+/// All rows a few places further `down` or up, without a copy: blocks have other edges, and `gap` stands where no row came to.
+fn moved(mut st: Store, move part: Part, move gap: Part, down: bool) -> Part {
+    let (rows, lost) = (part.count(), gap.count())
+    if lost == 0 { return part }
+    let r = Rel.of(move part)
+    r.slice(mut st, if down { 0 } else { lost }, rows - lost)
+    let (first, second) = if down { (move gap, r.parts[0].clone()) } else { (r.parts[0].clone(), move gap) }
+    base.append<u64>(mut first.rows, second.rows)
+    base.append<Piece>(mut first.pieces, second.pieces)
+    first
+}
+/// The values of a column from other rows of the same group.
+@inline(never)
+fn pick(mut f: Flow, mut st: Store, x: Val, how: rows.Pick, more: [Emit], at: Option<u64>, order: Ordering) -> Val needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let field = base.Field { name: x.about.clone(), ty: x.ty, note: x.note.clone() }
+    if st.dry { return f.add_lane(field, x.about) }
+    let stacks = order.pile(f, st, more)?
+    let list = rows.picked(how, rows.Course { g: grouping(f, st, at), by: order.by, stacks })?
+    let part = column_part(f, mut st, x, field)?
+    part.picked = .Some(st.list(move list))
+    f.attach(move part, 0, field)
+}
 /// A column of all rows in their order, by itself.
 fn column_part(f: Flow, mut st: Store, v: Val, field: base.Field) -> Part needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let lane = f.lane_at(v.op)
@@ -266,7 +455,7 @@ fn column_part(f: Flow, mut st: Store, v: Val, field: base.Field) -> Part needs 
         let p = f.rel.parts[at.shelf]
         if p.picked is .None { return Part { width: 1, rows: p.rows.clone(), pieces: [p.pieces[b * p.width + at.column] for b in 0..p.rows.len()], picked: .None } }
     }
-    let made = keep(f, st, [Emit { op: v.op, ty: v.ty }], [field.clone()], ALL)?
+    let made = keep(f, st, [Emit { op: v.op, ty: v.ty, nulls: false }], [field.clone()], ALL)?
     st.add(move made)
 }
 
@@ -293,7 +482,7 @@ fn unique(mut f: Flow, mut st: Store, args: [Node], options: [base.Literal]) nee
     f.numbers = []
 }
 fn different<K: rows.Key + std.Copy + std.Storable>(f: Flow, st: Store, outs: [Emit], stays: rows.Stays) -> Vec<u32> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    with_input<Vec<u32>>(f, st, outs, false) { g, s => try {
+    with_input<Vec<u32>>(f, st, outs, .Coarse) { g, s => try {
         let sink = rows.Number.new<K>(outs.len(), f.rel.rows)
         let parts = run<rows.NumberWorker<K>, rows.Numbered<K>, rows.Number<K>>(g, s, sink, 0, s.units())?
         rows.distinct<K>(sink, parts, stays)?

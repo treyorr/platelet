@@ -1,0 +1,82 @@
+/// Group-bys by several keys that seldom repeat. To pack the keys of such a group-by writes all of them, and moves them around with the rows. Here rows are grouped by a
+/// hash of their keys instead, which is one number, and keys stay where they are. Two rows with the same hash have most likely the same keys, and
+/// every such pair is looked up afterwards. If one of them differs after all, the caller starts again with packed keys.
+namespace rows
+
+/// Groups by the first `keys` lanes, and is otherwise like `to`, which groups by the hash.
+pub struct Hashing { pub to: Group<u64>, pub keys: u64 }
+pub struct HashingWorker { to: GroupWorker<u64>, hashes: Vec<u64>, loaded: Vec<base.Register> }
+
+/// Two rows of the input with the same hash.
+@derive(Copy)
+pub struct Alike { pub a: u32, pub b: u32 }
+
+impl base.Sink<HashingWorker, Part<u64>> for Hashing {
+    fn start(s: Hashing) -> HashingWorker { HashingWorker { to: base.Sink.start<Group<u64>>(s.to), hashes: Vec.filled(base.BATCH, 0), loaded: [base.Register.new() for _ in 0..s.keys] } }
+    fn open(s: Hashing, mut w: HashingWorker, unit: u64) { base.Sink.open<Group<u64>>(s.to, mut w.to, unit) }
+    fn take(s: Hashing, mut w: HashingWorker, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } {
+        for x in mut w.hashes { x = s.to.seed.b }
+        for k in 0..s.keys {
+            load_key(lanes[k], n, false, mut w.loaded[k])
+            let flags = key_flags(lanes[k], w.loaded[k])
+            if lanes[k].ty.kind() is .Text { hash_more<base.View>(val_views(lanes[k], w.loaded[k], n), lanes[k].heap, flags, s.to.seed, mut w.hashes.slice_mut(0, n)) }
+            else { hash_more<u64>(Key.key_slice<u64>(lanes[k], w.loaded[k], n), [], flags, s.to.seed, mut w.hashes.slice_mut(0, n)) }
+        }
+        // Rows are grouped by the hash instead of the keys.
+        let key = base.Lane {
+            ty: .UInt64, rows: n, kept: n, held: .Words, sel: lanes[0].sel[0..0], valid: lanes[0].sel[0..0], width: 0, bytes: [], words: w.hashes.view_of()[0..n],
+            views: lanes[0].views[0..0], heap: [], codes: lanes[0].codes[0..0], dict: 0,
+        }
+        let all: Vec<base.Lane> = [base.Lane { rows: n, ..(if i == 0 { key } else { lanes[s.keys + i - 1] }) } for i in 0..lanes.len() - s.keys + 1]
+        base.Sink.take<Group<u64>>(s.to, mut w.to, all, n, expected)?
+    }
+    fn close(s: Hashing, mut w: HashingWorker) -> Part<u64> fails { base.Error } { base.Sink.close<Group<u64>>(s.to, mut w.to)? }
+}
+/// Works another key into hashes. Null has a hash of its own.
+@inline(never)
+@overflow(wrap)
+fn hash_more<K: Key + std.Copy>(keys: [K], heap: [u8], valid: [u64], seed: base.Seed, mut out: [u64]) requires keys.len == out.len {
+    for i in 0..keys.len() {
+        let x = if valid.len() == 0 || set(valid, i) { Key.hash<K>(keys[i], heap, seed) } else { seed.a }
+        out[i] = mix(out[i] ^ x, seed.b | 1)
+    }
+}
+
+/// Notes the groups that rows of a unit joined. `seen` has the first row of each group among all rows, and gets those of new ones.
+@overflow(wrap)
+fn note_alike(ids: [u32], rows: [u32], start: u32, mut seen: Vec<u32>, mut alike: Vec<Alike>) {
+    for i in 0..ids.len() {
+        let g = ids[i].to_u64()
+        let row = rows[i] + start
+        if g == seen.len() { seen.push(row) } else { alike.push(Alike { a: seen[g], b: row }) }
+    }
+}
+
+/// Whether the first half of the lanes has the same values as the second, row by row.
+pub struct Same {}
+pub struct SameWorker { a: base.Register, b: base.Register, same: bool }
+impl base.Sink<SameWorker, bool> for Same {
+    fn start(s: Same) -> SameWorker { SameWorker { a: base.Register.new(), b: base.Register.new(), same: true } }
+    fn open(s: Same, mut w: SameWorker, unit: u64) { w.same = true }
+    fn take(s: Same, mut w: SameWorker, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } {
+        let half = lanes.len() / 2
+        for k in 0..half {
+            if !w.same { return }
+            let (x, y) = (lanes[k], lanes[half + k])
+            load_key(x, n, false, mut w.a)
+            load_key(y, n, false, mut w.b)
+            let (p, q) = (key_flags(x, w.a), key_flags(y, w.b))
+            w.same = if x.ty.kind() is .Text { all_same_keys<base.View>(val_views(x, w.a, n), x.heap, p, val_views(y, w.b, n), y.heap, q) }
+                else { all_same_keys<u64>(Key.key_slice<u64>(x, w.a, n), [], p, Key.key_slice<u64>(y, w.b, n), [], q) }
+        }
+    }
+    fn close(s: Same, mut w: SameWorker) -> bool fails { base.Error } { w.same }
+}
+@inline(never)
+fn all_same_keys<K: Key + std.Copy>(a: [K], ah: [u8], p: [u64], b: [K], bh: [u8], q: [u64]) -> bool requires a.len == b.len {
+    for i in 0..a.len() {
+        let (x, y) = (p.len() == 0 || set(p, i), q.len() == 0 || set(q, i))
+        if x != y || (x && !Key.same<K>(a[i], ah, b[i], bh)) { return false }
+    }
+    true
+}

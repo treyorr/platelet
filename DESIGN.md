@@ -25,7 +25,7 @@ What is still open in Polars 2.2.0, and what we do instead:
 | `max` skips NaN although NaN compares greater than infinity | NaN is the largest float, everywhere |
 | `median()` and `quantile(0.5)` disagree | Both interpolate linearly |
 | Some aggregations silently leave the streaming engine | `explain()` prints the plan that runs, and marks steps that hold all rows |
-| 46.6 MB download, 155 MB installed, about 80 ms to import | 1.9 MB, 4.1 MB, about 2 ms |
+| 46.6 MB download, 155 MB installed, about 80 ms to import | 2.1 MB, 4.5 MB, 2 to 3 ms |
 
 ## 2. The Python surface
 
@@ -44,6 +44,7 @@ as a table.
 ```
 select  with_columns  filter  group_by(...).agg  group_by(...).len  join  sort  unique  head  tail  slice
 drop  rename  collect  explain  schema  columns  to_dict  rows  item  to_numpy
+unpivot  describe
 write_parquet  write_csv  sink_parquet  sink_csv
 ```
 
@@ -63,7 +64,8 @@ bytes, and we read them where they are.
 ```
 alias cast  filter unique  sum mean min max count len n_unique std var median quantile first last
 is_null is_not_null is_nan is_in is_between fill_null fill_nan abs round clip
-over shift cum_sum rank
+over shift diff pct_change forward_fill backward_fill cum_sum cum_min cum_max cum_count rank
+rolling_sum rolling_mean rolling_min rolling_max
 str: contains starts_with ends_with replace replace_all slice to_lowercase to_uppercase strip_chars len_chars to_date
 dt:  year month day hour weekday truncate
 ```
@@ -111,7 +113,7 @@ is a column name, keyword arguments included: `select(total="revenue")` renames.
 - A bare column in `agg` raises: there is no list type to return.
 - An inner or left join drops each right key that is a plain column. Polars does so only if all keys of both sides are.
 - Join keys of two float widths raise: 0.1 as `Float32` never equals 0.1 as `Float64`.
-- `how="right"` raises, with the hint to swap the frames.
+- `unpivot` needs a column, since there is no type for no values, and refuses numbers beside text.
 - A broken `validate` raises at `collect()` and names the keys. Null keys count only with `nulls_equal`.
 - Timestamps in milliseconds are read as microseconds. Nanoseconds are too if nothing is lost, and raise `CastError` otherwise.
 - CSV values with leading zeros are text.
@@ -163,10 +165,12 @@ engine/rows       operators that need many rows at once: group tables, join, sor
 engine/scalar     functions from values to values: arithmetic, comparison, logic, cast, text, time
 engine/parquet    Parquet reader and writer
 engine/csv        CSV reader and writer
+engine/zstd       a decoder for the zstd frames of Parquet pages, and an encoder for pages of numbers
+engine/lz         an encoder for LZ4 blocks
 engine/base       types, columns, batches, bitmaps, text views, errors, files, workers, the scan of tables in memory
 ```
 
-`base` depends on nothing, `ffi` on `exec`, `exec` on the rest; the four in the middle know only `base`. Each is a
+`base`, `zstd` and `lz` depend on nothing, `ffi` on `exec`, `exec` on the rest; the four in the middle know only `base`, and `parquet` also `zstd` and `lz`. Each is a
 Blood package, so a type error in one doesn't stop work on another, and none but `ffi` declares foreign functions,
 so the compiler refuses unsafe code everywhere else. `engine/CONTRACT.md` lists what a package may use of another. The CSV
 package is called `platelet.csv`, because `csv` is Blood's own.
@@ -177,7 +181,13 @@ use ctypes, because it is about seven times slower per call and has to import a 
 
 **Platforms.** macOS 15 on arm64, and Linux with glibc 2.28 on x86-64 and arm64. CI builds each wheel and runs the whole suite on it. The Linux
 wheels are built in `manylinux_2_28` containers, since that sets the oldest glibc, and linked with LLD, which makes them smaller than GNU ld does.
-`tests/guard.py` holds what a release must keep: a wheel of at most 2.2 MB, an import that adds little to starting Python (about 2 ms on a
+
+**Size.** Blood has one level of optimization for a library, and the kernels need `-O3`. About a fifth of the code runs once per query or less: the parser of regular
+expressions, the bindings, the footer of a Parquet file, what starts the workers of a step and ends a unit, the runtime's sorts. `small_cc.py` stands between Blood and Clang and marks those functions `minsize optsize`
+in the LLVM IR that Blood hands over as text. It names them by package and function. A name that no longer matches costs size, never correctness. The planner isn't among them: queries
+of a few thousand rows spend most of their time in it.
+
+`tests/guard.py` holds what a release must keep: a wheel of at most 2.2 MB, an import that adds little to starting Python (2 to 3 ms on a
 laptop; the limit is 10 ms on Linux and 25 ms on macOS, whose CI runners vary), and no library but the system's C library. Nothing is measured for speed on Linux yet.
 
 **Old processors.** Blood compiles for x86-64-v3, and on Linux arm64 for ARMv8.2 with dot product. An older processor would end Python with
@@ -202,7 +212,8 @@ Utf8View structs over one data buffer. `pkg/arrow` isn't used: it has no C Data 
 All of it is held as bytes, so a scan can't tell our memory from anyone else's: it takes a `ColumnView`, which is byte
 slices and the bit where the first row is. `ffi` makes those slices from addresses, and holds the owner until the query is
 done. Numbers from Arrow are scanned where they lie. Text is too when it comes as views over one data buffer; text behind
-offsets or in many buffers is gathered into one on the way in, and only what doesn't fit its view takes room there.
+offsets or in many buffers is gathered into one on the way in, and only what doesn't fit its view takes room there. A text that fits its view is
+changed, joined and cut there, as two words, if all of its bytes are ASCII.
 
 **In flight, there are only four kinds of values.** A batch holds signed integers, dates, times and Booleans as `i64`, unsigned
 integers as `u64`, floats as `f64`, and text as views. Loading widens and storing narrows. So a kernel is written for
@@ -270,6 +281,12 @@ expression keep what needs room in functions of its own, and a level costs about
 and the rules are written once. `collect()` too first applies the steps dry, then goes back over them to see which columns
 each needs, and then runs them without the others. `explain()` prints what the dry run did.
 
+**`explain(analyze=True)` is the same run with a log.** `evaluate` tells the store when a step begins and ends. One line runs at a time, and gets the time and the
+memory peak since the last change, so a join's time is without its other side's, and all lines add up to the whole. Steps that only add to the program take no time, and
+their rows aren't known until something runs it: the flow remembers their lines, and the workers count the rows that a unit reads and those that pass, once per unit and only
+if there is a log. Nobody counts what passes the first of two filters, since tests run column by column, so that one has no number. A frame that ran early, to
+test another one for a later join, is listed under the join that it ran in. Clock and peak come from `base.Caller`, so the engine still declares no FFI.
+
 **`filter` and `unique` of an expression** change how many values there are, which no kernel does. So `filter` is allowed only inside an
 aggregate, and becomes a `when` before anything runs: aggregates skip its nulls. `n_unique` counts null, so there the one null too many is
 taken off. `unique` must be the whole `select`, and is then a step.
@@ -279,22 +296,29 @@ and are gathered by whichever step reads them next, a batch at a time. Large sor
 after a sort gathers only the columns it tests.
 
 A result that is only picked from tables is written column by column straight to its place, a unit at a time, and not through the
-buffers of a batch. That takes a third off the time of a wide join. If a table lies in blocks of 131,072 rows, as ours do, the number of a row tells its block. Arrow's blocks
+buffers of a batch. If it has fewer blocks than there are workers, each column of a block is a task of its own. That takes a third off the time of a wide join. If a table lies in blocks of 131,072 rows, as ours do, the number of a row tells its block. Arrow's blocks
 have any length, so that has to hold for all of them, and the last may only be shorter.
+
+**Picks from all over a long column** (`engine/base/regions.blood`) read a line of memory for each value, and have lost the line again when the next one needs it. From a million picks and 32 MB
+of column on, they are sorted by regions of 65,536 rows first. One worker takes all values of a region while it is in its cache, and another puts those of 32,768 rows in their places.
+Whether picks are far apart is seen from a sample of them.
 
 A sink is a trait. A source can't be one, because Blood's traits are pure and a source reads files. So every source has
 the same few functions, and `exec` holds a tag and picks the source once per batch and column, which costs nothing
 measurable. If units fail, the error of the first one in input order is raised, whatever the timing.
 
 **Units and batches.** The input is cut into fixed *units* of 262,144 rows or fewer: large row groups are cut and small
-ones joined. An input of less than 2 million rows gets smaller units, down to 32,768 rows, so that it still has about eight to sixteen. 32 of them made reading
-Parquet faster yet, but took group-bys of a million rows in memory up to twice as long, because the groups of all units have to be combined. Workers take units from an atomic cursor, which keeps the slower efficiency cores busy without making the
+ones joined. Smaller inputs get smaller units, down to 32,768 rows, so
+that they still have about eight. In a scan of files that only filters, joins or folds, small units cost next to nothing, and there it is about 32. A group-by has to combine the
+groups of all units: with 32 of them it took up to twice as long for a million rows. Tables in memory can be cut anywhere, so a small one is cut into units of down to
+8,192 rows to get its eight. Workers take units from an atomic cursor, which keeps the slower efficiency cores busy without making the
 fast ones wait. Inside a unit, work runs on *batches* of up to 16,384 rows in buffers each worker reuses, because writing
 10M fresh rows costs two to three times as much as writing the same rows through a reused buffer. A Parquet batch never
 crosses a page, so it is either all dictionary codes or all plain values. What a unit produces is combined in input
 order, so results, float sums included, don't depend on threads.
 
-**Results come in blocks of 131,072 rows**, half a large unit, at the same rows in every column that is computed from the same table. Parquet
+**Results come in blocks of 131,072 rows**, half a large unit, at the same rows in every column that is computed from the same table. Those of a `group_by` with
+fewer than 4M groups are smaller, down to 16,384 rows, so that every worker has one to fill. Parquet
 files get row groups of a whole unit.
 
 **Freed memory stays for the next query.** The result of a join of 10M rows with ten columns is a gigabyte, and writing to that much new memory takes
@@ -312,11 +336,24 @@ What a query has freed may be of no use for the rest of it: small arrays when it
 peak at 525 MiB instead of 390. So a request also gets a buffer one size larger, and when new memory is needed, leftovers are unmapped until all buffers
 together are within an eighth of the most that was ever in use at once.
 
+**Zstd has its own decoder.** Half of the CPU time of PDS-H at scale factor 10 went into the loop over zstd sequences. What limits that
+loop is waiting, not work: which table entries describe the next sequence is only known after three lookups for this one. `engine/zstd` keeps
+that chain short and does the rest beside it, without a branch on anything that the data makes unpredictable. It takes 15 to 30% less time
+than Blood's decoder, and about half of libzstd's. It decodes a single frame without a dictionary and checks the checksum if there is one.
+Anything else, damage included, goes to Blood's decoder, which then gives the result or the error. So an error has one source, and
+the fast loop only has to notice that something is wrong. The tests hold the two against each other on whole and on damaged frames.
+
 **Cuts follow pages.** A unit that starts inside a page decompresses the page again, which once cost a file with one large
 page six times what Polars took. So the page headers of a row group that will be cut are read once, in parallel, and cuts go
 where pages end. The pages of different columns need not end together, and in files that Polars writes they never do. A
 strict rule would make such a row group one unit. So a cut may split pages that hold at most 64 KiB more than a quarter of
 what the unit reads. Where there is no such place, the unit grows, up to 2^30 rows.
+
+**Pages that several units need are opened first.** Following pages leaves a table of 150,000 rows in one or two row groups with one or two units, and most
+cores with nothing to do. So if a scan would get fewer than eight units and its columns take at most 64 MiB, it is cut evenly, into units of 16,384 rows or more.
+Its pages are decompressed before that, in parallel and the largest first, and all units read them. The columns that conditions test come first, and a page of another
+column is opened only if a row in it passed. A page that can't be opened is left to the unit that reads it, which reports the error as usual. Larger scans don't
+do this: a page that a worker has just decompressed is still in its cache, and one that was opened early isn't.
 
 **Hashes are seeded.** Every hash of user data mixes in a random number drawn once per process, and maps by name use
 SipHash with the same seed. Otherwise a file could be made whose keys all collide: 200,000 of them took 10 seconds. Results,
@@ -335,8 +372,23 @@ Any other test that reads one column, such as `contains`, is also done once per 
 the batch: the machine computes with the entries, and a null behind them, in place of rows. If the test fails for an entry, the rows are tested
 after all, because a filter before may have dropped all that have it.
 
+**`contains` searches a batch at once.** Its texts mostly lie one after another in the same buffer. If they do, in order and filling at least half of it, one search runs over
+the buffer and each hit is assigned to its row; a hit that reaches across the end of a text doesn't count. A search in each text by itself spends most of its time on
+starting. The one search compares three bytes of the literal at 64 places at a time, and never starts anew after a hit. With two bytes, as is usual, prose has too many
+places that look right: one order comment in five has the `p.c` of "special" in a word such as "packages". A pattern of nothing but literals with `.*` between them needs no regular expression engine: it asks for the literals in this order on one line.
+
+**A count needs no values.** If all that is asked of a joined column is how many of its values aren't null, the row list of its side already tells, as long as the
+column itself has no nulls. Then no value is fetched.
+
+**What runs for every row has no branch and no chain.** A verdict that is right for six rows of ten can't be predicted, and an addition that waits for the one before
+takes four or five cycles instead of a quarter. So dictionary codes are unpacked eight at a time with byte shuffles, their verdicts are joined as a tree, the bits of
+a second test are spread over the rows that the first one left with shifts, and a join's bitmap answers with bits, not with rows. If a unit has
+at most 64 groups, each has eight states that rows take in turns within a batch, and rows are counted once for all aggregates that need it. That changes
+the order in which floats are added, so it depends on the number of rows and groups alone.
+
 **Expressions** compile to a short program over batch registers. An operation that can fail
-reports the rows where it did, and they count only if the row is still selected and `when/then` chose that branch.
+reports the rows where it did, and they count only if the row is still selected and `when/then` chose that branch. Integers that fit 32 bits, which
+one pass finds out as it multiplies, are multiplied several at a time; no processor of ours does that with 64 bits.
 
 **Group-by.** A single key that isn't text is a word, and a single text a view. Several keys are packed into one text of a few bytes
 per value, so there are two kinds of tables whatever the keys. A unit aggregates into its own small table. If its keys turn out mostly
@@ -348,11 +400,54 @@ table only says which unit that was.
 Whole numbers within a range of 65,536 in a unit's first batch find their group in an array and aren't hashed. The unit goes over to hashing, and puts the groups it has into
 the index, once a key is outside of that range or comes as a dictionary code. Until then the index knows nothing of the array's groups.
 
+**Keys that ascend** are common: rows come sorted by an order's number, or in the order of time. As long as each key of a unit is at least as large as the one
+before it, a group is told from the last one by a comparison, without array or hash, and the unit is never given up. A batch that breaks the order is undone and goes the
+usual way. If the keys of the units lie in ranges that don't overlap, sorted inside or not, two units share a group only where one range ends and the next begins. Only those groups are
+combined, and every unit writes its own to the result, which is first-seen order already, and frees them. Query 18 of PDS-H has 15M such groups at scale factor
+10; it takes less than half of the time and memory that it took with partitions. A null key, a text or several keys rule this out.
+
 Packing several keys is slow, so a unit first numbers the values of each key by itself. The numbers are the digits of a code that finds
 the group in a list, and only a new group is packed. If more than 262,144 codes are possible, the unit packs from there on.
 
+**Integers that lie close together** need no table. If the only key is an integer column in memory, one pass finds its least and greatest value, which takes a tenth of the time that the group-by saves.
+Every unit then has a slot for each number between them, and the units are combined slot by slot, with several additions in one instruction, instead of by looking up every group of every unit. It takes a third of the time with
+60,000 numbers. It is done for more than 8,192 numbers, as fewer fit the array above just as well, and while the slots of a unit don't take more room than two words for each of its rows, since empty slots
+cost as much as others. If the first rows have less than half of the range, then keys that are alike lie together, most slots of a unit would be empty, and it isn't done either.
+
+**Keys that some rows tell.** Other single keys, texts above all, get slots too if a look at the first rows finds nearly all of them. How often keys repeat among 16,384 rows says about how many there are;
+a second look, with five rows for each, collects them in one table, which all units look keys up in. One that isn't there belongs to the unit alone, and is combined with those of the others the usual way.
+Before, a unit with that many keys gave up its table and sorted its rows by the hash of their keys, which writes every key and value twice. Texts of 28 bytes and 30,000 keys now take 0.28 of the time, short ones
+0.45, and other integers 0.6. It is done from 2^20 rows on, for more than 8,192 keys, and up to one key for 50 rows if it is a text or 128 if it isn't: with more, the tables of all processors outgrow their caches. If the second look
+finds clearly more keys than the first made likely, some are rare or come late, and it isn't done.
+
+Numbering the rows by such a key, for windows, medians and `unique`, uses the same slots: a group's number is how many first rows come before its own.
+
+**Tables that go on.** Counts, sums of integers, and the least and greatest integer are the same in whatever order the rows come. If a group-by asks for nothing else, a worker keeps its table for the next unit it
+gets, and hands it over at the end. With 10,000 groups in 40 units, combining the units was a quarter of the work. The table remembers which rows were whose, so a group's first row is known by its unit as before,
+and nothing shows who had which unit. It is handed over early if fewer than 16 rows a group have come, if a unit brings half as many new groups as there were, or if it has to be given up. Sums of floats depend on the
+order, and are still made unit by unit.
+
+**Several keys that seldom repeat** (`engine/rows/hashed.blood`) cost the most when they are packed: each row's keys are written, moved to a partition and compared. From a million rows
+in memory on, a sample says whether fewer than about half of the keys come twice. Then rows are grouped by a hash of 64 bits, and the keys stay where they are. Rows that share a hash are written
+down as pairs, and once the groups are there, the keys of every pair are compared. If two differ, which the seed makes as good as impossible to provoke, the groups are thrown away and the keys packed.
+
+**The first look.** As long as a table has at most 512 groups, a key is compared with the last one that had its place in an array of 4,096 before the index is asked. That needs a cheaper hash, no tag and
+no loop, and takes half as long. Long texts are left to the index.
+
+A count of rows is kept once for a unit, and counts of values refer to it until their column has its first null.
+
 Sums of integers are 128 bits wide, so only a result can overflow. As long as a unit's values are below 2^32, 64 bits are enough for the
 unit, and it adds with those.
+
+**Keys from a joined table** repeat with its rows. A group-by over a join finds the same customer's name, address and nation again for each of their orders.
+If several keys come from one side of a join, or one that is a text, the rows that the join named are grouped first, each once. That gives every row of
+the side a number, which takes the place of those keys. The result picks the keys from the side by a row of each number, so no text is copied either. It is done
+from 65,536 rows on, if the join named each row twice on the mean, or eight times below 1,048,576 rows. Floats are left out because zeros of both signs are one
+key and the group shows the first of its rows. So are left joins with rows that found nothing.
+
+**Keys of rows in memory** aren't unpacked for the result. If there are several keys or a text, no filter waits, and the rows are in memory, the group-by answers the number of each
+group's first row, and the key columns are the input's columns with a list of those rows, which later steps can narrow further without moving a value. With as many groups as rows that
+takes 0.85 of the time and 0.88 of the memory.
 
 **First-seen order** needs no sort. Every group remembers its first row. Marking those rows in a bitmap makes
 the output position of a group the number of marks before it, and groups inside a partition are already in
@@ -360,28 +455,61 @@ ascending order, so the output is filled in parallel, one chunk at a time.
 
 **Sort.** Every key becomes a number whose unsigned order is the order asked for, nulls and descending included, and as many as fit
 share a word. The rows are cut into ranges of about equal count by their first word, at values found in a sample taken at fixed places,
-and each range is radix-sorted by one worker. A range has 32,768 rows, and down to 2,048 when there are few in all. Rows that tie are ordered by the words after it, and last by position. Text gives
-its first eight bytes, and only ties look at the rest. When there are more rows than the cache holds, up to eight columns of fixed width
-move along with the keys, because gathering them afterwards would read memory at random. A step that keeps only some of the rows
-turns that off.
+and each range is radix-sorted by one worker. A range has 32,768 rows, and down to 2,048 when there are few in all. Rows that tie are
+ordered by the words after it, and last by position. If all keys fit one word, the position fills the bits left, so that the rows of one
+frequent value are shared out as well.
+
+A text key is its rank, if each stack of rows has at most 4,096 different texts and no more than one for four rows. Otherwise it gives
+the eight bytes behind the beginning that all its texts share, and only ties look at the rest. A rank is the whole key, and so are the
+eight bytes if all texts are equally long and end there; then the next keys share the word (`engine/rows/recast.blood`).
+
+When there are more rows than the cache holds, up to eight columns of fixed width move along with the keys, because gathering them
+afterwards would read memory at random. A step that keeps only some of the rows turns that off. If a column is itself a key that fits its word, it is read back from there.
+That holds for floats as well, unless some of them are equal and have other bits, as zeros and NaNs can: then those floats are kept beside their words. If all columns
+that anyone needs move along, nobody writes down the numbers of the rows.
+
+A word finds its range in a list of 16,384 pieces of the span between the first cut and the last, and at most three comparisons after it. If more cuts than that are in one
+piece, it goes down a tree instead.
+
+If only the first rows are asked for, up to 16,384 and a sixty-fourth of all, only rows that may be among them are sorted (`engine/rows/front.blood`). So many rows of a sample
+taken over the whole input give a bound to begin with, and each worker lowers its own as it finds better rows. Only the first key is looked at; ties stay in, unless there is
+no other key and enough rows come before. The bound changes how many rows are sorted, and never which come out.
 
 **Windows.** `over` moves inwards to the aggregates and windows it is around. The rows are numbered by group, in the order in which
 groups first appear; windows with the same keys share the numbers. An aggregate over groups is a group-by whose result is not copied to
-the rows: the numbers are a list of picked rows into it. A shift is a list of picked rows too. Ranks and running sums sort the rows by group
-(ranks by value within it) and bring the results home. Medians, quantiles and counts of different values can't be kept in a group
-table as rows come by, so `group_by` uses the same numbers for them, and holds the rows in memory.
+the rows: the numbers are a list of picked rows into it. A shift within groups is a list of picked rows too, and so are filled gaps, and `first` and `last`
+with an `order_by`. A shift of all rows copies nothing: the blocks of the column get other edges, and a block of the fill value stands where no row came to. Ranks and folds of rows sort the rows by group (ranks by value within it) and bring the results home. `order_by` is nothing but more
+keys of that sort, behind the group's number. Medians, quantiles and counts of different values can't be kept in a group
+table as rows come by, so `group_by` uses the same numbers for them, and holds the rows in memory. A quantile of more than 262,144 rows without groups isn't found by a sort either:
+a sample gives two values that it almost surely lies between, one pass counts what is below them and keeps what is between, and only that is sorted. If the counts say that
+it lies elsewhere, the sort does it after all (`engine/rows/middle.blood`).
 
-**Different values** are pairs of a group's number and a value; texts and floats are numbered first. The pairs are split into partitions, and
+**Rolling windows.** Sums of integers are 128 bits wide and let a row go by subtracting it, so a sum that fits is right
+whatever is beside it. That doesn't work for floats, where what was rounded off stays off and a NaN never leaves, nor for the smallest or largest value. Windows of up to 8,192
+rows are put together there: those of two rows from single rows, those of four from two of two, and so on, one pass for each time they double. An extreme then takes two that
+overlap, a sum those that add up to the size. A pass does the same to every row, so the machine does several rows at a time. For longer windows the
+rows are cut into runs as long as the window. A window is then the end of one run, folded from its last row backwards, and the start of the next, folded forwards, which takes
+three steps per row whatever the size.
+Rows as they lie are done in lots side by side, each with the rows around it that its windows reach. The lots depend on the number of rows and the size of the
+window and not on the threads, so floats are rounded the same way every time. Running sums of floats are the only ones that one thread does alone.
+
+**Different values** are pairs of a group's number and a value. Texts are numbered first, and floats get one pattern of bits for both zeros and one for every NaN. Without groups, the different texts are found as `unique` finds
+them. The pairs are split into partitions, and
 a table of each, small enough for the cache, keeps the first of equal ones. Groups that follow each other share a partition, which then
 counts them alone. If one group has more than a sixteenth of the rows, the hash of the pair decides instead, so that a large group is
 split too.
 
 **Unique** numbers groups the same way, and keeps the first or last row of each. The rows that stay are a picked list in input order.
 
-**Join.** The right side is indexed and the left one looks its keys up, whichever is larger: that gives the order for free, and is
-faster than Polars asked for the same order. Integer keys that lie close together, as ids do, index a table directly. Others are
-hashed with the seed. An index of more than 131,072 keys is cut into shards that fit the cache, built side by side; the left side isn't
-cut. If a key has several rows, their numbers lie next to each other in ascending order.
+**Join.** One side is indexed and the other one looks its keys up. With an index of the right side, the pairs come out by the row on the left and then by that
+on the right, which is the order that a join has. If the left side isn't the larger one and none of its keys repeats, as in `customers.join(orders, ..)`, it is
+indexed instead: each row on the right then finds one row at most, and what the units found is dealt to ranges of left rows and sorted there by counting. That takes a third to
+a half less time than an index of the larger side, and half the memory. Whether keys repeat is seen from 16,384 of them, or at the latest by the index.
+If the right side isn't twice as large and its keys don't repeat either, it stays the one that is indexed, because its index is then as cheap as the sorting.
+Integer keys that lie close together, as ids do, index a table directly. Others are
+hashed with the seed. An index of more than 32,768 keys is cut into shards that fit the cache, built side by side; the side that looks up isn't
+cut. If a key has several rows, their numbers lie next to each other in ascending order. Several integer keys become one if 63 bits have a number for each combination between
+the least and the greatest of each: a word is hashed and compared faster than a row of values, and may index a table.
 
 **Rows that can't match are never held.** If a side is still to be read or filtered when a join comes, the engine guesses how many rows each
 side has: those of the file or frame, times a fixed fraction for each condition. The side with fewer runs first, and if it has lost a fifth
@@ -389,13 +517,25 @@ of its rows or more, its keys become a test for the scan of the other, beside th
 held only as far as the query needs it, and its other columns are decoded only where a key was found. If the right
 side is a plan with joins or groups of its own, the test becomes a filter at that plan's end and moves as any other does, so a `group_by` there never sees rows
 whose groups no one asks for. Of several keys, one that alone tells more than half of the rows is tested first. For integers within 256 places
-for each key, or 8 for each row that asks, the test is a bitmap. A guess can cost time but never changes the result, and it depends on nothing but the plan and the input. The left
+for each key, or 8 for each row that asks, the test is a bitmap. Where the held side is only good for such a test, each unit
+keeps its keys as a bitmap at once if that takes less room than the numbers. A guess can cost time but never changes the result, and it depends on nothing but the plan and the input. The left
 side of a left or full join keeps the rows that match nothing, and `validate` looks at all rows, so those stay. A semi or anti
 join whose left side is the larger one is nothing but such a test, and holds none of its rows.
 
+**Later joins are asked, too.** In `lines.join(suppliers, ..).join(nations.filter(..), ..)` the filter says which suppliers matter, and those which lines, but
+the first join sees neither and would hold all lines. So before a plan runs, the key of each inner or semi join is followed back through the steps before it to the
+frame that it is from. If that frame is still to be read and has at least eight times as many rows as the later join's other side ever had, that side runs
+first. If it has lost a fifth of its rows, its keys become a test of the frame. The later join still runs. The rows left out are those that
+it would have dropped, so nothing in the result changes. A window, a slice, `validate` or a full join in between ends the search.
+
 What comes out is a list of row numbers for each side, and no column is touched until a step reads it. A left join in which every row finds
 at most one has no list for the left. The lists' length is counted before they are allocated, so a join with more rows
-than a `u32` can number fails with `UnsupportedError` at once.
+than a `u32` can number fails with `UnsupportedError` at once. When joins follow each other, the lists of the earlier ones are
+rewritten through the new ones, in parallel pieces of 65,536 rows.
+
+**An order that nobody sees** isn't kept (`engine/exec/loose.blood`). A small left side is found by the rows of the large right one, and the pairs are then put in the order of the left. After that, whatever
+is read from the large side is read from all over it. If a `group_by` without `first` or `last` follows, and then a `sort` by all of its keys, no one can tell in which order the rows came, and
+the pairs stay as the large side has them. The same goes for a `select` of such aggregates. Only the last bits of a float sum may tell the two orders apart, and which one it is depends on the plan and never on the threads.
 
 **Out of core.** Scans, filters, projections and low-cardinality aggregates run in memory that doesn't grow with
 the input. High-cardinality group-by, join builds and sort hold their data, and `explain()` says so. We
@@ -450,21 +590,42 @@ read before the query runs, side by side. Up to 64 files stay open; if there are
 on, since a process may have only 256 files open on macOS. A worker that goes on keeps its buffers, and numbers dictionaries on, because
 a filter remembers what it found in one. A file in memory is a frame with one `UInt8` column, which holds on to Python's object; the plan has its handle.
 
-**Writing.** A sink encodes each unit in the worker that has it, and whoever has the unit that is next writes it, and goes on with
-those behind it that are done. So a file larger than memory can be written, by `write_*` and `sink_*` alike, which are the same functions, and
-its bytes don't depend on the timing. A worker that is ahead of the others by twice their number waits before it begins another
-unit. The file is written beside its target and renamed, so a failure leaves no half-written file and
+**Writing.** A unit leaves text, or a block of columns that is encoded afterwards. Row groups are put together in input order, and each of their
+columns is a task of its own, which moves to whoever has time, so one row group keeps many cores busy and a column's memory is freed as soon as it is encoded.
+What is ready gets its place in the file once the length of everything before it is known, and up to four workers write at the same time, each at its own place:
+one thread writes 1.1 GB/s here, and two to four write 2.0 to 2.6. Workers prefer writing to encoding and encoding to a new unit, which bounds what is
+in memory, and one that is ahead of the others by twice their number does something else or waits before it begins another. So a file larger than memory can be
+written, by `write_*` and `sink_*` alike, which are the same functions, and its bytes don't depend on the timing. The file is written beside its target and renamed, so a failure leaves no half-written file and
 an old one stays as it was, and a query may write to the file it reads. The file is created before the query runs, so that
 a bad path fails first.
 
-A Parquet row group is one unit. Units that a filter left with fewer than 65,536 rows are joined first, by whoever brings the last of them. A column gets a
-dictionary if that takes less room than its values, up to 65,536 entries; one that shows more than 4,096 in its first 16,384
-values isn't tried further. Types are Parquet's logical ones, and Arrow's schema in the footer adds durations and the names
+A unit with 98,304 rows or more left is a Parquet row group. Others are joined first, up to 262,144 rows. A column gets a
+dictionary if that takes less room than its values, up to 65,536 entries. Whole numbers of a small range find their entry in an array, others and text in a hash table. The first 16,384 values tell whether to go on: drawn from 65,536 at random they would show
+about 14,500 different ones, and a column that shows more is given up. If the next 16,384 bring new values just as fast, the column is sorted or nearly so. Then a codec
+makes more of the values themselves (order keys take 2.5 MB with zstd, and 8.7 MB as codes), unless each comes eight times or more.
+Rows that come from a dictionary share the bytes of its entries: a text is copied once per batch and entry, not per row. So the writer
+finds the code of most texts by their views, without a look at the bytes. Types are Parquet's logical ones, and Arrow's schema in the footer adds durations and the names
 of time zones. Least and greatest values are left out for a column with NaN, about which readers disagree, or with text of more than 128
 bytes; zeros are widened to -0.0 and 0.0. Blood's brotli only decompresses, so we don't write it.
 
+Pages of numbers have a zstd encoder of our own, `engine/zstd/pack.blood`. What repeats in them begins where a number begins, or in the middle of one: a whole
+number seen before, its lower half, or the upper bytes of the number just before. So it looks at an eighth or a fourth of the places that a general encoder looks at,
+and runs at 600 to 900 MB/s where std's runs at 320 to 390, mostly with smaller files. Text and dictionary codes go through std's encoder,
+which a finder of our own for text didn't beat. Frames carry no checksum, as Parquet asks for none.
+
+LZ4 has one of our own too, `engine/lz`. A page of numbers is searched at one byte of each number, always the same: which one is tried on the first of them. A
+general encoder begins its next look where the last match ended, and has to wait for that. Here the next number is known, so several are looked at at the same time:
+2.0 to 2.7 GB/s on one core, where liblz4 makes 0.85 and Blood's package 0.65, mostly with smaller output. Text is searched byte by byte, at 640 MB/s where liblz4
+makes 630 and the package 505. Snappy stays with its package, which is as fast on text.
+
+The bytes of a column are encoded where they lie. Only nulls, narrow types and a row group made of several units need a copy. A finished page of 64 KiB or more isn't
+copied again before it is written. Near the end of a file the longest column of each row group goes first, since everybody waits for the last one.
+
 CSV looks as Polars writes it, with quotes only where a value would be read as something else without them. Durations have
-no form there, in Polars neither. Times in a zone other than UTC wait for the time zone database.
+no form there, in Polars neither. Times in a zone other than UTC wait for the time zone database. A column's values are written into cells of 16, 32 or 48
+bytes, 256 rows at a time and each type by a loop of its own, and the rows are then put together from the cells, 16 bytes at once. That takes half
+the time of appending value after value. A float with at most four digits behind the point and 15 in all needs no search for its shortest form, as no other
+float shares those digits. Casts to String use the same cells.
 
 **Reading.** Files are read into worker buffers rather than mapped. Mapping saved less than 10% of the time in the group-by
 benchmarks and added 100 to 190 MiB of peak memory. A mapped file that another process truncates also kills the

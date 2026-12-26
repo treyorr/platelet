@@ -2,7 +2,7 @@
 
 It is the parts of the Polars API that analytical queries are made of, under the same names. `help(pl.scan_parquet)` and the like describe each function.
 
-**Frames** `select` `with_columns` `filter` `group_by().agg` `group_by().len` `join` `sort` `unique` `head` `tail` `slice` `drop` `rename` `collect` `explain` `schema` `columns` `height`
+**Frames** `select` `with_columns` `filter` `group_by().agg` `group_by().len` `join` `sort` `unique` `head` `tail` `slice` `drop` `rename` `collect` `explain` `schema` `columns` `height` `unpivot` `describe`
 `to_dict` `rows` `item` `to_numpy` `write_parquet` `write_csv` `sink_parquet` `sink_csv`
 
 **Input** `DataFrame(dict)` `scan_parquet` `scan_csv` `read_parquet` `read_csv` `from_arrow` (a table of any library that hands out Arrow streams, such as
@@ -12,7 +12,7 @@ pyarrow, Polars and DuckDB)
 read one after another as if they were one, a piece at a time, and need the same columns.
 
 **Expressions** `col` (also `col.name`) `lit` `when` `len` `concat` `coalesce`, `sum` `mean` `min` `max` of one column name, operators, and `not_` `alias` `cast` `sum` `mean` `min` `max` `count` `n_unique` `unique` `filter` (inside an aggregate) `std` `var` `median` `quantile` `first`
-`last` `is_null` `is_not_null` `is_nan` `is_in` `is_between` `fill_null` `fill_nan` `abs` `round` `clip` `over` `shift` `cum_sum` `rank`
+`last` `is_null` `is_not_null` `is_nan` `is_in` `is_between` `fill_null` `fill_nan` `abs` `round` `clip` `over` `shift` `diff` `pct_change` `forward_fill` `backward_fill` `cum_sum` `cum_min` `cum_max` `cum_count` `rolling_sum` `rolling_mean` `rolling_min` `rolling_max` `rank`
 
 **Text** `str.` `contains` `starts_with` `ends_with` `replace` `replace_all` `slice` `to_lowercase` `to_uppercase` `strip_chars` `len_chars` `to_date`
 
@@ -39,6 +39,21 @@ print(far.explain())
 scan_parquet trips.parquet: 2 of 3 columns (city, km)
 filter ("km" > 4)
 select "city", "km"
+```
+
+`explain(analyze=True)` runs the plan and measures it. Each step comes with the time that it took, the rows that it left, and the most memory that the engine had in
+use meanwhile, frames that you hold included. Filters and expressions run together with the step after them that needs their rows, so they have no time of their own, and
+the rows of a filter are those that this step got: a join may have told the scan to leave out more. A frame inside a join is indented, and its steps aren't part of the join's
+time. The result is thrown away.
+
+```
+  ms       rows   MiB
+      6,001,215        scan_parquet lineitem.parquet: 7 of 16 columns (...)
+      5,916,591        filter ("l_shipdate" <= 1998-09-02)
+22.9          4  54.5  group_by "l_returnflag", "l_linestatus", -> "l_quantity".sum() as sum_qty, ...
+ 0.0          4   9.0  sort "l_returnflag", "l_linestatus"  [holds all rows]
+ 0.1          4   9.0  collect
+23.0                   in all
 ```
 
 ## Errors
@@ -91,6 +106,6 @@ Where platelet gives another answer than Polars 2.2.0, it is on purpose:
   spills, so use it for those when the data is larger than memory.
 - Lists, structs, `Decimal` and `Categorical`. A Parquet file may have such columns as long as the query doesn't touch them.
 - `filter` of an expression outside an aggregate, and `first()` or `last()` of one.
-- Right joins (swap the frames), `over()` inside `over()`, and joins on conditions other than equality.
+- `over()` inside `over()`, and joins on conditions other than equality.
 - Files in cloud storage (fetch the bytes and pass those), files that lack some of the columns, JSON, and Parquet files with brotli compression (reading works, writing doesn't).
 - `Series`, SQL and Python functions on rows aren't planned.

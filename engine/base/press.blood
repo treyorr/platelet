@@ -1,0 +1,110 @@
+/// A file that several workers write at the same time, for results that don't fit in memory. What goes into it is made in any order, and gets its place as soon as
+/// the length of everything before it is known.
+namespace base
+
+/// Things by number, given in any order and taken in the right one.
+pub struct Line<T> { waiting: Vec<(u64, T)>, next: u64 }
+pub fn Line.new<T>() -> Line<T> { Line<T> { waiting: [], next: 0 } }
+/// Lets in what was brought to the door. A closure can't take what it is given, so nothing goes from hand to hand under a lock.
+pub fn Line.enter<T: std.Portable>(mut l: Line<T>, door: std.sync.Channel<(u64, T)>) { let _ = door.drain(mut l.waiting) }
+/// The next one, if it is there already. Few wait at any time, so they are looked through.
+pub fn Line.take<T>(mut l: Line<T>) -> Option<T> {
+    for k in 0..l.waiting.len() {
+        if l.waiting[k].0 != l.next { continue }
+        l.next += 1
+        match move try l.waiting.remove(k) {
+            .Ok(found) => {
+                let (_, x) = move found
+                return .Some(move x)
+            },
+            .Err(_) => return .None,
+        }
+    }
+    .None
+}
+/// Whether whoever wants to make number `i` should wait, because `room` others are waiting or still missing before it.
+pub fn Line.full<T>(l: Line<T>, i: u64, room: u64) -> bool { l.waiting.len() >= room || i >= l.next + room }
+/// How many have been taken.
+pub fn Line.passed<T>(l: Line<T>) -> u64 { l.next }
+
+/// More writers than this at once only wait for each other in the kernel.
+const WRITERS: u64 = 4
+/// If so many bytes wait for the disk, nothing new is begun.
+const BACKLOG: u64 = 50331648
+
+struct Due { at: u64, bytes: Vec<u8> }
+/// Things in line, where the next one goes, and where those before it went.
+struct Places { line: Line<Vec<Vec<u8>>>, end: u64, starts: Vec<u64> }
+
+/// `open` counts what is still to come: things that nobody has put in yet, and writes. Whoever has one calls `finish`.
+pub linear struct Press { file: NewFile, door: std.sync.Channel<(u64, Vec<Vec<u8>>)>, places: std.sync.Mutex<Places>, due: std.sync.Channel<Due>, writers: Atomic<u64>, behind: Atomic<u64>, open: Atomic<u64> }
+
+/// A file that begins with `head`.
+pub fn Press.new(move file: NewFile, move head: Vec<u8>) -> Press {
+    let end = head.len()
+    let due = std.sync.Channel.unbounded<Due>()
+    let _ = due.send(Due { at: 0, bytes: move head })
+    Press {
+        file: move file, door: std.sync.Channel.unbounded<(u64, Vec<Vec<u8>>)>(), places: std.sync.Mutex.new(Places { line: Line.new<Vec<Vec<u8>>>(), end, starts: [] }),
+        due: move due, writers: Atomic.new(0u64), behind: Atomic.new(end), open: Atomic.new(1u64),
+    }
+}
+/// Says that `n` more things are to come, or that one of them has come.
+pub fn Press.expect(p: Press, n: u64) { let _ = p.open.fetch_add(n, .SeqCst) }
+pub fn Press.met(p: Press) { let _ = p.open.fetch_sub(1, .SeqCst) }
+pub fn Press.idle(p: Press) -> bool { p.open.load(.SeqCst) == 0 }
+/// Puts in number `i`, which is counted already.
+pub fn Press.put(p: Press, i: u64, move parts: Vec<Vec<u8>>) {
+    let _ = p.door.send((i, move parts))
+    p.places.with { mut l =>
+        l.line.enter(p.door)
+        while move l.line.take() is .Some(all) {
+            l.starts.push(l.end)
+            p.expect(all.len())
+            for bytes in move all {
+                let at = l.end
+                l.end += bytes.len()
+                let _ = p.behind.fetch_add(bytes.len(), .SeqCst)
+                let _ = p.due.send(Due { at, bytes: move bytes })
+            }
+        }
+    }
+    p.met()
+}
+/// Whether the disk is behind.
+pub fn Press.behind(p: Press) -> bool { p.behind.load(.SeqCst) > BACKLOG }
+pub fn Press.full(p: Press, i: u64, room: u64) -> bool { p.behind() || p.places.with { mut l => l.line.full(i, room) } }
+/// Writes one part, if there is one with a place. If `failed`, the file won't be kept, and the part is only counted.
+pub fn Press.write(p: Press, failed: bool) -> bool needs { std.sys.Fs } fails { Error } {
+    if p.writers.fetch_add(1, .SeqCst) >= WRITERS {
+        let _ = p.writers.fetch_sub(1, .SeqCst)
+        return false
+    }
+    let done: Result<bool, Error> = match move p.due.try_recv() {
+        .Err(_) => .Ok(false),
+        .Ok(d) => {
+            let Due { at, bytes } = move d
+            let wrote: Result<(), Error> = if failed { .Ok(()) } else { try p.file.write_at(at, bytes) }
+            let _ = p.behind.fetch_sub(bytes.len(), .SeqCst)
+            p.met()
+            match move wrote { .Ok(_) => .Ok(true), .Err(e) => .Err(move e) }
+        },
+    }
+    let _ = p.writers.fetch_sub(1, .SeqCst)
+    (move done)?
+}
+/// `done` says how it went, and `foot` makes the end of the file from where each thing begins. After a failure nothing is left of the file.
+pub fn Press.finish(move p: Press, move done: Result<(), Error>, foot: ([u64]) -> Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    let Press { file, door, places, due, .. } = move p
+    door.release()
+    due.release()
+    let Places { end, starts, .. } = std.sync.Mutex.into_inner(move places)
+    let all: Result<(), Error> = match move done { .Ok(_) => try file.write_at(end, foot(starts)), .Err(e) => .Err(move e) }
+    file.settle(move all)?
+}
+
+/// Sleeps a little, while others make what this worker waits for.
+pub fn nap() {
+    let never = std.sync.WaitFlag.new()
+    let _ = never.wait_timeout(100000)
+}

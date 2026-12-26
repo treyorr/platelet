@@ -290,6 +290,40 @@ column("window/cum_sum Boolean", lambda pl, c: c("b").cum_sum(),
 column("window/max over NaN", lambda pl, c: c("a").max().over("g"), tables={"g": [1, 1, 2], "a": [NAN, 1.0, 2.0]},
        diverges="nan-is-largest", expect=exactly(z=[NAN, NAN, 2.0]))
 
+ORDERED = {
+    "cum_sum": lambda e: e.cum_sum(), "cum_min": lambda e: e.cum_min(), "cum_max": lambda e: e.cum_max(), "shift": lambda e: e.shift(1), "diff": lambda e: e.diff(),
+    "forward_fill": lambda e: e.forward_fill(), "backward_fill, limit": lambda e: e.backward_fill(1), "first": lambda e: e.first(), "last": lambda e: e.last(),
+    "rolling_sum": lambda e: e.rolling_sum(3), "rolling_min": lambda e: e.rolling_min(4, min_samples=1), "rolling_max, center": lambda e: e.rolling_max(4, min_samples=2, center=True),
+    "sum": lambda e: e.sum(),
+}
+columns("window", {f"{name} over, in order": lambda pl, c, f=f: f(c("i")).over("k", order_by=["j", "id"]) for name, f in ORDERED.items()})
+columns("window", {f"{name} over all, in order": lambda pl, c, f=f: f(c("i")).over(order_by=["s", "id"], descending=True, nulls_last=True) for name, f in ORDERED.items()})
+columns("window", {name: lambda pl, c, f=f: f(c("i")) for name, f in ORDERED.items() if name not in ("first", "last", "sum", "shift", "cum_sum")}, shapes=SHAPES)
+columns("window", {
+    "rolling_sum over": lambda pl, c: c("i").rolling_sum(2, min_samples=1).over("k"),
+    "rolling_sum longer than the table": lambda pl, c: c("i").rolling_sum(300_000, min_samples=1),
+    "rolling_sum centered in a long window": lambda pl, c: c("i").rolling_sum(10**12, min_samples=1, center=True),
+    "a window of windows": lambda pl, c: c("i").cum_sum().max().over("k", order_by="id") - c("i").shift(1).over("k", order_by="id").rolling_max(3, min_samples=1),
+    "cum_max of dates": lambda pl, c: c("d").cum_max(),
+    "rolling_min of datetimes": lambda pl, c: c("ts").rolling_min(3, min_samples=1),
+    "forward_fill of text": lambda pl, c: c("s").forward_fill(2).over("k", order_by="id"),
+    "cum_min Boolean": lambda pl, c: c("b").cum_min(),
+})
+columns("window", {
+    "cum_count": lambda pl, c: c("s").cum_count().over("k"),
+    "rank ordinal, in order": lambda pl, c: c("j").rank("ordinal").over("k", order_by="id", descending=True),
+}, diverges="counts-are-int64", expect=retyped(z=pa.int64()))
+columns("window", {
+    "rolling_mean": lambda pl, c: c("x").rolling_mean(3, min_samples=1),
+    "rolling_sum float": lambda pl, c: c("x").rolling_sum(5, min_samples=2, center=True).over("k", order_by=["j", "id"]),
+    "rolling_mean of integers": lambda pl, c: c("i").rolling_mean(3, min_samples=1).over("k"),
+    "pct_change": lambda pl, c: c("x").pct_change(),
+}, approx=F64)
+column("window/rolling_min of NaN", lambda pl, c: c("a").rolling_min(2), tables={"a": [NAN, NAN, 2.0, 3.0]},
+       diverges="nan-is-largest", expect=exactly(z=[None, NAN, 2.0, 2.0]))
+column("window/cum_max of NaN", lambda pl, c: c("a").cum_max(), tables={"a": [1.0, NAN, 2.0]},
+       diverges="nan-is-largest", expect=exactly(z=[1.0, NAN, NAN]))
+
 # --- Aggregates: every one of them on every dtype, whole-column and grouped ------------------------
 
 AGGREGATES = {

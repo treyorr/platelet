@@ -72,6 +72,10 @@ def _call(name: str, args: list[str], options: list[str]) -> str:
     if name == "when":
         out = "".join(f".when({c}).then({v})" for c, v in zip(args[:-1:2], args[1:-1:2]))
         return f"{out[1:]}.otherwise({args[-1]})"
+    if name == "over":
+        n = len(args) - int(options[0])
+        order = [f"order_by=[{', '.join(args[n:])}]"] * (n < len(args)) + [f"{k}=True" for k, v in zip(("descending", "nulls_last"), options[1:]) if v == "True"]
+        return f"{args[0]}.over({', '.join(args[1:n] + order)})"
     if name == "coalesce":
         return f"coalesce({', '.join(args)})"
     given = ", ".join(args[1:] + options)
@@ -114,6 +118,19 @@ def html(f) -> str:
         for tag, cells in zip(["th", *["td"] * (ROWS + 2)], zip(*(c[1:] for c in columns)))
     ) if columns else ("", "")
     return f"<div><small>{size}</small><table class='dataframe'><thead>{head}{types}</thead><tbody>{''.join(rows)}</tbody></table></div>"
+
+
+def analyzed(raw: str) -> str:
+    """The steps of a plan that ran, from what the engine measured: nanoseconds, rows, bytes, whether a step left its work to the next, and its text."""
+    table, total = [("ms", "rows", "MiB", "")], 0
+    for line in raw.split("\n"):
+        ns, rows, peak, lazy, text = line.split(" ", 4)
+        total += int(ns)
+        idle = lazy == "1" and int(ns) < 100_000
+        table.append(("" if idle else f"{int(ns) / 1e6:,.1f}", "" if rows == "-" else f"{int(rows):,}", "" if idle else f"{int(peak) / 2**20:,.1f}", text))
+    table.append((f"{total / 1e6:,.1f}", "", "", "in all"))
+    a, b, c = (max(len(t[i]) for t in table) for i in range(3))
+    return "\n".join(f"{ms:>{a}}  {rows:>{b}}  {peak:>{c}}  {text}".rstrip() for ms, rows, peak, text in table)
 
 
 def _known(f):

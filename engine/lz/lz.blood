@@ -1,0 +1,210 @@
+/// Compresses into LZ4 blocks. They have no entropy code, so nearly all the time goes into finding matches. For numbers one look at each is enough, always at the
+/// same byte of it: numbers that share bytes share them at the same place. That is also what makes it fast, because where the next look is doesn't depend on how long
+/// the last match was. Text has no such places and is searched byte by byte.
+namespace lz
+
+/// Entries of the hash table, and how far back a match can be.
+const PLACES: u64 = 8192
+const PLACE_BITS: u64 = 13
+const REACH: u64 = 65535
+/// No match begins in the last bytes, so that eight can be read from wherever one does, and none covers the last five.
+const REST: u64 = 40
+/// The numbers that the byte to look at is chosen by.
+const TASTE: u64 = 2048
+
+@inline(always)
+@overflow(wrap)
+fn copy16(src: [u8], from: u64, mut to: [u8], at: u64) { std.simd.u8x16.store(std.simd.u8x16.load(src, from), mut to, at) }
+/// Copies literals in steps of 16. There are more bytes behind them.
+@inline(always)
+@overflow(wrap)
+fn copy(src: [u8], from: u64, n: u64, mut to: [u8], mut at: u64) {
+    let i: u64 = 0
+    while i < n {
+        copy16(src, from + i, mut to, at + i)
+        i += 16
+    }
+    at += n
+}
+
+/// Copies what is left from `from` on.
+@overflow(wrap)
+fn copy_last(src: [u8], from: u64, mut to: [u8], mut at: u64) {
+    let n = src.len() - from
+    let whole = n & 0xfffffffffffffff0
+    copy(src, from, whole, mut to, mut at)
+    for i in whole..n { to[at + i - whole] = src[from + i] }
+    at += n - whole
+}
+
+/// The literals from `anchor` to `start`, and a match of `len` bytes, four at least, `d` back.
+@inline(always)
+@overflow(wrap)
+fn put(src: [u8], anchor: u64, start: u64, d: u64, len: u64, mut to: [u8], mut at: u64) {
+    let ll = start - anchor
+    let ml = len - 4
+    if ll < 15 && ml < 15 {
+        to[at] = ((ll << 4) | ml).to_u8()
+        copy16(src, anchor, mut to, at + 1)
+        std.bytes.store_u16_le_slice(mut to, at + 1 + ll, d.to_u16())
+        at += 3 + ll
+    } else { put_long(src, anchor, ll, d, ml, mut to, mut at) }
+}
+/// The literals from `anchor` on.
+@overflow(wrap)
+fn put_end(src: [u8], anchor: u64, mut to: [u8], mut at: u64) {
+    let ll = src.len() - anchor
+    to[at] = (std.num.min(ll, 15) << 4).to_u8()
+    at += 1
+    if ll >= 15 { put_more(ll - 15, mut to, mut at) }
+    copy_last(src, anchor, mut to, mut at)
+}
+@inline(never)
+@overflow(wrap)
+fn put_long(src: [u8], anchor: u64, ll: u64, d: u64, ml: u64, mut to: [u8], mut at: u64) {
+    to[at] = ((std.num.min(ll, 15) << 4) | std.num.min(ml, 15)).to_u8()
+    at += 1
+    if ll >= 15 { put_more(ll - 15, mut to, mut at) }
+    copy(src, anchor, ll, mut to, mut at)
+    std.bytes.store_u16_le_slice(mut to, at, d.to_u16())
+    at += 2
+    if ml >= 15 { put_more(ml - 15, mut to, mut at) }
+}
+@overflow(wrap)
+fn put_more(n: u64, mut to: [u8], mut at: u64) {
+    let left = n
+    while left >= 255 {
+        to[at] = 255
+        at += 1
+        left -= 255
+    }
+    to[at] = left.to_u8()
+    at += 1
+}
+
+@inline(always)
+@overflow(wrap)
+fn place(x: u64) -> u64 { ((x << 24) * 889523592379) >> (64 - PLACE_BITS) }
+/// How many bytes from `a` on are those from `b` on, up to `end`.
+@inline(always)
+@overflow(wrap)
+fn alike(src: [u8], a: u64, b: u64, end: u64) -> u64 {
+    let n: u64 = 0
+    while a + n + 8 <= end {
+        let x = std.bytes.load_u64_le(src, a + n) ^ std.bytes.load_u64_le(src, b + n)
+        if x != 0 { return n + (x.trailing_zeros() >> 3) }
+        n += 8
+    }
+    while a + n < end && src[a + n] == src[b + n] { n += 1 }
+    n
+}
+/// How many bytes before `a` are those before `b`, up to eight and `room`.
+@inline(always)
+@overflow(wrap)
+fn before(src: [u8], a: u64, b: u64, room: u64) -> u64 {
+    if b < 8 { return 0 }
+    let x = std.bytes.load_u64_le(src, a - 8) ^ std.bytes.load_u64_le(src, b - 8)
+    std.num.min(x.leading_zeros() >> 3, room)
+}
+
+/// Looks for matches at `first` and every `width` bytes from there on. If `end` isn't the end of `src`, this is only a try, and what is left of it counts but isn't
+/// written.
+@inline(never)
+@overflow(wrap)
+fn numbers(src: [u8], first: u64, end: u64, width: u64, mut places: [u32], mut to: [u8], mut at: u64) requires places.len == 8192 {
+    let anchor: u64 = 0
+    let p = first
+    while p + REST <= end {
+        let x = std.bytes.load_u64_le(src, p)
+        let h = place(x) & (PLACES - 1)
+        let c = places[h].to_u64()
+        places[h] = p.to_u32()
+        let y = if c < p { std.bytes.load_u64_le(src, c) ^ x } else { 1 }
+        if (y & 0xffffffff) != 0 || p - c > REACH {
+            p += width * (1 + ((p - anchor) >> 12))
+            continue
+        }
+        let stop = p + (if y != 0 { y.trailing_zeros() >> 3 } else { 8 + alike(src, p + 8, c + 8, end - 5) })
+        let back = before(src, p, c, p - anchor)
+        put(src, anchor, p - back, p - c, stop - p + back, mut to, mut at)
+        anchor = stop
+        // Not a division: a guess of the processor is what lets it begin with the next number early.
+        p += width
+        while p < stop { p += width }
+    }
+    if end == src.len() { put_end(src, anchor, mut to, mut at) } else { at += end - anchor }
+}
+
+/// Looks for matches at every byte, and at fewer the longer there are none.
+@inline(never)
+@overflow(wrap)
+fn text(src: [u8], mut places: [u32], mut to: [u8], mut at: u64) requires places.len == 8192 {
+    let anchor: u64 = 0
+    let p: u64 = 1
+    let end = src.len()
+    while p + REST <= end {
+        let x = std.bytes.load_u64_le(src, p)
+        let h = place(x) & (PLACES - 1)
+        let c = places[h].to_u64()
+        places[h] = p.to_u32()
+        let y = std.bytes.load_u64_le(src, c) ^ x
+        // A match at itself has the distance zero.
+        if (y & 0xffffffff) != 0 || p - c - 1 >= REACH {
+            p += 1 + ((p - anchor) >> 6)
+            continue
+        }
+        let len = if y != 0 { y.trailing_zeros() >> 3 } else { 8 + alike(src, p + 8, c + 8, end - 5) }
+        let back = before(src, p, c, p - anchor)
+        put(src, anchor, p - back, p - c, len + back, mut to, mut at)
+        p += len
+        anchor = p
+        if p + REST <= end { places[place(std.bytes.load_u64_le(src, p - 2)) & (PLACES - 1)] = (p - 2).to_u32() }
+    }
+    put_end(src, anchor, mut to, mut at)
+}
+
+fn clear(mut places: [u32]) { for p in mut places { p = 0 } }
+fn pack(src: [u8], from: u64, width: u64, mut places: [u32], mut to: [u8], mut at: u64) requires places.len == 8192 {
+    // Every byte of a number is tried on some of them, and the best three on more, since some matches are far away.
+    let size: [u64; 8] = [0; 8]
+    let best: u64 = 0
+    let least = std.u64.MAX
+    for t in 0..width + 3 {
+        let o = t
+        if t >= width {
+            o = 0
+            for k in 1..width { if size[k & 7] < size[o & 7] { o = k } }
+        }
+        clear(mut places)
+        let all: u64 = at
+        numbers(src, from + o, std.num.min(src.len(), from + width * TASTE * (if t < width { 1 } else { 4 })), width, mut places, mut to, mut all)
+        size[o & 7] = if t < width { all } else { std.u64.MAX }
+        if t >= width && all < least {
+            least = all
+            best = o
+        }
+    }
+    clear(mut places)
+    numbers(src, from + best, src.len(), width, mut places, mut to, mut at)
+}
+
+/// Buffers that are used again.
+pub struct Packer { places: Vec<u32>, out: Vec<u8> }
+pub fn Packer.new() -> Packer { Packer { places: [], out: [] } }
+fn Packer.ready(mut s: Packer, n: u64) {
+    if s.places.len() == 0 { s.places = Vec.filled(PLACES, 0) }
+    // What doesn't get smaller takes a byte more for 255.
+    let most = n + n / 128 + 64
+    if s.out.len() < most { s.out = Vec.zeroed_u8(most) }
+}
+/// Compresses less than 2 GiB, which has numbers of `width` bytes, 4 or 8, from byte `at` on unless `width` is zero. The result can be used until the next call.
+pub fn Packer.pack(mut s: Packer, src: [u8], at: u64, width: u64) -> [u8] from { s } {
+    s.ready(src.len())
+    let n: u64 = 0
+    if width > 0 { pack(src, at, width, mut s.places.slice_mut(0, 8192), mut s.out.view_of_mut(), mut n) }
+    else {
+        clear(mut s.places.view_of_mut())
+        text(src, mut s.places.slice_mut(0, 8192), mut s.out.view_of_mut(), mut n)
+    }
+    s.out.view_of()[0..n]
+}

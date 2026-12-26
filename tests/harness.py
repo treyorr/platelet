@@ -233,7 +233,8 @@ class Polars(Library):
             @functools.wraps(originals[name])
             def method(*args, **kwargs):
                 self.ordered_calls.add(name)
-                return originals[name](*args, **{**ORDERED[name], **kwargs})
+                order = {"maintain_order": "right_left"} if name == "join" and "right" in (kwargs.get("how"), *args[3:4]) else ORDERED[name]
+                return originals[name](*args, **{**order, **kwargs})
 
             return method
 

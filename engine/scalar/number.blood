@@ -111,6 +111,41 @@ fn pair<F: Two>(a: Arg, b: Arg, n: u64, mut out: [u64], mut bad: Bad) {
     for i in 0..n { if Two.over<F>(a.words[i], b.words[i], out[i]) >= TOP { bad.mark(i) } }
 }
 
+/// Products of integers that fit 32 bits, which can't overflow. Processors multiply several of those at a time, but not of 64 bits. Answers whether all of them fit;
+/// otherwise the products are wrong.
+@inline(never)
+@overflow(wrap)
+fn half_products<A: base.Rows<u64> + std.Copy, B: base.Rows<u64> + std.Copy>(a: A, b: B, signed: bool, mut out: [u64]) -> bool {
+    let over: u64 = 0
+    if signed {
+        for i in 0..out.len() {
+            let x = base.Rows.at<A>(a, i)
+            let y = base.Rows.at<B>(b, i)
+            let (p, q) = (x.to_i64() << 32 >> 32, y.to_i64() << 32 >> 32)
+            out[i] = (p * q).to_u64()
+            over |= (p.to_u64() ^ x) | (q.to_u64() ^ y)
+        }
+    } else {
+        for i in 0..out.len() {
+            let x = base.Rows.at<A>(a, i)
+            let y = base.Rows.at<B>(b, i)
+            out[i] = (x & 0xffffffff) * (y & 0xffffffff)
+            over |= (x | y) >> 32
+        }
+    }
+    over == 0
+}
+/// Multiplies if all numbers fit 32 bits. A look at a few tells most of the time if they don't.
+fn multiply_halves(a: Arg, b: Arg, n: u64, signed: bool, mut out: [u64]) -> bool {
+    for m in [std.num.min(n, 64u64), n] {
+        let done = if m == 0 { true } else if b.same { half_products<base.Words, Same>(base.Words { xs: a.words }, Same { x: b.words[0] }, signed, mut out[0..m]) }
+            else if a.same { half_products<Same, base.Words>(Same { x: a.words[0] }, base.Words { xs: b.words }, signed, mut out[0..m]) }
+            else { half_products<base.Words, base.Words>(base.Words { xs: a.words }, base.Words { xs: b.words }, signed, mut out[0..m]) }
+        if !done { return false }
+    }
+    true
+}
+
 /// The least and the greatest value of an integer type, in flight.
 pub fn limits(ty: base.Type) -> (u64, u64) {
     match ty {
@@ -160,7 +195,7 @@ fn arithmetic(g: Function, ty: base.Type, a: Arg, b: Arg, n: u64, mut out: base.
     match g {
         .Add => if signed { pair<AddI>(a, b, n, mut out.words.slice_mut(0, n), mut bad) } else { pair<AddU>(a, b, n, mut out.words.slice_mut(0, n), mut bad) },
         .Subtract => if signed { pair<SubI>(a, b, n, mut out.words.slice_mut(0, n), mut bad) } else { pair<SubU>(a, b, n, mut out.words.slice_mut(0, n), mut bad) },
-        .Multiply => if signed { pair<MulI>(a, b, n, mut out.words.slice_mut(0, n), mut bad) } else { pair<MulU>(a, b, n, mut out.words.slice_mut(0, n), mut bad) },
+        .Multiply => if multiply_halves(a, b, n, signed, mut out.words.slice_mut(0, n)) {} else if signed { pair<MulI>(a, b, n, mut out.words.slice_mut(0, n), mut bad) } else { pair<MulU>(a, b, n, mut out.words.slice_mut(0, n), mut bad) },
         _ => divide(g is .Modulo, signed, a.words, b.words, n, mut out, mut bad),
     }
     check_range(ty, out.words, n, mut bad)
@@ -168,6 +203,7 @@ fn arithmetic(g: Function, ty: base.Type, a: Arg, b: Arg, n: u64, mut out: base.
 
 /// Integer `//` and `%`, rounding down. Dividing by zero gives null.
 fn divide(rest: bool, signed: bool, a: [u64], b: [u64], n: u64, mut out: base.Register, mut bad: Bad) {
+    if signed && n >= 64 && b[0].to_i64() > 1 && all_same(b[0..n]) { return divide_all(rest, a[0..n], b[0], mut out.words.slice_mut(0, n)) }
     for i in 0..n {
         let x = a[i]
         let y = b[i]
@@ -184,6 +220,30 @@ fn divide(rest: bool, signed: bool, a: [u64], b: [u64], n: u64, mut out: base.Re
             }
         } else { out.words[i] = (if rest { x.to_i64().rem_floor(y.to_i64()) } else { x.to_i64().div_floor(y.to_i64()) }).to_u64() }
     }
+}
+
+fn all_same(xs: [u64]) -> bool {
+    let other: u64 = 0
+    for x in xs { other |= x ^ xs[0] }
+    other == 0
+}
+/// By one number above 1, which is a multiplication by 2^(63 + k) / d, rounded up, where 2^k is the first power of two that isn't less than d. For numerators of 63
+/// bits that is exact. A negative numerator x has ~x take its place, as floor(x / d) = ~(~x / d).
+@inline(never)
+@overflow(wrap)
+fn divide_all(rest: bool, xs: [u64], d: u64, mut out: [u64]) requires xs.len == out.len {
+    let k = 64 - (d - 1).leading_zeros()
+    // The digits of (2^(63 + k) - 1) / d, one by one.
+    let factor: u64 = 0
+    let left: u64 = 0
+    for _ in 0..63 + k {
+        left = left * 2 + 1
+        factor = factor * 2 + (if left >= d { 1 } else { 0 })
+        left -= if left >= d { d } else { 0 }
+    }
+    factor += 1
+    if rest { for i in 0..xs.len() { out[i] = xs[i] - ((((xs[i] ^ sign(xs[i])).mul_hi(factor) >> ((k - 1) & 63)) ^ sign(xs[i])) * d) } }
+    else { for i in 0..xs.len() { out[i] = ((xs[i] ^ sign(xs[i])).mul_hi(factor) >> ((k - 1) & 63)) ^ sign(xs[i]) } }
 }
 
 fn alone(g: Function, ty: base.Type, a: Arg, n: u64, mut out: base.Register, mut bad: Bad) {
@@ -218,11 +278,17 @@ fn round(xs: [u64], decimals: u64, small: bool, n: u64, mut out: [u64]) {
     }
     let by: f64 = 1.0
     for _ in 0..std.num.min(decimals, 400u64) { by = by * 10.0 }
+    // What isn't finite after all this was too large to have decimals, or no number.
+    if small {
+        for i in 0..n {
+            let r = single(single(f(xs[i]) * by).round_ties_even() / by)
+            out[i] = if r - r == 0.0 { r.to_bits() } else { xs[i] }
+        }
+        return
+    }
     for i in 0..n {
-        let x = f(xs[i])
-        let scaled = if small { single(x * by) } else { x * by }
-        let r = scaled.round_ties_even() / by
-        out[i] = (if !scaled.is_finite() || !r.is_finite() { x } else if small { single(r) } else { r }).to_bits()
+        let r = (f(xs[i]) * by).round_ties_even() / by
+        out[i] = if r - r == 0.0 { r.to_bits() } else { xs[i] }
     }
 }
 

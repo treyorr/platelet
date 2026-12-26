@@ -1,0 +1,77 @@
+/// Finds the joins whose rows may come in any order. If a `group_by` follows and then a `sort` by all of its keys, nobody ever sees in which order the rows
+/// were that it had, unless it asks for the first of them. Such a join leaves its rows as the larger side has them, so that this side is read from front to back later on.
+namespace exec
+
+/// Whether the steps behind step `i` hide the order of its rows.
+@inline(never)
+fn hides_order(nodes: [Node], found: [Found], i: u64) -> bool fails { base.Error } {
+    // The keys of a `group_by` before, of which no two rows have the same.
+    let keys: Vec<str> = []
+    for k in i + 1..nodes.len() {
+        let .Call { name, args, options } = nodes[k] else { return false }
+        match name {
+            "filter" => if any_wide(args)? { return false },
+            "drop" => (),
+            "join" => if keys.len() > 0 || any_wide(args[1..])? { return false },
+            "with_columns" => {
+                if any_wide(args)? { return false }
+                for a in args { if keys.contains(name_of(a)?) { return false } }
+            },
+            "select" => {
+                if keys.len() == 0 && args.len() > 0 && is_single(args)? { return all_blind(args)? }
+                if any_wide(args)? { return false }
+                for a in args { if unique_of(a) is .Some(_) { return false } }
+                let now: Vec<str> = []
+                for x in keys {
+                    let to: Option<str> = .None
+                    for a in args { if bare_name(a) is .Some(n) { if n == x { to = .Some(name_of(a)?) } } }
+                    let .Some(t) = move to else { return false }
+                    now.push(move t)
+                }
+                keys = move now
+            },
+            "rename" => {
+                let now: Vec<str> = []
+                for x in keys {
+                    let to = x.clone()
+                    for o in 0..options.len() / 2 { if options[o * 2] is .Text(old) { if options[o * 2 + 1] is .Text(new) { if old == x { to = new.clone() } } } }
+                    now.push(move to)
+                }
+                keys = move now
+            },
+            "group_by" => {
+                let .Int(count) = options[0] else { return false }
+                let own = args[0..count.to_u64()]
+                if own.len() == 0 || any_wide(own)? || !all_blind(args[own.len()..])? { return false }
+                keys = []
+                for a in own {
+                    let n = name_of(a)?
+                    // Of zeros and of NaNs, a group shows the first.
+                    if found[k].fields[place_of(found[k].fields, n)].ty.kind() is .Float { return false }
+                    keys.push(move n)
+                }
+            },
+            "sort" => {
+                let by: Vec<str> = []
+                for a in args { if bare_name(a) is .Some(n) { by.push(move n) } }
+                for x in keys { if !by.contains(x) { return false } }
+                return keys.len() > 0
+            },
+            _ => return false,
+        }
+    }
+    false
+}
+fn all_blind(args: [Node]) -> bool fails { base.Error } {
+    for a in args { if !is_blind(a)? { return false } }
+    true
+}
+/// Whether an aggregate is the same whatever order its rows come in, but for how a sum of floats is rounded.
+fn is_blind(n: Node) -> bool fails { base.Error } {
+    let .Call { name, args, options } = n else { return true }
+    let role = called(name, args, options)?.role
+    if role is .Unique { return false }
+    if role is .Reduce(r) { if r is .First || r is .Last { return false } }
+    else if is_wide(role) && !(role is .Rows) { return false }
+    all_blind(args)?
+}

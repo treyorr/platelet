@@ -259,16 +259,38 @@ fn judge(x: base.Lane, l: Leaf, mut known: Verdicts) {
     if text { test_text<base.Views>(base.Views { xs: x.views }, n, x.heap, [], l, mut bits.view_of_mut()) }
     else { test_words<base.Words>(base.Words { xs: x.words }, n, l, mut bits.view_of_mut()) }
     known.dict = x.dict
-    known.table = [((bits[i / 64] >> (i % 64)) & 1).to_u8() for i in 0..n]
+    // What lies behind the entries of the dictionary is never asked for.
+    if known.table.len() != table_size(n) { known.table = Vec.zeroed_u8(table_size(n)) }
+    for i in 0..n { known.table[i] = ((bits[i / 64] >> (i % 64)) & 1).to_u8() }
 }
 
+/// The verdicts of these codes, one bit each. `table` has the size that lets a code of 16 bits go without a check, or as many entries as the dictionary.
 @inline(never)
 @overflow(wrap)
 fn test_codes(codes: [u32], table: [u8], mut out: [u64]) {
-    for w in 0..base.words(codes.len()) {
-        let m: u64 = 0
-        let at = w * 64
-        for k in 0..std.num.min(codes.len() - at, 64u64) { m |= table[codes[at + k].to_u64()].to_u64() << k }
-        out[w] = m
-    }
+    let whole = codes.len() / 64
+    if table.len() == SMALL_TABLE { for w in 0..whole { out[w] = test_word(codes[w * 64..w * 64 + 64], table) } }
+    else { for w in 0..whole { out[w] = 0; for k in 0..64 { out[w] |= table[codes[w * 64 + k].to_u64()].to_u64() << k } } }
+    if whole * 64 == codes.len() { return }
+    let m: u64 = 0
+    for k in 0..codes.len() - whole * 64 { m |= table[codes[whole * 64 + k].to_u64()].to_u64() << k }
+    out[whole] = m
 }
+const SMALL_TABLE: u64 = 65536
+/// The size of a table of verdicts for this many entries.
+fn table_size(entries: u64) -> u64 { if entries <= SMALL_TABLE { SMALL_TABLE } else { entries } }
+/// Eight verdicts at a time, joined as a tree, so that no bit waits for the one before.
+@inline(always)
+@overflow(wrap)
+fn test_word(codes: [u32], table: [u8]) -> u64 requires codes.len == 64 requires table.len == 65536 {
+    let m: u64 = 0
+    for b in 0..8 {
+        let k = b * 8
+        let x = (verdict(table, codes[k]) | (verdict(table, codes[k + 1]) << 1)) | ((verdict(table, codes[k + 2]) | (verdict(table, codes[k + 3]) << 1)) << 2)
+        let y = (verdict(table, codes[k + 4]) | (verdict(table, codes[k + 5]) << 1)) | ((verdict(table, codes[k + 6]) | (verdict(table, codes[k + 7]) << 1)) << 2)
+        m |= (x | (y << 4)) << k
+    }
+    m
+}
+@inline(always)
+fn verdict(table: [u8], code: u32) -> u64 requires table.len == 65536 { table[(code & 0xffff).to_u64()].to_u64() }

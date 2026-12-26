@@ -13,6 +13,8 @@ priv shareable extern service C {
     fn seed() -> u64 = "plc_seed"
     fn stopped(call: u64) -> i32 = "plc_stopped"
     fn listens(call: u64) -> i32 = "plc_listens"
+    fn clock() -> u64 = "plc_clock"
+    fn peak() -> u64 = "plc_peak"
 }
 
 /// Whoever made a call, a `Call` in `csrc/shim.h`. It is zero for one that is too short to be stopped.
@@ -20,6 +22,8 @@ layer Calling(call: u64): base.Caller needs { C } {
     fn seed() -> base.Seed { base.Seed.of(C.seed()) }
     fn stopped() -> bool { call != 0 && C.stopped(call) != 0 }
     fn listens() -> bool { call != 0 && C.listens(call) != 0 }
+    fn clock() -> u64 { C.clock() }
+    fn peak() -> u64 { C.peak() }
 }
 
 const OK: i32 = 1
@@ -83,6 +87,24 @@ pub fn explain(plan: [u8], to: u64) -> i32 {
 @export("pl_collect")
 pub fn collect(plan: [u8], call: u64, to: u64) -> u64 {
     provide { C, Calling(call), std.Unsafe, std.sys.SystemFs, std.tasks.PoolTasks } { park(try run(plan), to) }
+}
+
+/// Runs a plan and answers how that went, as `exec.analyze` does.
+@export("pl_analyze")
+pub fn analyze(plan: [u8], call: u64, to: u64) -> i32 {
+    provide { C, Calling(call), std.Unsafe, std.sys.SystemFs, std.tasks.PoolTasks } {
+        try {
+            let handles = exec.frames(plan)?
+            let held = Vec.new_linear<Shared<Mutex<Frame>>>()
+            let (given, places) = hold(handles, mut held)
+            let cols: Vec<base.ColumnView> = [column_at(p) for p in places]
+            let shown = try exec.analyze(plan, given, cols)
+            Vec.drain_with(move held) { move f => drop_frame(move f) }
+            let s = (move shown)?
+            C.reply(to, std.bytes.of_str(s))
+            OK
+        } catch { e => refuse(to, e) }
+    }
 }
 
 /// Copies nothing but text that Arrow doesn't keep in one buffer. `stream` is a C stream, which is used up.

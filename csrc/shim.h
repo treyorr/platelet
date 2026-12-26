@@ -54,6 +54,8 @@ typedef struct {
 size_t plc_in_use(void);
 size_t plc_limit(void);
 int plc_set_limit(size_t bytes);
+/* The most that was in use since the last call. */
+uint64_t plc_peak(void);
 
 /* Streams a frame, one batch per block, without copying. Answers 0, or an errno code. */
 int plc_stream(uint64_t frame, struct ArrowArrayStream *out);

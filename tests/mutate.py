@@ -28,13 +28,16 @@ class Mutation(NamedTuple):
     bug: str
     old: str  # must occur exactly once in the engine or csrc; any run of whitespace matches any other
     new: str
+    also: tuple[tuple[str, str], ...] = ()  # more of the same kind, without which the bug would hardly ever show
 
+
+HASHED = "// Rows are grouped by the hash instead of the keys."
 
 MUTATIONS = [
     Mutation("outer_push", "a filter moves to the side of a join that may have found nothing",
              "if inner && !j.join.once_right && only_reads(now, theirs)", "if !j.join.once_right && only_reads(now, theirs)"),
     Mutation("window_push", "a filter moves in front of a step that sees several rows",
-             "if name != \"group_by\" && any_wide(args)? { break }", ""),
+             "let worth = name == \"sort\" || name == \"join\"\n        // What sees several rows would see fewer.\n        if name != \"group_by\" && any_wide(args)? { break }", "let worth = name == \"sort\" || name == \"join\""),
     Mutation("full_reduced", "a full join loses the rows of a side that match nothing",
              "if how is .Full || j.once_left || j.once_right || (f.settled()", "if j.once_left || j.once_right || (f.settled()"),
     Mutation("once_reduced", "validate doesn't see the keys that match nothing",
@@ -69,14 +72,61 @@ MUTATIONS = [
              "if b[0] == '\\n' && !quoted { 1 } else", "if false { 1 } else"),
     Mutation("csv_odd", "misplaced quotes in a CSV file go unnoticed",
              "if b.odd {", "if false {"),
+    Mutation("rank_order", "few texts are sorted in the order they come",
+             "ranks[all[i].2.to_u64()] = i.to_u32()", "ranks[all[i].2.to_u64()] = all[i].2"),
+    Mutation("skip_far", "texts are sorted without the last byte that they have in common only nearly",
+             "c.skip = std.num.min(c.skip, p + x.leading_zeros() / 8)", "c.skip = std.num.min(c.skip, p + x.leading_zeros() / 8 + 1)"),
+    Mutation("exact_lengths", "texts of different lengths are the same if one goes on with zeros",
+             "exact: all.short == all.long && all.long - all.skip <= 8", "exact: all.long - all.skip <= 8"),
+    Mutation("tail_shared", "rows that tie are in two ranges of a window",
+             "if apart && p.whole", "if p.whole"),
+    Mutation("refine_skip", "where texts tie, the eight bytes behind the first word are left out",
+             "x = v.word(stacks[u].keys[k].heap, skip + (c - 1) * 8)", "x = v.word(stacks[u].keys[k].heap, skip + c * 8)"),
+    Mutation("save_columns", "a column copied by a worker of its own ends up in the block before",
+             "out[k / tasks].cols.push(move c)", "out[0].cols.push(move c)"),
+    Mutation("memo_same", "long texts are the same if their lengths and first four bytes are",
+             "((memo[at].x.a ^ x.a) | (memo[at].x.b ^ x.b)) != 0", "(memo[at].x.a ^ x.a) != 0"),
+    Mutation("memo_ends", "the texts behind the first look at the memo get the code of the next one",
+             "code = seek<base.View>(base.Rows.at<base.Bytes16>(xs, i), i, base.NO_VIEW, heap", "code = seek<base.View>(base.Rows.at<base.Bytes16>(xs, i - 1), i, base.NO_VIEW, heap"),
+    Mutation("entry_moved", "a text from a dictionary points to where it lay before",
+             "moved[e] = View.keep(l.views[e], l.heap, mut c.heap)", "moved[e] = l.views[e]"),
+    Mutation("trial_few", "a dictionary is given up although values repeat",
+             "return have <= TRIAL / 10 * 9", "return have <= TRIAL / 4"),
+    Mutation("trial_sorted", "sorted numbers get a dictionary that makes them larger",
+             "have - t.before < t.before / 10 * 9 || have * 8 <= i", "true || have * 8 <= i"),
     Mutation("nan_stats", "the statistics of a written column hide that it has NaN",
-             "if c.ty.kind() is .Float { for i in 0..k", "if false { for i in 0..k"),
+             "odd: high > (top | SIGN) || low < (top ^ 0x7fffffffffffffff) }", "odd: false }"),
     Mutation("small_groups", "blocks that wait to be joined are written after the row group that follows them",
-             ".Group { rows, bytes, columns } => {\n                f.join(mut jobs)", ".Group { rows, bytes, columns } => {"),
+             ".Group(ticket) => {\n                f.join(width, unit, mut tasks)", ".Group(ticket) => {"),
+    Mutation("piece_heap", "long texts of a row group's second block are looked up in the first one's heap",
+             "if v.len() > base.INLINE { by << 32 } else { 0 }", "0"),
+    Mutation("piece_valid", "a block without nulls behind one that has some counts as all null",
+             "base.put_bits(all, c.rows, row, mut e.valid)", ""),
+    Mutation("pack_word", "codes of 16 bits lose every second word",
+             "let high = if half >= 64 { b } else", "let high = if half >= 64 { 0 } else"),
+    Mutation("pack_reps", "the zstd encoder forgets that the third distance is replaced",
+             "if d == r.c { off = 3 }\n            r.c = r.b;", "if d == r.c { off = 3 }\n           "),
+    Mutation("pack_first", "the zstd encoder looks for a number before the first one",
+             "let m: u64 = if p >= width {", "let m: u64 = if p >= 0 {"),
+    Mutation("pack_long", "codes for literals that got too long are cut without making room",
+             "while used > whole {", "while false {"),
+    Mutation("cell_tail", "a number of 17 digits or more loses its last ones in a CSV file",
+             "if len > 16 {", "if len > 20 {"),
+    Mutation("cell_quotes", "a text of twelve bytes isn't looked at for a separator",
+             "if odd(x, by) == 0 {", "if n == 12 || odd(x, by) == 0 {"),
+    Mutation("cell_digits", "floats of more than 15 digits are cut to four behind the point",
+             "if y < 1e11 {", "if y < 1e13 {"),
+    Mutation("tally", "a filter is said to leave the rows that it read",
+             "m.hits.fetch_add(hits, .Relaxed)", "m.hits.fetch_add(seen, .Relaxed)"),
+    Mutation("leap_day", "the last day of February belongs to March",
+             "* 146097) | 3)", "* 146097) | 3) + 2939745 * 4"),
+    Mutation("column_place", "the footer puts every column where the row group begins",
+             "at += w.len", ""),
     Mutation("out_of_turn", "row groups are written as they are done, and not in their order",
              "if l.waiting[k].0 != l.next { continue }", ""),
     Mutation("hoarded", "what is written waits in memory until all of it is there",
-             "let mine = false\n        if !l.served { for w in l.waiting { mine = mine || w.0 == l.next } }", "let mine = i == 40"),
+             "p.behind.load(.SeqCst) > BACKLOG }\npub fn Press.full(p: Press, i: u64, room: u64) -> bool { p.behind() || p.places.with { mut l => l.line.full(i, room) } }\n/// Writes one part, if there is one with a place. If `failed`, the file won't be kept, and the part is only counted.\npub fn Press.write(p: Press, failed: bool) -> bool needs { std.sys.Fs } fails { Error } {\n    if p.writers.fetch_add(1, .SeqCst) >= WRITERS {",
+             "false }\npub fn Press.full(p: Press, i: u64, room: u64) -> bool { p.behind() || p.places.with { mut l => l.line.full(i, room) } }\n/// Writes one part, if there is one with a place. If `failed`, the file won't be kept, and the part is only counted.\npub fn Press.write(p: Press, failed: bool) -> bool needs { std.sys.Fs } fails { Error } {\n    if p.writers.fetch_add(1, .SeqCst) >= WRITERS || (!failed && p.open.load(.SeqCst) > p.due.len()) {"),
     Mutation("null_mask", "filters keep rows whose value is null",
              "if x.valid.len() != 0 { bits &= x.valid[w] }", ""),
     Mutation("unit_order", "units are merged in reverse",
@@ -88,7 +138,7 @@ MUTATIONS = [
     Mutation("known_stale", "groups found through one dictionary are reused for the next",
              "if known.dict != l.dict || known.ids.len() < dict.len() {", "if known.ids.len() < dict.len() {"),
     Mutation("deaf_index", "the hash index never hears of the groups that numbers found in an array",
-             "    leave_direct<K>(mut ix, g)\n", ""),
+             "hash_from_now<K>(mut ix, g)\n    for i in 0..codes", "for i in 0..codes"),
     Mutation("long_block", "a row's number tells its block although the last one is longer than the others",
              "if rows > BLOCK || (b + 1 < blocks && rows != BLOCK)", "if b + 1 < blocks && rows != BLOCK"),
     Mutation("empty_register", "a key that is widened is read from a register that nobody filled",
@@ -135,7 +185,7 @@ MUTATIONS = [
     Mutation("not_not", "a filter turns the negation of a negation into never",
              "if f is .Not { return Val { op: args[0], plain: false, ..v.clone() } }", ""),
     Mutation("same_rows", "windows after a sort use the groups that rows were in before",
-             "f.rel.pick(mut st, move rows) f.numbers = []", "f.rel.pick(mut st, move rows)"),
+             "f.numbers = [] if along.len() > 0 && along.len() == live.len()", "if along.len() > 0 && along.len() == live.len()"),
     Mutation("cut_shift", "a block that begins within a byte of flags reads them from the byte's start",
              "shift: if bits || p.valid != 0 { at & 7 } else { 0 }", "shift: 0"),
     Mutation("cut_nulls", "a part of a column has as many nulls as all of it",
@@ -165,6 +215,16 @@ MUTATIONS = [
              "for w in 0..base.words(n) { out.valid[w] &= to[i].valid[w] }", ""),
     Mutation("join_null_key", "a null key matches the key that has its bits",
              "for i in 0..out.len() { if !set(valid, i) { out[i] = null } }", ""),
+    Mutation("turn_begin", "the rows of a larger right side are numbered from the start of their unit",
+             "out[next[l].to_u64()] = begin + right[i]", "out[next[l].to_u64()] = right[i]"),
+    Mutation("turn_lost", "a left join with an index of the left side forgets what found nothing",
+             "sum += if ends[i] == 0 && keep { 1 } else { ends[i] }", "sum += ends[i]"),
+    Mutation("turn_twice", "keys that repeat on the left find only their first row",
+             "ix.unique = ix.unique && once", "ix.unique = true"),
+    Mutation("fuse_span", "two rows of keys become the same number",
+             "let span = high - low + 1\n", "let span = std.num.max(high - low, 1)\n        "),
+    Mutation("fuse_room", "keys become one number although there aren't enough of them",
+             "if room.mul_hi(span) != 0 || room * span >= rows.TOP { return }", ""),
     Mutation("join_unmet", "a full join forgets the rows of the other frame that nothing met",
              "let lone: Vec<u32> = if how is .Full { unmet(ix.rows, right) } else { [] }", "let lone: Vec<u32> = []"),
     Mutation("join_begin", "a unit of a join begins at the rows of the first",
@@ -186,9 +246,207 @@ MUTATIONS = [
     Mutation("entry_stale", "a dictionary's answers are taken for the next one",
              "if m.answers[t].dict != dict {", "if m.answers[t].dict == 0 {"),
     Mutation("entry_fails", "a value that a test fails for just does not pass",
-             "if done.is_err() || m.slots[i].bad.any { return [] }", "if done.is_err() { return [] }"),
+             "if done.is_err() || m.slots[i].bad.any { return ([], false) }", "if done.is_err() { return ([], false) }"),
     Mutation("entry_two", "a test of two columns is done by the entries of one",
              "if found.is_some() || prog.ops[i].ty is .Boolean { return .None }", "if prog.ops[i].ty is .Boolean { return .None }"),
+    Mutation("marks_begin", "every batch of a unit gets the marks of the first",
+             "m.kept = base.shift_bits(marks, at, m.rows,", "m.kept = base.shift_bits(marks, 0, m.rows,"),
+    Mutation("lent_stale", "a chunk is read with the dictionary of the one before",
+             "let known = pages.data.len() > 0 && r.chunk == c.start + 1 && (", "let known = pages.data.len() > 0 && r.chunk != 0 && ("),
+    Mutation("bits_place", "the bitmap of a unit's keys lands where the whole begins",
+             "let (a, b) = ((from - first) / 64, (from - start) / 64)", "let (a, b) = ((from - first) / 64, 0u64)"),
+    Mutation("bits_spelled", "a bitmap that is turned back into keys forgets where its words are",
+             "s.plain(start_of(h.low) + w * 64 + left.trailing_zeros())", "s.plain(start_of(h.low) + left.trailing_zeros())"),
+    Mutation("picks_part", "every part of a list is looked up from the start",
+             "list.view_of()[k * PICKS..k * PICKS + out.len()]", "list.view_of()[0..out.len()]"),
+    Mutation("rise_break", "keys that stop to ascend between two batches are still taken to ascend",
+             "if (keys[0] ^ mask) < (last ^ mask) || !ascends(", "if !ascends("),
+    Mutation("reach_overlaps", "units whose ranges overlap are not combined",
+             "if all[i + 1].0 < key { return .None }", "if all[i + 1].0 < key && all.len() > 99 { return .None }"),
+    Mutation("border_twice", "a group that units share is written by each of them",
+             "without[l.units[i]].push(l.groups[i])", "if i > 9 { without[l.units[i]].push(l.groups[i]) }"),
+    Mutation("border_lost", "a group that units share has only the rows of the first",
+             "for i in 1..l.units.len() {\n        for c", "for i in 2..l.units.len() {\n        for c"),
+    Mutation("foresee_name", "the key of a later join is looked up under the name that it has after the join",
+             "return .Some((k, false, replaced(now, theirs)))", "return .Some((k, false, now.clone()))"),
+    Mutation("foresee_window", "a later join leaves out rows that a window in between looks at",
+             "if name != \"group_by\" && any_wide(args)? { break }\n        match name {\n            \"filter\" | \"drop\" | \"sort\" => (),\n            \"rename\" => now = replaced(now, olds(options)),\n            \"select\" | \"with_columns\" => {\n                let .Some(x) = before_project(now, args, name == \"with_columns\")? else { break }\n                now = move x\n            },\n            \"group_by\" => {\n                let .Int(keys) = options[0] else { break }\n                let .Some(x) = before_project(now, args[0..keys.to_u64()], false)? else { break }\n                now = move x\n            },",
+             "match name {\n            \"filter\" | \"drop\" | \"sort\" | \"share\" => (),\n            \"rename\" => now = replaced(now, olds(options)),\n            \"select\" | \"with_columns\" => {\n                let .Some(x) = before_project(now, args[0..0], true)? else { break }\n                now = move x\n            },\n            \"group_by\" => break,"),
+    Mutation("foresee_left", "rows without a match are left out although a later join may take them",
+             "a.join.how is .Some(.Inner) || a.join.how is .Some(.Semi)) { return .None }", "a.join.how is .Some(.Inner) || a.join.how is .Some(.Semi) || a.join.how is .Some(.Left)) { return .None }"),
+    Mutation("roll_reach", "a lot of rows lacks one that its first window reaches",
+             "let first = a - std.num.min(reach.size - 1 - reach.ahead, a)", "let first = a - std.num.min((reach.size - 1 - reach.ahead) / 2, a)"),
+    Mutation("roll_ahead", "a lot of rows lacks those behind it that a centered window reaches",
+             "let end = b + std.num.min(reach.ahead, c.g.rows - b)", "let end = b"),
+    Mutation("roll_edges", "windows outside a lot, which lack rows, fail the query if their sums don't fit",
+             "has[i] == 0 || i < r.from || i >= r.end || fits", "has[i] == 0 || fits"),
+    Mutation("roll_run", "a window takes the whole run before it and not just the end",
+             "joined(how, r.back[within], front)", "joined(how, r.back[within - 1], front)"),
+    Mutation("roll_least", "a window with one value too few has a result",
+             "if count < r.reach.least {", "if count + 1 < r.reach.least {"),
+    Mutation("roll_state", "a stack doesn't go on from what the ones before it came to",
+             "        r.low = states[u].0\n", "        r.low = states[0].0\n"),
+    Mutation("roll_carry", "the sum of a stack loses what doesn't fit one word",
+             "        r.high = r.high.wrapping_add(x.1)\n", ""),
+    Mutation("fill_near", "a gap at the start of a stack isn't filled from the one before",
+             "        near[u] = last\n", ""),
+    Mutation("fill_limit", "a gap is filled from one row further away than the limit",
+             "if gap <= most && gap", "if gap <= most + 1 && gap"),
+    Mutation("order_ignored", "first and last over groups take no notice of order_by",
+             'w.order.len() == 0 || !(name == "first" || name == "last")', "true"),
+    Mutation("order_rank", "rank doesn't settle ties by order_by",
+             "    if ties is .Ordinal {\n        for i in 0..order.by.len() {", "    if ties is .Ordinal {\n        for i in 0..0 {"),
+    Mutation("order_down", "order_by takes no notice of descending",
+             "out.by.push(rows.By { ty: x.ty, down: w.down,", "out.by.push(rows.By { ty: x.ty, down: false,"),
+    Mutation("sweep_across", "text is found that begins in one row and ends in the next",
+             "if at < start || at + m > end { continue }", "if at < start { continue }"),
+    Mutation("sweep_same", "three bytes of a longer text are taken for all of it",
+             "if at < past || (m > 3 && !same(heap, at, first)) { continue }", "if at < past { continue }"),
+    Mutation("sweep_last", "the last place where a text may begin is left out",
+             "for i in 0..ends - block { if heap", "for i in 0..ends - block - 1 { if heap"),
+    Mutation("sweep_middle", "only the first and last eight bytes of a long literal are compared",
+             " && (m <= 16 || std.bytes.starts_with(heap[at..at + m], t))", ""),
+    Mutation("sweep_brief", "texts that lie in their views aren't searched beside long ones",
+             "if !whole || (brief > 0 && first.len <= base.INLINE) {", "if !whole {"),
+    Mutation("sweep_sparse", "a search over a whole buffer doesn't check that the rows lie in order",
+             "let whole = sum > 0 && ascend && sum", "let whole = sum > 0 && sum"),
+    Mutation("chain_lines", "`.*` goes on after the end of a line",
+             "if cut > done {\n", "if cut > t.len() {\n"),
+    Mutation("flags_only", "a column that is counted and also read has no values",
+             "nulls = nulls && (c.fold is .Count || c.fold is .Rows || c.source != i)", "nulls = nulls && (c.fold is .Count || c.fold is .Rows || c.source != i || t.cells.len() > 1)"),
+    Mutation("flags_nulls", "a count takes the rows for null that found nothing, but not the nulls that others found",
+             "for b in 0..s.blocks() { if s.column(b, column).valid.len() > 0 { return false } }\n    find_missing", "find_missing"),
+    Mutation("few_tail", "a count for a few groups leaves out the last rows of a batch",
+             "for i in whole * WAYS..ids.len() { if valid.len() == 0 || set(valid, i) { to[ids[i].to_u64()] += 1 } }", ""),
+    Mutation("few_stale", "a batch adds the row counts of the batch before",
+             "mut out: [u64]) { for i in 0..ways.len() { ways[i] = 0 }", "mut out: [u64]) {"),
+    Mutation("few_nulls", "a sum for a few groups takes nulls for values",
+             "to[at] = Step.step<S>(to[at], xs[k] & (0 - ((bits >> k) & 1)))", "to[at] = Step.step<S>(to[at], xs[k])"),
+    Mutation("marks_null", "a null key is found by a join's bitmap",
+             "if flags.len() > 0 { for i in 0..base.words(n) { out[i] &= flags[i] } }", ""),
+    Mutation("narrow_carry", "a second test loses the verdicts that lie in the next word",
+             "if at + n > 64 { bits |= hits[(k >> 6) + 1] << (64 - at) }", ""),
+    Mutation("unpack_top", "only half of the packed codes are compared with the size of the dictionary",
+             "std.simd.u32x4.max(top, std.simd.u32x4.max(x, y))", "std.simd.u32x4.max(top, x)"),
+    Mutation("brief_float", "a group shows the zero of another row, as its key was compared once for a joined table",
+             "f.rel.cols[lane].shelf != part || keys[i].ty.kind() is .Float ||", "f.rel.cols[lane].shelf != part ||"),
+    Mutation("brief_nowhere", "rows that a left join found nothing for get the key of the last row",
+             "if x == base.NOWHERE { return [] }", "if x == base.NOWHERE { continue }"),
+    Mutation("brief_spots", "keys that a number stands for come out in the wrong columns",
+             "spot = .Some(base.Spot { shelf: b + 1, column: briefs[b].columns[j] })", "spot = .Some(base.Spot { shelf: b + 1, column: briefs[b].columns[0] })"),
+    Mutation("rise_forgotten", "groups that were numbered without an index are missing from it",
+             "if !(ix.mode is .Hashed) && g.keys.len() > 0 {", "if ix.mode is .Direct && g.keys.len() > 0 {"),
+    Mutation("lz_back", "an LZ4 match begins before the last one ends",
+             "std.num.min(x.leading_zeros() >> 3, room)", "x.leading_zeros() >> 3"),
+    Mutation("lz_stop", "a long LZ4 match is a byte too long",
+             "8 + alike(src, p + 8, c + 8, end - 5) })", "9 + alike(src, p + 8, c + 8, end - 5) })"),
+    Mutation("lz_long", "LZ4 literals of just 15 bytes have no length of their own",
+             "if ll < 15 && ml < 15 {", "if ll <= 15 && ml < 15 {"),
+    Mutation("near_size", "numbers half a range apart are the same entry of a dictionary",
+             "1 << (64 - (r.high - r.low).leading_zeros())", "1 << (63 - (r.high - r.low).leading_zeros())"),
+    Mutation("whole_nulls", "nulls are written to a Parquet file as values",
+             "if pieces.len() == 1 && nulls == 0 && ty.width() == size", "if pieces.len() == 1 && ty.width() == size"),
+    Mutation("text_end", "text at the end of a heap is copied from beyond it",
+             "if src + n + SLACK <= from.len() {", "if src + n <= from.len() {"),
+    Mutation("text_place", "every long text of a batch begins where the first one does",
+             "        at += n\n    }\n    heap.truncate(begin + long)", "    }\n    heap.truncate(begin + long)"),
+    Mutation("front_ties", "rows that tie with the last of the first ones are dropped though another key orders them",
+             "let beyond = s.only && w.full && !w.nulls && !text", "let beyond = w.full && !w.nulls && !text"),
+    Mutation("front_nulls", "a null is dropped because numbers of its word came before",
+             "let beyond = s.only && w.full && !w.nulls && !text", "let beyond = s.only && w.full && !text"),
+    Mutation("front_unit", "the first rows of a sort are numbered within their unit",
+             "from += s.rows(u).to_u32()", "from += 0"),
+    Mutation("middle_edge", "a quantile that a sample misses is taken from its neighbours",
+             "if rank < z.below { return .None }", "if rank < z.below { return .Some(z.low) }"),
+    Mutation("lanes_null", "a null is the least of a column's numbers",
+             "at[k] = Step.step<S>(at[k], (xs[i * 16 + k] & there) | (start & ~there))", "at[k] = Step.step<S>(at[k], xs[i * 16 + k] & there)"),
+    Mutation("spread_mean", "batches of a variance forget how far apart their means lie",
+             "add_moments(mut acc, 0, count, mean, squared)", "add_moments(mut acc, 0, count, 0.0, squared)"),
+    Mutation("window_overlap", "the two halves of a window's extreme leave a row out",
+             "r.back.view_of()[size - wide..size - wide + n], mut out", "r.back.view_of()[0..n], mut out"),
+    Mutation("window_piece", "a window's rows are found from the wrong end of a piece",
+             "let at = from + ahead + j + 1", "let at = ahead + j + 1"),
+    Mutation("short_cut", "a short text cut from its ninth byte on keeps the first",
+             "low = high >> ((from - 8) * 8)", "low = high"),
+    Mutation("divide_digits", "division by a constant is one digit short",
+             "for _ in 0..63 + k {", "for _ in 0..62 + k {"),
+    Mutation("zero_signs", "zeros of two signs are different values",
+             "{ rows.unify_floats(mut stacks) }", "{}"),
+    Mutation("short_join", "short texts that together have more than eight bytes lose some",
+             "high |= (high2 << (n * 8)) | (low2 >> (64 - n * 8))", "high |= high2 << (n * 8)"),
+    Mutation("short_case", "the character after z has another case",
+             "0x0505050505050505", "0x0404040404040404"),
+    Mutation("read_null", "a null comes back from a sort as a number",
+             "if out[i] == f.null { last.push(i.to_u32()) }", ""),
+    Mutation("row_start", "a group's first row counts from the start of its unit",
+             "xs.push(start.wrapping_add(g.first[i]).to_u64())", "xs.push(g.first[i].to_u64())"),
+    Mutation("row_merged", "a group's first row counts from the start of its unit if one thread combines the units",
+             "let row = x.start.wrapping_add(x.groups.first[i]).to_u64()", "let row = x.groups.first[i].to_u64()"),
+    Mutation("row_filter", "the first row of a group is found among all rows and not those that a filter left",
+             "if briefs > 0 || !(f.kind is .Table) || !f.settled() || f.rel.rows", "if briefs > 0 || !(f.kind is .Table) || f.rel.rows"),
+    Mutation("slot_null", "null shares a slot with the greatest key",
+             "if !set(valid, i) { out[i] = r.span.to_u32() }", "if !set(valid, i) { out[i] = (r.span - 1).to_u32() }"),
+    Mutation("slot_full", "a unit stops to note first rows when all but one of the slots have one",
+             "if had == first.len() { had }", "if had + 1 >= first.len() { had }"),
+    Mutation("slot_unit", "a slot belongs to the unit that has it last",
+             "at[i] = std.num.min(at[i], if first[i] == NONE { std.u64.MAX } else { unit | first[i].to_u64() })", "at[i] = if first[i] == NONE { at[i] } else { unit | first[i].to_u64() }"),
+    Mutation("slot_sign", "narrow sums lose their sign when units are combined",
+             "add_wide(mut acc, i, xs[i], sign(xs[i]))", "add_wide(mut acc, i, xs[i], 0)"),
+    Mutation("shared_count", "a count of values goes on as one of rows after the first null",
+             "w.shares[c] = false\n        w.groups.cells[c] = w.plain.clone()", "shared = true\n        continue"),
+    Mutation("shared_late", "a count starts again when it meets its first null",
+             "w.shares[c] = false\n        w.groups.cells[c] = w.plain.clone()", "w.shares[c] = false"),
+    Mutation("slot_start", "the first row of a slot counts from the start of its unit when rows are numbered",
+             "if first[i] == NONE { NONE } else { first[i] + start }", "first[i]"),
+    Mutation("slot_rank", "groups are numbered by their first rows, of which those in the same 64 rows are one",
+             "let g = before[w] + (bits[w] & ((1u64 << (x & 63).to_u64()) - 1)).popcount().to_u32()", "let g = before[w]"),
+    Mutation("slot_count", "a group has as many rows as in the last unit that has it",
+             "all[i] += counts[i]", "all[i] = counts[i]"),
+    Mutation("known_null", "null shares a slot with the last key of a shared table",
+             "let null = g.keys.len().to_u32()\n    let known", "let null = g.keys.len().to_u32() - 1\n    let known"),
+    Mutation("known_late", "a key that a shared table doesn't have shares a slot with null",
+             "out[from] = (c.groups.keys.len() + 1).to_u32() + id", "out[from] = c.groups.keys.len().to_u32() + id"),
+    Mutation("known_lost", "keys that a shared table doesn't have are left out",
+             "if some { tables.push(merge_more<K>(s, mut parts)) }", "if some { let _ = merge_more<K>(s, mut parts) }"),
+    Mutation("known_key", "a sparse integer is shown as the distance from the least",
+             "} else if s.catalog.len() > 0 { t.groups.keys.push(Key.tag<K>(s.catalog[0].groups.keys[slot], 0)) }\n        else {", "} else {"),
+    Mutation("kept_unit", "a group that a worker kept seems to come from the first unit of its table",
+             "eras[e + 1].from <= row { e += 1 }", "eras[e + 1].from <= row && e > 99 { e += 1 }"),
+    Mutation("kept_first", "a group is where the first worker that kept its table has it",
+             "{ at[id] = std.num.min(at[id], x) }", "{ at[id] = std.num.min(at[id], std.u64.MAX) }"),
+    Mutation("kept_codes", "a table that goes on takes the codes of a unit for those of the one before",
+             "fn Keyed.go_on(mut k: Keyed) {\n    k.known.dict = 0", "fn Keyed.go_on(mut k: Keyed) {"),
+    Mutation("kept_lost", "what a worker has kept is lost when a unit is different", "let eras: Vec<Era> = if w.eras.len() > 1 {", "let eras: Vec<Era> = if w.eras.len() > 9999 {"),
+    Mutation("kept_float", "sums of floats depend on who had which unit", ".Rows | .Count | .SumI | .SumU | .MinI | .MaxI", ".Rows | .Count | .SumF | .SumI | .SumU | .MinI | .MaxI"),
+    Mutation("near_long", "long texts are told apart by their places alone", " && (a.a & 0xffffffff) <= base.INLINE }", " }"),
+    Mutation("near_null", "the empty text finds the group of the null key", "keys[i]) || id == null { return i }", "keys[i]) { return i }"),
+    Mutation("half_second", "only the first factor has to fit 32 bits", "over |= (p.to_u64() ^ x) | (q.to_u64() ^ y)", "over |= p.to_u64() ^ x"),
+    Mutation("half_unsigned", "factors without a sign may be longer", "over |= (x | y) >> 32", "over |= (x & y) >> 32"),
+    Mutation("region_two", "a region in two blocks is read as if it were in one", "if s.starts[b + 1] >= end { take_cells", "if s.starts[b + 1] >= end || s.starts[b + 2] >= end { take_cells"),
+    Mutation("region_apart", "a region in three blocks is read as if it were in two", "else if s.starts[b + 2] >= end { take_two", "else if s.starts[b + 2] >= 0 { take_two"),
+    Mutation("region_text", "long texts of a table in several blocks come from its first", "if any_text(cols) && cols.len() > 1 { locate(s, picks, mut places) }", ""),
+    Mutation("region_none", "rows that are nowhere are the first row", "    find_missing(picks, mut places)\n    flag_more(mut c, 0, n, places)\n    c.rows = n", "    c.rows = n"),
+    Mutation("sort_odd", "a zero that was negative comes back positive", "{ odd |= x ^ base.canonical(x) }", "{ odd |= x ^ x }"),
+    Mutation("sort_late", "odd floats of a batch take the place of those before it", "if w.now.keys[i].raw.len() == 0 { w.now.keys[i].raw = floats_of(w.now.keys[i].words) }", ""),
+    Mutation("cut_behind", "words behind the last cut go to the first ranges", "c.before.push(cuts.len().to_u16())", "c.before.push(0)"),
+    Mutation("cut_low", "words below the first cut go to the last range", "(if x < low { 0 } else { x - low })", "(x - low)"),
+    Mutation("sort_parts", "columns that moved along are looked for in the old table", "        f.rel.parts = [move all]\n", "        f.rel.parts.push(move all)\n"),
+    Mutation("shift_side", "a shift up puts the gap first",
+             "let (first, second) = if down {", "let (first, second) = if down || lost > 0 {"),
+    Mutation("loose_ends", "a join mixes its rows up in front of an aggregate that asks for the first", "if r is .First || r is .Last { return false }", ""),
+    Mutation("loose_ties", "a join mixes its rows up in front of a sort that leaves ties", "for x in keys { if !by.contains(x) { return false } }", ""),
+    Mutation("loose_made", "a new column with a key's name passes for the key", "for a in args { if keys.contains(name_of(a)?) { return false } }", ""),
+    Mutation("loose_zero", "a group shows another zero than its first row has", "if found[k].fields[place_of(found[k].fields, n)].ty.kind() is .Float { return false }", ""),
+    Mutation("loose_cut", "a join mixes its rows up in front of a slice", '"drop" => (), "join" => if keys', '"drop" | "slice" => (), "join" => if keys'),
+    # Two rows seldom have the same hash by chance, so these make some that do.
+    Mutation("hash_trust", "rows with the same hash are taken to have the same keys",
+             "if same.contains(false) { .None }", "if false { .None }", ((HASHED, HASHED + "\n        for i in 0..n / 2 { w.hashes[i * 2] = w.hashes[i * 2 + 1] }"),)),
+    Mutation("hash_unit", "rows that share a hash go unnoticed within a table",
+             "if s.hashed {", "if false {", ((HASHED, HASHED + "\n        if w.to.hits == 0 { w.hashes[0] = w.hashes[1] }"),)),
+    Mutation("hash_tables", "rows that share a hash go unnoticed if they are in two tables",
+             "if hashed { let firsts", "if false { let firsts", ((HASHED, HASHED + "\n        if w.to.hits == 0 { w.hashes[0] = 1 }"),)),
+    Mutation("hash_rows", "rows that share a hash go unnoticed after a table was given up",
+             "if hashed { note_alike(m.ids", "if false { note_alike(m.ids", ((HASHED, HASHED + "\n        if w.to.spilling { w.hashes[0] = w.hashes[1] }"),)),
 ]
 
 
@@ -196,13 +454,13 @@ class Unplantable(Exception):
     pass
 
 
-def locate(tree: Path, mutation: Mutation) -> tuple[Path, re.Match]:
-    pattern = re.compile(r"\s+".join(map(re.escape, mutation.old.split())))
+def locate(tree: Path, old: str) -> tuple[Path, re.Match]:
+    pattern = re.compile(r"\s+".join(map(re.escape, old.split())))
     engine = [p for p in sorted((tree / "engine").rglob("*.blood")) if p.is_file() and not p.name.endswith("_tests.blood")]
     sources = engine + sorted((tree / "csrc").glob("*.c"))
     found = [(path, match) for path in sources for match in pattern.finditer(path.read_text())]
     if len(found) != 1:
-        raise Unplantable(f"its code occurs {len(found)} times in the engine, not once: {' '.join(mutation.old.split())[:90]}")
+        raise Unplantable(f"its code occurs {len(found)} times in the engine, not once: {' '.join(old.split())[:90]}")
     return found[0]
 
 
@@ -210,7 +468,7 @@ def build(tree: Path, name: str, mutation: Mutation | None) -> Path:
     """Copy the engine's sources to a folder of their own, plant the bug and build."""
     copy = WORK / name
     shutil.rmtree(copy, ignore_errors=True)
-    for part in ("engine", "csrc", "src", "build_engine.py"):
+    for part in ("engine", "csrc", "src", "build_engine.py", "small_cc.py"):
         source = tree / part
         copy.mkdir(parents=True, exist_ok=True)
         if source.is_dir():
@@ -218,9 +476,10 @@ def build(tree: Path, name: str, mutation: Mutation | None) -> Path:
         else:
             shutil.copy(source, copy / part)
     if mutation:
-        path, match = locate(copy, mutation)
-        text = path.read_text()
-        path.write_text(text[:match.start()] + mutation.new + text[match.end():])
+        for old, new in ((mutation.old, mutation.new), *mutation.also):
+            path, match = locate(copy, old)
+            text = path.read_text()
+            path.write_text(text[:match.start()] + new + text[match.end():])
     done = subprocess.run([sys.executable, "build_engine.py"], cwd=copy, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     if done.returncode:
         raise Unplantable(f"the engine doesn't build with it:\n{done.stdout[-1500:]}")
@@ -235,13 +494,14 @@ def suite(copy: Path, *options) -> tuple[list[str], str]:
         raise Unplantable(f"the suite would not test this copy but {used.stdout or used.stderr}")
     # Everything but what Polars has to pass, random pipelines and the tests of the tests.
     files = [str(p) for p in sorted(TESTS.glob("test_*.py"), key=lambda p: (p.stem != "test_parity", p)) if p.stem != "test_judge"]
-    command = [sys.executable, "-m", "pytest", *files, "-q", "--tb=no", "-rfE", "-p", "no:cacheprovider", "-k", "platelet or not test_parity", *options]
+    command = [sys.executable, "-m", "pytest", *files, "-q", "--tb=no", "-rfE", "-p", "no:cacheprovider", f"--basetemp={copy / 'tmp'}",
+               "-k", "platelet or not test_parity", *options]
     try:
         run = subprocess.run(command, cwd=ROOT, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
     except subprocess.TimeoutExpired:
         return [], "hangs"
     finally:
-        for part in ("engine", "build"):  # over 500 MB
+        for part in ("engine", "build", "tmp"):  # over 500 MB, and pytest would keep the files of its last three runs
             shutil.rmtree(copy / part, ignore_errors=True)
     (copy / "suite.log").write_text(run.stdout)
     failed = [line.split(" ", 1)[1].split("] - ")[0].strip() for line in run.stdout.splitlines() if line.startswith(("FAILED ", "ERROR "))]
@@ -266,7 +526,8 @@ def main():
     unplantable = {}
     for m in mutations:
         try:
-            locate(args.tree, m)
+            for old in (m.old, *(old for old, _ in m.also)):
+                locate(args.tree, old)
         except Unplantable as e:
             unplantable[m.name] = str(e)
             print(f"{m.name:12} CAN'T BE PLANTED: {e}")
