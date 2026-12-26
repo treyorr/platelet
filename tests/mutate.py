@@ -419,6 +419,10 @@ MUTATIONS = [
     Mutation("near_null", "the empty text finds the group of the null key", "keys[i]) || id == null { return i }", "keys[i]) { return i }"),
     Mutation("half_second", "only the first factor has to fit 32 bits", "over |= (p.to_u64() ^ x) | (q.to_u64() ^ y)", "over |= p.to_u64() ^ x"),
     Mutation("half_unsigned", "factors without a sign may be longer", "over |= (x | y) >> 32", "over |= (x & y) >> 32"),
+    Mutation("region_two", "a region in two blocks is read as if it were in one", "if s.starts[b + 1] >= end { take_cells", "if s.starts[b + 1] >= end || s.starts[b + 2] >= end { take_cells"),
+    Mutation("region_apart", "a region in three blocks is read as if it were in two", "else if s.starts[b + 2] >= end { take_two", "else if s.starts[b + 2] >= 0 { take_two"),
+    Mutation("region_text", "long texts of a table in several blocks come from its first", "if any_text(cols) && cols.len() > 1 { locate(s, picks, mut places) }", ""),
+    Mutation("region_none", "rows that are nowhere are the first row", "    find_missing(picks, mut places)\n    flag_more(mut c, 0, n, places)\n    c.rows = n", "    c.rows = n"),
     Mutation("shift_side", "a shift up puts the gap first",
              "let (first, second) = if down {", "let (first, second) = if down || lost > 0 {"),
 ]

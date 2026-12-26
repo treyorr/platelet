@@ -1,0 +1,191 @@
+/// Copies rows that are picked in no order from columns that outgrow the caches. A pick on its own reads a whole line of memory for one value, and the
+/// next pick that needs the line comes long after it has left the cache. So the picks are sorted by the region of the column that they are in. One worker takes all
+/// values of a region while that is in its cache, and another one puts those of a block in their places, which fit its cache too. Both read and write memory in order.
+namespace base
+
+/// Rows of a region, and of the piece of a block that is put in order at a time: enough for few of both, and few enough for those of the widest column
+/// to fit a core's share of the cache, which is 680 KB for the slow ones of an M4.
+const REGION_BITS: u64 = 16
+const TILE: u64 = 32768
+const MAX_REGIONS: u64 = 4096
+/// A column is worth it from this many bytes on.
+const FAR_BYTES: u64 = 1u64 << 25
+const FAR_PICKS: u64 = 1u64 << 20
+
+/// The picks of a tile, ordered by region: which row each one is, and its place in the tile. `ends` says where each region's end.
+struct Dealt { rows: Vec<u32>, to: Vec<u32>, ends: Vec<u32> }
+/// The picks of all tiles. `at` tells for a region and a tile where the tile's values begin among the region's, with one more for the end.
+struct Deal { bits: u64, regions: u64, tiles: Vec<Dealt>, at: Vec<u32> }
+
+/// Whether the first `n` picks of a shelf are far apart from each other, and the shelf so long that this matters.
+fn picks_far(s: Shelf, n: u64) -> bool {
+    if !s.picked || n < FAR_PICKS { return false }
+    let rows = s.starts[s.blocks()]
+    // With fewer picks, most lines are read for a single one anyway.
+    if rows * 16 < FAR_BYTES || n * 4 < rows { return false }
+    let far: u64 = 0
+    for w in 0..16u64 {
+        let from = n / 16 * w
+        for i in from..from + 64 {
+            let (a, b) = (s.picks[i], s.picks[i + 1])
+            far += if (if a < b { b - a } else { a - b }) > 4096 { 1 } else { 0 }
+        }
+    }
+    far > 768
+}
+/// Whether a column of such a shelf is copied by region.
+fn by_region(s: Shelf, column: u64) -> bool {
+    let w = s.cols[column].ty.width()
+    if s.cols[column].ty is .Boolean || w < 4 || s.starts[s.blocks()] * w < FAR_BYTES { return false }
+    for b in 0..s.blocks() { if s.column(b, column).valid.len() > 0 { return false } }
+    true
+}
+
+fn deal_picks(s: Shelf, n: u64) -> Deal needs { std.tasks.Tasks, Caller } fails { Error } {
+    let rows = s.starts[s.blocks()]
+    let bits = REGION_BITS
+    while (rows >> bits) >= MAX_REGIONS { bits += 1 }
+    let regions = (rows >> bits) + 1
+    let q = Queue.of((n + TILE - 1) / TILE)
+    let tiles = in_order(std.tasks.run_workers(q.width()) { _ => region_worker(s, n, bits, regions, q) })?
+    let at: Vec<u32> = Vec.with_capacity(regions * (tiles.len() + 1))
+    for r in 0..regions {
+        let sum: u32 = 0
+        for d in tiles {
+            at.push(sum)
+            sum += d.ends[r] - (if r == 0 { 0 } else { d.ends[r - 1] })
+        }
+        at.push(sum)
+    }
+    Deal { bits, regions, tiles: move tiles, at: move at }
+}
+fn region_worker(s: Shelf, n: u64, bits: u64, regions: u64, q: Queue) -> Lot<Dealt> needs { Caller } {
+    let out = Lot.new<Dealt>()
+    while q.take() is .Some(b) { out.put(q, b, .Ok(deal_tile(s.picks[b * TILE..std.num.min((b + 1) * TILE, n)], bits, regions))) }
+    out
+}
+/// Rows that are nowhere count as the first one, whose value `pick_cells` gives them too.
+@inline(never)
+@overflow(wrap)
+fn deal_tile(picks: [u32], bits: u64, regions: u64) -> Dealt {
+    let next: Vec<u32> = Vec.filled(regions, 0)
+    for p in picks { next[(if p == NOWHERE { 0 } else { p.to_u64() }) >> bits] += 1 }
+    let ends: Vec<u32> = Vec.with_capacity(regions)
+    let sum: u32 = 0
+    for x in mut next {
+        let k = x
+        x = sum
+        sum += k
+        ends.push(sum)
+    }
+    let rows: Vec<u32> = Vec.filled(picks.len(), 0)
+    let to: Vec<u32> = Vec.filled(picks.len(), 0)
+    for i in 0..picks.len() {
+        let p = if picks[i] == NOWHERE { 0u32 } else { picks[i] }
+        let r = p.to_u64() >> bits
+        let j = next[r].to_u64()
+        next[r] += 1
+        rows[j] = p
+        to[j] = i.to_u32()
+    }
+    Dealt { rows: move rows, to: move to, ends: move ends }
+}
+
+/// The column for all blocks. Nothing if one of them would get too much text.
+fn copy_by_region(s: Shelf, column: u64, n: u64, d: Deal) -> Option<Vec<Column>> needs { std.tasks.Tasks, Caller } fails { Error } {
+    match s.cols[column].ty.width() {
+        16 => copy_regions<View>(s, column, n, d)?,
+        8 => copy_regions<u64>(s, column, n, d)?,
+        _ => copy_regions<u32>(s, column, n, d)?,
+    }
+}
+priv fn copy_regions<T: Cell + std.Copy + std.Storable>(s: Shelf, column: u64, n: u64, d: Deal) -> Option<Vec<Column>> needs { std.tasks.Tasks, Caller } fails { Error } {
+    let q = Queue.of(d.regions)
+    let values = in_order(std.tasks.run_workers(q.width()) { _ => take_worker<T>(s, column, d, q) })?
+    let p = Queue.of((n + BLOCK - 1) / BLOCK)
+    let made = in_order(std.tasks.run_workers(p.width()) { _ => put_worker<T>(s, column, n, d, values, p) })?
+    let out: Vec<Column> = []
+    for c in move made { if move c is .Some(x) { out.push(move x) } else { return .None } }
+    .Some(move out)
+}
+/// The values of a region, tile by tile.
+priv fn take_worker<T: Cell + std.Copy + std.Storable>(s: Shelf, column: u64, d: Deal, q: Queue) -> Lot<Vec<u8>> needs { Caller } {
+    let out = Lot.new<Vec<u8>>()
+    let w = s.cols[column].ty.width()
+    let tiles = d.tiles.len()
+    let total = s.starts[s.blocks()]
+    while q.take() is .Some(r) {
+        let at = d.at.view_of()[r * (tiles + 1)..(r + 1) * (tiles + 1)]
+        let xs = Vec.zeroed_u8(at[tiles].to_u64() * w)
+        // Most regions lie in one block of the shelf, or in two.
+        let b = if (r << d.bits) < total { s.block(r << d.bits) } else { 0 }
+        let end = std.num.min((r + 1) << d.bits, total)
+        for u in 0..tiles {
+            let rows = d.tiles[u].rows.view_of()[(if r == 0 { 0 } else { d.tiles[u].ends[r - 1].to_u64() })..d.tiles[u].ends[r].to_u64()]
+            let to = at[u].to_u64() * w
+            let out = xs.items.slice_mut(to, to + rows.len() * w)
+            if s.starts[b + 1] >= end { take_cells<T>(s.column(b, column).data, rows, s.starts[b], mut out) }
+            else if s.starts[b + 2] >= end { take_two<T>(s.column(b, column).data, s.column(b + 1, column).data, rows, s.starts[b], s.starts[b + 1], mut out) }
+            else { take_apart<T>(s, column, rows, mut out) }
+        }
+        out.put(q, r, .Ok(move xs))
+    }
+    out
+}
+@inline(never)
+@overflow(wrap)
+priv fn take_cells<T: Cell + std.Copy>(from: [u8], rows: [u32], start: u64, mut out: [u8]) { for i in 0..rows.len() { Cell.set<T>(mut out, i, Cell.get<T>(from, rows[i].to_u64() - start)) } }
+@inline(never)
+@overflow(wrap)
+priv fn take_two<T: Cell + std.Copy>(a: [u8], b: [u8], rows: [u32], start: u64, middle: u64, mut out: [u8]) {
+    for i in 0..rows.len() {
+        let p = rows[i].to_u64()
+        let from = if p < middle { a } else { b }
+        Cell.set<T>(mut out, i, Cell.get<T>(from, p - (if p < middle { start } else { middle })))
+    }
+}
+priv fn take_apart<T: Cell + std.Copy>(s: Shelf, column: u64, rows: [u32], mut out: [u8]) {
+    for i in 0..rows.len() {
+        let p = rows[i].to_u64()
+        let b = s.block(p)
+        Cell.set<T>(mut out, i, Cell.get<T>(s.column(b, column).data, p - s.starts[b]))
+    }
+}
+priv fn put_worker<T: Cell + std.Copy>(s: Shelf, column: u64, n: u64, d: Deal, values: [Vec<u8>], q: Queue) -> Lot<Option<Column>> needs { Caller } {
+    let out = Lot.new<Option<Column>>()
+    let places = Register.new()
+    while q.take() is .Some(u) { out.put(q, u, .Ok(put_block<T>(s, column, s.picks[u * BLOCK..std.num.min((u + 1) * BLOCK, n)], d, u, values, mut places))) }
+    out
+}
+priv fn put_block<T: Cell + std.Copy>(s: Shelf, column: u64, picks: [u32], d: Deal, u: u64, values: [Vec<u8>], mut places: Register) -> Option<Column> {
+    let c = Column.new(s.cols[column].ty)
+    let n = picks.len()
+    let w = c.ty.width()
+    c.reserve(n)
+    for t in u * (BLOCK / TILE)..u * (BLOCK / TILE) + (n + TILE - 1) / TILE {
+        let bytes = d.tiles[t].to.len() * w
+        let _ = c.data.write_zeroed_u8(bytes, |mut dst: [u8]| -> u64 {
+            let from: u64 = 0
+            for r in 0..d.regions {
+                let end = d.tiles[t].ends[r].to_u64()
+                let at = d.at[r * (d.tiles.len() + 1) + t].to_u64()
+                put_values<T>(values[r].view_of()[at * w..(at + end - from) * w], d.tiles[t].to.view_of()[from..end], mut dst)
+                from = end
+            }
+            bytes
+        })
+    }
+    find_missing(picks, mut places)
+    flag_more(mut c, 0, n, places)
+    c.rows = n
+    if c.ty is .String {
+        let cols: Vec<ColumnView> = [s.column(b, column) for b in 0..s.blocks()]
+        let valid: Vec<u64> = places.flags().to_vec()
+        if any_text(cols) && cols.len() > 1 { locate(s, picks, mut places) }
+        if !own_text(mut c, 0, cols, places.words.view_of()[0..if cols.len() > 1 && any_text(cols) { n } else { 0 }], picks, valid) { return .None }
+    }
+    .Some(move c)
+}
+@inline(never)
+@overflow(wrap)
+priv fn put_values<T: Cell + std.Copy>(xs: [u8], to: [u32], mut out: [u8]) { for i in 0..to.len() { Cell.set<T>(mut out, to[i].to_u64(), Cell.get<T>(xs, i)) } }

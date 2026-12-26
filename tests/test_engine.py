@@ -788,6 +788,43 @@ def test_windows_over_integers_that_lie_close_together(pl, span, n, nulls):
     assert [a == b for a, b in zip(rows(pl), rows(polars), strict=True)] == [True] * 5
 
 
+@pytest.mark.parametrize("how", ["inner", "left"])
+@pytest.mark.parametrize("cuts", [[], [1_000_003, 1_010_000, 1_010_001, 3_000_000]], ids=["one block", "blocks of any length"])
+def test_rows_picked_from_all_over_a_long_table(pl, how, cuts):
+    """Picks in no order from columns longer than the caches are sorted by region first. Regions don't stop where the blocks of a table do."""
+    rng = np.random.default_rng(len(cuts))
+    n, long = 1_300_000, 4_300_000
+    key = rng.permutation(long + long // 10)[:long]
+    texts = pa.array([f"t{i}" for i in range(500)] + ["a text of more than twelve bytes, " + "x" * (i % 40) for i in range(500)])
+    right = pa.table({"k": key, "i": np.arange(long), "f": key / 8, "s": texts.take(pa.array(key % 1000)), "d": pa.array(key % 9999, pa.int32()), "b": key % 3 == 0, "n": pa.array(key, mask=key % 7 == 0)})
+    if cuts:
+        ends = [0, *cuts, long]
+        right = pa.concat_tables([right.slice(a, b - a) for a, b in zip(ends, ends[1:])])
+    left = pa.table({"k": rng.integers(0, long + long // 10, n), "row": np.arange(n)})
+    got = pa.table(pl.from_arrow(left).lazy().join(pl.from_arrow(right).lazy(), on="k", how=how).collect()).combine_chunks()
+
+    place = np.full(long + long // 10, -1)
+    place[key] = np.arange(long)
+    at = place[left["k"].to_numpy()]
+    if how == "inner":
+        left, at = left.filter(pa.array(at >= 0)), at[at >= 0]
+    want = right.take(pa.array(at, mask=at < 0))
+    assert got["row"].equals(left["row"])
+    assert [c for c in ("i", "f", "s", "d", "b", "n") if not got[c].cast(want[c].type).combine_chunks().equals(want[c].combine_chunks())] == []
+
+
+def test_four_bytes_picked_from_all_over_a_long_table(pl):
+    long, n = 8_500_000, 2_200_000
+    rng = np.random.default_rng(5)
+    key = rng.permutation(long).astype(np.int32)
+    asked = rng.integers(0, long, n, dtype=np.int32)
+    right = pa.table({"k": key, "i": pa.array(np.arange(long), pa.int32()), "f": pa.array(np.arange(long), pa.float32())})
+    got = pa.table(pl.from_arrow(pa.table({"k": asked})).lazy().join(pl.from_arrow(right).lazy(), on="k").collect())
+    place = np.empty(long, np.int32)
+    place[key] = np.arange(long)
+    assert np.array_equal(got["i"].to_numpy(), place[asked]) and np.array_equal(got["f"].to_numpy(), place[asked].astype(np.float32))
+
+
 def test_products_at_the_edge_of_32_bits(pl):
     """Small integers are multiplied several at a time. One that doesn't fit 32 bits is enough for the slow way, wherever it is."""
     edge = [2**31 - 1, 2**31, -(2**31), -(2**31) - 1, 2**32 - 1, 2**32, -(2**32), 0, 1, -1]

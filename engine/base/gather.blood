@@ -5,6 +5,45 @@ namespace base
 /// The first `rows` rows of these lanes, in blocks of `BLOCK`. Nothing if a block would get too much text, which `Keep` can split.
 pub fn TableScan.save(s: TableScan, lanes: [u64], rows: u64) -> Option<Vec<Block>> needs { std.tasks.Tasks, Caller } fails { Error } {
     let n = std.num.min(rows, s.total)
+    // Columns that are copied by region, by lane.
+    let done: Vec<Option<Vec<Column>>> = [.None for _ in lanes]
+    let left: Vec<u64> = []
+    let far: Vec<bool> = [picks_far(x, n) for x in s.shelves]
+    for x in 0..s.shelves.len() {
+        if !far[x] { continue }
+        let some: Vec<u64> = [i for i in 0..lanes.len() if s.spots[lanes[i]].shelf == x && by_region(s.shelves[x], s.spots[lanes[i]].column)]
+        if some.len() == 0 { continue }
+        let d = deal_picks(s.shelves[x], n)?
+        // The widest ones come first, as they need the most memory beside the result.
+        some.sort_by() { a, b => s.shelves[x].cols[s.spots[lanes[b]].column].ty.width().cmp(s.shelves[x].cols[s.spots[lanes[a]].column].ty.width()) }
+        for i in some {
+            let .Some(cs) = copy_by_region(s.shelves[x], s.spots[lanes[i]].column, n, d)? else { return .None }
+            done[i] = .Some(move cs)
+        }
+    }
+    for i in 0..lanes.len() { if done[i] is .None { left.push(lanes[i]) } }
+    if left.len() == lanes.len() { return s.save_near(lanes, n)? }
+    let .Some(rest) = s.save_near(left, n)? else { return .None }
+    let out: Vec<Block> = [Block { rows: b.rows, cols: [] } for b in rest]
+    let others: Vec<Vec<Column>> = []
+    for b in move rest {
+        let Block { cols, .. } = move b
+        others.push(move cols)
+    }
+    // Every list gives its next column from the end.
+    for o in mut others { o.reverse() }
+    for d in move done {
+        if move d is .Some(cs) {
+            let u: u64 = 0
+            for c in move cs {
+                out[u].cols.push(move c)
+                u += 1
+            }
+        } else { for u in 0..out.len() { out[u].cols.push(others[u].pop() ?? Column.new(.Int64)) } }
+    }
+    .Some(move out)
+}
+priv fn TableScan.save_near(s: TableScan, lanes: [u64], n: u64) -> Option<Vec<Block>> needs { std.tasks.Tasks, Caller } fails { Error } {
     let blocks = (n + BLOCK - 1) / BLOCK
     // If there are fewer blocks than workers, a column of a block is a task of its own.
     let step = if blocks < std.tasks.Tasks.width() && n >= SPREAD { 1 } else { std.num.max(lanes.len(), 1) }
