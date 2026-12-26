@@ -15,8 +15,12 @@ pub fn TableScan.save(s: TableScan, lanes: [u64], rows: u64) -> Option<Vec<Block
         if some.len() == 0 { continue }
         let d = deal_picks(s.shelves[x], n)?
         // The widest ones come first, as they need the most memory beside the result.
-        some.sort_by() { a, b => s.shelves[x].cols[s.spots[lanes[b]].column].ty.width().cmp(s.shelves[x].cols[s.spots[lanes[a]].column].ty.width()) }
-        for i in some {
+        let widths: Vec<u64> = [s.shelves[x].cols[s.spots[lanes[i]].column].ty.width() for i in some]
+        for _ in some {
+            let most: u64 = 0
+            for k in 1..widths.len() { if widths[k] > widths[most] { most = k } }
+            let i = some[most]
+            widths[most] = 0
             let .Some(cs) = copy_by_region(s.shelves[x], s.spots[lanes[i]].column, n, d)? else { return .None }
             done[i] = .Some(move cs)
         }

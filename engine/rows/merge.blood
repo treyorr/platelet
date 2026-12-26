@@ -181,25 +181,26 @@ fn sooner(eras: [Era], first: [u32], from: [u32], ids: [u32], mut at: Vec<u64>) 
 }
 /// Puts groups in the order of their first rows, which `seen_at` tells.
 fn in_turn<K: Key + std.Copy>(move t: Table<K>, at: [u64], cells: [Cell], units: u64) -> Table<K> {
-    let turn: Vec<(u64, u32)> = [(at[i], i.to_u32()) for i in 0..at.len()]
+    // Of the same type as in `merge_slots`: every type that is sorted takes 15 KB of code.
+    let turn: Vec<(u64, u64)> = [(at[i], i) for i in 0..at.len()]
     turn.sort()
     let g = Groups.new<K>(cells.len(), t.groups.seed)
     g.heap = std.mem.take(mut t.groups.heap)
     let ends: Vec<u32> = []
-    let from: Vec<u32> = [x.1 for x in turn]
+    let from: Vec<u32> = [x.1.to_u32() for x in turn]
     g.keys = Vec.filled(turn.len(), Key.blank<K>())
     base.gather<K>(t.groups.keys, from, mut g.keys.view_of_mut())
     g.first.reserve(turn.len())
     for x in turn {
         while ends.len() < x.0 >> 32 { ends.push(g.first.len().to_u32()) }
-        if x.1 == t.groups.null { g.null = g.first.len().to_u32() }
+        if x.1 == t.groups.null.to_u64() { g.null = g.first.len().to_u32() }
         g.first.push((x.0 & 0xffffffff).to_u32())
     }
     while ends.len() < units { ends.push(g.keys.len().to_u32()) }
     for c in 0..cells.len() {
         let w = cells[c].fold.width()
         g.cells[c].reserve(turn.len() * w)
-        for x in turn { for k in 0..w { g.cells[c].push(t.groups.cells[c][x.1.to_u64() * w + k]) } }
+        for x in turn { for k in 0..w { g.cells[c].push(t.groups.cells[c][x.1 * w + k]) } }
     }
     Table<K> { groups: move g, ends: move ends, alike: [] }
 }

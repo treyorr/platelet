@@ -14,10 +14,14 @@ from pathlib import Path
 # What the names of those functions begin with in the IR: a package, then a function. The planner isn't here, since most of a query of a few thousand rows is planning.
 ONCE = (
     r"platelet\.ffi\.",
-    r"base\.in_order",
+    r"base\.(in_order|Lot\.|take_worker|put_worker|fetch)",
+    # What starts workers for a step, and what each of them does before and after the rows of a unit.
+    r"exec\.(with_input|run|worker|write_|blame|catalog_of|grouped_by_hash|hides_order)",
+    r"rows\.(lookup|finish|fill_apart|number_slots|split_slots|hand_over|merge_more|Catalog\.of|Cuts\.of|borders|pairs|turned|different|picked|ranges)",
     r"parquet\.(write_hints|Bad\.|Write\.(footer|put_group)|put_field|put_name)",
-    r"regex\.(pat_|pcre_|pf_|ucd\.|build_|aho_build|extract_|matcher_from|parse|pike_(compile|lower|init)|teddy_(build|lit|mark)|Matcher\.compile|literal_|match_build)",
-    r"std\.(tasks\.|sync\.|rt\.(prof|lockdep|pool|scope|blocking|unwind)|sys\.|path\.|Vec\.append_move)",
+    r"regex\.(pat_|pcre_|pf_|ucd\.|build_|aho_build|extract_|matcher_from|parse|pike_|bytes_search_slow|teddy_(build|lit|mark)|Matcher\.compile|literal_|match_build)",
+    r"std\.(tasks\.|sync\.|rt\.(WidthController|prof|lockdep|pool|scope|blocking|unwind)|sys\.|path\.|Vec\.append_move|buf\.reserve)",
+    r"std\.(merge_|sort_|insertion_sort|apply_perm|finish_trivial|reindex|find_pair|radix_)",
 )
 SMALL = re.compile(rf'define [^(]*@"?blood\$([\w.]+?_)?({"|".join(ONCE)})')
 

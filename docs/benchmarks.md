@@ -58,7 +58,7 @@ The 22 queries of the [Polars Decision Support benchmark](https://github.com/pol
 repository has them, with `platelet` imported for `polars`. Every result is compared with that of Polars, and at scale factor 1 with the published answers.
 
 A ratio is platelet divided by Polars, so **more than 1 means that platelet is slower or takes more memory**. Scale factor 1 is 0.25 GB of Parquet, 10 is 2.6 GB.
-Memory is for scale factor 10. The last line has sums, and the geometric means of the ratios.
+Memory is for scale factor 10. The last line has the sums of the times, and the geometric means of the peaks and of the ratios.
 
 | | Polars, SF 1 | platelet | ratio | Polars, SF 10 | platelet | ratio | Polars, peak | platelet, peak | ratio |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
@@ -84,7 +84,7 @@ Memory is for scale factor 10. The last line has sums, and the geometric means o
 | q20 | 24.5 ms | 13.5 ms | 0.55 | 271 ms | 121 ms | 0.45 | 1,401 MiB | 187 MiB | 0.13 |
 | q21 | 35.9 ms | 23.1 ms | 0.64 | 452 ms | 224 ms | 0.50 | 1,330 MiB | 585 MiB | 0.44 |
 | q22 | 9.4 ms | 5.4 ms | 0.57 | 48 ms | 36 ms | 0.75 | 413 MiB | 200 MiB | 0.48 |
-| all | 517 ms | 360 ms | 0.68 | 5,053 ms | 3,068 ms | 0.61 | | | 0.29 |
+| all | 517 ms | 360 ms | 0.68 | 5,053 ms | 3,068 ms | 0.61 | 901 MiB | 264 MiB | 0.29 |
 
 - platelet is faster in all 22 queries at both scale factors, and takes less memory in each. At scale factor 10 it takes less than a third.
 - q9 is the closest, at both scale factors.
