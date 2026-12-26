@@ -57,8 +57,8 @@ fn of_text(g: Function, args: [Arg], n: u64, mut out: base.Register, mut bad: Ba
             for i in 0..n {
                 out.words[i] = 0
                 if !base.has(a.valid, i) { continue }
-                spill(a.views[i], mut small)
-                out.words[i] = count_chars(text_of(a.views[i], a.heap, small))
+                let v = a.views[i]
+                out.words[i] = if v.len() <= base.INLINE { v.len().wrapping_sub(inner_bytes(v.a >> 32)).wrapping_sub(inner_bytes(v.b)) } else { count_chars(a.heap[v.at()..v.at() + v.len()]) }
             }
             return
         },
@@ -84,6 +84,24 @@ fn of_text(g: Function, args: [Arg], n: u64, mut out: base.Register, mut bad: Ba
     for i in 0..n {
         out.views[i] = base.NO_VIEW
         if !base.has(out.flags(), i) { continue }
+        // Short text can stay in its view.
+        if g is .Upper || g is .Lower {
+            if a.views[i].len() <= base.INLINE && ((a.views[i].a >> 32) | a.views[i].b) & HIGH == 0 {
+                out.views[i] = ascii_case(a.views[i], g is .Upper)
+                continue
+            }
+        } else if g is .Concat {
+            if a.views[i].len() + args[1].views[i].len() <= base.INLINE {
+                out.views[i] = join_short(a.views[i], args[1].views[i])
+                continue
+            }
+        } else if g is .Slice { from, len } {
+            if a.views[i].len() <= base.INLINE && ((a.views[i].a >> 32) | a.views[i].b) & HIGH == 0 {
+                let (lo, hi) = cut_count(a.views[i].len(), from, len)
+                out.views[i] = cut_short(a.views[i], lo, hi - lo)
+                continue
+            }
+        }
         spill(a.views[i], mut small)
         let t = text_of(a.views[i], a.heap, small)
         let at = out.heap.len()
@@ -114,8 +132,15 @@ fn test_text(g: Function, a: Arg, n: u64, mut out: base.Register) {
     for w in 0..base.words(n) { out.words[w] = 0 }
     if g is .Contains(.Chain(parts)) { return sweep(parts, a, n, mut out.words.view_of_mut()) }
     let small = short()
+    // Every view has the first four bytes beside the length.
+    let first: u64 = 0
+    let known: u64 = 0
+    if g is .StartsWith(x) { for k in 0..std.num.min(x.len(), 4u64) {
+        first |= x[k].to_u64() << (32 + k * 8)
+        known |= 255u64 << (32 + k * 8)
+    } }
     for i in 0..n {
-        if !base.has(a.valid, i) { continue }
+        if (a.views[i].a & known) != first || !base.has(a.valid, i) { continue }
         spill(a.views[i], mut small)
         let t = text_of(a.views[i], a.heap, small)
         let hit = match g {
@@ -133,6 +158,9 @@ fn test_text(g: Function, a: Arg, n: u64, mut out: base.Register) {
 
 @inline(always)
 fn starts_char(b: u8) -> bool { (b & 0xc0) != 0x80 }
+/// How many of eight bytes don't start a character.
+@inline(always)
+fn inner_bytes(x: u64) -> u64 { ((x >> 7) & ~(x >> 6) & 0x0101010101010101).popcount() }
 fn count_chars(t: [u8]) -> u64 {
     let n: u64 = 0
     for b in t { n = n.wrapping_add(if starts_char(b) { 1 } else { 0 }) }
@@ -151,6 +179,13 @@ fn char_at(t: [u8], k: u64) -> u64 {
 /// The bytes of `len` characters from character `from`, or that many from the end if negative.
 fn cut_chars(t: [u8], from: i64, len: u64) -> (u64, u64) {
     let n = count_chars(t)
+    let (lo, hi) = cut_count(n, from, len)
+    if n == t.len() || lo == hi { return (lo, hi) }
+    let start = char_at(t, lo)
+    (start, start + char_at(t[start..t.len()], hi - lo))
+}
+/// Which of `n` characters these are.
+fn cut_count(n: u64, from: i64, len: u64) -> (u64, u64) {
     let lo: u64 = 0
     let hi: u64 = 0
     if from >= 0 {
@@ -165,9 +200,7 @@ fn cut_chars(t: [u8], from: i64, len: u64) -> (u64, u64) {
         hi = if len <= lost { 0 } else if len - lost > n { n } else { lo + (len - lost) }
     }
     if lo >= n || hi <= lo { return (0, 0) }
-    if n == t.len() { return (lo, std.num.min(hi, n)) }
-    let start = char_at(t, lo)
-    (start, start + char_at(t[start..t.len()], hi - lo))
+    (lo, std.num.min(hi, n))
 }
 
 /// White space as Unicode has it, or the characters of `set`.
@@ -266,6 +299,51 @@ const LONGER: [[u32; 4]; 102] = [
     [0xfb00, 0x46, 0x46, 0], [0xfb01, 0x46, 0x49, 0], [0xfb02, 0x46, 0x4c, 0], [0xfb03, 0x46, 0x46, 0x49], [0xfb04, 0x46, 0x46, 0x4c], [0xfb05, 0x53, 0x54, 0],
     [0xfb06, 0x53, 0x54, 0], [0xfb13, 0x544, 0x546, 0], [0xfb14, 0x544, 0x535, 0], [0xfb15, 0x544, 0x53b, 0], [0xfb16, 0x54e, 0x546, 0], [0xfb17, 0x544, 0x53d, 0],
 ]
+
+const HIGH: u64 = 0x8080808080808080
+/// Short ASCII text with the letters of one case turned into the other. Eight bytes at once: adding brings a byte's top bit up from a certain letter on.
+@inline(always)
+fn ascii_case(v: base.View, up: bool) -> base.View { base.View { a: (v.a & 0xffffffff) | (turn_letters(v.a >> 32, up) << 32), b: turn_letters(v.b, up) } }
+@inline(always)
+@overflow(wrap)
+fn turn_letters(x: u64, up: bool) -> u64 {
+    let from: u64 = if up { 0x1f1f1f1f1f1f1f1f } else { 0x3f3f3f3f3f3f3f3f }
+    let beyond: u64 = if up { 0x0505050505050505 } else { 0x2525252525252525 }
+    x ^ ((((x + from) & ~(x + beyond)) & HIGH) >> 2)
+}
+/// Two texts that together fit a view.
+@inline(always)
+@overflow(wrap)
+fn join_short(x: base.View, y: base.View) -> base.View {
+    let n = x.len()
+    let (low, high) = ((x.a >> 32) | (x.b << 32), x.b >> 32)
+    let (low2, high2) = ((y.a >> 32) | (y.b << 32), y.b >> 32)
+    if n == 0 { return y }
+    if n < 8 {
+        high |= (high2 << (n * 8)) | (low2 >> (64 - n * 8))
+        low |= low2 << (n * 8)
+    } else { high |= low2 << ((n - 8) * 8) }
+    base.View { a: (n + y.len()) | (low << 32), b: (low >> 32) | (high << 32) }
+}
+
+/// `n` bytes of a short text from byte `from` on.
+@inline(always)
+@overflow(wrap)
+fn cut_short(v: base.View, from: u64, n: u64) -> base.View {
+    let (low, high) = ((v.a >> 32) | (v.b << 32), v.b >> 32)
+    if from >= 8 {
+        low = high >> ((from - 8) * 8)
+        high = 0
+    } else if from > 0 {
+        low = (low >> (from * 8)) | (high << (64 - from * 8))
+        high >>= from * 8
+    }
+    if n < 8 {
+        low &= (1u64 << (n * 8)) - 1
+        high = 0
+    } else { high &= (1u64 << ((n - 8) * 8)) - 1 }
+    base.View { a: n | (low << 32), b: (low >> 32) | (high << 32) }
+}
 
 fn change_case(t: [u8], up: bool, mut out: Vec<u8>) {
     let plain = std.bytes.find_non_ascii(t, 0, t.len())

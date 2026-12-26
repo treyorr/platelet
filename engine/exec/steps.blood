@@ -16,9 +16,10 @@ fn Wanted.reads(mut w: Wanted, n: Node) {
 }
 
 /// What checking a step found out, for running it: the columns after it, and whether it answers one row whatever comes in,
-/// whether an expression in it needs all rows in memory, whether the next step may leave most rows out, and which later joins have a say in this one.
-struct Found { fields: Vec<base.Field>, single: bool, held: bool, cut: bool, links: Links }
-fn Found.none() -> Found { Found { fields: [], single: false, held: false, cut: false, links: Links.none() } }
+/// whether an expression in it needs all rows in memory, whether the next step may leave most rows out, how many of the first rows later steps look at,
+/// and which later joins have a say in this one.
+struct Found { fields: Vec<base.Field>, single: bool, held: bool, cut: bool, first: u64, links: Links }
+fn Found.none() -> Found { Found { fields: [], single: false, held: false, cut: false, first: ALL, links: Links.none() } }
 
 fn apply(mut f: Flow, mut st: Store, step: Node, want: Wanted, found: Found) -> bool needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let .Call { name, args, options } = step else { fail garbled() }
@@ -267,14 +268,22 @@ fn sort(mut f: Flow, mut st: Store, args: [Node], options: [base.Literal], found
         keys.push(Emit { op: v.op, ty: v.ty, nulls: false })
     }
     if st.dry || keys.len() == 0 { return }
+    if f.rel.rows >= FRONT && found.first <= std.num.min(f.rel.rows / 64, MOST_FRONT) { front(mut f, mut st, by, keys, found.first)? }
     // Columns that are likely to be read as a whole move along with the keys, if there are too many rows for the cache.
     let live = f.live()
     let along: Vec<u64> = [i for i in live if f.rel.rows > CARRY && !found.cut && f.bare(i) && !(f.cols.fields[i].ty.kind() is .Text) && !(f.cols.fields[i].ty is .Other)]
     if along.len() > MANY { along = [] }
-    let types: Vec<base.Type> = [f.cols.fields[i].ty for i in along]
-    for e in f.emits(along) { keys.push(e) }
+    let carried: Vec<rows.Carried> = []
+    for i in along {
+        // An integer is in the key that it is sorted by.
+        let ty = f.cols.fields[i].ty
+        let lane = keys.len()
+        for k in 0..by.len() { if keys[k].op == f.ops[i] && by[k].ty == ty && (ty.kind() is .Int || ty.kind() is .UInt) { lane = k } }
+        carried.push(rows.Carried { ty, lane })
+        if lane == keys.len() { keys.push(Emit { op: f.ops[i], ty, nulls: false }) }
+    }
     let stacks = pile(f, st, by, keys)?
-    let rows.Order { rows, blocks } = move rows.order(by, stacks, types)?
+    let rows.Order { rows, blocks } = move rows.order(by, stacks, carried)?
     f.rel.pick(mut st, move rows)
     f.numbers = []
     if along.len() == 0 { return }
@@ -283,6 +292,42 @@ fn sort(mut f: Flow, mut st: Store, args: [Node], options: [base.Literal], found
     f.rel.parts.push(move part)
     for k in 0..along.len() { f.rel.cols[f.lane_at(f.ops[along[k]])] = base.Spot { shelf, column: k } }
 }
+/// Leaves out rows that can't be among the first `most` of the sort.
+@inline(never)
+fn front(mut f: Flow, mut st: Store, by: [rows.By], keys: [Emit], most: u64) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let sink = rows.Front { by: by[0], only: by.len() == 1, most: std.num.max(most, 1), bound: std.u64.MAX }
+    // Rows from everywhere first. Else each row of a log would be better than those before it, when the latest are asked for.
+    let all = f.rel.clone()
+    let step = std.num.max(all.rows / FRONT_SAMPLE, 16)
+    f.rel.pick(mut st, [(i * step).to_u32() for i in 0..all.rows / step])
+    let best: Vec<u64> = []
+    for p in front_rows(f, st, sink, keys)? { base.append<u64>(mut best, p.best) }
+    if best.len() >= sink.most {
+        best.sort()
+        sink.bound = best[sink.most - 1]
+    }
+    f.rel = move all
+    let left: Vec<u32> = []
+    for p in front_rows(f, st, sink, keys)? { base.append<u32>(mut left, p.rows) }
+    f.rel.pick(mut st, move left)
+    f.numbers = []
+}
+fn front_rows(f: Flow, st: Store, sink: rows.Front, keys: [Emit]) -> Vec<rows.Ahead> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    with_input<Vec<rows.Ahead>>(f, st, keys[0..1], .Coarse) { g, s => try {
+        let out = run<rows.FrontWorker, rows.Ahead, rows.Front>(g, s, sink, 0, s.units())?
+        let from: u32 = 0
+        for u in 0..out.len() {
+            for r in mut out[u].rows { r += from }
+            from += s.rows(u).to_u32()
+        }
+        out
+    } }?
+}
+/// More than this are sorted for their own sake.
+const MOST_FRONT: u64 = 16384
+const FRONT_SAMPLE: u64 = 65536
+/// Fewer rows than this are sorted as they are.
+const FRONT: u64 = 4096
 /// More rows than this are sorted with their columns, unless these are too many.
 const CARRY: u64 = 524288
 const MANY: u64 = 8

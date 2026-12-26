@@ -347,6 +347,36 @@ MUTATIONS = [
              "if src + n + SLACK <= from.len() {", "if src + n <= from.len() {"),
     Mutation("text_place", "every long text of a batch begins where the first one does",
              "        at += n\n    }\n    heap.truncate(begin + long)", "    }\n    heap.truncate(begin + long)"),
+    Mutation("front_ties", "rows that tie with the last of the first ones are dropped though another key orders them",
+             "let beyond = s.only && w.full && !w.nulls && !text", "let beyond = w.full && !w.nulls && !text"),
+    Mutation("front_nulls", "a null is dropped because numbers of its word came before",
+             "let beyond = s.only && w.full && !w.nulls && !text", "let beyond = s.only && w.full && !text"),
+    Mutation("front_unit", "the first rows of a sort are numbered within their unit",
+             "from += s.rows(u).to_u32()", "from += 0"),
+    Mutation("middle_edge", "a quantile that a sample misses is taken from its neighbours",
+             "if rank < z.below { return .None }", "if rank < z.below { return .Some(z.low) }"),
+    Mutation("lanes_null", "a null is the least of a column's numbers",
+             "at[k] = Step.step<S>(at[k], (xs[i * 16 + k] & there) | (start & ~there))", "at[k] = Step.step<S>(at[k], xs[i * 16 + k] & there)"),
+    Mutation("spread_mean", "batches of a variance forget how far apart their means lie",
+             "add_moments(mut acc, 0, count, mean, squared)", "add_moments(mut acc, 0, count, 0.0, squared)"),
+    Mutation("window_overlap", "the two halves of a window's extreme leave a row out",
+             "r.back.view_of()[size - wide..size - wide + n], mut out", "r.back.view_of()[0..n], mut out"),
+    Mutation("window_piece", "a window's rows are found from the wrong end of a piece",
+             "let at = from + ahead + j + 1", "let at = ahead + j + 1"),
+    Mutation("short_cut", "a short text cut from its ninth byte on keeps the first",
+             "low = high >> ((from - 8) * 8)", "low = high"),
+    Mutation("divide_digits", "division by a constant is one digit short",
+             "for _ in 0..63 + k {", "for _ in 0..62 + k {"),
+    Mutation("zero_signs", "zeros of two signs are different values",
+             "{ rows.unify_floats(mut stacks) }", "{}"),
+    Mutation("short_join", "short texts that together have more than eight bytes lose some",
+             "high |= (high2 << (n * 8)) | (low2 >> (64 - n * 8))", "high |= high2 << (n * 8)"),
+    Mutation("short_case", "the character after z has another case",
+             "0x0505050505050505", "0x0404040404040404"),
+    Mutation("read_null", "a null comes back from a sort as a number",
+             "if out[i] == f.null { last.push(i.to_u32()) }", ""),
+    Mutation("shift_side", "a shift up puts the gap first",
+             "let (first, second) = if down {", "let (first, second) = if down || lost > 0 {"),
 ]
 
 
@@ -368,7 +398,7 @@ def build(tree: Path, name: str, mutation: Mutation | None) -> Path:
     """Copy the engine's sources to a folder of their own, plant the bug and build."""
     copy = WORK / name
     shutil.rmtree(copy, ignore_errors=True)
-    for part in ("engine", "csrc", "src", "build_engine.py"):
+    for part in ("engine", "csrc", "src", "build_engine.py", "small_cc.py"):
         source = tree / part
         copy.mkdir(parents=True, exist_ok=True)
         if source.is_dir():

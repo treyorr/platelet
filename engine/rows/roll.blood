@@ -91,6 +91,13 @@ fn state_worker(how: Folding, from: base.Type, to: base.Type, stacks: [Stack], q
     let r = Runner.new(how, Around { size: 0, ahead: 0, least: 0 }, from, to)
     while q.take() is .Some(u) {
         r.begin()
+        if how is .Sum && from.kind() is .Int && stacks[u].keys[0].valid.len() == 0 {
+            // Nobody needs the sums on the way.
+            let sum: [u64; 2] = [0; 2]
+            fold_one(.SumI, stacks[u].rows, stacks[u].keys[0].words, [], mut sum)
+            out.put(q, u, .Ok((sum[0], sum[1])))
+            continue
+        }
         r.next_rows(stacks[u])
         out.put(q, u, .Ok((r.low, r.high)))
     }
@@ -111,10 +118,16 @@ fn before_worker(how: Folding, from: base.Type, to: base.Type, stacks: [Stack], 
 }
 fn Runner.next_block(mut r: Runner, s: Stack, to: base.Type) -> base.Block {
     r.next_rows(s)
-    block_of(to, r.desk.words.view_of()[0..s.rows], s.keys[0].valid, mut r.desk.at)
+    block_of(to, r.desk.words.view_of()[0..s.rows], s.keys[0].valid)
 }
 fn Runner.next_rows(mut r: Runner, s: Stack) {
     let d = std.mem.replace(mut r.desk, Desk.new())
+    if r.is_whole() && s.keys[0].valid.len() == 0 {
+        base.grow(mut d.words, s.rows, 0)
+        r.up_to(s.keys[0].words, mut d.words.slice_mut(0, s.rows))
+        r.desk = move d
+        return
+    }
     d.xs.clear()
     base.append<u64>(mut d.xs, s.keys[0].words)
     base.grow(mut d.words, s.rows, 0)
@@ -122,12 +135,10 @@ fn Runner.next_rows(mut r: Runner, s: Stack) {
     r.desk = move d
 }
 /// Buffers that a worker uses again.
-struct Desk { xs: Vec<u64>, valid: Vec<u8>, words: Vec<u64>, has: Vec<u8>, at: Vec<u32> }
-fn Desk.new() -> Desk { Desk { xs: [], valid: [], words: [], has: [], at: [] } }
-fn block_of(ty: base.Type, words: [u64], valid: [u8], mut at: Vec<u32>) -> base.Block {
-    let c = base.Column.sized(ty, words.len)
-    while at.len() < words.len { at.push(at.len().to_u32()) }
-    c.put(words, at.view_of()[0..words.len])
+struct Desk { xs: Vec<u64>, valid: Vec<u8>, words: Vec<u64>, has: Vec<u8> }
+fn Desk.new() -> Desk { Desk { xs: [], valid: [], words: [], has: [] } }
+fn block_of(ty: base.Type, words: [u64], valid: [u8]) -> base.Block {
+    let c = base.Column.of_words(ty, words)
     if valid.len() > 0 { for i in 0..words.len { if valid[i] == 0 { c.set_null(i) } } }
     base.Block { rows: words.len, cols: [move c] }
 }
@@ -168,7 +179,7 @@ fn around_worker(how: Folding, reach: Around, from: base.Type, to: base.Type, c:
         let at = a - first
         while at < b - first {
             let next = std.num.min(at + base.UNIT, b - first)
-            blocks.push(block_of(to, d.words.view_of()[at..next], d.has.view_of()[at..next], mut d.at))
+            blocks.push(block_of(to, d.words.view_of()[at..next], d.has.view_of()[at..next]))
             at = next
         }
         let made: Option<Vec<base.Block>> = if r.fits { .Some(move blocks) } else { .None }
@@ -211,11 +222,10 @@ fn fold_worker(how: Folding, reach: Around, from: base.Type, to: base.Type, c: C
 
 /// Folds the rows of one group after another. Sums of integers are 128 bits wide, so a sum that fits is right whatever came before, and a row leaves
 /// a window by being subtracted. Nothing leaves other folds that way: what a float was rounded to can't be taken back, and neither can the largest
-/// value. There the rows are cut into runs as long as a window, so that a window is the end of one run and the start of the next. Both are folds that
-/// go on by one row at a time, and every result takes three steps, whatever the size.
-struct Runner { how: Folding, reach: Around, kind: base.Kind, to: base.Kind, small: bool, low: u64, high: u64, fits: bool, from: u64, end: u64, back: Vec<u64>, desk: Desk }
+/// value. There windows are put together from narrower ones, or from the ends and the beginnings of runs as long as the window.
+struct Runner { how: Folding, reach: Around, kind: base.Kind, to: base.Kind, small: bool, low: u64, high: u64, fits: bool, from: u64, end: u64, back: Vec<u64>, next: Vec<u64>, sums: Vec<u64>, desk: Desk }
 fn Runner.new(how: Folding, reach: Around, from: base.Type, to: base.Type) -> Runner {
-    let r = Runner { how, reach, kind: from.kind(), to: to.kind(), small: from is .Float32, low: 0, high: 0, fits: true, from: 0, end: std.u64.MAX, back: [], desk: Desk.new() }
+    let r = Runner { how, reach, kind: from.kind(), to: to.kind(), small: from is .Float32, low: 0, high: 0, fits: true, from: 0, end: std.u64.MAX, back: [], next: [], sums: [], desk: Desk.new() }
     r.begin()
     r
 }
@@ -248,7 +258,7 @@ fn Runner.run(mut r: Runner, mut xs: [u64], valid: [u8], mut out: [u64], mut has
         let ahead = std.num.min(r.reach.ahead, n)
         let size = ahead + std.num.min(r.reach.size - r.reach.ahead, n)
         r.count(valid, size, ahead, mut out, mut has)
-        if r.is_whole() { r.slide(xs, size, ahead, has, mut out) } else { r.window(xs, size, ahead, mut out) }
+        if r.is_whole() { r.slide(xs, size, ahead, has, mut out) } else if size <= DOUBLED { r.widen(xs, size, ahead, mut out) } else { r.window(xs, size, ahead, mut out) }
     }
     if r.how is .Min || r.how is .Max { value_words(r.kind, mut out) }
 }
@@ -279,10 +289,18 @@ fn Runner.up_to(mut r: Runner, xs: [u64], mut out: [u64]) requires xs.len == out
 /// Which windows have enough values. Their numbers stay in `out` for a mean.
 fn Runner.count(r: Runner, valid: [u8], size: u64, ahead: u64, mut out: [u64], mut has: [u8]) requires out.len == has.len {
     let n = out.len
+    if valid.len == 0 {
+        for i in 0..n { out[i] = size }
+        // Only windows at the ends lack rows.
+        for i in 0..std.num.min(size - 1 - ahead, n) { out[i] -= size - 1 - ahead - i }
+        for i in n - std.num.min(ahead, n)..n { out[i] -= i + ahead + 1 - n }
+        for i in 0..n { if out[i] < r.reach.least { has[i] = 0 } }
+        return
+    }
     let count: u64 = 0
     for t in 0..n + ahead {
-        if t < n { count += if valid.len == 0 { 1 } else { valid[t].to_u64() } }
-        if t >= size && t - size < n { count -= if valid.len == 0 { 1 } else { valid[t - size].to_u64() } }
+        if t < n { count += valid[t].to_u64() }
+        if t >= size && t - size < n { count -= valid[t - size].to_u64() }
         if t < ahead { continue }
         out[t - ahead] = count
         if count < r.reach.least { has[t - ahead] = 0 }
@@ -304,7 +322,48 @@ fn Runner.slide(mut r: Runner, xs: [u64], size: u64, ahead: u64, has: [u8], mut 
         out[i] = r.low
     }
 }
-/// Other folds in windows. `back` has the folds from each row of the last whole run to its end.
+/// Up to this many rows a window is put together from ones of half its width. That takes a step more each time they double, and a longer one takes three steps per row.
+const DOUBLED: u64 = 8192
+/// Other folds in windows, a piece of the rows at a time. Those of windows twice as wide come from two of the narrower ones, and those of any width from the widths that add up
+/// to it, or for an extreme, which may count a row twice, from two that overlap. Each step does all rows at once, which the machine does several at a time. What a sum of floats
+/// is rounded to depends on the rows of the window and nothing else.
+fn Runner.widen(mut r: Runner, xs: [u64], size: u64, ahead: u64, mut out: [u64]) requires xs.len == out.len {
+    let none = r.nothing()
+    let extreme = r.how is .Min || r.how is .Max
+    let piece = std.num.max(size * 4, 16384u64)
+    let from: u64 = 0
+    while from < xs.len {
+        let n = std.num.min(piece, xs.len - from)
+        let len = n + size - 1
+        base.grow(mut r.back, len, none)
+        base.grow(mut r.next, len, none)
+        base.grow(mut r.sums, n, none)
+        // The rows from the first one of the first window to the last one of the last.
+        for j in 0..len {
+            let at = from + ahead + j + 1
+            r.back[j] = if at >= size && at - size < xs.len { xs[at - size] } else { none }
+        }
+        for i in 0..n { r.sums[i] = none }
+        let wide: u64 = 1
+        let done: u64 = 0
+        loop {
+            if !extreme && (size & wide) != 0 {
+                join_onto(r.back.view_of()[done..done + n], mut r.sums.slice_mut(0, n))
+                done += wide
+            }
+            if wide * 2 > size { break }
+            len -= wide
+            join_all(r.how, r.back.view_of()[0..len], r.back.view_of()[wide..wide + len], mut r.next.slice_mut(0, len))
+            std.mem.swap(mut r.back, mut r.next)
+            wide *= 2
+        }
+        if extreme { join_all(r.how, r.back.view_of()[0..n], r.back.view_of()[size - wide..size - wide + n], mut out[from..from + n]) }
+        else if r.how is .Mean { for i in 0..n { out[from + i] = (std.f64.from_bits(r.sums[i]) / out[from + i].to_f64()).to_bits() } }
+        else { for i in 0..n { out[from + i] = r.sums[i] } }
+        from += n
+    }
+}
+/// The same for long windows, a row at a time. `back` has the folds from each row of the last whole run to its end.
 fn Runner.window(mut r: Runner, xs: [u64], size: u64, ahead: u64, mut out: [u64]) {
     let n = xs.len
     let none = r.nothing()
@@ -331,6 +390,16 @@ fn Runner.window(mut r: Runner, xs: [u64], size: u64, ahead: u64, mut out: [u64]
         out[i] = if how is .Mean { (std.f64.from_bits(x) / out[i].to_f64()).to_bits() } else { x }
     }
 }
+@inline(never)
+fn join_all(how: Folding, a: [u64], b: [u64], mut out: [u64]) requires a.len == out.len && b.len == out.len {
+    match how {
+        .Min => for i in 0..out.len() { out[i] = joined(.Min, a[i], b[i]) },
+        .Max => for i in 0..out.len() { out[i] = joined(.Max, a[i], b[i]) },
+        _ => for i in 0..out.len() { out[i] = joined(.Sum, a[i], b[i]) },
+    }
+}
+@inline(never)
+fn join_onto(a: [u64], mut out: [u64]) requires a.len == out.len { for i in 0..out.len() { out[i] = joined(.Sum, out[i], a[i]) } }
 @inline(always)
 fn joined(how: Folding, a: u64, b: u64) -> u64 {
     match how {
@@ -387,7 +456,6 @@ pub enum Pick { Shift(i64), First, Last, Before(u64), After(u64) }
 pub fn picked(how: Pick, c: Course) -> Vec<u32> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
     if c.g.rows == 0 { return [] }
     if c.is_plain() {
-        if how is .Shift(by) { return moved(by, c.g.rows) }
         if how is .Before(_) || how is .After(_) { return filled(how, c)? }
     }
     let order = c.order()?
@@ -397,15 +465,6 @@ pub fn picked(how: Pick, c: Course) -> Vec<u32> needs { std.tasks.Tasks, base.Ca
     let out: Vec<u32> = Vec.with_capacity(c.g.rows)
     let units = base.Queue.of(units_of(c.g.rows))
     for list in base.in_order(std.tasks.run_workers(units.width()) { _ => pick_worker(parts, c.g.rows, units) })? { base.append<u32>(mut out, list) }
-    out
-}
-/// A shift of all rows as they lie.
-fn moved(by: i64, rows: u64) -> Vec<u32> {
-    let out: Vec<u32> = Vec.with_capacity(rows)
-    let gap = std.num.min(by.unsigned_abs(), rows)
-    if by >= 0 { for _ in 0..gap { out.push(base.NOWHERE) } }
-    for i in 0..rows - gap { out.push((if by >= 0 { i } else { i + gap }).to_u32()) }
-    if by < 0 { for _ in 0..gap { out.push(base.NOWHERE) } }
     out
 }
 /// Gaps are filled by stacks side by side, once it is known where the last value before each lies.

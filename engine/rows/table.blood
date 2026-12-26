@@ -626,6 +626,26 @@ fn fold(f: Fold, ids: [u32], xs: [u64], valid: [u64], mut acc: [u64]) {
 fn fold_text(f: Fold, ids: [u32], xs: [base.View], heap: [u8], valid: [u64], mut acc: [u64], mut to: Vec<u8>) {
     for i in 0..ids.len() { step_text(f, xs[i], heap, if valid.len() == 0 || set(valid, i) { 2 } else { 1 }, ids[i].to_u64() * 3, mut acc, mut to) }
 }
+/// The same for rows that are all of group 0.
+fn fold_text_one(f: Fold, n: u64, xs: [base.View], heap: [u8], valid: [u64], mut acc: [u64], mut to: Vec<u8>) {
+    if n == 0 { return }
+    if f is .FirstS || f is .LastS {
+        let i = if f is .FirstS { 0 } else { n - 1 }
+        return step_text(f, xs[i], heap, if valid.len() == 0 || set(valid, i) { 2 } else { 1 }, 0, mut acc, mut to)
+    }
+    // The first bytes settle most of it. The best text changes seldom, and then its first bytes do too.
+    let best: u64 = 0
+    let known = false
+    for i in 0..n {
+        if valid.len() != 0 && !set(valid, i) { continue }
+        let word = xs[i].word(heap, 0)
+        if known && (if f is .MinS { word > best } else { word < best }) { continue }
+        if known && word == best && xs[i].len() <= 8 && acc[0] == xs[i].a { continue }
+        step_text(f, xs[i], heap, 2, 0, mut acc, mut to)
+        best = (base.View { a: acc[0], b: acc[1] }).word(to, 0)
+        known = true
+    }
+}
 /// `state` says whether `x` is there, as in the state itself.
 @inline
 fn step_text(f: Fold, x: base.View, heap: [u8], state: u64, at: u64, mut acc: [u64], mut to: Vec<u8>) {
@@ -651,7 +671,7 @@ fn add_moments(mut acc: [u64], at: u64, n: f64, mean: f64, squares: f64) {
     let apart = mean - old
     acc[at] = all.to_bits()
     acc[at + 1] = (old + apart * (n / all)).to_bits()
-    acc[at + 2] = (std.f64.from_bits(acc[at + 2]) + squares + apart * apart * (have * n / all)).to_bits()
+    acc[at + 2] = (std.f64.from_bits(acc[at + 2]) + squares + apart * (apart * (have * n / all))).to_bits()
 }
 
 /// Adds the state of the groups `from` of another table to this one's groups `ids`.
@@ -697,13 +717,81 @@ fn fold_one(f: Fold, n: u64, xs: [u64], valid: [u64], mut acc: [u64]) {
             add_wide(mut acc, 0, high << 32, if f is .SumI { (high.to_i64() >> 32).to_u64() } else { high >> 32 })
         },
         .SumF => acc[0] = (std.f64.from_bits(acc[0]) + sum_lanes(xs, valid)).to_bits(),
-        .MinI if all => for x in xs { acc[0] = Step.step<LeastI>(acc[0], x) },
-        .MaxI if all => for x in xs { acc[0] = Step.step<MostI>(acc[0], x) },
-        _ => {
-            let ids: Vec<u32> = Vec.filled(n, 0)
-            fold(f, ids, xs, valid, mut acc)
+        .MinI => fold_lanes<LeastI>(f, xs, valid, mut acc),
+        .MaxI => fold_lanes<MostI>(f, xs, valid, mut acc),
+        .MinU => fold_lanes<LeastU>(f, xs, valid, mut acc),
+        .MaxU => fold_lanes<MostU>(f, xs, valid, mut acc),
+        .MinF => fold_lanes<LeastF>(f, xs, valid, mut acc),
+        .MaxF => fold_lanes<MostF>(f, xs, valid, mut acc),
+        .First | .Last => {
+            if n == 0 || (f is .First && acc[1] != 0) { return }
+            let i = if f is .First { 0 } else { n - 1 }
+            acc[0] = xs[i]
+            acc[1] = if all || set(valid, i) { 2 } else { 1 }
         },
+        .Moments => {
+            let some: u64 = 0
+            while some < n && !all && !set(valid, some) { some += 1 }
+            if some == n { return }
+            let count = (if all { n } else { base.count_bits(valid) }).to_f64()
+            // From one of the values first, so that values that are all the same have no variance at all.
+            let near = std.f64.from_bits(xs[some])
+            let mean = near + spread_lanes(xs, valid, near).1 / count
+            // The mean is rounded, so the differences from it don't quite sum to zero.
+            let (squares, sum) = spread_lanes(xs, valid, mean)
+            let squared = std.num.max(squares - sum * sum / count, 0.0)
+            if squares - squares == 0.0 { add_moments(mut acc, 0, count, mean, squared) } else { fold(f, Vec.filled(n, 0u32), xs, valid, mut acc) }
+        },
+        _ => fold(f, Vec.filled(n, 0u32), xs, valid, mut acc),
     }
+}
+/// A null counts as the state that a group starts with, which changes no other.
+@inline(never)
+fn fold_lanes<S: Step>(f: Fold, xs: [u64], valid: [u64], mut acc: [u64]) {
+    let start = f.start()
+    let at: [u64; 16] = [start; 16]
+    let whole = xs.len() / 16
+    if valid.len() == 0 { for i in 0..whole { for k in 0..16u64 { at[k] = Step.step<S>(at[k], xs[i * 16 + k]) } } }
+    else {
+        for i in 0..whole {
+            let m = valid[i >> 2] >> ((i & 3) * 16)
+            for k in 0..16u64 {
+                let there = (0u64).wrapping_sub((m >> k) & 1)
+                at[k] = Step.step<S>(at[k], (xs[i * 16 + k] & there) | (start & ~there))
+            }
+        }
+    }
+    for i in whole * 16..xs.len() { if valid.len() == 0 || set(valid, i) { at[0] = Step.step<S>(at[0], xs[i]) } }
+    for k in 0..16u64 { acc[0] = Step.step<S>(acc[0], at[k]) }
+}
+/// The sums of the squared differences from `mean`, and of the differences.
+@inline(never)
+@overflow(wrap)
+fn spread_lanes(xs: [u64], valid: [u64], mean: f64) -> (f64, f64) {
+    let squares: [f64; 16] = [0.0; 16]
+    let sums: [f64; 16] = [0.0; 16]
+    let at_mean = mean.to_bits()
+    let whole = xs.len() / 16
+    for i in 0..whole {
+        let m = if valid.len() == 0 { 0xffff } else { valid[i >> 2] >> ((i & 3) * 16) }
+        for k in 0..16u64 {
+            let there = 0 - ((m >> k) & 1)
+            let apart = std.f64.from_bits((xs[i * 16 + k] & there) | (at_mean & ~there)) - mean
+            squares[k] = squares[k] + apart * apart
+            sums[k] = sums[k] + apart
+        }
+    }
+    let (square, sum): (f64, f64) = (0.0, 0.0)
+    for i in whole * 16..xs.len() { if valid.len() == 0 || set(valid, i) {
+        let apart = std.f64.from_bits(xs[i]) - mean
+        square = square + apart * apart
+        sum = sum + apart
+    } }
+    for k in 0..16u64 {
+        square = square + squares[k]
+        sum = sum + sums[k]
+    }
+    (square, sum)
 }
 @inline(never)
 @overflow(wrap)

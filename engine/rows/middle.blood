@@ -1,0 +1,128 @@
+/// A quantile of many rows: how many are below, at and above two values, and all that are between them.
+namespace rows
+
+/// The sink that looks. The two are words as a sort has them.
+pub struct Middle { pub low: u64, pub high: u64 }
+pub struct ZoneWorker { loaded: base.Register, kept: Vec<u64>, now: Zones }
+pub struct Zones { low: u64, high: u64, below: u64, at_low: u64, inside: Vec<u64>, at_high: u64, above: u64 }
+
+fn Zones.new(low: u64, high: u64) -> Zones { Zones { low, high, below: 0, at_low: 0, inside: [], at_high: 0, above: 0 } }
+
+impl base.Sink<ZoneWorker, Zones> for Middle {
+    fn start(s: Middle) -> ZoneWorker { ZoneWorker { loaded: base.Register.new(), kept: [], now: Zones.new(s.low, s.high) } }
+    fn open(s: Middle, mut w: ZoneWorker) { w.now = Zones.new(s.low, s.high) }
+    fn take(s: Middle, mut w: ZoneWorker, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } {
+        lanes[0].load(mut w.loaded)
+        rank_words(lanes[0].ty.kind(), mut w.loaded.words.slice_mut(0, n))
+        let left = n
+        if w.loaded.flags().len() > 0 {
+            left = 0
+            for i in 0..n { if set(w.loaded.valid, i) {
+                w.loaded.words[left] = w.loaded.words[i]
+                left += 1
+            } }
+        }
+        base.grow(mut w.kept, left, 0)
+        let (below, at_low, at_high, inside) = part_zones(w.loaded.words.view_of()[0..left], s.low, s.high, mut w.kept.slice_mut(0, left))
+        base.append<u64>(mut w.now.inside, w.kept.view_of()[0..inside])
+        w.now.below += below
+        w.now.at_low += at_low
+        w.now.at_high += at_high
+        w.now.above += left - below - at_low - at_high - inside
+    }
+    fn close(s: Middle, mut w: ZoneWorker) -> Zones fails { base.Error } { std.mem.replace(mut w.now, Zones.new(s.low, s.high)) }
+}
+@inline(never)
+@overflow(wrap)
+fn part_zones(xs: [u64], low: u64, high: u64, mut inside: [u64]) -> (u64, u64, u64, u64) requires xs.len == inside.len {
+    let (below, at_low, at_high, k): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    let span = high - low
+    let i: u64 = 0
+    while i < xs.len() {
+        let part = xs[i..std.num.min(i + 16, xs.len())]
+        let near: u64 = 0
+        for x in part {
+            below += if x < low { 1 } else { 0 }
+            near |= if x - low <= span { 1 } else { 0 }
+        }
+        i += 16
+        if near == 0 { continue }
+        for x in part {
+            if x == low { at_low += 1 } else if x == high { at_high += 1 } else if x > low && x < high {
+                inside[k] = x
+                k += 1
+            }
+        }
+    }
+    (below, at_low, at_high, k)
+}
+
+pub fn Zones.join(move parts: Vec<Zones>, low: u64, high: u64) -> Zones {
+    let out = Zones.new(low, high)
+    for p in parts {
+        out.below += p.below
+        out.at_low += p.at_low
+        out.at_high += p.at_high
+        out.above += p.above
+        base.append<u64>(mut out.inside, p.inside)
+    }
+    out
+}
+pub fn Zones.count(z: Zones) -> u64 { z.below + z.at_low + z.inside.len() + z.at_high + z.above }
+/// The word that has so many before it, if it isn't below or above.
+pub fn Zones.at(z: Zones, rank: u64) -> Option<u64> {
+    if rank < z.below { return .None }
+    let left = rank - z.below
+    if left < z.at_low { return .Some(z.low) }
+    left -= z.at_low
+    if left < z.inside.len() { return .Some(least(z.inside.clone(), left)) }
+    left -= z.inside.len()
+    if left < z.at_high { .Some(z.high) } else { .None }
+}
+/// The quantile that `quantile` gives, as a value of type `to`.
+pub fn Zones.between(z: Zones, q: f64, from: base.Type, to: base.Type) -> Option<u64> {
+    let place = (z.count() - 1).to_f64() * q
+    let below = place.to_u64()
+    let part = place - below.to_f64()
+    let .Some(a) = z.at(below) else { return .None }
+    let b = a
+    if part > 0.0 {
+        let .Some(next) = z.at(below + 1) else { return .None }
+        b = next
+    }
+    .Some(between(unranked(from.kind(), a), unranked(from.kind(), b), part, from, to))
+}
+/// The value whose word that is. See `rank_words`.
+fn unranked(kind: base.Kind, x: u64) -> u64 {
+    match kind {
+        .Int => x ^ (1u64 << 63),
+        .Float => if x >= 1u64 << 63 { x ^ (1u64 << 63) } else { ~x },
+        _ => x,
+    }
+}
+
+/// The word that has `k` before it in order.
+fn least(move xs: Vec<u64>, rank: u64) -> u64 {
+    let k = rank
+    loop {
+        let n = xs.len()
+        if n <= 1024 { break }
+        let probe: Vec<u64> = [xs[i * (n / 256)] for i in 0..256u64]
+        probe.sort()
+        let near = std.num.min(k / (n / 256), 255u64)
+        let (low, high) = (probe[near - std.num.min(near, 24u64)], probe[std.num.min(near + 24, 255u64)])
+        let below: u64 = 0
+        let upto: u64 = 0
+        for x in xs {
+            below += if x < low { 1 } else { 0 }
+            upto += if x <= high { 1 } else { 0 }
+        }
+        let left: Vec<u64> = if k < below { [x for x in xs if x < low] } else if k < upto { [x for x in xs if x >= low && x <= high] } else { [x for x in xs if x > high] }
+        if low == high && k >= below && k < upto { return low }
+        if left.len() == n { break }
+        k -= if k < below { 0 } else if k < upto { below } else { upto }
+        xs = move left
+    }
+    xs.sort()
+    xs[k]
+}

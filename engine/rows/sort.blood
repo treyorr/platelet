@@ -206,9 +206,13 @@ const MAX_RANGES: u64 = 1024
 /// Rows in order: their numbers, and those of their columns that were carried along.
 pub struct Order { pub rows: Vec<u32>, pub blocks: Vec<base.Block> }
 
-/// Sorts all rows. Those with equal keys stay as they were. The lanes behind the keys are `carried`, which are the types of these columns, not
-/// text: fetching the rows of a large table one by one reads all over memory, and moving their values with the keys doesn't.
-pub fn order(by: [By], stacks: [Stack], carried: [base.Type]) -> Order needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+/// A column, not of text, that moves along with the keys: `lane` of the stacks. That is behind the keys, or one of these itself if its words can be turned back.
+@derive(Copy)
+pub struct Carried { pub ty: base.Type, pub lane: u64 }
+
+/// Sorts all rows. Those with equal keys stay as they were. Fetching the rows of a large table one by one reads all over memory, and moving the values of
+/// `carried` columns with the keys doesn't.
+pub fn order(by: [By], stacks: [Stack], carried: [Carried]) -> Order needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
     let done = ranges(by, stacks, [], 1, carried, true)?
     let n: u64 = 0
     for s in stacks { n += s.rows }
@@ -232,14 +236,14 @@ fn sorted(by: [By], stacks: [Stack], ids: [u32], groups: u64) -> Vec<Vec<u32>> n
     out
 }
 struct Range { rows: Vec<u32>, block: base.Block }
-fn ranges(by: [By], stacks: [Stack], ids: [u32], groups: u64, carried: [base.Type], apart: bool) -> Vec<Range> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+fn ranges(by: [By], stacks: [Stack], ids: [u32], groups: u64, carried: [Carried], apart: bool) -> Vec<Range> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
     let starts = starts_of(stacks)
     let total = starts[stacks.len()]
     if total >= NONE.to_u64() { fail base.unsupported("platelet can't sort more than 4,294,967,294 rows yet") }
     let p = plan(by, stacks, groups, total, apart)?
     let cuts = splitters(p, stacks, ids, starts)
     let units = base.Queue.of(stacks.len())
-    let parts = base.in_order(std.tasks.run_workers(units.width()) { _ => split_worker(p, stacks, ids, starts, cuts, carried.len(), units) })?
+    let parts = base.in_order(std.tasks.run_workers(units.width()) { _ => split_worker(p, stacks, ids, starts, cuts, carried, units) })?
     let ranges = base.Queue.of(cuts.len() + 1)
     base.in_order(std.tasks.run_workers(ranges.width()) { _ => range_worker(p, stacks, parts, starts, carried, ranges) })?
 }
@@ -277,7 +281,7 @@ fn splitters(p: Plan, stacks: [Stack], ids: [u32], starts: [u64]) -> Vec<u64> {
 
 /// The rows of a stack, their words and what they carry by range, in order within each, and where the ranges end.
 struct Split { rows: Vec<u32>, words: Vec<u64>, cols: Vec<Vec<u64>>, valid: Vec<Vec<u8>>, ends: Vec<u32> }
-fn split_worker(p: Plan, stacks: [Stack], ids: [u32], starts_at: [u64], cuts: [u64], carried: u64, q: base.Queue) -> base.Lot<Split> needs { base.Caller } {
+fn split_worker(p: Plan, stacks: [Stack], ids: [u32], starts_at: [u64], cuts: [u64], carried: [Carried], q: base.Queue) -> base.Lot<Split> needs { base.Caller } {
     let out = base.Lot.new<Split>()
     // A complete tree of cuts, so that every row takes the same steps down.
     let deep: u64 = 0
@@ -296,8 +300,14 @@ fn split_worker(p: Plan, stacks: [Stack], ids: [u32], starts_at: [u64], cuts: [u
         let counts: Vec<u32> = Vec.filled(cuts.len() + 1, 0)
         for r in to.view_of()[0..n] { counts[r.to_u64()] = counts[r.to_u64()].wrapping_add(1) }
         s.ends = starts(mut counts)
-        for c in 0..(if n > 0 { carried } else { 0 }) {
-            let h = stacks[u].keys[p.by.len() + c]
+        for c in 0..(if n > 0 { carried.len() } else { 0 }) {
+            if p.has_all(carried[c]) {
+                // The words that rows are sorted by say it.
+                s.cols.push([])
+                s.valid.push([])
+                continue
+            }
+            let h = stacks[u].keys[carried[c].lane]
             let col: Vec<u64> = Vec.filled(n, 0)
             scatter_by(to.view_of()[0..n], h.words, counts, mut col.view_of_mut())
             s.cols.push(move col)
@@ -343,7 +353,7 @@ fn place_rows(to: [u16], words: [u64], first: u32, mut next: [u32], mut rows: [u
 /// Buffers of one worker. `rows` count within the range, and `all` says which of all rows these are.
 struct Sorter { keys: Vec<u64>, rows: Vec<u32>, keys2: Vec<u64>, rows2: Vec<u32>, all: Vec<u32> }
 
-fn range_worker(p: Plan, stacks: [Stack], parts: [Split], starts: [u64], carried: [base.Type], q: base.Queue) -> base.Lot<Range> needs { base.Caller } {
+fn range_worker(p: Plan, stacks: [Stack], parts: [Split], starts: [u64], carried: [Carried], q: base.Queue) -> base.Lot<Range> needs { base.Caller } {
     let out = base.Lot.new<Range>()
     let s = Sorter { keys: [], rows: [], keys2: [], rows2: [], all: [] }
     let values: Vec<u64> = []
@@ -369,6 +379,10 @@ fn range_worker(p: Plan, stacks: [Stack], parts: [Split], starts: [u64], carried
         base.gather<u32>(s.all, s.rows, mut done.rows.view_of_mut())
         let places: Vec<u32> = if carried.len() > 0 { [i.to_u32() for i in 0..n] } else { [] }
         for c in 0..carried.len() {
+            if p.has_all(carried[c]) {
+                done.block.cols.push(p.read_back(carried[c], s.keys.view_of()[0..n], places))
+                continue
+            }
             values.clear()
             flags.clear()
             for x in parts {
@@ -383,7 +397,8 @@ fn range_worker(p: Plan, stacks: [Stack], parts: [Split], starts: [u64], carried
             }
             base.grow(mut moved, n, 0)
             base.gather<u64>(values, s.rows, mut moved.slice_mut(0, n))
-            let col = base.Column.sized(carried[c], n)
+            if carried[c].lane < p.by.len() { rank_words(carried[c].ty.kind(), mut moved.slice_mut(0, n)) }
+            let col = base.Column.sized(carried[c].ty, n)
             col.put(moved.view_of()[0..n], places)
             if flags.len() > 0 { for i in 0..n { if flags[s.rows[i].to_u64()] == 0 { col.set_null(i) } } }
             done.block.cols.push(move col)
@@ -391,6 +406,32 @@ fn range_worker(p: Plan, stacks: [Stack], parts: [Split], starts: [u64], carried
         out.put(q, r, .Ok(move done))
     }
     out
+}
+
+/// Whether the first word of a row has all of a key that is carried along.
+fn Plan.has_all(p: Plan, c: Carried) -> bool { p.whole && c.lane < p.by.len() }
+/// That key as a column, from the words of rows in order, which have lost the numbers of the rows.
+@overflow(wrap)
+fn Plan.read_back(p: Plan, c: Carried, words: [u64], places: [u32]) -> base.Column {
+    let out: Vec<u64> = Vec.filled(words.len(), 0)
+    let col = base.Column.sized(c.ty, words.len())
+    let last: Vec<u32> = []       // the rows that are null by a flag
+    for f in p.fields {
+        if f.key != c.lane { continue }
+        if f.flag {
+            for i in 0..words.len() { if (((words[i] << p.tail) >> (63 - f.at)) & 1 == 1) == p.by[f.key].last { last.push(i.to_u32()) } }
+            continue
+        }
+        if f.bits > 0 { for i in 0..words.len() { out[i] = ((words[i] << p.tail) << (f.at & 63)) >> ((64 - f.bits) & 63) } }
+        if f.slot != 0 || f.null != 0 { for i in 0..words.len() { if out[i] == f.null { last.push(i.to_u32()) } } }
+        if p.by[f.key].down { for i in 0..words.len() { out[i] = f.high - (out[i] - f.slot) } } else { for i in 0..words.len() { out[i] = out[i] - f.slot + f.low } }
+    }
+    // Turning the top bit of an integer is undone by doing it again.
+    rank_words(c.ty.kind(), mut out.view_of_mut())
+    for i in last { out[i.to_u64()] = 0 }
+    col.put(out, places)
+    for i in last { col.set_null(i.to_u64()) }
+    col
 }
 
 const DIGIT: u64 = 11

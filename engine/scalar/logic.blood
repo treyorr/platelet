@@ -59,6 +59,7 @@ fn test_two<T: Test, A: base.Rows<u64> + std.Copy, B: base.Rows<u64> + std.Copy>
 }
 fn test_pair<T: Test>(a: Arg, b: Arg, n: u64, flip: bool, mut out: [u64]) {
     if b.same && n > 0 { test_two<T, base.Words, Same>(base.Words { xs: a.words }, Same { x: b.words[0] }, n, flip, mut out) }
+    else if a.same && n > 0 { test_two<T, Same, base.Words>(Same { x: a.words[0] }, base.Words { xs: b.words }, n, flip, mut out) }
     else { test_two<T, base.Words, base.Words>(base.Words { xs: a.words }, base.Words { xs: b.words }, n, flip, mut out) }
 }
 
@@ -260,17 +261,26 @@ fn is_in(s: Set, a: Arg, n: u64, mut out: base.Register) {
         return
     }
     let float = a.ty.kind() is .Float
+    if s.words.len() <= 16 { return is_one_of(s.words, float, a.words, n, mut out.words.view_of_mut()) }
     for i in 0..n {
         let x = if float { base.canonical(a.words[i]) } else { a.words[i] }
         if found(s.words, x) { out.words[i >> 6] |= 1u64 << (i & 63) }
     }
 }
-fn found(xs: [u64], x: u64) -> bool {
-    if xs.len() <= 16 {
-        let hit = false
-        for y in xs { hit = hit || x == y }
-        return hit
+/// Compares every row with every value, 64 rows at a time.
+@inline(never)
+@overflow(wrap)
+fn is_one_of(of: [u64], float: bool, xs: [u64], n: u64, mut out: [u64]) {
+    let row: [u64; 64] = [0; 64]
+    for w in 0..base.words(n) {
+        let part = xs[w * 64..std.num.min(w * 64 + 64, n)]
+        if float { for k in 0..part.len() { row[k & 63] = base.canonical(part[k]) } } else { for k in 0..part.len() { row[k & 63] = part[k] } }
+        let m: u64 = 0
+        for y in of { for k in 0..64u64 { m |= (if row[k] == y { 1u64 } else { 0u64 }) << k } }
+        out[w] = m & base.low_bits(n - w * 64)
     }
+}
+fn found(xs: [u64], x: u64) -> bool {
     let lo: u64 = 0
     let hi = xs.len()
     while lo < hi {

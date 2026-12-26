@@ -80,6 +80,8 @@ add a 128-bit variant to most kernels. Either would use up most of the 65 KB tha
 
 ## How to measure
 
+- `bench/operators.py` times single operators on 20M rows in memory, on Polars and platelet. `PYTHONPATH` picks another build.
+- `bench/ceiling.py` says how far queries, copies and operators are from what the machine can do at all.
 - `bench/sinks.py polars NAME --dir DIR` compares two builds, or one and Polars, on writing files. It checks that they hold the same rows before it times them.
 
 - `bench/ab.py` compares two builds of platelet, which is steadier than a comparison with Polars. Two copies of one build differ by 0.5% on the mean of
@@ -415,3 +417,58 @@ Kept. These were the two sinks that Polars won, by 4% and 7%. A timeline of ever
 - The same finder writing Snappy was as fast as the package for numbers and 7% slower for text, so it was dropped.
 - Preferring the longest column all the time, not only at the end, took 15% more memory for the same time.
 
+
+### Everyday operators in memory
+
+Kept. The suites are dominated by scans, group-bys and joins, so an operator that is slow by itself never showed. `bench/operators.py` times 84 of them alone on 20M rows in memory. The
+first run had platelet at 1.88 times the time of Polars in the geometric mean, with losses of up to 57 times; now it's 0.77, and the 84 take 0.41 of the time they did. ms:
+
+| | before | after | Polars |
+|---|--:|--:|--:|
+| min of integers | 4.1 | 1.5 | 1.5 |
+| max of floats | 9.5 | 1.6 | 1.5 |
+| std of integers | 9.7 | 4.0 | 1.9 |
+| std of floats | 7.9 | 2.1 | 1.6 |
+| last of integers | 2.9 | 0.2 | 0.1 |
+| median of integers | 54.7 | 5.6 | 2.7 |
+| n_unique of floats | 229.7 | 38.1 | 172.0 |
+| n_unique of texts | 52.6 | 10.1 | 19.6 |
+| min of texts | 16.3 | 6.9 | 10.0 |
+| n_unique of floats, 1,000 groups | 250.4 | 46.7 | 162.6 |
+| i // 7 | 12.5 | 3.9 | 3.6 |
+| round(2) | 21.7 | 6.3 | 3.7 |
+| is_in 3 values | 7.4 | 2.1 | 1.8 |
+| is_between | 3.3 | 2.2 | 2.1 |
+| shift | 9.9 | 0.1 | 1.1 |
+| diff | 14.3 | 3.8 | 4.3 |
+| cum_sum | 18.6 | 11.1 | 11.2 |
+| rolling_mean(50) | 28.9 | 19.5 | 22.0 |
+| rolling_max(50) | 30.5 | 20.9 | 6.2 |
+| to_uppercase | 48.4 | 9.4 | 38.4 |
+| len_chars | 17.0 | 6.0 | 4.3 |
+| s + 'x' | 43.8 | 11.3 | 35.0 |
+| starts_with | 27.4 | 8.0 | 11.4 |
+| slice | 49.7 | 13.2 | 14.9 |
+| sort integers | 71.8 | 60.3 | 50.0 |
+| sort by 2 keys, 3 columns | 100.2 | 79.2 | 650.9 |
+| sort, first 10 | 54.6 | 2.3 | 7.7 |
+| newest 10 of a log | 64.0 | 2.7 | 60.9 |
+| sort by 2 keys, first 10 | 61.0 | 27.0 | 17.9 |
+
+What it was, by cause:
+
+- **One value after another where the machine does several.** Aggregates of all rows went through the table of groups with one group. Sixteen states side by side reach memory speed.
+  The same for comparisons with the constant on the left, `is_in` with a few values, `round`, and `//` and `%` by one number, which multiply instead of dividing.
+- **Sorting what nobody asked for.** The first rows of a sort now come from a pass that drops what can't be among them, and a quantile from one that keeps what lies between two values of
+  a sample. Without the sample, the newest rows of a log took twice as long as before: every row is better than all before it.
+- **Copies.** A shift gives the blocks other edges. An integer that is sorted by is read back from its key.
+- **Texts through their bytes.** Texts of up to 12 bytes lie in their views, and are cut, joined and changed there.
+- **Numbering before counting.** Floats don't need numbers to be counted, just one pattern of bits for both zeros and every NaN.
+- **Rolling windows.** Putting windows together from ones of half the width does several rows at a time. It takes a step for each time they double, and at a million rows a window
+  took three times as long as before, so windows of more than 8,192 rows are still made from runs.
+
+Polars still wins 40 of the 84, most by a few percent. The large ones are `rolling_max` (3.3 times), medians of all rows (2.0 to 2.4), `std` of all rows (1.3 to 2.1), `round` (1.7), `i / 3` and the first
+10 by two keys (1.5), `len_chars` (1.4), and sorts of one column (1.2). `first` and `last` take 0.2 ms, which is starting the workers. `std` over 5 groups became 11% slower (6.9 to 7.6 ms) by a
+fix: the variance of values above 1e154 was NaN.
+
+New time / old time elsewhere: SF 0.01 1.000, SF 1 1.001, SF 10 0.996, core suite 0.998, with the same memory. The library grew by 40 KB compressed.

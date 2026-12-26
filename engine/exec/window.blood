@@ -131,15 +131,53 @@ fn late(mut f: Flow, mut st: Store, keys: [Val], n: Node, field: base.Field) -> 
     let at: Option<u64> = if keys.len() == 0 { .None } else { .Some(number(mut f, mut st, keys)?) }
     let by = rows.By { ty: x.ty, down: false, last: true }
     let e = Emit { op: x.op, ty: x.ty, nulls: false }
+    if at is .None && f.rel.rows >= MIDDLE {
+        if move middle(mut f, mut st, e, share_of(n)?, field)? is .Some(t) { return t }
+    }
     let stacks = pile(f, st, [by], [e, e])?
     base.Table { fields: [field.clone()], blocks: rows.quantile(share_of(n)?, by, field.ty, grouping(f, st, at), stacks)? }
 }
-/// Texts and floats are numbered first, because equal ones can have different bits.
+/// More rows than this aren't sorted to find one of them.
+const MIDDLE: u64 = 262144
+const MIDDLE_SAMPLE: u64 = 65536
+/// A quantile of all rows. A sample says between which two values it lies, almost surely, and only those between them are sorted. If it says so wrongly, there is no answer.
+@inline(never)
+fn middle(mut f: Flow, mut st: Store, e: Emit, q: f64, field: base.Field) -> Option<base.Table> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let all = f.rel.clone()
+    let step = all.rows / MIDDLE_SAMPLE
+    f.rel.pick(mut st, [(i * step).to_u32() for i in 0..all.rows / step])
+    let sample = zones(f, st, e, 0, std.u64.MAX)?
+    f.rel = move all
+    let some = sample.count()
+    if some < 4096 { return .None }
+    let near = (q * (some - 1).to_f64()).to_u64()
+    // Four times the deviation that the rank of a value in a sample has at most.
+    let off = 2 * (some.to_f64().sqrt().to_u64() + 4)
+    let low = if near < off { 0 } else { sample.at(near - off) ?? 0 }
+    let high = if near + off >= some { std.u64.MAX } else { sample.at(near + off) ?? std.u64.MAX }
+    let z = zones(f, st, e, low, high)?
+    if z.count() == 0 { return .None }
+    let .Some(word) = z.between(q, e.ty, field.ty) else { return .None }
+    let c = base.Column.sized(field.ty, 1)
+    c.put([word], [0])
+    .Some(base.Table { fields: [field.clone()], blocks: [base.Block { rows: 1, cols: [move c] }] })
+}
+fn zones(f: Flow, st: Store, e: Emit, low: u64, high: u64) -> rows.Zones needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    with_input<rows.Zones>(f, st, [e], .Coarse) { g, s => try { rows.Zones.join(run<rows.ZoneWorker, rows.Zones, rows.Middle>(g, s, rows.Middle { low, high }, 0, s.units())?, low, high) } }?
+}
+/// Texts are numbered first, because equal ones can have different bits. So can floats, but those get the bits of one of them.
 fn count_different(mut f: Flow, mut st: Store, keys: [Val], v: Val, field: base.Field) -> base.Table needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let at: Option<u64> = if keys.len() == 0 { .None } else { .Some(number(mut f, mut st, keys)?) }
+    if at is .None && v.ty.kind() is .Text {
+        let found = different<base.View>(f, st, [Emit { op: v.op, ty: v.ty, nulls: false }], .First)?.len()
+        let c = base.Column.sized(field.ty, 1)
+        c.put([found], [0])
+        return base.Table { fields: [field.clone()], blocks: [base.Block { rows: 1, cols: [move c] }] }
+    }
     let stacks: Vec<rows.Stack> = []
     let list: u64 = 0
-    if v.ty.kind() is .Text || v.ty.kind() is .Float { list = f.numbers[number(mut f, mut st, [v.clone()])?].list } else { stacks = pile(f, st, [], [Emit { op: v.op, ty: v.ty, nulls: false }])? }
+    if v.ty.kind() is .Text { list = f.numbers[number(mut f, mut st, [v.clone()])?].list } else { stacks = pile(f, st, [], [Emit { op: v.op, ty: v.ty, nulls: false }])? }
+    if v.ty.kind() is .Float { rows.unify_floats(mut stacks) }
     base.Table { fields: [field.clone()], blocks: rows.different(grouping(f, st, at), stacks, st.picks[list])? }
 }
 
@@ -333,6 +371,11 @@ fn shift(mut f: Flow, mut st: Store, x: Val, with: Node, options: [base.Literal]
     }
     let field = base.Field { name: x.about.clone(), ty: y.ty, note: y.note.clone() }
     if st.dry { return f.add_lane(field, x.about) }
+    if at is .None && order.by.len() == 0 {
+        let part = column_part(f, mut st, y, field)?
+        let gap = gap_part(f, mut st, z, field, std.num.min(n.unsigned_abs(), f.rel.rows))
+        return f.attach(moved(mut st, move part, move gap, n >= 0), 0, field)
+    }
     let stacks = order.pile(f, st, [])?
     let list = rows.picked(.Shift(n), rows.Course { g: grouping(f, st, at), by: order.by, stacks })?
     let part = column_part(f, mut st, y, field)?
@@ -351,6 +394,39 @@ fn shift(mut f: Flow, mut st: Store, x: Val, with: Node, options: [base.Literal]
     }
     part.picked = .Some(st.list(move list))
     f.attach(move part, 0, field)
+}
+/// So many rows of the constant `z`.
+fn gap_part(f: Flow, mut st: Store, z: Val, field: base.Field, rows: u64) -> Part {
+    let blocks: Vec<base.Block> = []
+    let left = rows
+    while left > 0 {
+        let n = std.num.min(left, base.BLOCK)
+        let c = base.Column.sized(field.ty, n)
+        if f.prog.ops[z.op].act is .Constant { word, text, null: false } {
+            if field.ty.kind() is .Text {
+                let (v, heap) = base.view_of_text(text)
+                for i in 0..n { c.put_text(i, v, heap) }
+            } else {
+                let words: Vec<u64> = Vec.filled(n, word)
+                let places: Vec<u32> = [i.to_u32() for i in 0..n]
+                c.put(words, places)
+            }
+        } else { for i in 0..n { c.set_null(i) } }
+        blocks.push(base.Block { rows: n, cols: [move c] })
+        left -= n
+    }
+    st.add(base.Table { fields: [field.clone()], blocks: move blocks })
+}
+/// All rows a few places further `down` or up, without a copy: blocks have other edges, and `gap` stands where no row came to.
+fn moved(mut st: Store, move part: Part, move gap: Part, down: bool) -> Part {
+    let (rows, lost) = (part.count(), gap.count())
+    if lost == 0 { return part }
+    let r = Rel.of(move part)
+    r.slice(mut st, if down { 0 } else { lost }, rows - lost)
+    let (first, second) = if down { (move gap, r.parts[0].clone()) } else { (r.parts[0].clone(), move gap) }
+    base.append<u64>(mut first.rows, second.rows)
+    base.append<Piece>(mut first.pieces, second.pieces)
+    first
 }
 /// The values of a column from other rows of the same group.
 @inline(never)

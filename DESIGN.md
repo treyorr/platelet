@@ -212,7 +212,8 @@ Utf8View structs over one data buffer. `pkg/arrow` isn't used: it has no C Data 
 All of it is held as bytes, so a scan can't tell our memory from anyone else's: it takes a `ColumnView`, which is byte
 slices and the bit where the first row is. `ffi` makes those slices from addresses, and holds the owner until the query is
 done. Numbers from Arrow are scanned where they lie. Text is too when it comes as views over one data buffer; text behind
-offsets or in many buffers is gathered into one on the way in, and only what doesn't fit its view takes room there.
+offsets or in many buffers is gathered into one on the way in, and only what doesn't fit its view takes room there. A text that fits its view is
+changed, joined and cut there, as two words, if all of its bytes are ASCII.
 
 **In flight, there are only four kinds of values.** A batch holds signed integers, dates, times and Booleans as `i64`, unsigned
 integers as `u64`, floats as `f64`, and text as views. Loading widens and storing narrows. So a kernel is written for
@@ -427,22 +428,32 @@ the eight bytes behind the beginning that all its texts share, and only ties loo
 eight bytes if all texts are equally long and end there; then the next keys share the word (`engine/rows/recast.blood`).
 
 When there are more rows than the cache holds, up to eight columns of fixed width move along with the keys, because gathering them
-afterwards would read memory at random. A step that keeps only some of the rows turns that off.
+afterwards would read memory at random. A step that keeps only some of the rows turns that off. If a column is itself a key that fits its word, it is read back from there.
+
+If only the first rows are asked for, up to 16,384 and a sixty-fourth of all, only rows that may be among them are sorted (`engine/rows/front.blood`). So many rows of a sample
+taken over the whole input give a bound to begin with, and each worker lowers its own as it finds better rows. Only the first key is looked at; ties stay in, unless there is
+no other key and enough rows come before. The bound changes how many rows are sorted, and never which come out.
 
 **Windows.** `over` moves inwards to the aggregates and windows it is around. The rows are numbered by group, in the order in which
 groups first appear; windows with the same keys share the numbers. An aggregate over groups is a group-by whose result is not copied to
-the rows: the numbers are a list of picked rows into it. A shift is a list of picked rows too, and so are filled gaps, and `first` and `last`
-with an `order_by`. Ranks and folds of rows sort the rows by group (ranks by value within it) and bring the results home. `order_by` is nothing but more
+the rows: the numbers are a list of picked rows into it. A shift within groups is a list of picked rows too, and so are filled gaps, and `first` and `last`
+with an `order_by`. A shift of all rows copies nothing: the blocks of the column get other edges, and a block of the fill value stands where no row came to. Ranks and folds of rows sort the rows by group (ranks by value within it) and bring the results home. `order_by` is nothing but more
 keys of that sort, behind the group's number. Medians, quantiles and counts of different values can't be kept in a group
-table as rows come by, so `group_by` uses the same numbers for them, and holds the rows in memory.
+table as rows come by, so `group_by` uses the same numbers for them, and holds the rows in memory. A quantile of more than 262,144 rows without groups isn't found by a sort either:
+a sample gives two values that it almost surely lies between, one pass counts what is below them and keeps what is between, and only that is sorted. If the counts say that
+it lies elsewhere, the sort does it after all (`engine/rows/middle.blood`).
 
-**Rolling windows** take three steps per row, whatever their size. Sums of integers are 128 bits wide and let a row go by subtracting it, so a sum that fits is right
-whatever is beside it. That doesn't work for floats, where what was rounded off stays off and a NaN never leaves, nor for the smallest or largest value. There the
-rows are cut into runs as long as the window. A window is then the end of one run, folded from its last row backwards, and the start of the next, folded forwards.
+**Rolling windows.** Sums of integers are 128 bits wide and let a row go by subtracting it, so a sum that fits is right
+whatever is beside it. That doesn't work for floats, where what was rounded off stays off and a NaN never leaves, nor for the smallest or largest value. Windows of up to 8,192
+rows are put together there: those of two rows from single rows, those of four from two of two, and so on, one pass for each time they double. An extreme then takes two that
+overlap, a sum those that add up to the size. A pass does the same to every row, so the machine does several rows at a time. For longer windows the
+rows are cut into runs as long as the window. A window is then the end of one run, folded from its last row backwards, and the start of the next, folded forwards, which takes
+three steps per row whatever the size.
 Rows as they lie are done in lots side by side, each with the rows around it that its windows reach. The lots depend on the number of rows and the size of the
 window and not on the threads, so floats are rounded the same way every time. Running sums of floats are the only ones that one thread does alone.
 
-**Different values** are pairs of a group's number and a value; texts and floats are numbered first. The pairs are split into partitions, and
+**Different values** are pairs of a group's number and a value. Texts are numbered first, and floats get one pattern of bits for both zeros and one for every NaN. Without groups, the different texts are found as `unique` finds
+them. The pairs are split into partitions, and
 a table of each, small enough for the cache, keeps the first of equal ones. Groups that follow each other share a partition, which then
 counts them alone. If one group has more than a sixteenth of the rows, the hash of the pair decides instead, so that a large group is
 split too.

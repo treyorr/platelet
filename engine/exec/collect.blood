@@ -120,16 +120,30 @@ fn Run.of(nodes: [Node], mut st: Store, want: Wanted, mut out: Vec<Flow>) -> Run
 fn dry_run(nodes: [Node], given: [Given]) -> Vec<Found> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let none = Store.new(true, given, [])
     let f = start(nodes[0], mut none)?
-    let out: Vec<Found> = [Found { fields: f.cols.fields.clone(), single: false, held: false, cut: false, links: Links.none() }]
+    let out: Vec<Found> = [Found { fields: f.cols.fields.clone(), single: false, held: false, cut: false, first: ALL, links: Links.none() }]
     for i in 1..nodes.len() {
         none.held = false
         let single = apply(mut f, mut none, nodes[i], Wanted.new(true), Found.none())?
-        out.push(Found { fields: f.cols.fields.clone(), single, held: none.held, cut: i + 1 < nodes.len() && cuts(nodes[i + 1]), links: Links.none() })
+        out.push(Found { fields: f.cols.fields.clone(), single, held: none.held, cut: i + 1 < nodes.len() && cuts(nodes[i + 1]), first: first_of(nodes[i + 1..]), links: Links.none() })
     }
     out
 }
 
 fn cuts(step: Node) -> bool { if step is .Call { name, .. } { name == "slice" || name == "tail" || name == "filter" } else { false } }
+
+/// How many of the first rows these steps look at.
+fn first_of(steps: [Node]) -> u64 {
+    for s in steps {
+        let .Call { name, args, options } = s else { return ALL }
+        if name == "slice" && options.len() == 2 {
+            if options[0] is .Int(from) { if options[1] is .Int(n) { if from >= 0 && n >= 0 && n.to_u64() < ALL - from.to_u64() { return from.to_u64() + n.to_u64() } } }
+            return ALL
+        }
+        if name == "select" { for a in args { if bare_name(a) is .None { return ALL } } }
+        else if name != "rename" && name != "drop" { return ALL }
+    }
+    ALL
+}
 
 /// Adds the frame that a step refers to, with the columns of it that are wanted.
 @inline(never)

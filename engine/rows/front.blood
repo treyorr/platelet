@@ -1,0 +1,66 @@
+/// The rows that may be among the first of a sort. Only the first key is looked at, so rows that are equal in it stay unless it is known that they come too late.
+namespace rows
+
+/// The sink that finds them. `most` rows are asked for, `only` says that there is no other key, and so many rows are known to have `bound` at most.
+pub struct Front { pub by: By, pub only: bool, pub most: u64, pub bound: u64 }
+/// The rows of a unit, and the least words that its worker has seen until then.
+pub struct Ahead { pub rows: Vec<u32>, pub best: Vec<u64> }
+pub struct FrontWorker {
+    loaded: base.Register
+    bound: u64          // `most` rows before this one have at most this word
+    full: bool          // whether there have been so many
+    nulls: bool         // whether some row was null, whose word others may have too
+    best: Vec<u64>      // words up to the bound
+    row: u64
+    rows: Vec<u32>
+}
+
+impl base.Sink<FrontWorker, Ahead> for Front {
+    fn start(s: Front) -> FrontWorker { FrontWorker { loaded: base.Register.new(), bound: s.bound, full: false, nulls: false, best: [], row: 0, rows: [] } }
+    fn open(s: Front, mut w: FrontWorker) { w.row = 0 }
+    fn take(s: Front, mut w: FrontWorker, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } {
+        lanes[0].load(mut w.loaded)
+        let text = lanes[0].ty.kind() is .Text
+        if text {
+            base.grow(mut w.loaded.words, n, 0)
+            for i in 0..n { w.loaded.words[i] = if base.has(w.loaded.flags(), i) { w.loaded.views[i].word(lanes[0].heap, 0) } else { 0 } }
+        } else { rank_words(lanes[0].ty.kind(), mut w.loaded.words.slice_mut(0, n)) }
+        if s.by.down { turn_words(mut w.loaded.words.slice_mut(0, n)) }
+        if w.loaded.flags().len() > 0 {
+            w.nulls = true
+            for i in 0..n { if !base.has(w.loaded.valid, i) { w.loaded.words[i] = if s.by.last { std.u64.MAX } else { 0 } } }
+        }
+        let i: u64 = 0
+        while i < n {
+            let to = std.num.min(i + 64, n)
+            // A worker sees rows in their order, so that one that only ties with the bound comes after enough others.
+            let beyond = s.only && w.full && !w.nulls && !text
+            if w.full && w.bound == 0 && beyond { break }
+            let limit = if beyond { w.bound - 1 } else { w.bound }
+            if some_within(w.loaded.words.view_of()[i..to], limit) {
+                for k in i..to {
+                    let x = w.loaded.words[k]
+                    if x > limit { continue }
+                    w.rows.push((w.row + k).to_u32())
+                    w.best.push(x)
+                }
+                if w.best.len() >= s.most * 2 + 256 {
+                    w.best.sort()
+                    w.best.truncate(s.most)
+                    w.bound = w.best[s.most - 1]
+                    w.full = true
+                }
+            }
+            i = to
+        }
+        w.row += n
+    }
+    fn close(s: Front, mut w: FrontWorker) -> Ahead fails { base.Error } { Ahead { rows: std.mem.take(mut w.rows), best: w.best.clone() } }
+}
+fn turn_words(mut xs: [u64]) { for x in mut xs { x = ~x } }
+@inline(always)
+fn some_within(xs: [u64], limit: u64) -> bool {
+    let some: u64 = 0
+    for x in xs { some |= if x <= limit { 1 } else { 0 } }
+    some != 0
+}

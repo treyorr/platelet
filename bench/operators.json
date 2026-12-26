@@ -1,0 +1,344 @@
+{
+ "rows": 20000000,
+ "rounds": 3,
+ "runs": 5,
+ "polars": "2.2.0",
+ "cases": {
+  "sum of integers": {
+   "polars": 1.5795840008649975,
+   "platelet": 1.5379160176962614
+  },
+  "sum of integers with nulls": {
+   "polars": 2.9601250134874135,
+   "platelet": 1.5356249932665378
+  },
+  "sum of floats": {
+   "polars": 1.5305840061046183,
+   "platelet": 1.548457978060469
+  },
+  "mean of integers": {
+   "polars": 1.5084159967955202,
+   "platelet": 1.5337500080931932
+  },
+  "mean of integers with nulls": {
+   "polars": 1.4924579882062972,
+   "platelet": 1.549167005578056
+  },
+  "mean of floats": {
+   "polars": 1.5129589883144945,
+   "platelet": 1.580750016728416
+  },
+  "min of integers": {
+   "polars": 1.5077909920364618,
+   "platelet": 1.547291991300881
+  },
+  "min of integers with nulls": {
+   "polars": 1.5007079928182065,
+   "platelet": 1.5675000031478703
+  },
+  "min of floats": {
+   "polars": 1.4982499997131526,
+   "platelet": 1.5204169903881848
+  },
+  "max of integers": {
+   "polars": 1.51087500853464,
+   "platelet": 1.5239999920595437
+  },
+  "max of integers with nulls": {
+   "polars": 1.524624996818602,
+   "platelet": 1.590042025782168
+  },
+  "max of floats": {
+   "polars": 1.4990829804446548,
+   "platelet": 1.583625009516254
+  },
+  "std of integers": {
+   "polars": 1.8653330043889582,
+   "platelet": 3.9518749981652945
+  },
+  "std of integers with nulls": {
+   "polars": 2.6140420231968164,
+   "platelet": 4.560417000902817
+  },
+  "std of floats": {
+   "polars": 1.6306249890476465,
+   "platelet": 2.0837089978158474
+  },
+  "first of integers": {
+   "polars": 0.07120799273252487,
+   "platelet": 0.15920799341984093
+  },
+  "first of integers with nulls": {
+   "polars": 0.06654200842604041,
+   "platelet": 0.22408398217521608
+  },
+  "first of floats": {
+   "polars": 0.06379099795594811,
+   "platelet": 0.15725000412203372
+  },
+  "last of integers": {
+   "polars": 0.06266700802370906,
+   "platelet": 0.16241701086983085
+  },
+  "last of integers with nulls": {
+   "polars": 0.06608298281207681,
+   "platelet": 0.2205829950980842
+  },
+  "last of floats": {
+   "polars": 0.06649998249486089,
+   "platelet": 0.15962502220645547
+  },
+  "median of integers": {
+   "polars": 2.7399590180721134,
+   "platelet": 5.59899999643676
+  },
+  "median of integers with nulls": {
+   "polars": 3.5545410064514726,
+   "platelet": 8.52412500535138
+  },
+  "median of floats": {
+   "polars": 2.8907920059282333,
+   "platelet": 6.0222909960430115
+  },
+  "n_unique of integers": {
+   "polars": 170.8407910191454,
+   "platelet": 34.99333298532292
+  },
+  "n_unique of integers with nulls": {
+   "polars": 172.2719999961555,
+   "platelet": 37.04820800339803
+  },
+  "n_unique of floats": {
+   "polars": 172.03420799341984,
+   "platelet": 38.060582999605685
+  },
+  "min of texts": {
+   "polars": 9.978749993024394,
+   "platelet": 6.949000002350658
+  },
+  "first of texts": {
+   "polars": 0.07500001811422408,
+   "platelet": 0.16229200991801918
+  },
+  "n_unique of texts": {
+   "polars": 19.624541979283094,
+   "platelet": 10.052541008917615
+  },
+  "sum of floats, 5 groups": {
+   "polars": 12.35199999064207,
+   "platelet": 3.236584016121924
+  },
+  "max of floats, 5 groups": {
+   "polars": 12.474457995267585,
+   "platelet": 7.44108299841173
+  },
+  "std of floats, 5 groups": {
+   "polars": 15.753625018987805,
+   "platelet": 7.625792000908405
+  },
+  "median of floats, 5 groups": {
+   "polars": 131.12095798715018,
+   "platelet": 67.9953749931883
+  },
+  "n_unique of floats, 5 groups": {
+   "polars": 274.61749999201857,
+   "platelet": 49.227750016143546
+  },
+  "sum of floats, 1,000 groups": {
+   "polars": 13.575166987720877,
+   "platelet": 4.313375015044585
+  },
+  "max of floats, 1,000 groups": {
+   "polars": 14.062875008676201,
+   "platelet": 5.719874985516071
+  },
+  "std of floats, 1,000 groups": {
+   "polars": 14.144874992780387,
+   "platelet": 6.337292026728392
+  },
+  "median of floats, 1,000 groups": {
+   "polars": 79.97691701166332,
+   "platelet": 69.91516600828618
+  },
+  "n_unique of floats, 1,000 groups": {
+   "polars": 162.6110420038458,
+   "platelet": 46.67808400699869
+  },
+  "sum of floats, n / 20 groups": {
+   "polars": 154.59562500473112,
+   "platelet": 48.10841698781587
+  },
+  "max of floats, n / 20 groups": {
+   "polars": 160.34766600932926,
+   "platelet": 55.248624994419515
+  },
+  "std of floats, n / 20 groups": {
+   "polars": 216.24475001590326,
+   "platelet": 53.77258302178234
+  },
+  "median of floats, n / 20 groups": {
+   "polars": 243.79429101827554,
+   "platelet": 200.7007919892203
+  },
+  "n_unique of floats, n / 20 groups": {
+   "polars": 478.1347079842817,
+   "platelet": 154.11137498449534
+  },
+  "i + 1": {
+   "polars": 3.6673749855253845,
+   "platelet": 3.8545829884242266
+  },
+  "i * 2": {
+   "polars": 3.6223749921191484,
+   "platelet": 3.634624998085201
+  },
+  "i // 7": {
+   "polars": 3.631625004345551,
+   "platelet": 3.9009169850032777
+  },
+  "i % 7": {
+   "polars": 10.234833986032754,
+   "platelet": 3.940916998544708
+  },
+  "i / 3": {
+   "polars": 4.184292018180713,
+   "platelet": 6.2752499943599105
+  },
+  "f * f": {
+   "polars": 3.744125016964972,
+   "platelet": 3.751917014596984
+  },
+  "f > 0.5": {
+   "polars": 1.6974580066744238,
+   "platelet": 1.6184170090127736
+  },
+  "i == 3": {
+   "polars": 1.7997920222114772,
+   "platelet": 1.632083993172273
+  },
+  "is_null": {
+   "polars": 0.25783301680348814,
+   "platelet": 0.34979102201759815
+  },
+  "fill_null": {
+   "polars": 4.900500003714114,
+   "platelet": 4.284499998902902
+  },
+  "abs": {
+   "polars": 3.679584013298154,
+   "platelet": 4.02233301429078
+  },
+  "cast to Float64": {
+   "polars": 3.585749975172803,
+   "platelet": 4.051583004184067
+  },
+  "round(2)": {
+   "polars": 3.689584002131596,
+   "platelet": 6.301749992417172
+  },
+  "when": {
+   "polars": 6.602417008252814,
+   "platelet": 6.046374997822568
+  },
+  "is_in 3 values": {
+   "polars": 1.7567499889992177,
+   "platelet": 2.1149170061107725
+  },
+  "is_between": {
+   "polars": 2.121333993272856,
+   "platelet": 2.2328339982777834
+  },
+  "shift": {
+   "polars": 1.0537079942878336,
+   "platelet": 0.05408300785347819
+  },
+  "diff": {
+   "polars": 4.273792001185939,
+   "platelet": 3.8474999892059714
+  },
+  "cum_sum": {
+   "polars": 11.199166008736938,
+   "platelet": 11.089500010712072
+  },
+  "rolling_mean(50)": {
+   "polars": 22.047624981496483,
+   "platelet": 19.510792015353218
+  },
+  "rolling_max(50)": {
+   "polars": 6.242125004064292,
+   "platelet": 20.85629099747166
+  },
+  "rank": {
+   "polars": 281.0561249789316,
+   "platelet": 73.92075000097975
+  },
+  "sum over 1,000 groups": {
+   "polars": 25.319832988316193,
+   "platelet": 16.141959000378847
+  },
+  "to_uppercase": {
+   "polars": 38.35537499981001,
+   "platelet": 9.40112498938106
+  },
+  "len_chars": {
+   "polars": 4.2946250177919865,
+   "platelet": 5.981041991617531
+  },
+  "s + 'x'": {
+   "polars": 35.014749999390915,
+   "platelet": 11.255874997004867
+  },
+  "starts_with": {
+   "polars": 11.407084006350487,
+   "platelet": 7.964749995153397
+  },
+  "contains": {
+   "polars": 31.02454199688509,
+   "platelet": 35.02254199702293
+  },
+  "slice": {
+   "polars": 14.90816700970754,
+   "platelet": 13.165166979888454
+  },
+  "filter to half": {
+   "polars": 7.492833014111966,
+   "platelet": 6.069875002140179
+  },
+  "filter to 1%": {
+   "polars": 2.3486249847337604,
+   "platelet": 2.049667004030198
+  },
+  "sort integers": {
+   "polars": 49.95550002786331,
+   "platelet": 60.31183298910037
+  },
+  "sort floats": {
+   "polars": 60.30604199622758,
+   "platelet": 69.45341700338759
+  },
+  "sort by 2 keys, 3 columns": {
+   "polars": 650.886832998367,
+   "platelet": 79.18724999763072
+  },
+  "sort, first 10": {
+   "polars": 7.7483749773819,
+   "platelet": 2.2661659750156105
+  },
+  "sort, first 1,000": {
+   "polars": 9.721542010083795,
+   "platelet": 4.113458009669557
+  },
+  "newest 10 of a log": {
+   "polars": 60.89541700202972,
+   "platelet": 2.6994579820893705
+  },
+  "sort by 2 keys, first 10": {
+   "polars": 17.853208002634346,
+   "platelet": 27.029290999053046
+  },
+  "unique": {
+   "polars": 110.40933299227618,
+   "platelet": 98.64470799220726
+  }
+ }
+}

@@ -168,8 +168,7 @@ fn all_rows<K: Key + std.Copy>(s: Group<K>, lanes: [base.Lane], n: u64, mut w: G
         let x = s.cells[c].source
         let l = lanes[x]
         if s.cells[c].fold.texts() {
-            let ids: Vec<u32> = Vec.filled(n, 0)
-            fold_text(s.cells[c].fold, ids, val_views(l, w.loaded[x], n), l.heap, val_flags(l, w.loaded[x]), mut w.groups.cells[c].view_of_mut(), mut w.groups.heap)
+            fold_text_one(s.cells[c].fold, n, val_views(l, w.loaded[x], n), l.heap, val_flags(l, w.loaded[x]), mut w.groups.cells[c].view_of_mut(), mut w.groups.heap)
         } else {
             let xs = if s.values[x] && !(s.cells[c].fold is .Count) { val_words(l, w.loaded[x], n) } else { w.loaded[x].words.view_of()[0..0] }
             fold_one(s.cells[c].fold, n, xs, val_flags(l, w.loaded[x]), mut w.groups.cells[c].view_of_mut())

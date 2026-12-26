@@ -81,6 +81,18 @@ pub fn Column.put(mut c: Column, xs: [u64], at: [u32]) {
         },
     }
 }
+/// A column of these values in flight. Not for text.
+pub fn Column.of_words(ty: Type, xs: [u64]) -> Column {
+    let c = Column.sized(ty, xs.len())
+    if ty is .Boolean || ty is .Float32 { for i in 0..xs.len() { c.put_cell(i, xs[i]) } }
+    else { match ty.width() {
+        8 => store_cells<u64>(xs, mut c.data.view_of_mut()),
+        4 => store_cells<u32>(xs, mut c.data.view_of_mut()),
+        2 => store_cells<u16>(xs, mut c.data.view_of_mut()),
+        _ => store_cells<u8>(xs, mut c.data.view_of_mut()),
+    } }
+    c
+}
 /// Stores one value in a column whose type takes 8 bytes.
 @inline(always)
 pub fn Column.put_word(mut c: Column, at: u64, x: u64) { std.bytes.store_u64_le(mut c.data.items, at.wrapping_mul(8), x) }

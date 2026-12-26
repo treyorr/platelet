@@ -168,6 +168,7 @@ fn arithmetic(g: Function, ty: base.Type, a: Arg, b: Arg, n: u64, mut out: base.
 
 /// Integer `//` and `%`, rounding down. Dividing by zero gives null.
 fn divide(rest: bool, signed: bool, a: [u64], b: [u64], n: u64, mut out: base.Register, mut bad: Bad) {
+    if signed && n >= 64 && b[0].to_i64() > 1 && all_same(b[0..n]) { return divide_all(rest, a[0..n], b[0], mut out.words.slice_mut(0, n)) }
     for i in 0..n {
         let x = a[i]
         let y = b[i]
@@ -184,6 +185,30 @@ fn divide(rest: bool, signed: bool, a: [u64], b: [u64], n: u64, mut out: base.Re
             }
         } else { out.words[i] = (if rest { x.to_i64().rem_floor(y.to_i64()) } else { x.to_i64().div_floor(y.to_i64()) }).to_u64() }
     }
+}
+
+fn all_same(xs: [u64]) -> bool {
+    let other: u64 = 0
+    for x in xs { other |= x ^ xs[0] }
+    other == 0
+}
+/// By one number above 1, which is a multiplication by 2^(63 + k) / d, rounded up, where 2^k is the first power of two that isn't less than d. For numerators of 63
+/// bits that is exact. A negative numerator x has ~x take its place, as floor(x / d) = ~(~x / d).
+@inline(never)
+@overflow(wrap)
+fn divide_all(rest: bool, xs: [u64], d: u64, mut out: [u64]) requires xs.len == out.len {
+    let k = 64 - (d - 1).leading_zeros()
+    // The digits of (2^(63 + k) - 1) / d, one by one.
+    let factor: u64 = 0
+    let left: u64 = 0
+    for _ in 0..63 + k {
+        left = left * 2 + 1
+        factor = factor * 2 + (if left >= d { 1 } else { 0 })
+        left -= if left >= d { d } else { 0 }
+    }
+    factor += 1
+    if rest { for i in 0..xs.len() { out[i] = xs[i] - ((((xs[i] ^ sign(xs[i])).mul_hi(factor) >> ((k - 1) & 63)) ^ sign(xs[i])) * d) } }
+    else { for i in 0..xs.len() { out[i] = ((xs[i] ^ sign(xs[i])).mul_hi(factor) >> ((k - 1) & 63)) ^ sign(xs[i]) } }
 }
 
 fn alone(g: Function, ty: base.Type, a: Arg, n: u64, mut out: base.Register, mut bad: Bad) {
@@ -218,11 +243,17 @@ fn round(xs: [u64], decimals: u64, small: bool, n: u64, mut out: [u64]) {
     }
     let by: f64 = 1.0
     for _ in 0..std.num.min(decimals, 400u64) { by = by * 10.0 }
+    // What isn't finite after all this was too large to have decimals, or no number.
+    if small {
+        for i in 0..n {
+            let r = single(single(f(xs[i]) * by).round_ties_even() / by)
+            out[i] = if r - r == 0.0 { r.to_bits() } else { xs[i] }
+        }
+        return
+    }
     for i in 0..n {
-        let x = f(xs[i])
-        let scaled = if small { single(x * by) } else { x * by }
-        let r = scaled.round_ties_even() / by
-        out[i] = (if !scaled.is_finite() || !r.is_finite() { x } else if small { single(r) } else { r }).to_bits()
+        let r = (f(xs[i]) * by).round_ties_even() / by
+        out[i] = if r - r == 0.0 { r.to_bits() } else { xs[i] }
     }
 }
 
