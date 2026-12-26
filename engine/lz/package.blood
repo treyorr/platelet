@@ -1,0 +1,2 @@
+/// Compresses the pages of Parquet files into LZ4 blocks. No other package's types: bytes in, bytes out. The library is for the tests.
+Package { name: "lz", deps: [Dep { name: "lz4", source: .Blood }] }

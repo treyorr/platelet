@@ -45,6 +45,20 @@ def test_every_type_and_codec(tmp_path, codec):
     assert file.schema_arrow.field("zone").type.tz == "America/New_York"
 
 
+@pytest.mark.parametrize("codec", ["lz4", "zstd", "snappy"])
+def test_numbers_and_texts_of_every_shape(tmp_path, codec):
+    """Matches of any length, any number of bytes between them, and far apart, as another library reads them."""
+    rng = np.random.default_rng(7)
+    rows = 90_000
+    noise = rng.integers(0, 2**62, rows)
+    gaps = [bytes(rng.integers(33, 127, i % 40).astype("u1")).decode() + "the same end of a text, of which some is left out"[: 4 + i % 45] for i in range(rows)]
+    check_parquet(pa.table({
+        "near": noise % 200_000, "far": rng.integers(0, 9000, rows) * 104_729, "sums": np.cumsum(noise % 1000), "prices": (noise % 10_000_000) / 100, "round": np.round(rng.normal(size=rows), 2),
+        "half": np.where(np.arange(rows) % 9000 < 4000, noise, 5), "high": (noise % 30_000) << 40, "noise": noise, "small": (noise % 100_000).astype("i4"), "f32": (noise % 70_000 / 8).astype("f4"),
+        "gaps": gaps, "numbered": [f"Customer#{x:09d}" for x in noise % 10**9],
+    }), tmp_path / "x.parquet", compression=codec)
+
+
 def test_types_without_the_arrow_schema(tmp_path):
     """What a reader makes of the file that doesn't know Arrow's own schema."""
     frame(TABLE).write_parquet(tmp_path / "x.parquet")

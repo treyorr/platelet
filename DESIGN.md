@@ -165,11 +165,12 @@ engine/rows       operators that need many rows at once: group tables, join, sor
 engine/scalar     functions from values to values: arithmetic, comparison, logic, cast, text, time
 engine/parquet    Parquet reader and writer
 engine/csv        CSV reader and writer
-engine/zstd       a decoder for the zstd frames of Parquet pages
+engine/zstd       a decoder for the zstd frames of Parquet pages, and an encoder for pages of numbers
+engine/lz         an encoder for LZ4 blocks
 engine/base       types, columns, batches, bitmaps, text views, errors, files, workers, the scan of tables in memory
 ```
 
-`base` and `zstd` depend on nothing, `ffi` on `exec`, `exec` on the rest; the four in the middle know only `base`, and `parquet` also `zstd`. Each is a
+`base`, `zstd` and `lz` depend on nothing, `ffi` on `exec`, `exec` on the rest; the four in the middle know only `base`, and `parquet` also `zstd` and `lz`. Each is a
 Blood package, so a type error in one doesn't stop work on another, and none but `ffi` declares foreign functions,
 so the compiler refuses unsafe code everywhere else. `engine/CONTRACT.md` lists what a package may use of another. The CSV
 package is called `platelet.csv`, because `csv` is Blood's own.
@@ -537,7 +538,7 @@ an old one stays as it was, and a query may write to the file it reads. The file
 a bad path fails first.
 
 A unit with 98,304 rows or more left is a Parquet row group. Others are joined first, up to 262,144 rows. A column gets a
-dictionary if that takes less room than its values, up to 65,536 entries. The first 16,384 values tell whether to go on: drawn from 65,536 at random they would show
+dictionary if that takes less room than its values, up to 65,536 entries. Whole numbers of a small range find their entry in an array, others and text in a hash table. The first 16,384 values tell whether to go on: drawn from 65,536 at random they would show
 about 14,500 different ones, and a column that shows more is given up. If the next 16,384 bring new values just as fast, the column is sorted or nearly so. Then a codec
 makes more of the values themselves (order keys take 2.5 MB with zstd, and 8.7 MB as codes), unless each comes eight times or more.
 Rows that come from a dictionary share the bytes of its entries: a text is copied once per batch and entry, not per row. So the writer
@@ -549,6 +550,14 @@ Pages of numbers have a zstd encoder of our own, `engine/zstd/pack.blood`. What 
 number seen before, its lower half, or the upper bytes of the number just before. So it looks at an eighth or a fourth of the places that a general encoder looks at,
 and runs at 600 to 900 MB/s where std's runs at 320 to 390, mostly with smaller files. Text and dictionary codes go through std's encoder,
 which a finder of our own for text didn't beat. Frames carry no checksum, as Parquet asks for none.
+
+LZ4 has one of our own too, `engine/lz`. A page of numbers is searched at one byte of each number, always the same: which one is tried on the first of them. A
+general encoder begins its next look where the last match ended, and has to wait for that. Here the next number is known, so several are looked at at the same time:
+2.0 to 2.7 GB/s on one core, where liblz4 makes 0.85 and Blood's package 0.65, mostly with smaller output. Text is searched byte by byte, at 640 MB/s where liblz4
+makes 630 and the package 505. Snappy stays with its package, which is as fast on text.
+
+The bytes of a column are encoded where they lie. Only nulls, narrow types and a row group made of several units need a copy. A finished page of 64 KiB or more isn't
+copied again before it is written. Near the end of a file the longest column of each row group goes first, since everybody waits for the last one.
 
 CSV looks as Polars writes it, with quotes only where a value would be read as something else without them. Durations have
 no form there, in Polars neither. Times in a zone other than UTC wait for the time zone database. A column's values are written into cells of 16, 32 or 48

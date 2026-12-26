@@ -1,4 +1,4 @@
 Workspace {
-    members: ["base", "zstd", "parquet", "rows", "scalar", "csv", "exec", "ffi"]
+    members: ["base", "zstd", "lz", "parquet", "rows", "scalar", "csv", "exec", "ffi"]
     toolchain: "0.0.23"
 }

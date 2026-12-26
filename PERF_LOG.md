@@ -380,3 +380,25 @@ If all keys fit 64 bits and there is room, the number of the row fills the rest,
 
 With that, a result of few blocks is copied a column at a time by several workers, and the pairs of a join and the groups of a numbering are split four times as finely: q16 at SF 1 took
 7.2 ms and takes 6.2. The other queries and the core suite are the same (0.99 and 1.00).
+
+### Whole copies with lz4 and without compression
+
+Kept. These were the two sinks that Polars won, by 4% and 7%. A timeline of every worker showed no lack of tasks, so CPU time had to go. Steps, with whole copies of `lineitem` at SF 1:
+
+| | zstd | snappy | lz4 | none |
+|---|--:|--:|--:|--:|
+| before, ms | 250 | 196 | 228 | 168 |
+| longest column first at the end of a file | 249 | 194 | 223 | 168 |
+| large pages move to the file without a copy | 250 | 194 | 222 | 163 |
+| the heap of a text column grows once, texts copied 32 bytes at a time | 240 | 186 | 215 | 156 |
+| numbers and views encoded where they lie | 237 | 185 | 215 | 152 |
+| dictionaries of whole numbers through an array up to 4 numbers a value | 237 | 183 | 211 | 147 |
+| an LZ4 encoder of our own | 236 | 184 | 187 | 147 |
+| Polars | 298 | 209 | 219 | 157 |
+
+- What limits an LZ4 encoder is a chain: the end of a match says where the next look is, and that takes about 9 ns for every match, in liblz4 as well. A look at two places at once, longer
+  least matches, and finding all candidates before choosing among them were all no faster (495 to 625 MB/s on text, liblz4 630). For numbers the chain can be cut, because the
+  next look is at the next number whatever the match was: 2.0 to 2.7 GB/s.
+- The same finder writing Snappy was as fast as the package for numbers and 7% slower for text, so it was dropped.
+- Preferring the longest column all the time, not only at the end, took 15% more memory for the same time.
+

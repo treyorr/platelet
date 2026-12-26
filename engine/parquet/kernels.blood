@@ -37,10 +37,15 @@ fn of_key(ty: base.Type, k: u64) -> u64 {
     }
 }
 
+/// Number `i` of some with eight bytes each.
+@inline(always)
+@overflow(wrap)
+fn eight(xs: [u8], i: u64) -> u64 { std.bytes.load_u64_le(xs, i * 8) }
+
 /// The limits of numbers, of which there is one at least.
 @inline(never)
 @overflow(wrap)
-fn range_of(ty: base.Type, xs: [u64]) -> Range {
+fn range_of(ty: base.Type, xs: [u8]) -> Range {
     match ty.kind() {
         .Int => range_with(xs, SIGN),
         .Float => range_of_floats(xs, if ty is .Float32 { 32 } else { 0 }),
@@ -48,11 +53,11 @@ fn range_of(ty: base.Type, xs: [u64]) -> Range {
     }
 }
 @inline(always)
-fn range_with(xs: [u64], flip: u64) -> Range {
+fn range_with(xs: [u8], flip: u64) -> Range {
     let low = std.u64.MAX
     let high: u64 = 0
-    for x in xs {
-        let k = x ^ flip
+    for i in 0..xs.len() / 8 {
+        let k = eight(xs, i) ^ flip
         low = std.num.min(low, k)
         high = std.num.max(high, k)
     }
@@ -61,11 +66,11 @@ fn range_with(xs: [u64], flip: u64) -> Range {
 /// The keys of `key_of`. NaN is beyond infinity on either side.
 @inline(always)
 @overflow(wrap)
-fn range_of_floats(xs: [u64], up: u64) -> Range {
+fn range_of_floats(xs: [u8], up: u64) -> Range {
     let low = std.u64.MAX
     let high: u64 = 0
-    for x in xs {
-        let y = x << up
+    for i in 0..xs.len() / 8 {
+        let y = eight(xs, i) << up
         let k = y ^ (0 - (y >> 63) | SIGN)
         low = std.num.min(low, k)
         high = std.num.max(high, k)
@@ -118,14 +123,15 @@ fn Trial.goes_on(mut t: Trial, i: u64, have: u64) -> bool {
 /// dictionary doesn't pay, and the answer is false. Entries are in the order they come, whatever the seed, and each is the number of the first value that is it.
 @inline(never)
 @overflow(wrap)
-fn find_entries<T: Entry + std.Copy + std.Storable>(xs: [T], none: T, heap: [u8], seed: base.Seed, packed: bool, mut seats: Vec<Seat<T>>, mut entries: Vec<u32>, mut codes: Vec<u32>) -> bool {
+fn find_entries(xs: [u8], seed: base.Seed, packed: bool, mut seats: Vec<Seat<u64>>, mut entries: Vec<u32>, mut codes: Vec<u32>) -> bool {
+    let n = xs.len() / 8
     entries.clear()
-    base.grow(mut codes, xs.len(), 0)
-    seats = Vec.filled(1024, Seat<T> { x: none, code: 0 })
-    let out = codes.slice_mut(0, xs.len())
-    let trial = Trial.of(xs.len(), packed)
-    for i in 0..xs.len() {
-        let code = seek<T>(xs[i], i, none, heap, seed, mut trial, mut seats, mut entries)
+    base.grow(mut codes, n, 0)
+    seats = Vec.filled(1024, Seat<u64> { x: 0, code: 0 })
+    let out = codes.slice_mut(0, n)
+    let trial = Trial.of(n, packed)
+    for i in 0..n {
+        let code = seek<u64>(eight(xs, i), i, 0, [], seed, mut trial, mut seats, mut entries)
         if code == 0 { return false }
         out[i] = code - 1
     }
@@ -167,18 +173,20 @@ const MEMO: u64 = 1024
 /// it is wrong for one in four.
 @inline(never)
 @overflow(wrap)
-fn find_texts(xs: [base.View], heap: [u8], seed: base.Seed, packed: bool, mut seats: Vec<Seat<base.View>>, mut entries: Vec<u32>, mut codes: Vec<u32>) -> bool {
+fn find_texts(cells: [u8], heap: [u8], seed: base.Seed, packed: bool, mut seats: Vec<Seat<base.View>>, mut entries: Vec<u32>, mut codes: Vec<u32>) -> bool {
+    let xs = base.Bytes16 { b: cells }
+    let n = cells.len() / 16
     entries.clear()
-    base.grow(mut codes, xs.len(), 0)
+    base.grow(mut codes, n, 0)
     let empty = Seat<base.View> { x: base.NO_VIEW, code: 0 }
     seats = Vec.filled(1024, empty)
     let memo: Vec<Seat<base.View>> = Vec.filled(MEMO, empty)
-    let out = codes.slice_mut(0, xs.len())
-    let trial = Trial.of(xs.len(), packed)
+    let out = codes.slice_mut(0, n)
+    let trial = Trial.of(n, packed)
     let missed: u64 = 0
     let i: u64 = 0
-    while i < xs.len() && missed <= TRIAL / 4 + i / 4 {
-        let x = xs[i]
+    while i < n && missed <= TRIAL / 4 + i / 4 {
+        let x = base.Rows.at<base.Bytes16>(xs, i)
         let at = mix_u64(x.a ^ seed.a, x.b ^ seed.b) & (MEMO - 1)
         let code = memo[at].code
         if ((memo[at].x.a ^ x.a) | (memo[at].x.b ^ x.b)) != 0 || code == 0 {
@@ -190,8 +198,8 @@ fn find_texts(xs: [base.View], heap: [u8], seed: base.Seed, packed: bool, mut se
         out[i] = code - 1
         i += 1
     }
-    while i < xs.len() {
-        let code = seek<base.View>(xs[i], i, base.NO_VIEW, heap, seed, mut trial, mut seats, mut entries)
+    while i < n {
+        let code = seek<base.View>(base.Rows.at<base.Bytes16>(xs, i), i, base.NO_VIEW, heap, seed, mut trial, mut seats, mut entries)
         if code == 0 { return false }
         out[i] = code - 1
         i += 1
@@ -199,17 +207,21 @@ fn find_texts(xs: [base.View], heap: [u8], seed: base.Seed, packed: bool, mut se
     entries.len() > 0
 }
 
-/// The same for whole numbers that are less than `ENTRIES` above `low`: they find their entry in an array.
+/// Whether `find_near` is the better way for `n` whole numbers of a range: its array should be about as easy to clear as the numbers are to read.
+fn near(r: Range, n: u64) -> bool { r.high - r.low < std.num.min(n * 4, ENTRIES * 8) }
+/// The same for whole numbers that are at most `high - low` above the least, `first`: they find their entry in an array.
 @inline(never)
 @overflow(wrap)
-fn find_near(xs: [u64], low: u64, packed: bool, mut places: Vec<u32>, mut entries: Vec<u32>, mut codes: Vec<u32>) -> bool {
+fn find_near(xs: [u8], first: u64, r: Range, packed: bool, mut places: Vec<u32>, mut entries: Vec<u32>, mut codes: Vec<u32>) -> bool {
+    let n = xs.len() / 8
     entries.clear()
-    base.grow(mut codes, xs.len(), 0)
-    places = Vec.filled(ENTRIES, 0)
-    let out = codes.slice_mut(0, xs.len())
-    let trial = Trial.of(xs.len(), packed)
-    for i in 0..xs.len() {
-        let at = (xs[i] - low) & (ENTRIES - 1)
+    base.grow(mut codes, n, 0)
+    let size: u64 = 1 << (64 - (r.high - r.low).leading_zeros())
+    places = Vec.filled(size, 0)
+    let out = codes.slice_mut(0, n)
+    let trial = Trial.of(n, packed)
+    for i in 0..n {
+        let at = (eight(xs, i) - first) & (size - 1)
         let code = places[at]
         if code == 0 {
             if !trial.another(i, entries.len()) { return false }

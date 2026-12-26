@@ -162,6 +162,35 @@ priv fn all_inline(xs: [View]) -> bool {
     long == 0
 }
 
+/// Stores views, and moves the text of long ones, `long` bytes in all, to the end of the heap. It is copied in steps of 32 bytes, and the next one takes back what was too much.
+@inline(never)
+@overflow(wrap)
+priv fn keep_texts(views: [View], from: [u8], long: u64, mut heap: Vec<u8>, mut out: [u8]) {
+    let begin = heap.len()
+    heap.resize_u8(begin + long + SLACK, 0)
+    let to = heap.view_of_mut()
+    let at = begin
+    for i in 0..views.len() {
+        let v = views[i]
+        let n = v.len()
+        if n <= INLINE {
+            Cell.set<View>(mut out, i, v)
+            continue
+        }
+        Cell.set<View>(mut out, i, v.moved(at))
+        let src = v.at()
+        if src + n + SLACK <= from.len() {
+            let k: u64 = 0
+            while k < n {
+                std.simd.u8x32.store(std.simd.u8x32.load(from, src + k), mut to, at + k)
+                k += 32
+            }
+        } else { for k in 0..n { to[at + k] = from[src + k] } }
+        at += n
+    }
+    heap.truncate(begin + long)
+}
+
 /// Moves the selected cells together without looking at them.
 @inline(never)
 @overflow(wrap)
@@ -261,11 +290,19 @@ pub fn Column.append(mut c: Column, l: Lane, mut r: Register) {
         c.data.resize_u8((at + n) * 16, 0)
         if l.held is .Codes && l.views.len() <= n && !all_inline(l.views) { return c.append_entries(at, l, mut r) }
         // Views in flight that all count are taken from where they are.
-        let there = l.held is .Views && l.sel.len() == 0
+        let there = l.held is .Views && l.sel.len() == 0 && !r.nulls
         if !there { l.load_values(mut r) }
+        if r.nulls { for i in 0..n { if !has(r.valid, i) { r.views[i] = NO_VIEW } } }
         let views = if there { l.views[0..n] } else { r.views.view_of()[0..n] }
-        if !r.nulls && all_inline(views) { store_views(views, mut c.data.slice_mut(at * 16, (at + n) * 16)) }
-        else { for i in 0..n { if !r.nulls || has(r.valid, i) { c.put_text(at + i, views[i], l.heap) } } }
+        if all_inline(views) { store_views(views, mut c.data.slice_mut(at * 16, (at + n) * 16)) }
+        else {
+            let long: u64 = 0
+            for v in views { if v.len() > INLINE { long = long.wrapping_add(v.len()) } }
+            let want = c.heap.len() + long + SLACK
+            // If this is the first of many batches, the others are taken to be alike.
+            if want > c.heap.cap() { c.heap.reserve_u8(std.num.min(want * (c.data.cap() / 16) / (at + n) * 9 / 8, std.num.max(want * 16, MAX_HEAP)) - c.heap.len()) }
+            keep_texts(views, l.heap, long, mut c.heap, mut c.data.slice_mut(at * 16, (at + n) * 16))
+        }
         return
     }
     let raw = l.held is .Plain && l.width == width

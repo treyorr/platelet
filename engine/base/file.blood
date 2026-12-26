@@ -74,7 +74,7 @@ pub fn show_path(path: [u8]) -> str { std.text.from_utf8_lossy(path) }
 /// A file that is written beside the one it will replace, which stays as it was until `place`. Whoever has one gives it
 /// either to `place` or to `drop`.
 /// Bytes of one write.
-const WRITE: u64 = 2097152
+pub const WRITE: u64 = 2097152
 
 pub linear struct NewFile { fd: std.os.Fd, temp: std.path.OsPath, to: std.path.OsPath, path: Vec<u8> }
 

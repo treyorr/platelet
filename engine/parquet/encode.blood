@@ -21,30 +21,45 @@ pub fn Codec.of(name: str) -> Codec fails { base.Error } {
     }
 }
 
-struct Deflater { zstd: std.compress.zstd.CompressScratch, numbers: zstd.Packer, gzip: std.compress.deflate.CompressScratch, snappy: snappy.CompressScratch, lz4: lz4.CompressScratch }
-fn Deflater.new() -> Deflater { Deflater { zstd: std.compress.zstd.CompressScratch.new(), numbers: zstd.Packer.new(), gzip: std.compress.deflate.CompressScratch.new(), snappy: snappy.CompressScratch.new(), lz4: lz4.CompressScratch.new() } }
-/// If `width` isn't zero, there are numbers of so many bytes from `src[at]` on.
-fn deflate(mut z: Deflater, codec: Codec, src: [u8], at: u64, width: u64, mut out: Vec<u8>) fails { base.Error } {
-    if codec is .Zstd && width > 0 { return zstd.pack(src, at, width, mut z.numbers, mut out) }
-    let _ = match codec {
-        .Zstd => std.compress.zstd.compress_with_scratch_into(src, mut z.zstd, mut out),
-        .Gzip => std.compress.gzip.compress_with_scratch_into(src, mut z.gzip, mut out),
-        .Snappy => snappy.compress_into(src, mut z.snappy, mut out) catch { _ => fail base.broken("snappy refused a page") },
-        .Lz4 => lz4.compress_block_into(src, mut z.lz4, mut out) catch { _ => fail base.broken("lz4 refused a page") },
-        .None => 0,
-    }
+struct Deflater { zstd: std.compress.zstd.CompressScratch, numbers: zstd.Packer, gzip: std.compress.deflate.CompressScratch, lz: lz.Packer, snappy: snappy.CompressScratch, out: Vec<u8> }
+fn Deflater.new() -> Deflater { Deflater { zstd: std.compress.zstd.CompressScratch.new(), numbers: zstd.Packer.new(), gzip: std.compress.deflate.CompressScratch.new(), lz: lz.Packer.new(), snappy: snappy.CompressScratch.new(), out: [] } }
+/// If `width` isn't zero, there are numbers of so many bytes from `src[at]` on. The answer is good until the next call.
+fn Deflater.run(mut z: Deflater, codec: Codec, src: [u8], at: u64, width: u64) -> [u8] from { z } fails { base.Error } {
+    if codec is .Lz4 { return z.lz.pack(src, at, width) }
+    z.out.clear()
+    if codec is .Snappy { let _ = snappy.compress_into(src, mut z.snappy, mut z.out) catch { _ => fail base.broken("snappy refused a page") } }
+    else if codec is .Gzip { let _ = std.compress.gzip.compress_with_scratch_into(src, mut z.gzip, mut z.out) }
+    else if width > 0 { zstd.pack(src, at, width, mut z.numbers, mut z.out) }
+    else { let _ = std.compress.zstd.compress_with_scratch_into(src, mut z.zstd, mut z.out) }
+    z.out
 }
 
 /// What the footer says about a column in a row group. Places count from the column's first byte.
 struct Written { codes: bool, values: u64, nulls: u64, dict: u64, data: u64, len: u64, raw: u64, low: Option<Vec<u8>>, high: Option<Vec<u8>> }
 
-/// Buffers that a worker reuses. `words` or `views` are the values that aren't null, in turn.
+/// The bytes of a column in the parts that they were made in, so that a large page isn't copied again before it is written.
+struct Sheaf { parts: Vec<Vec<u8>>, len: u64 }
+/// Room for the head of the page that follows.
+const BEFORE: u64 = 128
+/// Smaller parts join the one before.
+const PART: u64 = 65536
+fn Sheaf.add(mut p: Sheaf, bytes: [u8]) {
+    p.len += bytes.len()
+    let k = p.parts.len()
+    if k > 0 && bytes.len() < PART && p.parts[k - 1].cap() >= p.parts[k - 1].len() + bytes.len() { return p.parts[k - 1].push_bytes(bytes) }
+    let part: Vec<u8> = Vec.with_capacity(std.num.max(bytes.len() + BEFORE, PART))
+    part.push_bytes(bytes)
+    p.parts.push(move part)
+}
+
+/// Buffers that a worker reuses.
 pub struct Encoder {
     codec: Codec
     seed: base.Seed
     deflater: Deflater
-    words: Vec<u64>
+    words: Vec<u64>       // numbers and views on their way to `cells`
     views: Vec<base.View>
+    cells: Vec<u8>
     valid: Vec<u64>
     codes: Vec<u32>
     seats: Vec<Seat<u64>>          // of the hash table for numbers
@@ -53,16 +68,17 @@ pub struct Encoder {
     entries: Vec<u32>     // of the dictionary: the first value that is it
     heap: Vec<u8>         // the text of all pieces, if there are several
     page: Vec<u8>
-    small: Vec<u8>        // the page compressed
 }
-fn Encoder.new(codec: Codec, seed: base.Seed) -> Encoder { Encoder { codec, seed, deflater: Deflater.new(), words: [], views: [], valid: [], codes: [], seats: [], chairs: [], places: [], entries: [], heap: [], page: [], small: [] } }
+fn Encoder.new(codec: Codec, seed: base.Seed) -> Encoder { Encoder { codec, seed, deflater: Deflater.new(), words: [], views: [], cells: [], valid: [], codes: [], seats: [], chairs: [], places: [], entries: [], heap: [], page: [] } }
 
-/// A column of a row group, of which the encoder has the values.
+/// A column of a row group. `cells` has the `n` values that aren't null: numbers and Booleans in 8 bytes each, as `take_words` widens them, and views in 16.
 @derive(Copy)
-struct Whole { ty: base.Type, rows: u64, nulls: u64, n: u64, heap: [u8] }      // n: values that aren't null
+struct Whole { ty: base.Type, rows: u64, nulls: u64, n: u64, cells: [u8], heap: [u8] }
+@inline(always)
+fn Whole.view(c: Whole, i: u64) -> base.View { base.Rows.at<base.Bytes16>(base.Bytes16 { b: c.cells }, i) }
 
-/// Appends the pages of a column to `out`. The pieces of the column have its rows one after another.
-fn Encoder.column(mut e: Encoder, pieces: [base.Column], mut out: Vec<u8>) -> Written fails { base.Error } {
+/// Makes the pages of a column. The pieces of the column have its rows one after another.
+fn Encoder.column(mut e: Encoder, pieces: [base.Column], mut out: Sheaf) -> Written fails { base.Error } {
     let rows: u64 = 0
     let nulls: u64 = 0
     let bytes: u64 = 0
@@ -73,38 +89,40 @@ fn Encoder.column(mut e: Encoder, pieces: [base.Column], mut out: Vec<u8>) -> Wr
     }
     if pieces.len() == 0 || (pieces.len() > 1 && bytes > base.MAX_HEAP) { fail base.unsupported("more than 2 GiB of text in one row group of a Parquet file isn't supported yet") }
     let ty = pieces[0].ty
-    let n = e.values(pieces, rows, nulls)
-    let whole = Whole { ty, rows, nulls, n, heap: [] }
-    if pieces.len() == 1 { return e.pages(Whole { heap: pieces[0].heap, ..whole }, mut out)? }
+    let size: u64 = if ty is .String { 16 } else { 8 }
+    // Most columns have their values just so already.
+    if pieces.len() == 1 && nulls == 0 && ty.width() == size { return e.pages(Whole { ty, rows, nulls, n: rows, cells: pieces[0].data[0..rows * size], heap: pieces[0].heap }, mut out)? }
+    let cells = std.mem.take(mut e.cells)
+    let n = e.values(pieces, rows, nulls, mut cells)
     let heap = std.mem.take(mut e.heap)
     heap.clear()
-    if ty is .String {
+    if ty is .String && pieces.len() > 1 {
         heap.reserve_u8(bytes)
         for p in pieces { heap.push_bytes(p.heap) }
     }
-    let done = try e.pages(Whole { heap: heap, ..whole }, mut out)
+    let done = try e.pages(Whole { ty, rows, nulls, n, cells: cells[0..n * size], heap: if pieces.len() == 1 { pieces[0].heap } else { heap.view_of() } }, mut out)
     e.heap = move heap
+    e.cells = move cells
     (move done)?
 }
 
-fn Encoder.pages(mut e: Encoder, c: Whole, mut out: Vec<u8>) -> Written fails { base.Error } {
+fn Encoder.pages(mut e: Encoder, c: Whole, mut out: Sheaf) -> Written fails { base.Error } {
     let rows = c.rows
     let n = c.n
     let text = c.ty is .String
     let w = Written { codes: false, values: rows, nulls: c.nulls, dict: 0, data: 0, len: 0, raw: 0, low: .None, high: .None }
-    let range = if text || n == 0 { Range { low: 0, high: 0, odd: false } } else { range_of(c.ty, e.words.view_of()[0..n]) }
+    let range = if text || n == 0 { Range { low: 0, high: 0, odd: false } } else { range_of(c.ty, c.cells) }
     let packed = !(e.codec is .None)
     if c.ty is .Boolean || n == 0 { e.entries.clear() }
-    else if text { w.codes = find_texts(e.views.view_of()[0..n], c.heap, e.seed, packed, mut e.chairs, mut e.entries, mut e.codes) }
-    else if !(c.ty.kind() is .Float) && range.high - range.low < ENTRIES { w.codes = find_near(e.words.view_of()[0..n], of_key(c.ty, range.low), packed, mut e.places, mut e.entries, mut e.codes) }
-    else { w.codes = find_entries<u64>(e.words.view_of()[0..n], 0, c.heap, e.seed, packed, mut e.seats, mut e.entries, mut e.codes) }
+    else if text { w.codes = find_texts(c.cells, c.heap, e.seed, packed, mut e.chairs, mut e.entries, mut e.codes) }
+    else if !(c.ty.kind() is .Float) && near(range, n) { w.codes = find_near(c.cells, of_key(c.ty, range.low), range, packed, mut e.places, mut e.entries, mut e.codes) }
+    else { w.codes = find_entries(c.cells, e.seed, packed, mut e.seats, mut e.entries, mut e.codes) }
     w.codes = w.codes && e.pays(c, n)
     if text { e.text_limits(c, n, mut w) }
     else if n > 0 && !range.odd {
         w.low = .Some(at_rest(c.ty, of_key(c.ty, range.low), false))
         w.high = .Some(at_rest(c.ty, of_key(c.ty, range.high), true))
     }
-    let from = out.len()
     let width = plain_width(c.ty)
     let packs = if text || c.ty is .Boolean { 0 } else { width }
     if w.codes {
@@ -112,7 +130,7 @@ fn Encoder.pages(mut e: Encoder, c: Whole, mut out: Vec<u8>) -> Written fails { 
         for i in 0..e.entries.len() { e.put_plain(c, e.entries[i].to_u64(), e.entries[i].to_u64() + 1) }
         w.raw += e.finish_page(e.entries.len(), .Dictionary, 0, packs, mut out)?
     }
-    w.data = out.len() - from
+    w.data = out.len
     let bits = code_bits(e.entries.len())
     let row: u64 = 0
     let value: u64 = 0
@@ -124,11 +142,12 @@ fn Encoder.pages(mut e: Encoder, c: Whole, mut out: Vec<u8>) -> Written fails { 
         while end < rows && end - row < PAGE_ROWS && bytes < PAGE_BYTES {
             let k = std.num.min(rows - end, STEP)
             let have = if c.nulls > 0 { e.valid[end / 64].popcount() } else { k }
-            if text && !w.codes { for i in last..last + have { bytes += e.views[i].len() + 4 } } else { bytes += have * width }
+            if text && !w.codes { for i in last..last + have { bytes += c.view(i).len() + 4 } } else { bytes += have * width }
             end += k
             last += have
         }
         e.page.clear()
+        e.page.reserve_u8((if w.codes { (last - value) * bits / 8 } else { bytes }) + BEFORE)
         e.put_levels(c.nulls > 0, row, end)
         let at = e.page.len()
         if w.codes {
@@ -139,16 +158,16 @@ fn Encoder.pages(mut e: Encoder, c: Whole, mut out: Vec<u8>) -> Written fails { 
         row = end
         value = last
     }
-    w.len = out.len() - from
+    w.len = out.len
     w
 }
 
 /// Bytes of a value in PLAIN, but for text and Booleans.
 fn plain_width(ty: base.Type) -> u64 { if ty.width() == 8 { 8 } else { 4 } }
 
-/// Takes the values that aren't null out of the pieces, and answers how many there are. Text that isn't in its view is in the heap of its piece, and these follow
+/// Takes the values that aren't null out of the pieces and into `cells`, and answers how many there are. Text that isn't in its view is in the heap of its piece, and these follow
 /// each other.
-fn Encoder.values(mut e: Encoder, pieces: [base.Column], rows: u64, nulls: u64) -> u64 {
+fn Encoder.values(mut e: Encoder, pieces: [base.Column], rows: u64, nulls: u64, mut cells: Vec<u8>) -> u64 {
     base.grow(mut e.valid, base.words(rows) + 1, 0)
     if nulls > 0 { for i in 0..e.valid.len() { e.valid[i] = 0 } }
     if pieces[0].ty is .String { base.grow(mut e.views, rows + 64, base.NO_VIEW) } else { base.grow(mut e.words, rows + 64, 0) }
@@ -175,7 +194,22 @@ fn Encoder.values(mut e: Encoder, pieces: [base.Column], rows: u64, nulls: u64) 
         row += c.rows
         heap += c.heap.len()
     }
+    if pieces[0].ty is .String {
+        base.grow(mut cells, n * 16, 0)
+        put_views(e.views.view_of()[0..n], mut cells.slice_mut(0, n * 16))
+    } else {
+        base.grow(mut cells, n * 8, 0)
+        put_words(e.words.view_of()[0..n], mut cells.slice_mut(0, n * 8))
+    }
     n
+}
+@inline(never)
+@overflow(wrap)
+fn put_views(xs: [base.View], mut to: [u8]) {
+    for i in 0..xs.len() {
+        std.bytes.store_u64_le_slice(mut to, i * 16, xs[i].a)
+        std.bytes.store_u64_le_slice(mut to, i * 16 + 8, xs[i].b)
+    }
 }
 /// Text now begins `by` bytes further on.
 @overflow(wrap)
@@ -208,9 +242,9 @@ fn Encoder.pays(e: Encoder, c: Whole, n: u64) -> bool {
     let dict = e.entries.len() * width
     if c.ty is .String {
         plain = n * 4
-        for v in e.views.view_of()[0..n] { plain += v.len() }
+        for i in 0..n { plain += c.view(i).len() }
         dict = e.entries.len() * 4
-        for i in e.entries { dict += e.views[i.to_u64()].len() }
+        for i in e.entries { dict += c.view(i.to_u64()).len() }
     }
     dict < PAGE_BYTES * 4 && dict + n * code_bits(e.entries.len()) / 8 < plain
 }
@@ -219,36 +253,39 @@ fn code_bits(entries: u64) -> u64 { if entries < 2 { 0 } else { 64 - (entries - 
 
 /// Appends values `from..to` to the page as they are.
 fn Encoder.put_plain(mut e: Encoder, c: Whole, from: u64, to: u64) {
-    if c.ty is .String { return put_texts(e.views.view_of()[from..to], c.heap, mut e.page) }
+    if c.ty is .String { return put_texts(c.cells[from * 16..to * 16], c.heap, mut e.page) }
     let at = e.page.len()
-    let xs = e.words.view_of()[from..to]
+    let xs = c.cells[from * 8..to * 8]
     if c.ty is .Boolean {
-        e.page.resize_u8(at + (xs.len() + 7) / 8, 0)
-        for i in 0..xs.len() { e.page[at + i / 8] |= xs[i].to_u8() << (i % 8).to_u8() }
+        e.page.resize_u8(at + (to - from + 7) / 8, 0)
+        for i in 0..to - from { e.page[at + i / 8] |= xs[i * 8] << (i % 8).to_u8() }
         return
     }
-    let n = xs.len() * plain_width(c.ty)
-    e.page.resize_u8(at + n, 0)
-    put_words(xs, mut e.page.items.slice_mut(at, at + n))
+    if plain_width(c.ty) == 8 { return e.page.push_bytes(xs) }
+    e.page.resize_u8(at + (to - from) * 4, 0)
+    put_halves(xs, mut e.page.items.slice_mut(at, at + (to - from) * 4))
 }
-/// Numbers of eight bytes or four, as many as there is room for.
 @inline(never)
 @overflow(wrap)
-fn put_words(xs: [u64], mut to: [u8]) {
-    if to.len() == xs.len() * 8 { for i in 0..xs.len() { std.bytes.store_u64_le_slice(mut to, i * 8, xs[i]) } }
-    else { for i in 0..xs.len() { std.bytes.store_u32_le_slice(mut to, i * 4, (xs[i] & 0xffffffff).to_u32()) } }
-}
+fn put_words(xs: [u64], mut to: [u8]) { for i in 0..xs.len() { std.bytes.store_u64_le_slice(mut to, i * 8, xs[i]) } }
+/// The lower halves of numbers of eight bytes.
+@inline(never)
+@overflow(wrap)
+fn put_halves(xs: [u8], mut to: [u8]) { for i in 0..to.len() / 4 { std.bytes.store_u32_le_slice(mut to, i * 4, std.bytes.load_u32_le(xs, i * 8)) } }
 /// Texts, each behind its length. Short ones are copied as 12 bytes and others in steps of 16, and the next one takes back what was too much.
 @inline(never)
 @overflow(wrap)
-fn put_texts(views: [base.View], heap: [u8], mut page: Vec<u8>) {
+fn put_texts(cells: [u8], heap: [u8], mut page: Vec<u8>) {
+    let views = base.Bytes16 { b: cells }
+    let count = cells.len() / 16
     let n: u64 = 0
-    for v in views { n += 4 + v.len() }
+    for i in 0..count { n += 4 + base.Rows.at<base.Bytes16>(views, i).len() }
     let at = page.len()
     page.resize_u8(at + n + base.SLACK, 0)
     let to = page.items.slice_mut(at, at + n + base.SLACK)
     let p: u64 = 0
-    for v in views {
+    for i in 0..count {
+        let v = base.Rows.at<base.Bytes16>(views, i)
         let k = v.len()
         // The length and the first four bytes.
         std.bytes.store_u64_le_slice(mut to, p, v.a)
@@ -279,16 +316,16 @@ fn Encoder.put_levels(mut e: Encoder, nulls: bool, from: u64, to: u64) {
 @derive(Copy)
 enum Body { Plain, Codes, Dictionary }
 /// Compresses the page, which has numbers of `width` bytes from byte `at` on unless that is zero, and appends it with its head. Answers how long both are without compression.
-fn Encoder.finish_page(mut e: Encoder, values: u64, kind: Body, at: u64, width: u64, mut out: Vec<u8>) -> u64 fails { base.Error } {
+fn Encoder.finish_page(mut e: Encoder, values: u64, kind: Body, at: u64, width: u64, mut out: Sheaf) -> u64 fails { base.Error } {
     if e.page.len() > MAX_PAGE { fail base.unsupported("${STEP} rows with more than 1 GiB of text can't be written to Parquet yet") }
-    e.small.clear()
-    if !(e.codec is .None) { deflate(mut e.deflater, e.codec, e.page, at, width, mut e.small)? }
-    let body = if e.codec is .None { e.page.view_of() } else { e.small.view_of() }
+    let small = if e.codec is .None { [] } else { e.deflater.run(e.codec, e.page, at, width)? }
+    let raw = e.page.len()
+    let len = if e.codec is .None { raw } else { small.len() }
     let t = Thrift.new()
     let dictionary = kind is .Dictionary
     t.i32(1, if dictionary { PAGE_DICT } else { PAGE_V1 })
-    t.i32(2, e.page.len().to_i64())
-    t.i32(3, body.len().to_i64())
+    t.i32(2, raw.to_i64())
+    t.i32(3, len.to_i64())
     t.open(if dictionary { 7 } else { 5 })
     t.i32(1, values.to_i64())
     t.i32(2, if kind is .Codes { RLE_DICTIONARY } else { PLAIN })
@@ -298,9 +335,14 @@ fn Encoder.finish_page(mut e: Encoder, values: u64, kind: Body, at: u64, width: 
     }
     t.close()
     t.close()
-    out.push_bytes(t.b)
-    out.push_bytes(body)
-    t.b.len() + e.page.len()
+    out.add(t.b)
+    if !(e.codec is .None) { out.add(small) }
+    else if raw < PART { out.add(e.page) }
+    else {
+        out.len += raw
+        out.parts.push(std.mem.take(mut e.page))
+    }
+    t.b.len() + raw
 }
 
 /// Finds the least and the greatest text. There are none if one is too long to keep.
@@ -308,13 +350,13 @@ fn Encoder.text_limits(e: Encoder, c: Whole, n: u64, mut w: Written) {
     // A dictionary has every value.
     let k = if w.codes { e.entries.len() } else { n }
     if k == 0 { return }
-    let low = e.views[if w.codes { e.entries[0].to_u64() } else { 0 }]
+    let low = c.view(if w.codes { e.entries[0].to_u64() } else { 0 })
     let high = low
     // Most texts are decided by their first four bytes.
     let least = first_bytes(low)
     let most = least
     for i in 1..k {
-        let v = e.views[if w.codes { e.entries[i].to_u64() } else { i }]
+        let v = c.view(if w.codes { e.entries[i].to_u64() } else { i })
         let x = first_bytes(v)
         if x > least && x < most { continue }
         if x <= least && v.less(c.heap, low, c.heap) {

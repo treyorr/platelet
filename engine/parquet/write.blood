@@ -12,7 +12,7 @@ pub fn Write.encoder(s: Write) -> Encoder { Encoder.new(s.codec, s.seed) }
 /// One column of a row group, in pieces, to be encoded by whoever has time. `unit` is the last one that the group is from.
 struct Task { ticket: u64, unit: u64, column: u64, pieces: Vec<base.Column> }
 /// A column that is done.
-struct Packed { ticket: u64, column: u64, about: Written, bytes: Vec<u8> }
+struct Packed { ticket: u64, column: u64, about: Written, pages: Sheaf }
 /// A row group in the making. Large units make one of their own at once, and its place among the others is known when all units before it are there.
 struct Making { ticket: u64, place: Option<u64>, rows: u64, made: Vec<Packed> }
 /// What a unit leaves: blocks that wait for others, and row groups.
@@ -32,7 +32,13 @@ fn tasks_of(move blocks: Vec<base.Block>, width: u64, ticket: u64, unit: u64) ->
             i += 1
         }
     }
+    out.sort_by { a, b => b.bytes().cmp(a.bytes()) }
     out
+}
+fn Task.bytes(t: Task) -> u64 {
+    let n: u64 = 0
+    for c in t.pieces { n += c.rows * c.ty.width() + c.heap.len() }
+    n
 }
 fn Front.begin(mut f: Front, place: Option<u64>, rows: u64) -> u64 {
     f.tickets += 1
@@ -82,6 +88,8 @@ pub linear struct Press {
     room: u64
     door: std.sync.Channel<(u64, Vec<Part>)>
     front: std.sync.Mutex<Front>
+    long: std.sync.Channel<Task>       // the longest columns of the last row groups, which are begun first
+    given: Atomic<u64>                 // units that are there
     tasks: std.sync.Channel<Task>
     made: std.sync.Channel<Packed>
     placed: std.sync.Channel<(u64, Placed)>
@@ -90,7 +98,7 @@ pub fn Press.new(move file: base.NewFile, s: Write) -> Press needs { std.tasks.T
     Press {
         out: base.Press.new(move file, std.bytes.of_str("PAR1")), width: s.fields.len(), units: Atomic.new(0u64), room: 2 * std.tasks.Tasks.width(),
         door: std.sync.Channel.unbounded<(u64, Vec<Part>)>(), front: std.sync.Mutex.new(Front { units: base.Line.new<Vec<Part>>(), small: [], rows: 0, groups: 0, tickets: 0, making: [] }),
-        tasks: std.sync.Channel.unbounded<Task>(), made: std.sync.Channel.unbounded<Packed>(), placed: std.sync.Channel.unbounded<(u64, Placed)>(),
+        long: std.sync.Channel.unbounded<Task>(), given: Atomic.new(0u64), tasks: std.sync.Channel.unbounded<Task>(), made: std.sync.Channel.unbounded<Packed>(), placed: std.sync.Channel.unbounded<(u64, Placed)>(),
     }
 }
 /// Says that `n` units are to come.
@@ -103,6 +111,7 @@ pub fn Press.full(d: Press, i: u64) -> bool { d.out.behind() || d.front.with { m
 pub fn Press.idle(d: Press) -> bool { d.out.idle() }
 /// Takes what unit `i` left.
 pub fn Press.give(d: Press, i: u64, move blocks: Vec<base.Block>) {
+    let _ = d.given.fetch_add(1, .SeqCst)
     let parts: Vec<Part> = []
     for b in move blocks {
         if b.rows == 0 { continue }
@@ -129,7 +138,14 @@ pub fn Press.give(d: Press, i: u64, move blocks: Vec<base.Block>) {
 }
 fn Press.send(d: Press, move tasks: Vec<Task>) {
     d.out.expect(tasks.len())
-    for t in move tasks { let _ = d.tasks.send(move t) }
+    // At the end of a file everybody waits for the last column. Those of a row group follow each other, the longest first.
+    let ends = d.given.load(.SeqCst) + d.room >= d.units.load(.SeqCst)
+    let last: u64 = 0
+    for t in move tasks {
+        let first = ends && t.ticket != last
+        last = t.ticket
+        let _ = if first { d.long.send(move t) } else { d.tasks.send(move t) }
+    }
 }
 /// Puts row groups into the file's line.
 fn Press.place(d: Press, move groups: Vec<Making>) {
@@ -139,9 +155,15 @@ fn Press.place(d: Press, move groups: Vec<Making>) {
         let order: Vec<u64> = Vec.filled(d.width, 0)
         for j in 0..made.len() { order[made[j].column] = j }
         let columns: Vec<Written> = [made[j].about.clone() for j in order]
-        let parts: Vec<Vec<u8>> = [std.mem.take(mut made[j].bytes) for j in order]
         let len: u64 = 0
-        for p in parts { len += p.len() }
+        let parts: Vec<Vec<u8>> = []
+        for j in order {
+            len += made[j].pages.len
+            for b in move std.mem.take(mut made[j].pages.parts) {
+                let n = parts.len()
+                if n > 0 && b.len() < PART && parts[n - 1].len() < base.WRITE / 2 { parts[n - 1].push_bytes(b) } else { parts.push(move b) }
+            }
+        }
         let _ = d.placed.send((k, Placed { rows, len, columns: move columns }))
         d.out.expect(1)
         d.out.put(k, move parts)
@@ -155,13 +177,15 @@ pub fn Press.work(d: Press, failed: bool, mut e: Encoder) -> Result<bool, (u64, 
         .Ok(did) => if did { return .Ok(true) },
         .Err(x) => return .Err((0, move x)),
     }
-    let .Ok(t) = move d.tasks.try_recv() else { return .Ok(false) }
+    let found = d.long.try_recv()
+    if found.is_err() { found = d.tasks.try_recv() }
+    let .Ok(t) = move found else { return .Ok(false) }
     let Task { ticket, unit, column, pieces } = move t
-    let bytes: Vec<u8> = []
-    let made = try e.column(pieces, mut bytes)
+    let pages = Sheaf { parts: [], len: 0 }
+    let made = try e.column(pieces, mut pages)
     match move made {
         .Err(x) => return .Err((unit, move x)),
-        .Ok(about) => { let _ = d.made.send(Packed { ticket, column, about: move about, bytes: move bytes }) },
+        .Ok(about) => { let _ = d.made.send(Packed { ticket, column, about: move about, pages: move pages }) },
     }
     d.place(d.front.with { mut f =>
         let all: Vec<Packed> = []
@@ -178,9 +202,10 @@ pub fn Press.work(d: Press, failed: bool, mut e: Encoder) -> Result<bool, (u64, 
 
 /// `done` says how it went. After a failure nothing is left of the file.
 pub fn Press.finish(move d: Press, s: Write, move done: Result<(), base.Error>) needs { std.sys.Fs } fails { base.Error } {
-    let Press { out, door, front, tasks, made, placed, .. } = move d
+    let Press { out, door, front, long, tasks, made, placed, .. } = move d
     door.release()
     let _ = std.sync.Mutex.into_inner(move front)
+    long.release()
     tasks.release()
     made.release()
     let some = std.sync.Channel.into_vec(move placed)
