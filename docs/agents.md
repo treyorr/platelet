@@ -100,6 +100,7 @@ print(counts["rejected"], counts["errors"], counts["warnings"])
 - Rows keep their order, and groups come out in the order in which they first appear. Sort only if you need another one.
 - To validate data, make a `pl.Contract(columns, errors={...}, warnings={...})` once and use it with two methods. `frame.check(contract)` returns all rows, still lazy, with the reasons in `_errors` and `_warnings`. `frame.split(contract)` runs the query and returns `(good, rejected, counts)`. With `good="a.parquet", rejected="b.parquet"` it writes files of any size instead of holding the rows.
 - In a contract, columns hold no nulls unless declared so, as in `pl.Float64.nullable()`. Don't write `is_not_null()` rules. Rules are dicts from a name to a condition that good rows meet, and lists of rules don't work. All columns that rules use must be declared.
+- To validate a CSV file, call `split` or `check` right on `pl.scan_csv(path)`, with no step in between. The declared columns are then read by the declared types, and a value that doesn't fit rejects its row. The rejected rows have those columns as text. Don't cast with `strict=False` first.
 - `check` doesn't raise for bad rows. To stop a job, test `counts["rejected"]`. A missing column or a wrong type raises at once.
 - Python functions can't run on rows. Use expressions.
 - There is no network access. Fetch the file, and pass its bytes to `scan_parquet`.
@@ -118,6 +119,7 @@ These are in Polars but not in platelet:
 | `df.limit(n)` | `df.head(n)` |
 | `df.drop_nulls("a")` | `df.filter(pl.col("a").is_not_null())` |
 | `df.collect(engine="streaming")` | `df.collect()` |
+| `pl.col("day").str.strptime(pl.Date, "%d.%m.%Y")` | `pl.lit("24.12.2026").str.to_date("%d.%m.%Y")` |
 | `pl.col("a", "b")`, `pl.all()` | each column by its name |
 | `pl.count()` | `pl.len()` |
 | `pl.Utf8` | `pl.String` |

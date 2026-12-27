@@ -61,6 +61,11 @@ because expressions say the same. The decisions:
 - Every rule has a name, which is what people read in the results. Names that are made from the code change with it, and then nothing in last month's file matches.
 - A wrong contract fails where it is made: rules may use declared columns only, and are checked against the declared types. A frame without a column, or with one of another type, fails when it is checked, before
   any data is read, with everything that is wrong. More columns than declared are fine, and nothing is cast.
+- The exception is a frame that is a `scan_csv` and nothing else. A CSV file holds text, so the types that the frame has are a guess from samples, and one `N/A` in a price would stop the job or make the
+  column text. There the contract is the truth: its columns are read by its types, and a value that doesn't fit rejects its row, under a rule `<column> must be <Type>`. That row breaks no other rule on
+  account of the value. The rejected rows keep these columns as text, as in the file, so their types are the same every day. A frame with other steps is judged by the types that it has, since an earlier
+  step may already have used the guessed ones.
+- `counts` lists the type rules only where a value can break them, on CSV: a rule in there means that rows were judged by it. Their names are taken in every contract, so that it is the same contract on both.
 - Every row is on one side. DQX gives rows with warnings to both, so nobody can add the parts up again. Good rows are exactly the input's columns, ready for the next table, and warnings are counted.
 - The reasons are one text with the names of the rules, or null. We have no lists, and text can be searched and written to CSV.
 - `split` returns both halves and the counts from one run. Two lazy frames would read the data twice, since each is a plan of its own. Paths take the place of memory in the same method, and their ending says the format.
@@ -346,7 +351,8 @@ Whether picks are far apart is seen from a sample of them.
 those that can be null without a null in their columns in a `coalesce`. `broken` looks at 64 rows at a time, so
 rows that break nothing cost a few operations on bitmaps for each rule, and it keeps the texts of up to 64 sets of broken rules, since rows tend to break the same ones. `split` ends
 the plan with a step that gets the rules as Boolean columns, and hands every batch to a fork: a sink made of two of the same kind. It counts, and passes each half on as the same lanes with
-another selection, so no value is copied to divide a batch, and a batch without bad rows goes on untouched. The sinks behind it are the ones that `collect`, `write_parquet` and `write_csv` use. Rules and reasons
+another selection, so no value is copied to divide a batch, and a batch without bad rows goes on untouched. Each side has lanes of its own: for a contract on CSV, the good rows get the parsed columns and the bad ones their text, which the scan reads
+beside them in the same pass, as views into the file. The sinks behind it are the ones that `collect`, `write_parquet` and `write_csv` use. Rules and reasons
 are operations of the program like any others, so what a rule and a later column have in common is computed once.
 
 A sink is a trait. A source can't be one, because Blood's traits are pure and a source reads files. So every source has

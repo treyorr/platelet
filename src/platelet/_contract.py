@@ -56,7 +56,9 @@ class Contract:
     """What a table should be: its columns with their types, and rules that every row should follow.
 
     A column holds no nulls unless its type says `.nullable()`. The rules are conditions that good rows meet, as for `filter`, each under its name. One in `errors` rejects
-    the rows that break it, and one in `warnings` only marks them. A rule passes where one of its own columns is null. `reasons` names the two columns that `check` adds."""
+    the rows that break it, and one in `warnings` only marks them. A rule passes where one of its own columns is null. `reasons` names the two columns that `check` adds.
+
+    Used right on `scan_csv`, the declared columns are read by their types, and a value that doesn't fit breaks the rule `<column> must be <Type>`."""
 
     __slots__ = ("columns", "errors", "warnings", "reasons", "_rules", "_split")
 

@@ -143,8 +143,8 @@ struct Keep { types: Vec<Type>, most: u64 }             implements Sink<KeepWork
 ```
 
 ```
-struct Fork<S> { good: S, bad: Vec<S>, reasons, rules, errors }                  implements Sink<ForkWorker<W>, Forked<P>> for any sink S
-                                                        lanes: those for `good`, `reasons` more for `bad`, then the rules, which are Booleans.
+struct Fork<S> { good: S, bad: Vec<S>, width, rules, errors }                    implements Sink<ForkWorker<W>, Forked<P>> for any sink S
+                                                        lanes: the `width` of `good`, those of `bad`, then the rules, which are Booleans.
                                                         A row that breaks one of the first `errors` rules goes to `bad`
 Fork.none<S>(move good: S) -> Fork<S>                   no rules, and all rows to one sink
 struct Forked<P> { good: P, bad: Vec<P>, counts: Vec<u64> }                      counts: rows, failed, then one for each rule. const TOLD = 2
@@ -173,6 +173,9 @@ Scan   Cursor                                           the source, but for two 
 Scan.open(path: [u8], o: Options) -> Scan needs F, C !  infers the types from samples
 Scan.project(mut s, columns: [u64], valued: [bool])     nothing to skip rows by
 declare(mut files: [Scan], types: [Field]) needs C !    the types of these columns, in place of inferred ones
+copy_texts(mut files: [Scan], judged: [Field], mark: str) needs C
+                                                        appends the text of these columns as `{mark}t0`, ..; a value of one of
+                                                        them that doesn't fit its type is then null and not an error
 struct Options { separator: str, has_header: bool, nulls: Vec<str> }             separator: one byte, no quote or newline
 Write.new(fields: [Field], separator: str, header: bool) -> Write !              implements Sink<WriteWorker, Vec<u8>>
 Write.finish(s, move file: NewFile, move parts: Vec<Vec<u8>>) needs F, C !
@@ -282,9 +285,9 @@ What Python writes and `exec/functions.blood` answers. Arguments are nodes; what
 `x..` repeats. A name that isn't built yet fails with `UnsupportedError`.
 
 ```
-sources   scan_parquet(files.. )   frame(; handle)   scan_csv(files.. ; separator, has_header, types, null_values.. )      a file is a path as Bytes, or
+sources   scan_parquet(files.. )   frame(; handle)   scan_csv(files.. ; separator, has_header, types, judged, mark, null_values.. )      a file is a path as Bytes, or
           the handle of a frame of one UInt8 column that has its bytes. `types`: a schema as bytes,
-          of the columns whose types aren't to be inferred. Then the schema, and for
+          of the columns whose types aren't to be inferred. `judged`, `mark`: the columns for `copy_texts`. Then the schema, and for
           scan_parquet the handle of a frame with a row for each file, whose columns the scan has too
 
 steps     filter(predicate..)                 select(expr..)                 with_columns(expr..)
@@ -299,9 +302,12 @@ steps     filter(predicate..)                 select(expr..)                 wit
 
           write_parquet(; path, compression)                                 the last step, and only in collect does it write;
           write_csv(; path, separator, include_header)                       the frame that comes back has no rows
-          split(rule column.., errors column, warnings column; number of errors)
-                                              also the last step: the good rows, then the bad ones. The first rules are errors
-          write_parquet and write_csv take the same columns, and as more options the path for bad rows and the number of errors
+          split(rule column.., errors column, warnings column, (column, its text)..; number of errors, number of pairs)
+                                              also the last step: the good rows, then the bad ones, with all columns of both:
+                                              the good ones have null reasons and texts, the bad ones null in place of each
+                                              column that has a text. The first rules are errors
+          write_parquet and write_csv take the same columns, and as more options the path for bad rows, the number of errors and the number of pairs;
+                                              the bad rows have each text in place of its column
 
 naming    alias(x; name)
 rules     broken(rule..; name..)               the names of the rules that are false, with "; " in between, or null
