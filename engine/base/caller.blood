@@ -46,6 +46,8 @@ pub shareable service Caller {
     fn spilled() -> u64
     /// Nobody will write to the buffer any more. It may go to the spill file, and is read as before.
     fn rest(b: Buffer)
+    /// Somebody will write to a buffer that rests, a little.
+    fn wake(xs: [u64])
 }
 
 /// A caller that never stops anything, for tests and for calls that are short.
@@ -57,4 +59,5 @@ pub layer Alone(raw: u64): Caller {
     fn peak() -> u64 { 0 }
     fn spilled() -> u64 { 0 }
     fn rest(b: Buffer) {}
+    fn wake(xs: [u64]) {}
 }

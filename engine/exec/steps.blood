@@ -285,7 +285,7 @@ fn sort(mut f: Flow, mut st: Store, args: [Node], options: [base.Literal], found
         carried.push(rows.Carried { ty, lane })
         if lane == keys.len() { keys.push(Emit { op: f.ops[i], ty, nulls: false }) }
     }
-    let stacks = pile(f, st, by, keys)?
+    let stacks = pile(f, st, by, keys, false)?
     let rows.Order { rows, blocks } = move rows.order(by, stacks, carried, along.len() > 0 && along.len() == live.len())?
     f.numbers = []
     if along.len() > 0 && along.len() == live.len() {

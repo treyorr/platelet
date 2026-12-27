@@ -16,6 +16,7 @@ priv shareable extern service C {
     fn clock() -> u64 = "plc_clock"
     fn peak() -> u64 = "plc_peak"
     fn spilled() -> u64 = "plc_spilled"
+    fn wake(xs: [u64]) = "plc_wake"
     fn rest_bytes(xs: [u8]) = "plc_rest"
     fn rest_rows(xs: [u32]) = "plc_rest"
     fn rest_words(xs: [u64]) = "plc_rest"
@@ -30,6 +31,7 @@ layer Calling(call: u64): base.Caller needs { C } {
     fn clock() -> u64 { C.clock() }
     fn peak() -> u64 { C.peak() }
     fn spilled() -> u64 { C.spilled() }
+    fn wake(xs: [u64]) { C.wake(xs) }
     fn rest(b: base.Buffer) {
         match b {
             .Bytes(xs) => C.rest_bytes(xs),

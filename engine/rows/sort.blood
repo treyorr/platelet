@@ -7,8 +7,9 @@ namespace rows
 @derive(Copy)
 pub struct By { pub ty: base.Type, pub down: bool, pub last: bool }
 
-/// The sink that keeps the keys of all rows. The first lanes are the keys, and those behind them are kept as they are.
-pub struct Pile { pub by: Vec<By> }
+/// The sink that keeps the keys of all rows. The first lanes are the keys, and those behind them are kept as they are, but if they are for `different`, floats that are equal get
+/// the same bits.
+pub struct Pile { pub by: Vec<By>, pub different: bool }
 /// The keys of some rows that follow each other. `words` compare as unsigned numbers; for text they are the first bytes, and `views` and `heap`
 /// have it all. If some floats are equal to others with other bits, as zeros are, `raw` has them as they came. A unit makes several of these, so that no buffer gets larger than those of a block.
 pub struct Stack { rows: u64, keys: Vec<Heap> }
@@ -50,7 +51,7 @@ impl base.Sink<PileWorker, Vec<Stack>> for Pile {
                         base.append<u64>(mut w.now.keys[i].raw, w.loaded.words.view_of()[0..n])
                     }
                     rank_words(lanes[i].ty.kind(), mut w.loaded.words.slice_mut(0, n))
-                }
+                } else if s.different && lanes[i].ty.kind() is .Float { even(mut w.loaded.words.slice_mut(0, n)) }
                 base.append<u64>(mut w.now.keys[i].words, w.loaded.words.view_of()[0..n])
             }
         }
@@ -93,6 +94,8 @@ fn rank_words(kind: base.Kind, mut xs: [u64]) {
         _ => (),
     }
 }
+@inline(never)
+fn even(mut xs: [u64]) { for x in mut xs { x = base.canonical(x) } }
 /// Whether `rank_words` loses which float it was.
 @inline(never)
 fn any_odd(xs: [u64]) -> bool {

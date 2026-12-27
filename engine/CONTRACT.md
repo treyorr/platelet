@@ -244,11 +244,10 @@ struct Hashing { to: Group<u64>, keys: u64 }            implements Sink<HashingW
 struct Alike { a: u32, b: u32 }                         two rows with the same hash
 struct Same {}                                          implements Sink<SameWorker, bool>: the first half of the lanes equals the second
 seem_repeated<K: Key + Copy + Storable>(sides: [Held<K>]) -> bool needs C
-unify_floats(mut stacks: Vec<Stack>) needs T
 different(g: Grouping, stacks: [Stack], numbers: [u32]) -> Vec<Block> needs T, C !
 
 struct By { ty: Type, down: bool, last: bool }          last: nulls go last
-struct Pile { by: Vec<By> }                             implements Sink<PileWorker, Vec<Stack>>: the keys of a sort, one lane each. More lanes stay as they are
+struct Pile { by: Vec<By>, different: bool }            implements Sink<PileWorker, Vec<Stack>>: the keys of a sort, one lane each. More lanes stay as they are
 struct Stack                                            opaque; sorted keys of a unit
 struct Carried { ty: Type, lane: u64 }                  a lane that moves with the keys
 order(by: [By], stacks: [Stack], carried: [Carried], wanted: bool) -> Order needs T, C !   the rows in order, for a shelf to pick; lanes after the keys move along

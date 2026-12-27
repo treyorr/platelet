@@ -48,6 +48,7 @@ typedef struct {
     uint64_t caller; /* Python's main thread if the query was called there, or else 0 */
     _Atomic int stop;
     size_t in_use, limit; /* if it stopped because it went over the limit, these two in bytes */
+    int full;             /* and whether the disk had no room */
 } Call;
 
 /* What memory.c knows of large buffers, in bytes. A limit of SIZE_MAX is none. Setting one answers 0 if this build can't have it. */
@@ -57,11 +58,16 @@ int plc_set_limit(size_t bytes);
 /* The most that was in use since the last call. */
 uint64_t plc_peak(void);
 /* A block that nobody will write to any more may go to a file. `plc_relieve` sends some there if more is in use than the budget, and `plc_spilled` answers how
- * many bytes went since the last call. `plc_set_folder` says where the file is, with NULL for where temporary files are. */
+ * many bytes went since the last call. `plc_wake` takes back what `plc_rest` said. `plc_set_folder` says where the file is, with NULL for where temporary files are and "" for no file at all. */
 void plc_rest(const void *p, size_t n);
+void plc_wake(const void *p, size_t n);
 void plc_relieve(void);
 uint64_t plc_spilled(void);
 int plc_set_folder(const char *path);
+/* Whether the disk took no more when the file was written to last. */
+int plc_full(void);
+/* For tests: how much may be in use before anything goes to the file. 0: as much as usual. */
+void plc_set_budget(size_t bytes);
 
 /* Streams a frame, one batch per block, without copying. Answers 0, or an errno code. */
 int plc_stream(uint64_t frame, struct ArrowArrayStream *out);

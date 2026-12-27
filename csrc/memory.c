@@ -83,7 +83,7 @@ static _Atomic size_t limit = SIZE_MAX;
 static uint32_t forks;
 static _Atomic size_t budget;         /* what may be in use before blocks go to the file; 0: not known yet */
 static int32_t eldest, youngest;      /* 1 + the slots of the first and the last block that rests */
-static char *folder;                  /* where the file is; NULL: where temporary files are */
+static char *folder;                  /* where the file is; NULL: where temporary files are; empty: nowhere */
 static int file = -1;                 /* it has no name any more */
 static uint32_t files = 1;
 static off_t file_end;                /* places are never used twice: what is freed becomes a hole */
@@ -95,6 +95,7 @@ static int waiting, forked;           /* whether `cool` is going to run, and whe
 
 #ifdef __APPLE__
 static const size_t PAGE = 1 << 14;
+static const uint64_t SPARE = 1 << 30;
 static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
 static void lock_pool(void) { os_unfair_lock_lock(&lock); }
 static void unlock_pool(void) { os_unfair_lock_unlock(&lock); }
@@ -114,6 +115,7 @@ static void release_pages(void *p, size_t n, int shared) {
 }
 static void reclaim_pages(void *p, size_t n) { tell(p, n, MADV_FREE_REUSE); }
 #else
+static const uint64_t SPARE = 1 << 26;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static void lock_pool(void) { pthread_mutex_lock(&lock); }
 static void unlock_pool(void) { pthread_mutex_unlock(&lock); }
@@ -359,6 +361,8 @@ static void count(int c) {
 }
 
 size_t plc_in_use(void) { return atomic_load_explicit(&live, memory_order_relaxed); }
+int plc_full(void) { return refused; }
+void plc_set_budget(size_t bytes) { budget = bytes; }
 size_t plc_limit(void) { return atomic_load_explicit(&limit, memory_order_relaxed); }
 uint64_t plc_peak(void) {
     lock_pool();
@@ -428,6 +432,7 @@ static size_t allowed(void) {
 /* The file, which is made when it is first needed, with the lock. It has no name, so that nothing is left when the process ends in any way. */
 static int open_file(void) {
     if (file >= 0) return 1;
+    if (folder && !*folder) return 0;
     const char *in = folder, *tmp = getenv("TMPDIR");
     char name[4096];
     if (!in) {
@@ -454,8 +459,8 @@ static size_t pages(size_t n) { return (n + page_size() - 1) & ~(page_size() - 1
 static off_t reserve(size_t n) {
     struct statvfs fs;
     if (refused || !open_file() || file_end + (off_t)n > FILE_MOST) return -1;
-    /* Some of the disk stays free for everybody else. */
-    if (fstatvfs(file, &fs) || (uint64_t)fs.f_bavail * fs.f_frsize < (uint64_t)n + (1u << 28)) {
+    /* Some of the disk stays free for everybody else, and more where `map_file` can't have its place for sure. */
+    if (fstatvfs(file, &fs) || (uint64_t)fs.f_bavail * fs.f_frsize < (uint64_t)n + SPARE) {
         refused = 1;
         return -1;
     }
@@ -486,6 +491,11 @@ static void leave(uint32_t of, off_t at, size_t n) {
 }
 
 /* With PLATELET_STRICT_REST, writing to a block that rests ends the process, which shows a buffer that isn't finished after all. */
+#ifdef PLATELET_STRICT_REST
+enum { FILED_PAGES = PROT_READ };
+#else
+enum { FILED_PAGES = PROT_READ | PROT_WRITE };
+#endif
 static void guard(Slot *s, int on) {
 #ifdef PLATELET_STRICT_REST
     mprotect((void *)s->at, bytes_of(s->class), on ? PROT_READ : PROT_READ | PROT_WRITE);
@@ -531,12 +541,12 @@ static void spill(size_t more) {
         int f = file;
         uint32_t of = files;
         unlock_pool();
-        int done = write_all(f, p, n, at) && mmap(p, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, f, at) != MAP_FAILED;
+        int done = write_all(f, p, n, at) && mmap(p, n, FILED_PAGES, MAP_PRIVATE | MAP_FIXED, f, at) != MAP_FAILED;
         if (done && all > n) munmap((char *)p + n, all - n);
         if (!done) leave(of, at, n);
         lock_pool();
         moving--;
-        guard(s, done);
+        if (!done) guard(s, 0);
         s->state = done ? FILED : BUSY;
         s->file = of;
         s->place = at;
@@ -591,6 +601,23 @@ void plc_rest(const void *p, size_t n) {
     }
     unlock_pool();
 }
+/* Somebody will write to it after all. If it is in the file already, a page that is written to becomes memory again, which nobody counts. */
+void plc_wake(const void *p, size_t n) {
+    (void)n;
+    if ((uintptr_t)p % page_size()) return;
+    lock_pool();
+    Slot *s;
+    while ((s = find((uintptr_t)p)) && s->state == MOVES) {
+        unlock_pool();
+        sched_yield();
+        lock_pool();
+    }
+    if (s && s->state == RESTS) part(s);
+#ifdef PLATELET_STRICT_REST
+    if (s && s->state == FILED) mprotect((void *)s->at, s->span, PROT_READ | PROT_WRITE);
+#endif
+    unlock_pool();
+}
 void plc_relieve(void) { if (plc_in_use() > allowed()) spill(0); }
 uint64_t plc_spilled(void) {
     lock_pool();
@@ -603,6 +630,12 @@ int plc_set_folder(const char *path) {
     char *mine = path ? strdup(path) : NULL;
     if (path && !mine) return 0;
     lock_pool();
+    if (path && folder ? !strcmp(path, folder) : path == folder) {
+        refused = 0;
+        unlock_pool();
+        free(mine);
+        return 1;
+    }
     char *old = folder;
     folder = mine;
     refused = 0;
@@ -774,13 +807,10 @@ size_t plc_limit(void) { return SIZE_MAX; }
 uint64_t plc_peak(void) { return 0; }
 int plc_set_limit(size_t bytes) { return bytes == SIZE_MAX; }
 void plc_rest(const void *p, size_t n) { (void)p, (void)n; }
+void plc_wake(const void *p, size_t n) { (void)p, (void)n; }
 void plc_relieve(void) {}
 uint64_t plc_spilled(void) { return 0; }
-int plc_set_folder(const char *path) { return !path; }
+int plc_set_folder(const char *path) { return (void)path, 1; }
+int plc_full(void) { return 0; }
+void plc_set_budget(size_t bytes) { (void)bytes; }
 #endif
-#include <stdio.h>
-void plc_debug(const char *w) {
-    size_t st[4] = {0}, by[4] = {0}, big = 0;
-    for (size_t i = 0; i < SLOTS; i++) if (slots[i].at > GONE) { st[slots[i].state]++; by[slots[i].state] += slots[i].used; if (slots[i].state == BUSY && slots[i].used > big) big = slots[i].used; }
-    fprintf(stderr, "%s live %zu hot %zu filed %zu refused %d errno %d | busy %zu/%zu rests %zu/%zu moves %zu filed %zu/%zu biggest busy %zu budget %zu\n", w, live >> 20, hot_bytes >> 20, filed >> 20, refused, errno, st[0], by[0] >> 20, st[1], by[1] >> 20, st[2], st[3], by[3] >> 20, big >> 20, budget >> 20);
-}

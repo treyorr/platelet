@@ -111,9 +111,9 @@ static int over_limit(Call *c) {
     size_t in_use = plc_in_use(), limit = plc_limit();
     uint64_t nobody = 0;
     if (in_use <= limit || !atomic_compare_exchange_strong(&gives_up, &nobody, TO(c))) return 0;
-    void plc_debug(const char *); plc_debug("limit");
     c->in_use = in_use;
     c->limit = limit;
+    c->full = plc_full();
     atomic_store(&c->stop, 1);
     return 1;
 }
@@ -296,7 +296,7 @@ static int ended(Call *c, Reply *r) {
     free(r->data);
     if (!PyErr_Occurred()) /* what a signal handler raised */
         raise("MemoryLimitError", PyUnicode_FromFormat("%zu MB were in use when the query stopped, and the limit is %zu MB\n"
-            "  this counts all frames that are alive; see set_memory_limit", c->in_use / 1000000, c->limit / 1000000));
+            "  this counts all frames that are alive%s; see set_memory_limit", c->in_use / 1000000, c->limit / 1000000, c->full ? ", and the disk has no room for more" : ""));
     return 0;
 }
 
@@ -403,6 +403,12 @@ static PyObject *set_folder(PyObject *Py_UNUSED(module), PyObject *path) {
     if (!plc_set_folder(at)) return PyErr_NoMemory();
     Py_RETURN_NONE;
 }
+static PyObject *set_budget(PyObject *Py_UNUSED(module), PyObject *bytes) {
+    size_t n = PyLong_AsSize_t(bytes);
+    if (PyErr_Occurred()) return NULL;
+    plc_set_budget(n);
+    Py_RETURN_NONE;
+}
 static PyObject *spilled(PyObject *Py_UNUSED(module), PyObject *Py_UNUSED(none)) { return PyLong_FromUnsignedLongLong(plc_spilled()); }
 
 static PyMethodDef methods[] = {
@@ -418,6 +424,7 @@ static PyMethodDef methods[] = {
     {"from_lists", from_lists, METH_VARARGS, "from_lists(schema, columns, rows) -> Frame of lists, or of bytes that hold a column's values"},
     {"set_limit", set_limit, METH_O, "set_limit(bytes or None) -> whether this build can have a limit for large buffers"},
     {"set_folder", set_folder, METH_O, "set_folder(path as bytes, or None) says where the spill file is"},
+    {"set_budget", set_budget, METH_O, "set_budget(bytes) for tests: how much may be in use before anything goes to the spill file; 0 for the usual"},
     {"spilled", spilled, METH_NOARGS, "spilled() -> the bytes that went to the spill file since the last call"},
     {"in_use", in_use, METH_NOARGS, "in_use() -> the bytes of all large buffers that the engine and the glue hold"},
     {0}};

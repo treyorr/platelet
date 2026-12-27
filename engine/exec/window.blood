@@ -34,9 +34,9 @@ fn grouping(f: Flow, st: Store, at: Option<u64>) -> rows.Grouping from { f, st }
 }
 
 /// The keys of a sort, and lanes that go along.
-fn pile(f: Flow, st: Store, by: [rows.By], outs: [Emit]) -> Vec<rows.Stack> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+fn pile(f: Flow, st: Store, by: [rows.By], outs: [Emit], different: bool) -> Vec<rows.Stack> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     with_input<Vec<rows.Stack>>(f, st, outs, .Coarse) { g, s => try {
-        let sink = rows.Pile { by: by.to_vec() }
+        let sink = rows.Pile { by: by.to_vec(), different }
         let out: Vec<rows.Stack> = []
         for part in move run<rows.PileWorker, Vec<rows.Stack>, rows.Pile>(g, s, sink, 0, s.units())? { for x in move part { out.push(move x) } }
         out
@@ -142,7 +142,7 @@ fn late(mut f: Flow, mut st: Store, keys: [Val], n: Node, field: base.Field) -> 
     if at is .None && f.rel.rows >= MIDDLE {
         if move middle(mut f, mut st, e, share_of(n)?, field)? is .Some(t) { return t }
     }
-    let stacks = pile(f, st, [by], [e, e])?
+    let stacks = pile(f, st, [by], [e, e], false)?
     base.Table { fields: [field.clone()], blocks: rows.quantile(share_of(n)?, by, field.ty, grouping(f, st, at), stacks)? }
 }
 /// More rows than this aren't sorted to find one of them.
@@ -184,8 +184,7 @@ fn count_different(mut f: Flow, mut st: Store, keys: [Val], v: Val, field: base.
     }
     let stacks: Vec<rows.Stack> = []
     let list: u64 = 0
-    if v.ty.kind() is .Text { list = f.numbers[number(mut f, mut st, [v.clone()])?].list } else { stacks = pile(f, st, [], [Emit { op: v.op, ty: v.ty, nulls: false }])? }
-    if v.ty.kind() is .Float { rows.unify_floats(mut stacks) }
+    if v.ty.kind() is .Text { list = f.numbers[number(mut f, mut st, [v.clone()])?].list } else { stacks = pile(f, st, [], [Emit { op: v.op, ty: v.ty, nulls: false }], true)? }
     base.Table { fields: [field.clone()], blocks: rows.different(grouping(f, st, at), stacks, st.picks[list])? }
 }
 
@@ -294,7 +293,7 @@ fn Ordering.pile(o: Ordering, f: Flow, st: Store, more: [Emit]) -> Vec<rows.Stac
     if o.by.len() + more.len() == 0 { return rows.blank(f.rel.rows) }
     let outs = o.keys.clone()
     for m in more { outs.push(m) }
-    pile(f, st, o.by, outs)?
+    pile(f, st, o.by, outs, false)?
 }
 
 /// A function that looks at the rows around each one, in the groups of numbering `at`.
@@ -362,7 +361,7 @@ fn rank(mut f: Flow, mut st: Store, x: Val, options: [base.Literal], at: Option<
             keys.push(order.keys[i])
         }
     }
-    let stacks = pile(f, st, by, keys)?
+    let stacks = pile(f, st, by, keys, false)?
     let part = st.add(base.Table { fields: [field.clone()], blocks: rows.rank(ties, by, grouping(f, st, at), stacks)? })
     f.attach(move part, 0, field)
 }

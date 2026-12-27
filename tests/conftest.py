@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from harness import IN_MEMORY, STREAMING, missing_feature
+from harness import IN_MEMORY, STREAMING, import_platelet, missing_feature
 
 MISSING = pytest.StashKey[Counter]()
 
@@ -20,6 +20,7 @@ def pytest_addoption(parser):
     group = parser.getgroup("platelet")
     group.addoption("--fuzz", type=int, default=150, metavar="N", help="random pipelines to compare (default 150)")
     group.addoption("--fuzz-seed", type=int, default=0, metavar="S", help="seed of the first random pipeline")
+    group.addoption("--spill", action="store_true", help="nothing stays in memory once it is finished: all of it goes to the spill file")
     group.addoption("--shard", default="0/1", metavar="I/N", help="run part I of N; tests/run.py runs all parts side by side")
 
 
@@ -28,6 +29,11 @@ def pytest_configure(config):
     config.stash[STDERR] = os.dup(2)  # pytest puts a file there while tests run
     RUNNING.parent.mkdir(exist_ok=True)
     config.stash[MISSING] = Counter()
+    if config.option.spill:
+        import_platelet()
+        from platelet import _engine
+
+        _engine.set_budget(1)
 
 
 # A test that takes this many seconds is stuck. Polars 2.2.0 can be: once a streaming window spills to disk, every

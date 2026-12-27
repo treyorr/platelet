@@ -4,7 +4,7 @@ namespace exec
 /// A step. `ns` is without the steps of frames within it, which have lines of their own. `peak` is the most memory in use while it ran, of all that
 /// the engine holds. A `lazy` one left its work to the next step that needs the rows.
 /// `files` is how many files a scan left, of `all`, if it could leave any out.
-struct Line { text: str, ns: u64, peak: u64, lazy: bool, rows: Atomic<u64>, files: Atomic<u64>, all: u64 }
+struct Line { text: str, ns: u64, peak: u64, filed: u64, lazy: bool, rows: Atomic<u64>, files: Atomic<u64>, all: u64 }
 /// The lines so far, if they are wanted. Line `at` is the one that runs, since `since`, and what runs outside of all goes to `rest`.
 struct Log { on: bool, lines: Vec<Line>, at: u64, since: u64, rest: u64, depth: u64 }
 fn Log.new(on: bool) -> Log { Log { on, lines: [], at: DEAD, since: 0, rest: 0, depth: 0 } }
@@ -34,10 +34,11 @@ fn Flow.tell_files(f: Flow, st: Store) { if st.log.on && f.unfiltered.len() > 0 
 /// Goes on with another line, and gives the time since the last change to the one that ran.
 @inline(never)
 fn Store.turn(mut st: Store, to: u64) needs { base.Caller } {
-    let (t, peak) = (base.Caller.clock(), base.Caller.peak())
+    let (t, peak, filed) = (base.Caller.clock(), base.Caller.peak(), base.Caller.spilled())
     let spent = t.wrapping_sub(st.log.since)
     if st.log.at == DEAD { st.log.rest += spent } else {
         st.log.lines[st.log.at].ns += spent
+        st.log.lines[st.log.at].filed += filed
         st.log.lines[st.log.at].peak = std.num.max(st.log.lines[st.log.at].peak, peak)
     }
     st.log.at = to
@@ -47,7 +48,7 @@ fn Store.turn(mut st: Store, to: u64) needs { base.Caller } {
 @inline(never)
 fn Store.add_line(mut st: Store, text: str) -> u64 needs { base.Caller } {
     let was = st.log.at
-    st.log.lines.push(Line { text: text.clone(), ns: 0, peak: 0, lazy: false, rows: Atomic.new(DEAD), files: Atomic.new(DEAD), all: 0 })
+    st.log.lines.push(Line { text: text.clone(), ns: 0, peak: 0, filed: 0, lazy: false, rows: Atomic.new(DEAD), files: Atomic.new(DEAD), all: 0 })
     st.turn(st.log.lines.len() - 1)
     was
 }
@@ -102,7 +103,7 @@ fn Store.source_line(mut st: Store, nodes: [Node], r: Run, mut f: Flow) needs { 
 fn Line.shown(l: Line) -> str {
     let files = l.files.load(.Relaxed)
     let rows = l.rows.load(.Relaxed)
-    "${l.ns} ${if rows == DEAD { "-" } else { "$rows" }} ${l.peak} ${if l.lazy { "1" } else { "0" }} ${l.text.replace("\n", "\\n")}${if l.all > 0 && files != DEAD { shown_files(files, l.all) } else { "" }}"
+    "${l.ns} ${if rows == DEAD { "-" } else { "$rows" }} ${l.peak} ${if l.lazy { "1" } else { "0" }} ${l.text.replace("\n", "\\n")}${if l.all > 0 && files != DEAD { shown_files(files, l.all) } else { "" }}${if l.filed >= 1000000 { ", ${l.filed / 1000000} MB written to disk" } else { "" }}"
 }
 
 /// Runs a plan like `collect`, and answers a line for each step instead of the rows: its nanoseconds, how many rows it left or `-`, the bytes in use,
@@ -112,6 +113,7 @@ pub fn analyze(plan: [u8], given: [Given], cols: [base.ColumnView]) -> str needs
     st.log = Log.new(true)
     st.log.since = base.Caller.clock()
     let _ = base.Caller.peak()
+    let _ = base.Caller.spilled()
     let out: Vec<Flow> = []
     evaluate(arrange(take_plan(plan)?, given)?, mut st, Wanted.new(true), mut out)?
     let _ = st.add_line("collect")
