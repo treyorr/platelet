@@ -91,6 +91,7 @@ QUERIES = {
     "sorted": lambda pl, t: t.lines.join(t.shops, left_on="shop", right_on="key", how="left").select("name", "city", "x", "row").sort("name", "row"),
     "the smaller side on the left": lambda pl, t: t.parts.join(t.lines, left_on="id", right_on="part").group_by("kind").agg(pl.col("qty").sum(), pl.len()).sort("kind"),
     "a self join": lambda pl, t: t.lines.join(t.lines.filter(pl.col("row") % 5 == 0).select("row", again="x"), on="row", how="left").select("row", "again"),
+    "running windows by the same keys": lambda pl, t: t.lines.sort("row").with_columns(one=pl.col("qty").cum_sum().over("a")).with_columns(two=(pl.col("one") * 7 % 101).cum_max().over("a")).with_columns(three=(pl.col("two") - pl.col("qty")).cum_sum().over("a")).select("row", "three"),
     "windows by the same keys": lambda pl, t: t.lines.sort("row").with_columns(one=pl.col("qty").sum().over("a")).with_columns(two=pl.col("b").max().over("a")).with_columns(three=pl.len().over("a")),
 }
 
