@@ -173,6 +173,7 @@ struct Spot { shelf, column }                           one for each lane
 TableScan.save(s, lanes: [u64], rows) -> Option<Vec<Block>> needs T, C !         the first rows of these lanes, without batches; nothing if a
                                                         block would get more than MAX_HEAP of text, which Keep splits
 locate(s: Shelf, picks: [u32], mut r: Register)         picks rows of a shelf into r
+find(s: Shelf, rows: [u32], mut r: Register)            the same for rows of what the shelf shows, so through its picks
 fetch(s: Shelf, column, from: Register, mut r: Register)                gathers one column of the picked rows
 fetched(s: Shelf, column, r: Register) -> Lane from { s, r }            what fetch made, as a lane
 ```
@@ -269,6 +270,7 @@ struct Grouping { ids: [u32], starts: [u32], rows: u64 }                       w
 
 struct Front { by: By, only: bool, most: u64, bound: u64 }                     implements Sink<FrontWorker, Ahead>: rows among the first `most` of a sort
 struct Ahead { rows: Vec<u32>, best: Vec<u64> }
+mark_ahead(lane, by: By, bound, n, mut w: Seeker, mut out: Vec<u64>)      which rows of a batch come no later than bound
 struct Middle { low: u64, high: u64 }                   implements Sink<ZoneWorker, Zones>: how many quantiles are below, at and between two words
 struct Zones                                            opaque
 Zones.join(move parts: Vec<Zones>, low, high) -> Zones   .count(z) -> u64   .at(z, rank) -> Option<u64>   .between(z, q, from, to) -> Option<u64>
@@ -294,6 +296,7 @@ struct Seeker { loaded, hits }                          private scratch
 Seeker.new() -> Seeker
 seek_rows<K: Key + Copy>(ix, types, nulls_equal, lanes, n, mut w: Seeker, mut out: Vec<u32>)
 mark_rows<K: Key + Copy>(ix, types, nulls_equal, lanes, n, mut w: Seeker, mut out: Vec<u64>)
+seek_fused(ix: Lookup<u64>, ranges: [(u64, u64)], lanes, n, mut w: Seeker, mut out: Vec<u32>)              several integers that the index has as one; ranges: the least and the span of each
 struct Spans { signed: Vec<bool> }                      implements Sink<HoldWorker<u64>, Vec<(u64, u64)>>
 enum How { Inner, Left, Full, Semi, Anti }
 struct Probe<K> { types: Vec<Type>, nulls_equal: bool, how: How, index: [Lookup<K>] }   implements Sink<ProbeWorker, Met>: the other side
