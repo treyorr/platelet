@@ -365,14 +365,14 @@ test "a fork puts every row in one place and counts why" {
         let a = Register { rows: n, words: bits.clone(), views: [], codes: [], heap: [], valid: flags.clone(), nulls: true }
         let b = Register { rows: n, words: [bits[k].rotate_left(1) & low_bits(n - k * 64) for k in 0u64..words(n)], views: [], codes: [], heap: [], valid: [], nulls: false }
         let (good, bad, reasons): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
-        let want: Vec<u64> = [0, 0, 0, 0, 0]
+        let want: Vec<u64> = [0, 0, 0, 0]
         for i in 0..n { if some == 0 || has(sel, i) {
             let fails = has(flags, i) && !has(bits, i)
             let warns = !has(b.words, i)
             want[0] += 1
-            if fails { want[2] += 1 } else if warns { want[1] += 1 }
-            if fails { want[3] += 1 }
-            if warns { want[4] += 1 }
+            if fails { want[1] += 1 }
+            if fails { want[2] += 1 }
+            if warns { want[3] += 1 }
             if fails {
                 bad.push(xs[i])
                 reasons.push(why[i])

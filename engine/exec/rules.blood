@@ -1,4 +1,4 @@
-/// The steps that end `DataFrame.check`: rows that break a rule go one way, and all others another.
+/// The steps that end `DataFrame.split`: rows that break a rule go one way, and all others another.
 namespace exec
 
 /// Which columns the last step hands on. Its arguments are the rules, which are Boolean columns, and then two columns with the reasons. The good rows get

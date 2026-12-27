@@ -13,10 +13,20 @@ from ._types import NAMES, DataType, Datetime, type_at
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from typing import Any, Iterable, Mapping
+    from typing import Any, Iterable, Mapping, overload
 
-    from ._check import Checked
+    from ._contract import Contract, Split
     from ._expr import Expr
+else:
+    def overload(f): return f
+
+
+def _a_contract(what, given):
+    from ._contract import Contract
+
+    if not isinstance(given, Contract):
+        raise refuse(what, "a pl.Contract", given)
+    return given
 
 
 def fields_of(schema: bytes) -> dict[str, DataType]:
@@ -152,15 +162,20 @@ class DataFrame:
         """One row for each different value of these columns, or of all: the "first", the "last", or only rows without a double, "none"."""
         return self._then("unique", [] if subset is None else _names("unique", [subset]), [a_text("keep", keep)])
 
-    def check(self, errors: Expr | Iterable[Expr] | Mapping[str, Expr] | None = None, warnings: Expr | Iterable[Expr] | Mapping[str, Expr] | None = None, *,
-              schema: Mapping[str, DataType] | None = None, errors_column: str = "_errors", warnings_column: str = "_warnings") -> Checked:
-        """Rules that rows should follow, each a condition that must hold. Call `annotate`, `split`, `sink_parquet`, `sink_csv` or `summary` on what comes
-        back. A row that breaks one of `errors` is rejected. One that only breaks some of `warnings` is marked or counted. As with CHECK in SQL, a condition that is null
-        isn't broken: use `is_not_null()` for values that must be there. A rule is called what its key in a dict or its alias says, or else as it is written.
-        `schema` gives columns that must be there, and their types, which is checked at once."""
-        from ._check import check
+    def check(self, contract: Contract) -> DataFrame:
+        """All rows, with two more columns that say what is wrong with them: the names of the rules that a row breaks, as text with "; " in between, or null. Errors are
+        in `_errors` and warnings in `_warnings`. The frame is as lazy as before. Only a missing column or a wrong type raises, and at once."""
+        return _a_contract("check", contract)._mark(self)
 
-        return check(self, errors, warnings, schema, errors_column, warnings_column)
+    @overload
+    def split(self, contract: Contract) -> Split: ...
+    @overload
+    def split(self, contract: Contract, *, good: str | os.PathLike[str], rejected: str | os.PathLike[str]) -> Split: ...
+    def split(self, contract: Contract, *, good: str | os.PathLike[str] | None = None, rejected: str | os.PathLike[str] | None = None) -> Split:
+        """Run the query, once, and return the rows without errors, the rejected ones with their reasons as in `check`, and a dict of counts: "rows", "good", "rejected", and in
+        "errors" and "warnings" how many rows break each rule. Given two paths that end in .parquet or .csv, it writes the rows there without holding them in memory, and the two
+        frames read the files."""
+        return _a_contract("split", contract)._divide(self, good, rejected)
 
     # --- Several rows at once, and several frames
 

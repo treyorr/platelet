@@ -215,6 +215,69 @@ def test_skipping_never_changes_a_result(tmp_path, kind, writer):
             assert got["i"].to_pylist() == want["i"].to_pylist(), (name, literal)
 
 
+NULLNESS = {
+    "count": lambda f, x: f.select([x.col(c).is_null().sum().alias(c) for c in COLUMNS]),
+    "is_not_null": lambda f, x: f.filter(x.col("v").is_not_null()).select("i"),
+    "is_null": lambda f, x: f.filter(x.col("v").is_null()).select("i"),
+    "either": lambda f, x: f.filter(x.col("v").is_null() | (x.col("i") % 3 == 0)).select("i"),
+    "any": lambda f, x: f.filter(x.col("v").is_not_null() | x.col("w").is_null()).select("i", "w"),
+    "as a value": lambda f, x: f.select("i", gone=x.col("v").is_null(), there=x.col("w").is_not_null() & (x.col("i") > 5)),
+    "both ways": lambda f, x: f.filter(x.col("v").is_not_null()).select("i", "v", gone=x.col("v").is_null()),
+    "its value too": lambda f, x: f.filter(x.col("v").is_not_null() & (x.col("v") == x.col("v").max())).select("i"),
+    "after a filter": lambda f, x: f.filter(x.col("i") % 5 == 1).select(there=x.col("v").is_not_null(), w="w"),
+    "groups": lambda f, x: f.group_by(gone=x.col("v").is_null()).agg(n=x.len(), some=x.col("v").count()).sort("gone"),
+    "counted": lambda f, x: f.select(x.col("v").count(), w=x.col("w").count(), n=x.len()),
+}
+COLUMNS = ("v", "w", "i")
+
+
+@pytest.mark.parametrize("kind", ["int", "float", "bool", "text", "words", "day"])
+@pytest.mark.parametrize("how", ["statistics", "none", "required", "polars", "no counts", "large pages"])
+def test_nulls_that_statistics_know_of(tmp_path, kind, how):
+    """Row groups without nulls, with some and with nothing else, read for no more than which rows are null."""
+    rows = 60_000 if how == "large pages" else 6000
+    make = {"int": lambda i: i * 7, "float": lambda i: i / 3, "bool": lambda i: i % 3 == 0, "text": lambda i: f"a text of its own for {i}", "words": lambda i: ["a", "bc"][i % 2],
+            "day": lambda i: dt.date(2020, 1, 1) + dt.timedelta(i % 900)}[kind]
+    part = rows // 6
+    some = lambda i: [False, i % 4 == 0, True, False, i == 4 * part, False][i // part]  # noqa: E731
+    v = pa.array([None if some(i) and how != "required" else make(i) for i in range(rows)])
+    w = pa.array([None if some(rows - 1 - i) else i for i in range(rows)])
+    data = pa.table({"v": v, "w": w, "i": range(rows)})
+    paths = [tmp_path / "a", tmp_path / "b"]
+    for path, t in zip(paths, (data, data.slice(0, part + 5))):
+        if how in ("polars", "no counts"):
+            polars.from_arrow(t).write_parquet(path, row_group_size=part, statistics={"min": True, "max": True, "null_count": how == "polars"})
+        else:
+            schema = pa.schema([t.schema.field("v").with_nullable(how != "required"), *list(t.schema)[1:]])
+            pq.write_table(t.cast(schema), path, row_group_size=rows if how == "large pages" else part, write_statistics=how != "none")
+    for query in NULLNESS.values():
+        for files in (paths[0], paths):
+            want = query(polars.read_parquet(files), polars).cast({polars.UInt32: polars.Int64}).to_arrow()  # its counts have 32 bits
+            compare(normalise(want), to_table(query(pl.scan_parquet(files), pl).collect()))
+
+
+def test_a_column_without_nulls_is_not_read_for_them(tmp_path):
+    """Its pages are overwritten where the statistics know enough, so reading them would fail."""
+    path = tmp_path / "f.parquet"
+    v = pa.array([None if i // 10 == 4 else i for i in range(100)])
+    pq.write_table(pa.table({"v": v, "s": pa.array([f"text {i}" for i in range(100)]), "i": range(100)}), path, row_group_size=10, compression="none")
+    data, meta = bytearray(path.read_bytes()), pq.read_metadata(path)
+    for g in range(10):
+        for c in range(2):
+            m = meta.row_group(g).column(c)
+            if m.statistics.null_count == 0:
+                start = min(m.data_page_offset, m.dictionary_page_offset or m.data_page_offset)
+                data[start : start + m.total_compressed_size] = b"\xff" * m.total_compressed_size
+    path.write_bytes(data)
+    f, c = pl.scan_parquet(path), pl.col
+    assert f.filter(c("v").is_not_null(), c("s").is_not_null()).select("i").rows() == [(i,) for i in range(100) if i // 10 != 4]
+    assert f.select(c("v").is_null().sum(), s=c("s").is_null().sum()).rows() == [(10, 0)]
+    marked = f.select("i", "v", "s").check(pl.Contract({"v": pl.Int64, "s": pl.String, "i": pl.Int64}, errors={"i must be small": c("i") < 95}))
+    assert marked.group_by("_errors").len().rows() == [(None, 85), ("v must not be null", 10), ("i must be small", 5)]
+    with pytest.raises(pl.ParseError):
+        f.select(c("v").sum()).collect()
+
+
 @pytest.mark.parametrize("kind, op, literal, groups", [
     ("int", "==", 305, [3]), ("int", "<", 100, [0]), ("int", "<=", 100, [0, 1]), ("int", ">", 809, [9]), ("int", ">=", 809, [8, 9]), ("int", "==", 50, []),
     ("text", "==", "c" + "x" * 100 + "4", [2, 9]), ("text", "<", "b", [0, 9]), # Group 6 holds nothing but NaN, for which writers leave the statistics out.

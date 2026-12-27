@@ -7,6 +7,7 @@ pub struct Scan {
     footer: Footer
     columns: Vec<u64>
     rows: Vec<u64>        // of each row group; zero for one that is skipped
+    whole: Vec<bool>      // of every group in turn, by column: that it needn't be read, as only nulls are asked for and it has none
     units: Vec<base.Unit>
     pages: Vec<Pages>     // of every column in turn, for the groups that were looked into; the first ones are empty
     pages_at: Vec<u64>    // by group: where its columns begin in `pages`
@@ -16,14 +17,22 @@ pub struct Scan {
 
 pub fn Scan.open(src: base.Source, path: [u8]) -> Scan needs { std.sys.Fs } fails { base.Error } {
     let footer = read_footer(src, path)?
-    Scan { path: path.to_vec(), footer: move footer, columns: [], rows: [], units: [], pages: [], pages_at: [], listed: [], small: false }
+    Scan { path: path.to_vec(), footer: move footer, columns: [], rows: [], whole: [], units: [], pages: [], pages_at: [], listed: [], small: false }
 }
 pub fn Scan.fields(s: Scan) -> Vec<base.Field> { [c.field.clone() for c in s.footer.columns] }
 
-/// Chooses the columns to read, which lanes are then numbered by. None of them is `Other`. Answers how many rows are left.
-pub fn Scan.project(mut s: Scan, columns: [u64], bounds: [base.Bound]) -> u64 {
+/// Chooses the columns to read, which lanes are then numbered by. None of them is `Other`. `valued` says for which of them the values matter,
+/// and not only which are null. Answers how many rows are left.
+pub fn Scan.project(mut s: Scan, columns: [u64], valued: [bool], bounds: [base.Bound]) -> u64 {
     s.columns = columns.to_vec()
     s.rows = [if s.skips(g, bounds) { 0 } else { g.rows } for g in s.footer.groups]
+    s.whole = []
+    for g in 0..s.rows.len() {
+        for i in 0..columns.len() {
+            let c = s.footer.columns[columns[i]]
+            s.whole.push(!valued[i] && s.rows[g] > 0 && has_no_nulls(s.footer.bytes, s.footer.groups[g].chunks[c.leaf], c))
+        }
+    }
     let total: u64 = 0
     for n in s.rows { total += n }
     total
@@ -60,6 +69,7 @@ pub fn Scan.cut(mut s: Scan, src: base.Source, unit: u64, share: bool) needs { s
         s.small = true
     }
 }
+fn Scan.is_whole(s: Scan, g: u64, i: u64) -> bool { s.whole[g * s.columns.len() + i] }
 /// The size of all pages that were listed, decompressed.
 fn Scan.raw_size(s: Scan) -> u64 {
     let n: u64 = 0
@@ -85,6 +95,10 @@ fn list_worker(s: Scan, src: base.Source, q: base.Queue) -> base.Lot<Pages> need
     while q.take() is .Some(i) {
         let g = s.listed[i / s.columns.len()]
         let c = i % s.columns.len()
+        if s.is_whole(g, c) {
+            out.put(q, i, .Ok(Pages { data: [], dict: .None }))
+            continue
+        }
         let made = Result.map_err(try list_pages(mut w, src, s.footer.groups[g].chunks[s.footer.columns[s.columns[c]].leaf], s.footer.groups[g].rows)) { move b => s.fault(b, c, g) }
         out.put(q, i, move made)
     }
@@ -142,6 +156,10 @@ pub fn Cursor.next(mut c: Cursor, s: Scan, src: base.Source, opened: [Opened]) -
         for i in 0..c.readers.len() {
             let col = s.columns[i]
             let chunk = s.footer.groups[c.group].chunks[s.footer.columns[col].leaf]
+            if s.is_whole(c.group, i) {
+                skip_chunk(mut c.readers[i], chunk, rows) catch { b => fail s.fault(b, i, c.group) }
+                continue
+            }
             start_chunk(mut c.readers[i], src, opened, s.pages_at[c.group] + i, chunk, s.pages[s.pages_at[c.group] + i], s.footer.columns[col].optional, rows, c.at) catch { b => fail s.fault(b, i, c.group) }
         }
     }

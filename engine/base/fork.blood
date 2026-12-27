@@ -6,22 +6,18 @@ namespace base
 pub struct Fork<S> { pub good: S, pub bad: Vec<S>, pub reasons: u64, pub rules: u64, pub errors: u64 }
 pub fn Fork.none<S>(move good: S) -> Fork<S> { Fork<S> { good: move good, bad: [], reasons: 0, rules: 0, errors: 0 } }
 
-/// What happened to the rows: how many there were, how many only broke rules that don't matter that much, how many went to `bad`, and for each rule how many broke it.
-pub const TOLD: u64 = 3
+/// What happened to the rows: how many there were, how many went to `bad`, and for each rule how many broke it.
+pub const TOLD: u64 = 2
 pub struct Forked<P> { pub good: P, pub bad: Vec<P>, pub counts: Vec<u64> }
-pub struct ForkWorker<W> { good: W, bad: Vec<W>, counts: Vec<u64>, scratch: Register, fails: Vec<u64>, warns: Vec<u64>, mine: Vec<u64>, theirs: Vec<u64> }
+pub struct ForkWorker<W> { good: W, bad: Vec<W>, counts: Vec<u64>, scratch: Register, fails: Vec<u64>, mine: Vec<u64>, theirs: Vec<u64> }
 
-/// Counts the rows that break each rule, and leaves in `fails` and `warns` those that break one of either kind. Answers how many fail.
+/// Counts the rows that break each rule, and leaves in `fails` those that break one of the first `errors`. Answers how many those are.
 @inline(never)
 @overflow(wrap)
-fn judge(rules: [Lane], errors: u64, n: u64, mut counts: Vec<u64>, mut scratch: Register, mut fails: Vec<u64>, mut warns: Vec<u64>) -> u64 {
+fn judge(rules: [Lane], errors: u64, n: u64, mut counts: Vec<u64>, mut scratch: Register, mut fails: Vec<u64>) -> u64 {
     let nw = words(n)
     grow(mut fails, nw + 1, 0)
-    grow(mut warns, nw + 1, 0)
-    for w in 0..nw {
-        fails[w] = 0
-        warns[w] = 0
-    }
+    for w in 0..nw { fails[w] = 0 }
     for k in 0..rules.len() {
         rules[k].load_bits(mut scratch)
         let found: u64 = 0
@@ -29,18 +25,13 @@ fn judge(rules: [Lane], errors: u64, n: u64, mut counts: Vec<u64>, mut scratch: 
             let x = ~scratch.words[w] & low_bits(n - w * 64)
             if scratch.nulls { x &= scratch.valid[w] }
             found += x.popcount()
-            if k < errors { fails[w] |= x } else { warns[w] |= x }
+            if k < errors { fails[w] |= x }
         }
         counts[TOLD + k] += found
     }
-    let (failed, warned) = (0u64, 0u64)
-    for w in 0..nw {
-        failed += fails[w].popcount()
-        warned += (warns[w] & ~fails[w]).popcount()
-    }
+    let failed = count_bits(fails.view_of()[0..nw])
     counts[0] += n
-    counts[1] += warned
-    counts[2] += failed
+    counts[1] += failed
     failed
 }
 
@@ -58,7 +49,7 @@ fn thinned(lanes: [Lane], hits: [u64], kept: u64, mut sel: Vec<u64>) -> Vec<Lane
 
 impl<W, P, S: Sink<W, P>> Sink<ForkWorker<W>, Forked<P>> for Fork<S> {
     fn start(s: Fork<S>) -> ForkWorker<W> {
-        ForkWorker<W> { good: Sink.start<S>(s.good), bad: [Sink.start<S>(b) for b in s.bad], counts: [], scratch: Register.new(), fails: [], warns: [], mine: [], theirs: [] }
+        ForkWorker<W> { good: Sink.start<S>(s.good), bad: [Sink.start<S>(b) for b in s.bad], counts: [], scratch: Register.new(), fails: [], mine: [], theirs: [] }
     }
     fn open(s: Fork<S>, mut w: ForkWorker<W>, unit: u64) {
         Sink.open<S>(s.good, mut w.good, unit)
@@ -69,9 +60,9 @@ impl<W, P, S: Sink<W, P>> Sink<ForkWorker<W>, Forked<P>> for Fork<S> {
         if s.bad.len() == 0 { return Sink.take<S>(s.good, mut w.good, lanes, n, expected)? }
         let more = lanes.len() - s.rules
         let width = more - s.reasons
-        let failed = judge(lanes[more..], s.errors, n, mut w.counts, mut w.scratch, mut w.fails, mut w.warns)
+        let failed = judge(lanes[more..], s.errors, n, mut w.counts, mut w.scratch, mut w.fails)
         // About as many of the rows to come fail as of those that came.
-        let theirs = (expected.to_f64() * w.counts[2].to_f64() / std.num.max(w.counts[0], 1).to_f64()).to_u64()
+        let theirs = (expected.to_f64() * w.counts[1].to_f64() / std.num.max(w.counts[0], 1).to_f64()).to_u64()
         let ours = expected - std.num.min(theirs, expected)
         if failed == 0 { return Sink.take<S>(s.good, mut w.good, lanes[0..width], n, ours)? }
         if failed == n { return Sink.take<S>(s.bad[0], mut w.bad[0], lanes[0..more], n, theirs)? }

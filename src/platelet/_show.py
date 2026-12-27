@@ -64,24 +64,6 @@ class _Reader:
         return repr(timedelta(microseconds=n))
 
 
-def titled(node: bytes) -> tuple[str, bytes]:
-    """What an expression is called, and the expression without its alias. That is its name, or else how it is written, without the parentheses around it and cut
-    if it is long."""
-    read = _Reader(node)
-    call = read.number("B", 1) == 3 and read.text().decode()
-    if call == "alias":
-        read.number()
-        start = read.at
-        read.node()
-        end = read.at
-        read.at += 5
-        return read.text().decode(), node[start:end]
-    text = _Reader(node).node()
-    if call in OPERATORS:
-        text = text[1:-1]
-    return text if len(text) <= 100 else text[:97] + "...", node
-
-
 def _call(name: str, args: list[str], options: list[str]) -> str:
     if name in OPERATORS:
         return f"({args[0]} {OPERATORS[name]} {args[1]})"

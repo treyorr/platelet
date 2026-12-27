@@ -17,7 +17,8 @@ struct Stage {
     needs: Vec<Vec<u64>>        // by test: the operations to run for it, in order
     alone: Vec<Option<u64>>     // by test: the lane it reads, if it is one
     asked: Vec<bool>            // by lane: whether a test reads it
-    valued: Vec<bool>           // by lane: whether anyone reads its values, and not only which are null
+    read: Vec<bool>             // by lane: whether an operation reads its values, and not only which are null
+    valued: Vec<bool>           // by lane: whether anyone does, the sink and the filter too
     outs: Vec<Emit>             // what the sink gets
     rest: Vec<u64>              // the operations to run for that
 }
@@ -44,11 +45,24 @@ fn Stage.of(prog: Program, tests: [u64], outs: [Emit]) -> Stage {
     for ops in needs { for i in ops { if prog.ops[i].act is .Lane(x) { asked[place[x]] = true } } }
     let made: Vec<u64> = [e.op for e in outs if !raw(prog, e)]
     let rest = steps(prog, made)
-    let valued = asked.clone()
-    for i in rest { if prog.ops[i].act is .Lane(x) { valued[place[x]] = true } }
-    for e in outs { if !e.nulls { if prog.ops[e.op].act is .Lane(x) { valued[place[x]] = true } } }
-    Stage { prog: prog.clone(), columns: move columns, place: move place, filter: move filter, tests: move slow, needs: move needs, alone: move alone, asked: move asked, valued: move valued, outs: outs.to_vec(), rest: move rest }
+    let read: Vec<bool> = [false for _ in columns]
+    for i in 0..used.len() { if used[i] { mark_read(prog, i, place, mut read) } }
+    for i in slow { mark_lane(prog, i, place, mut read) }
+    for e in outs { if !e.nulls && !raw(prog, e) { mark_lane(prog, e.op, place, mut read) } }
+    let valued = read.clone()
+    for e in outs { if !e.nulls { mark_lane(prog, e.op, place, mut valued) } }
+    for l in filter.leaves { if !(l.how is .Null || l.how is .Always) { valued[l.lane] = true } }
+    Stage { prog: prog.clone(), columns: move columns, place: move place, filter: move filter, tests: move slow, needs: move needs, alone: move alone, asked: move asked, read: move read, valued: move valued, outs: outs.to_vec(), rest: move rest }
 }
+/// Marks the lanes whose values an operation reads. `is_null` only looks at which are null.
+fn mark_read(prog: Program, i: u64, place: [u64], mut valued: Vec<bool>) {
+    match prog.ops[i].act {
+        .Apply { f, args } => if !(f is .IsNull) { for a in args { mark_lane(prog, a, place, mut valued) } },
+        .Seek { keys, .. } => for k in keys { mark_lane(prog, k.op, place, mut valued) },
+        _ => (),
+    }
+}
+fn mark_lane(prog: Program, i: u64, place: [u64], mut valued: Vec<bool>) { if prog.ops[i].act is .Lane(x) { valued[place[x]] = true } }
 fn steps(prog: Program, roots: [u64]) -> Vec<u64> {
     let used: Vec<bool> = prog.reach(roots)
     [i for i in 0..used.len() if used[i]]
@@ -120,6 +134,12 @@ fn fill(g: Stage, s: Input, c: Cursor, m: Machine, i: u64, mut r: base.Register,
     match g.prog.ops[i].act {
         .Lane(x) => {
             let l = base.Lane { sel: m.chosen(), kept: n, ..lane_in(s, c, m, g.place[x]) }
+            if !g.read[g.place[x]] {
+                // Someone may still point at the values, whatever they are.
+                l.load_nulls(mut r)
+                if l.ty.kind() is .Text { base.grow(mut r.views, base.ROOM, base.NO_VIEW) } else { base.grow(mut r.words, base.ROOM, 0) }
+                return
+            }
             if l.is_direct_words() || l.is_direct_views() { return }
             if l.ty is .Boolean { l.load_bits(mut r) } else { l.load(mut r) }
         },
@@ -210,7 +230,7 @@ fn argument(g: Stage, s: Input, c: Cursor, m: Machine, i: u64, seen: base.Type) 
     let ty = if is_int(own) && is_int(seen) { seen } else { own }
     let text = own.kind() is .Text
     let n = if own is .Boolean { base.words(m.kept) } else { m.kept }
-    if g.prog.ops[i].act is .Lane(_) {
+    if g.prog.ops[i].act is .Lane(x) && g.read[g.place[x]] {
         let l = source_lane(g, s, c, m, i)
         if l.is_direct_words() || l.is_direct_views() {
             return scalar.Arg {
@@ -237,7 +257,8 @@ fn emitted(g: Stage, s: Input, c: Cursor, m: Machine, e: Emit) -> base.Lane from
     if raw(g.prog, e) {
         let own = source_lane(g, s, c, m, e.op)
         // What an expression has decoded needn't be decoded again. Codes stay codes, because a key is hashed once per entry.
-        if m.slots[e.op].turn != m.turn || own.ty is .Boolean || own.held is .Codes || own.is_direct_words() || own.is_direct_views() { return own }
+        let decoded = m.slots[e.op].turn == m.turn && g.prog.ops[e.op].act is .Lane(x) && g.read[g.place[x]]
+        if !decoded || own.ty is .Boolean || own.held is .Codes || own.is_direct_words() || own.is_direct_views() { return own }
         return base.Lane { heap: own.heap, ..m.slots[e.op].r.lane(e.ty) }
     }
     if g.prog.ops[e.op].act is .Lane(_) {

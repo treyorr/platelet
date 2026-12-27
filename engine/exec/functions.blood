@@ -12,7 +12,7 @@ enum Role {
     Among                           // whether an index of the store has the keys; only the engine writes it, see lighten.blood
     And, Or, Not
     IsNull, IsNotNull, IsNan, FillNull, FillNan, Coalesce, When
-    Broken                          // which rules a row breaks; see `DataFrame.check`
+    Broken                          // which rules a row breaks; see `DataFrame.check` and `scalar.broken`
     Contains, StartsWith, EndsWith, Replace, ReplaceAll, Slice, Lower, Upper, Strip, LenChars, ToDate
     Part(scalar.Part), Truncate
     Rows, Reduce(Reduce)

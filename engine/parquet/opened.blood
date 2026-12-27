@@ -39,7 +39,7 @@ pub fn Scan.open_pages(s: Scan, src: base.Source, mut o: Opened, columns: [bool]
         while at < s.units[u].rows {
             let n = std.num.min(s.rows[g] - first, s.units[u].rows - at)
             for c in 0..columns.len() {
-                if !columns[c] || n == 0 { continue }
+                if !columns[c] || n == 0 || s.is_whole(g, c) { continue }
                 let list = s.pages_at[g] + c
                 let k = s.pages[list].holds(first)
                 while k < s.pages[list].data.len() && s.pages[list].data[k].row < first + n {

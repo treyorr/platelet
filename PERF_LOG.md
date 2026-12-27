@@ -588,3 +588,25 @@ Grouping 30 million rows of a file by a sorted key takes 848 MiB, against 833: a
   Three were far off in both directions (0.43, 0.48, 1.59) with the disk nearly full, and at 1.04, 1.03 and 0.97 when run again.
 - 60 million rows into two files take 953 to 1,043 MiB, and into one after a filter 759 to 825. Both work under a memory limit of 1 GB, and under 700 MB only the filter does.
 - The Linux x86-64 wheel first came to 2,201,735 bytes, over the limit. Clang builds more of what runs once per query for size, `explain` and date formats among it, and now it is 2,197,243, 25 KB more than before.
+
+### Contracts as schemas
+
+`pl.Contract` replaces the rules of `check`, and declares columns. A column that isn't `nullable()` is one more rule, so a contract for all 16 columns of `lineitem` has 20.
+`bench/check.py` at SF 1, medians of 11 runs, ratio contract / `filter` by the same four conditions, files written to a RAM disk because the SSD was 87% full and its times varied by a factor of two:
+
+| | 4% rejected | 1 row rejected |
+|---|--:|--:|
+| check, collect | 1.15 | 1.34 |
+| split | 1.33 | 1.28 |
+| Parquet | 1.13 | 1.06 |
+| CSV, 5 columns | 1.31 | 1.26 |
+| count by reasons, against the count of a filter | 2.98 | 3.05 |
+
+- **Columns that are only asked for their nulls aren't read** if the statistics or the schema of the file rule nulls out. Counting by reasons with 16 declared columns went from 86.6 to 26.4 ms, against 25.6 with only the 5 that rules use.
+- **Nulls without values.** `is_null` on a column that also goes to the sink decoded all its values into a register first. 16 declared columns without rules cost 131 ms of CPU time in a `split` of 6 million rows, and now 11.
+- CSV is dearer than in the table above it, because the disk no longer hides the difference: `filter` takes 59 ms here.
+- `is_in` on text still asks every row in an expression, and a filter only the dictionary. That stays the next thing to improve in the count.
+- Plain queries didn't change: new / old time PDS-H at SF 1 0.991 (before the step above) and the 25 core queries 0.998, memory 0.99 and 1.00. `spike` alone is steadily at 1.04, 0.25 ms, for no known reason.
+- `import platelet` takes 6.5 ms on Linux under emulation, as before. Under load the guard measured 18.
+- **One place to trap per function.** `small_cc.py` lets all checks of a function share a call that never returns, which names the check but not the line; `PLATELET_SYMBOLS=1` keeps the lines. The Linux x86-64 wheel goes
+  from 2,197,243 to 2,102,811 bytes, and the library on macOS from 4,271,984 to 3,923,056.

@@ -68,6 +68,7 @@ const ending = `<footer>
     <p class="line">Try it on <br>your data.</p>
     ${command}
     <nav aria-label="Links"><a href="/docs/">Docs</a> <a href="${GITHUB}">GitHub</a> <a href="${PYPI}">PyPI</a></nav>
+    <p class="about">macOS and Linux. Written in <a href="https://blood-lang.org">Blood</a>.</p>
   </div>
 </footer>`;
 
@@ -100,7 +101,8 @@ const race = ({ id, title, task, words, unit, times: n, bars }) => `
 
 // ---- Page
 
-const FEATURES = ["macOS and Linux.", "No dependencies.", "Streams results to disk.", "Catchable memory limits.", "Reads globs and bytes.", "Zero-copy Arrow.", `Written in <a href="https://blood-lang.org">Blood</a>.`];
+/** A row of the table that the contract divides. Rejected ones move aside, and then there is room for the reason. */
+const row = ([id, item, price, errors]) => `<li${errors ? ' class="bad"' : ""}><span class="row"><span>${id}</span> <span>${item}</span> <span>${price === null ? "null" : price.toFixed(2)}</span></span>${errors ? ` <span class="why">${escape(errors)}</span>` : ""}</li>`;
 
 const image = ({ d, width, height }, paint) => `url("data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><path ${paint} d="${d}"/></svg>`).replaceAll("%20", " ").replaceAll("%2F", "/").replaceAll("%3D", "=")}")`;
 /** The style sheet with the drawings of the bars filled in. */
@@ -109,7 +111,7 @@ export const styled = (css) => css
   .replace("$ROD", image(rod({ width: 666, clean: 270 }), 'fill="#090807"'))
   .replace("$GRAIN", image(grain(), 'fill="none" stroke="#090807" stroke-width="1.7" stroke-linecap="round"'));
 
-export const page = ({ css, js, code, output }) => `<!doctype html>
+export const page = ({ css, js, code, output, contract, rows }) => `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -162,9 +164,14 @@ ${claims.map(race).join("\n")}
     </div>
   </section>
 
-  <ul class="features">
-    ${FEATURES.map((text) => `<li>${text}</li>`).join("\n    ")}
-  </ul>
+  <section class="contract" aria-labelledby="contract">
+    <h2 id="contract">Stops bad rows.</h2>
+    <pre class="source"><code>${highlight(contract.replace(/^import .*\n+/, "").trimEnd())}</code></pre>
+    <ol class="rows">
+      ${rows.map(row).join("\n      ")}
+    </ol>
+    <p class="after">In memory or straight into files, in one pass. <a href="/docs/contracts/">Data contracts</a></p>
+  </section>
 </main>
 ${ending}
 <script>${js}</script>

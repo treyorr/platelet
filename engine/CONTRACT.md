@@ -103,7 +103,8 @@ Scan.open(path: [u8]) -> Scan needs F !                 reads what the schema ne
 Scan.none() -> Scan                                     a scan of nothing
 Scan.close(move s) needs F
 Scan.fields() -> Vec<Field>
-Scan.project(mut s, columns: [u64], bounds: [Bound]) needs F, T, C !             what to read; cuts units; lanes and bounds are numbered by `columns`
+Scan.project(mut s, columns: [u64], valued: [bool], bounds: [Bound]) needs F, T, C !    what to read; cuts units; lanes and bounds are numbered by `columns`;
+                                                        a lane that isn't `valued` only has to say which rows are null
 Scan.units() -> u64   Scan.rows(unit) -> u64            rows: exact or a guess, but the same on every run
 Scan.cursor() -> Cursor                                 one per worker
 Cursor.open(mut c, s: Scan, unit)
@@ -142,7 +143,7 @@ struct Fork<S> { good: S, bad: Vec<S>, reasons, rules, errors }                 
                                                         lanes: those for `good`, `reasons` more for `bad`, then the rules, which are Booleans.
                                                         A row that breaks one of the first `errors` rules goes to `bad`
 Fork.none<S>(move good: S) -> Fork<S>                   no rules, and all rows to one sink
-struct Forked<P> { good: P, bad: Vec<P>, counts: Vec<u64> }                      counts: rows, warned, failed, then one for each rule. const TOLD = 3
+struct Forked<P> { good: P, bad: Vec<P>, counts: Vec<u64> }                      counts: rows, failed, then one for each rule. const TOLD = 2
 added(counts: [Vec<u64>]) -> Vec<u64>                   of all units
 ```
 

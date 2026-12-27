@@ -100,7 +100,7 @@ def members(cls, prefix, skip=()):
     """An entry for each public method and property of a class."""
     out = []
     for f in methods(cls):
-        if f.name in skip or f.name.startswith("_") and f.name not in ARROW:
+        if f.name in skip or "overload" in decorators(f) or f.name.startswith("_") and f.name not in ARROW:
             continue
         heading, doc = f"{prefix}.{f.name}", ast.get_docstring(f)
         if "property" in decorators(f):
@@ -141,7 +141,7 @@ def build():
     trees = {module: parse(module) for module in sorted(set(origin.values()))}
     defined = {module: definitions(tree) for module, tree in trees.items()}
     other_names = {module: aliases(tree) for module, tree in trees.items()}
-    sections = {title: [] for title in ("Reading", "Frames", "Group-by", "Checks", "Expressions", "Text", "Time", "Functions", "Types", "Memory", "Errors")}
+    sections = {title: [] for title in ("Reading", "Frames", "Group-by", "Data contracts", "Expressions", "Text", "Time", "Functions", "Types", "Memory", "Errors")}
 
     frame = defined["_frame"]["DataFrame"]
     init = next(f for f in methods(frame) if f.name == "__init__")
@@ -153,9 +153,11 @@ def build():
     sections["Frames"] += members(frame, "DataFrame")
     sections["Group-by"] += members(defined["_frame"]["GroupBy"], "GroupBy")
 
-    checked = definitions(parse("_check"))["Checked"]  # not exported, as `DataFrame.check` makes it
-    sections["Checks"].append(f"{ast.get_docstring(checked)} See [data contracts](contracts.md).\n")
-    sections["Checks"] += members(checked, "Checked")
+    contract = defined["_contract"]["Contract"]
+    init = next(f for f in methods(contract) if f.name == "__init__")
+    sections["Data contracts"].append(entry(
+        "Contract", signature("pl.Contract", init, method=True, returns=False),
+        f"{ast.get_docstring(contract)}\n\nUse it with `DataFrame.check` and `DataFrame.split`. [Data contracts](contracts.md) shows how."))
 
     expr = defined["_expr"]["Expr"]
     sections["Expressions"].append(f"{ast.get_docstring(expr)}\n")
@@ -186,7 +188,7 @@ def build():
             sections["Functions"].append(entry("col", signature("pl.col", call, method=True), ast.get_docstring(made)))
         elif section and isinstance(node, ast.FunctionDef):
             sections[section].append(entry(name, signature(f"pl.{name}", node), ast.get_docstring(node), also))
-        elif name not in ("DataFrame", "Expr"):
+        elif name not in ("DataFrame", "Expr", "Contract"):
             sys.exit(f"reference.py doesn't know where {name} belongs")
 
     for cls in ("When", "Then"):

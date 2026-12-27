@@ -3,6 +3,8 @@
 /// A bound that a group can't meet rules it out: null meets none. Writers leave NaN out of the statistics, and here NaN
 /// is the largest float, so the largest value of a float column says nothing about `>`. Text may be cut short, but
 /// still to a lower and an upper bound. Zero equals minus zero in every comparison.
+///
+/// They also tell which chunks have no nulls. Where a query asks for nothing else, such a chunk isn't read.
 namespace parquet
 
 /// The least and the largest value as the file has them, both unchecked.
@@ -27,6 +29,14 @@ fn read_stats(b: [u8], at: u64, ordered: bool, signed: bool) -> Stats fails { Ba
         else { skip(b, mut p, t, 0)? }
     }
     s
+}
+
+/// Whether the footer says that every row of a chunk has a value.
+fn has_no_nulls(b: [u8], c: Chunk, col: Column) -> bool {
+    if !col.optional { return true }
+    if c.stats == 0 { return false }
+    let .Ok(s) = try read_stats(b, c.stats, false, false) else { return false }
+    if s.nulls is .Some(n) { n == 0 } else { false }
 }
 
 /// Whether no row of a chunk can meet the bound.

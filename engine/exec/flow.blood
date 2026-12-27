@@ -90,7 +90,7 @@ fn read_files(f: Flow, sources: [base.Source], g: Stage, grain: base.Grain) -> F
         let (what, them) = if sources.len() == 1 { (f.file.shown(), "it was scanned: its columns are different now\n  scan it again") } else { ("the files", "they were scanned: their columns are different now\n  scan them again") }
         fail base.Error { class: "ParseError", text: "$what changed after $them" }
     }
-    files.project(g.columns, g.filter.bounds, grain)?
+    files.project(g.columns, g.valued, g.filter.bounds, grain)?
     files
 }
 @inline(never)

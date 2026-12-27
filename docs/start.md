@@ -140,25 +140,27 @@ Lima       12.0
 
 ## Check data
 
-`check` takes rules that rows should follow. It marks the rows that break them, or divides good rows and rejected ones into two frames or files while it reads the data once.
+A contract says what the columns are and which rules rows should follow. `split` reads the data once, and divides good rows and rejected ones into two frames, or into two files.
 
 ```python
-summary = (
-    pl.scan_parquet("day-*.parquet")
-    .check({"has a distance": pl.col("km").is_not_null(), "is a trip": pl.col("km") > 0})
-    .sink_parquet("good.parquet", "rejected.parquet")
+contract = pl.Contract(
+    {"city": pl.String, "km": pl.Float64},
+    errors={"km must be positive": pl.col("km") > 0},
 )
-print(summary)
-pl.scan_parquet("rejected.parquet").select("city", "km", "_errors").collect()
+good, rejected, counts = pl.scan_parquet("day-*.parquet").split(
+    contract, good="good.parquet", rejected="rejected.parquet"
+)
+print(counts)
+rejected.select("city", "km", "_errors").collect()
 ```
 
 ```
-{'rows': 4, 'passed': 3, 'warned': 0, 'failed': 1, 'errors': {'has a distance': 1, 'is a trip': 0}, 'warnings': {}}
+{'rows': 4, 'good': 3, 'rejected': 1, 'errors': {'city must not be null': 0, 'km must not be null': 1, 'km must be positive': 0}, 'warnings': {}}
 platelet.DataFrame: 1 row x 3 columns
 city         km  _errors
 String  Float64  String
-------  -------  --------------
-Rome       null  has a distance
+------  -------  -------------------
+Rome       null  km must not be null
 ```
 
 [Data contracts](contracts.md) has the rest: warnings, nulls, types and counts.

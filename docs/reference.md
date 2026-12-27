@@ -191,20 +191,26 @@ One row for each different value of these columns, or of all: the "first", the "
 ### `DataFrame.check`
 
 ```python
-DataFrame.check(
-    errors: Expr | Iterable[Expr] | Mapping[str, Expr] | None = None,
-    warnings: Expr | Iterable[Expr] | Mapping[str, Expr] | None = None,
-    *,
-    schema: Mapping[str, DataType] | None = None,
-    errors_column: str = '_errors',
-    warnings_column: str = '_warnings',
-) -> Checked
+DataFrame.check(contract: Contract) -> DataFrame
 ```
 
-Rules that rows should follow, each a condition that must hold. Call `annotate`, `split`, `sink_parquet`, `sink_csv` or `summary` on what comes
-back. A row that breaks one of `errors` is rejected. One that only breaks some of `warnings` is marked or counted. As with CHECK in SQL, a condition that is null
-isn't broken: use `is_not_null()` for values that must be there. A rule is called what its key in a dict or its alias says, or else as it is written.
-`schema` gives columns that must be there, and their types, which is checked at once.
+All rows, with two more columns that say what is wrong with them: the names of the rules that a row breaks, as text with "; " in between, or null. Errors are
+in `_errors` and warnings in `_warnings`. The frame is as lazy as before. Only a missing column or a wrong type raises, and at once.
+
+### `DataFrame.split`
+
+```python
+DataFrame.split(
+    contract: Contract,
+    *,
+    good: str | os.PathLike[str] | None = None,
+    rejected: str | os.PathLike[str] | None = None,
+) -> Split
+```
+
+Run the query, once, and return the rows without errors, the rejected ones with their reasons as in `check`, and a dict of counts: "rows", "good", "rejected", and in
+"errors" and "warnings" how many rows break each rule. Given two paths that end in .parquet or .csv, it writes the rows there without holding them in memory, and the two
+frames read the files.
 
 ### `DataFrame.group_by`
 
@@ -387,63 +393,26 @@ GroupBy.len(name: str | None = None) -> DataFrame
 
 One row for each group: the keys, then the number of its rows, in a column called `name` or "len".
 
-## Checks
+## Data contracts
 
-What `check` returns: a frame and its rules. Each method runs the query once, except `annotate`, which is lazy. See [data contracts](contracts.md).
-
-### `Checked.annotate`
+### `Contract`
 
 ```python
-Checked.annotate() -> DataFrame
-```
-
-All rows, with two more columns: the names of the errors that a row has, and of its warnings, as text with "; " in between, or null.
-
-### `Checked.split`
-
-```python
-Checked.split() -> tuple[DataFrame, DataFrame, dict]
-```
-
-Run the query and return the good rows, the rejected ones, and the summary. A row is rejected if it has an error, and comes with the two
-columns that `annotate` adds. Good rows are as they were; their warnings are only counted.
-
-### `Checked.sink_parquet`
-
-```python
-Checked.sink_parquet(
-    good: str | os.PathLike[str],
-    rejected: str | os.PathLike[str],
+pl.Contract(
+    columns: Mapping[str, Union[DataType, Nullable]],
     *,
-    compression: str = 'zstd',
-) -> dict
+    errors: Mapping[str, Expr] = {},
+    warnings: Mapping[str, Expr] = {},
+    reasons: tuple[str, str] = ('_errors', '_warnings'),
+)
 ```
 
-Run the query and write the good rows to one Parquet file and the rejected ones to another, as `split` divides them, without holding them in
-memory. Returns the summary. Both files are always written, and neither if the query fails.
+What a table should be: its columns with their types, and rules that every row should follow.
 
-### `Checked.sink_csv`
+A column holds no nulls unless its type says `.nullable()`. The rules are conditions that good rows meet, as for `filter`, each under its name. One in `errors` rejects
+the rows that break it, and one in `warnings` only marks them. A rule passes where one of its own columns is null. `reasons` names the two columns that `check` adds.
 
-```python
-Checked.sink_csv(
-    good: str | os.PathLike[str],
-    rejected: str | os.PathLike[str],
-    *,
-    separator: str = ',',
-    include_header: bool = True,
-) -> dict
-```
-
-The same with CSV files.
-
-### `Checked.summary`
-
-```python
-Checked.summary() -> dict
-```
-
-Run the query and count: "rows", "passed", "warned" (warnings, but no errors), "failed" (errors), and in "errors" and "warnings" how many
-rows break each rule. Keeps no rows.
+Use it with `DataFrame.check` and `DataFrame.split`. [Data contracts](contracts.md) shows how.
 
 ## Expressions
 
@@ -1093,6 +1062,14 @@ class pl.DataType
 A column type, such as `pl.Int64`.
 
 The types are `pl.Boolean`, `pl.Date`, `pl.Datetime`, `pl.Duration`, `pl.Float32`, `pl.Float64`, `pl.Int16`, `pl.Int32`, `pl.Int64`, `pl.Int8`, `pl.String`, `pl.UInt16`, `pl.UInt32`, `pl.UInt64`, `pl.UInt8`.
+
+### `DataType.nullable`
+
+```python
+DataType.nullable() -> Nullable
+```
+
+For a column of a `Contract` that may hold nulls.
 
 ### `DataType.time_zone`
 

@@ -16,12 +16,12 @@ const FONTS = { gloock: "gloock-latin-400-normal", "commit-mono": "commit-mono-l
 const sheet = (path) => read(path).replace(/\/\*[^]*?\*\//g, "").replace(/\s+/g, " ").trim();
 const css = styled(sheet("src/style.css"));
 const js = buildSync({ entryPoints: [at("src/main.js").pathname], bundle: true, minify: true, format: "iife", target: "es2022", write: false }).outputFiles[0].text.trim();
-const html = page({ css, js, code: read("src/example.py"), output: read("src/example.txt") });
+const html = page({ css, js, code: read("src/example.py"), output: read("src/example.txt"), contract: read("src/contract.py"), rows: JSON.parse(read("src/contract.json")) });
 
 // The fonts keep the characters that the page shows, all digits, and the strings that the script and the style sheet show.
 const texts = (from, pattern) => [...from.matchAll(pattern)].map((match) => match.slice(1).join("").replace(/<[^>]+>/g, "")).join("");
 const TEXT = {
-  gloock: texts(html, /<(?:h1|h2|li)\b[^>]*>(.*?)<\/(?:h1|h2|li)>|<p class="(?:lede|line|less)">(.*?)<\/p>|class="who">(.*?)</g),
+  gloock: texts(html, /<(?:h1|h2)\b[^>]*>(.*?)<\/(?:h1|h2)>|<p class="(?:lede|line|less)">(.*?)<\/p>|class="who">(.*?)</g),
   "commit-mono": texts(html.replace(/<(style|script|svg)\b.*?<\/\1>/gs, ""), />([^<]+)/g)
     + texts(read("src/main.js").split("\n").filter((line) => line.includes("textContent = ")).join() + css.match(/content: "[^"]*"/g).join(), /"([^"]*)"|`([^`]*)`/g) + "0123456789",
 };

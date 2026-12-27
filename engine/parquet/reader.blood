@@ -68,6 +68,7 @@ struct Reader {
     at: u64           // file offset of the next page header
     end: u64
     rows: u64         // rows of the chunk after the current page
+    whole: bool       // the chunk isn't read: no row is null, and no one looks at the values
     win: Window
     inflater: Inflater
     // the current page
@@ -106,7 +107,7 @@ struct Batch {
 
 fn Reader.new(c: Column) -> Reader {
     Reader {
-        what: What.of(c), optional: true, codec: 0, at: 0, end: 0, rows: 0, win: Window.new()
+        what: What.of(c), optional: true, codec: 0, at: 0, end: 0, rows: 0, whole: false, win: Window.new()
         inflater: Inflater { zstd: std.compress.zstd.DecompressScratch.new(), quick: zstd.Scratch.new() }
         head: NO_HEAD
         body: 0, left: 0, lag: 0, open: false, sheet: Sheet.new(), way: NO_WAY, in_page: false, made: [], words: [], kept: []
@@ -123,6 +124,7 @@ fn start_chunk(mut r: Reader, src: base.Source, o: [Opened], list: u64, c: Chunk
     // The same chunk still has the same dictionary.
     let known = pages.data.len() > 0 && r.chunk == c.start + 1 && (r.lent.dict != NONE || (r.dict_seen && !r.dict_due && r.dict.len > 0))
     r.chunk = c.start + 1
+    r.whole = false
     r.optional = optional
     r.codec = c.codec
     r.at = c.start
@@ -162,6 +164,32 @@ fn start_chunk(mut r: Reader, src: base.Source, o: [Opened], list: u64, c: Chunk
         pass(mut r, k)
         to_skip -= k
     }
+}
+
+/// Begins a chunk that isn't read. All its rows are like one page.
+fn skip_chunk(mut r: Reader, c: Chunk, rows: u64) fails { Bad } {
+    if c.ty != r.what.phys || c.values != rows { fail .Rows }
+    r.whole = true
+    r.chunk = 0
+    r.lent = Lent { page: NONE, dict: NONE }
+    r.rows = 0
+    r.left = rows  // or fewer, but the cursor stops at the end of the row group anyway
+    r.lag = 0
+    r.n = 0
+}
+/// A batch of `n` rows without nulls. The values are whatever is there.
+fn load_whole(mut r: Reader, n: u64) {
+    r.out.batch.rows = n
+    r.out.batch.nulls = false
+    if r.what.text {
+        r.out.held = .Views
+        base.grow(mut r.out.batch.views, base.BATCH + 1, base.NO_VIEW)
+    } else {
+        r.out.held = if r.what.form is .Bits { .Bits } else { .Words }
+        base.grow(mut r.out.batch.words, base.BATCH + 1, 0)
+    }
+    r.left -= n
+    r.n = n
 }
 
 /// Rows left in the current page, moving on to the next page with rows when there are none. The
@@ -464,6 +492,7 @@ fn dict_in(o: [Opened], r: Lent) -> Option<view Dict> from { o } { if r.dict != 
 
 /// Loads the next `n` rows of the current page, `n <= min(left, base.BATCH)`.
 fn load(mut r: Reader, src: base.Source, o: [Opened], n: u64) needs { std.sys.Fs } fails { Bad } {
+    if r.whole { return load_whole(mut r, n) }
     if !r.open {
         if r.lent.page != NONE {
             if sheet_in(o, r.lent) is .Some(x) { r.way = x.way }
