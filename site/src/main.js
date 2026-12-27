@@ -330,6 +330,22 @@ holder.svg.addEventListener("pointerdown", () => {
   play("snap", {}, 0.07);
 });
 
+// ---- The contract. When its table comes into view it is still whole, and then the bad rows move aside.
+
+const table = $(".rows");
+if (!calm.matches && table.getBoundingClientRect().top > innerHeight) {
+  table.classList.add("whole");
+  new IntersectionObserver(([{ intersectionRatio }], observer) => {
+    if (intersectionRatio < 0.7) return;
+    observer.disconnect();
+    setTimeout(() => {
+      table.classList.remove("whole");
+      play("thread", { length: 0.8 });
+      play("snap", {}, 0.3);
+    }, 350);
+  }, { threshold: 0.7 }).observe(table);
+}
+
 // ---- The ending. The first time that it comes into view, the crowd rushes in and the platelet stops it. After that it holds.
 
 const flow = $(".flow"), crowd = $(".crowd"), RUSH = 700;  // ms

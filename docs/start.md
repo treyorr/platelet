@@ -138,6 +138,33 @@ Oslo        8.1
 Lima       12.0
 ```
 
+## Check data
+
+A contract says what the columns are and which rules rows should follow. `split` reads the data once, and divides good rows and rejected ones into two frames, or into two files.
+
+```python
+contract = pl.Contract(
+    {"city": pl.String, "km": pl.Float64},
+    errors={"km must be positive": pl.col("km") > 0},
+)
+good, rejected, counts = pl.scan_parquet("day-*.parquet").split(
+    contract, good="good.parquet", rejected="rejected.parquet"
+)
+print(counts)
+rejected.select("city", "km", "_errors").collect()
+```
+
+```
+{'rows': 4, 'good': 3, 'rejected': 1, 'errors': {'city must not be null': 0, 'km must not be null': 1, 'km must be positive': 0}, 'warnings': {}}
+platelet.DataFrame: 1 row x 3 columns
+city         km  _errors
+String  Float64  String
+------  -------  -------------------
+Rome       null  km must not be null
+```
+
+[Data contracts](contracts.md) has the rest: warnings, nulls, types and counts.
+
 ## Get data out
 
 ```python
@@ -195,7 +222,7 @@ To get an error in place of a killed process when memory runs out, [set a limit]
 
 ## Not there yet
 
-Windows, lists and structs, `Decimal`, cloud storage and spilling to disk. Joins, sorts and large group-bys must fit in memory; use Polars when they don't.
+Microsoft Windows, lists and structs, `Decimal`, cloud storage and spilling to disk. Joins, sorts and large group-bys must fit in memory; use Polars when they don't.
 The [full list](api.md#not-there-yet) has the rest.
 
 ## Next
@@ -203,4 +230,5 @@ The [full list](api.md#not-there-yet) has the rest.
 - [API reference](reference.md): every function and method.
 - [Coding agents](agents.md): what an agent needs to write platelet code.
 - [AWS Lambda](lambda.md): query objects in S3.
+- [Data contracts](contracts.md): rules for rows, and what becomes of the rows that break them.
 - [Databases](databases.md): DuckDB, `sqlite3` and ADBC.

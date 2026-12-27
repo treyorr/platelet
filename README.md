@@ -60,12 +60,13 @@ listed](https://github.com/treyorr/platelet/blob/main/docs/benchmarks.md#pds-h-q
 - **Lazy by default.** Files are read in pieces, and only the columns and row groups that a query needs.
 - **Errors where you made them.** Types are checked at the line that builds the query, and the message says how to fix it.
 - **The same answer every time.** Row order and float sums don't depend on the number of threads.
+- **Data contracts.** Say what a table should be, and `split` sends the rows that aren't to a file of their own, with the reasons, in one pass over the data. [How it works](https://github.com/treyorr/platelet/blob/main/docs/contracts.md)
 - **Arrow in and out.** Tables from pyarrow and Polars come in, and any library that reads Arrow streams takes a frame.
 - **No dependencies.**
 
 ## Not yet
 
-Windows, nested types, cloud storage and spilling to disk. Joins, sorts and large group-bys must fit in memory; use Polars when they don't.
+Microsoft Windows, nested types, cloud storage and spilling to disk. Joins, sorts and large group-bys must fit in memory; use Polars when they don't.
 
 ## More
 

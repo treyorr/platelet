@@ -91,6 +91,7 @@ class _Generator:
         self.rng = random.Random(seed)
         self.fresh = 0
         self.past = []
+        self.constant = set()  # columns that repeat one value
 
     def program(self):
         rng = self.rng
@@ -226,6 +227,9 @@ class _Generator:
         self.past.append((source, kind, {c: self.schema.get(c) for c in re.findall(r'"(\w+)"', source)}))
         name = self.rng.choice([self.name(), self.rng.choice(list(self.schema))])
         self.schema[name] = kind
+        whole = ".over(" not in source and re.search(r"\.(min|max|first|last|sum|mean|median|count|n_unique)\(\)", source)
+        constant = whole or set(re.findall(r'pl\.col\("(\w+)"\)', source)) <= self.constant
+        (self.constant.add if constant else self.constant.discard)(name)
         return f'f = f.with_columns(({source}).alias("{name}"))'
 
     def select(self):
@@ -244,6 +248,7 @@ class _Generator:
             schema[name] = kind
             aggregates.append(f'({source}).alias("{name}")')
         self.schema = schema
+        self.constant.clear()
         return f"f = f.group_by({', '.join(map(repr, keys))}).agg({', '.join(aggregates)})"
 
     def sort(self):
@@ -260,7 +265,8 @@ class _Generator:
         return f"f = f.{self.rng.choice(['head(7)', 'tail(7)', 'slice(2, 9)', 'slice(-9, 4)', 'head(0)'])}"
 
     def join(self):
-        candidates = [c for c in self.columns() if self.schema[c] in ("int", "str", "date", "bool")]
+        # Polars gives the pairs in another order if the key is constant: join-order-with-a-constant-key.
+        candidates = [c for c in self.columns() if self.schema[c] in ("int", "str", "date", "bool") and c not in self.constant]
         if not candidates:
             return "f = f.head(10)"
         left = self.rng.choice(candidates)

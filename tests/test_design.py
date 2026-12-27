@@ -21,9 +21,9 @@ from harness import CASES, Library, import_platelet, judge, reference
 SURFACE = {
     "module": """DataFrame read_parquet read_csv scan_parquet scan_csv from_arrow col lit when len sum mean min max concat coalesce
         Boolean Int8 Int16 Int32 Int64 UInt8 UInt16 UInt32 UInt64 Float32 Float64 String Date Datetime Duration
-        PlateletError ColumnNotFoundError TypeMismatchError DuplicateColumnError OverflowError CastError ParseError EngineError""",
+        PlateletError ColumnNotFoundError TypeMismatchError DuplicateColumnError OverflowError CastError ParseError EngineError Contract""",
     "frame": """select with_columns filter group_by join sort unique head tail slice drop rename collect explain schema
-        columns to_dict rows item to_numpy write_parquet write_csv sink_parquet sink_csv unpivot describe lazy __arrow_c_stream__ __arrow_c_schema__ _repr_html_""",
+        columns to_dict rows item to_numpy write_parquet write_csv sink_parquet sink_csv unpivot describe check split lazy __arrow_c_stream__ __arrow_c_schema__ _repr_html_""",
     "expr": """not_ alias cast sum mean min max count len n_unique unique filter std var median quantile first last is_null is_not_null is_nan
         is_in is_between fill_null fill_nan abs round clip over shift diff pct_change forward_fill backward_fill cum_sum cum_min cum_max cum_count
         rolling_sum rolling_mean rolling_min rolling_max rank str dt""",

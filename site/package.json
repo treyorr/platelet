@@ -7,7 +7,7 @@
     "build": "node build.mjs",
     "docs": "vitepress dev",
     "images": "node build.mjs --images",
-    "example": "cd src && PYTHONPATH=../../src ../../.venv/bin/python prompt.py example.py > example.txt",
+    "example": "cd src && PYTHONPATH=../../src ../../.venv/bin/python prompt.py example.py > example.txt && PYTHONPATH=../../src ../../.venv/bin/python prompt.py contract.py \"import json; print(json.dumps(raw.check(orders).rows()))\" > contract.json",
     "preview": "python3 -m http.server 4173 --bind 127.0.0.1 --directory dist"
   },
   "devDependencies": {

@@ -17,6 +17,10 @@ class DataType:
         """The type itself, for code that writes `pl.Int64()`."""
         return self
 
+    def nullable(self) -> Nullable:
+        """For a column of a `Contract` that may hold nulls."""
+        return Nullable(self)
+
     @property
     def time_zone(self) -> str | None:
         """The time zone of a `Datetime` that has one."""
@@ -33,6 +37,18 @@ class DataType:
 
     def __reduce__(self):
         return DataType, (self.name, self.note)
+
+
+class Nullable:
+    """A type for a column of a `Contract` that may hold nulls."""
+
+    __slots__ = ("dtype",)
+
+    def __init__(self, dtype: DataType) -> None:
+        self.dtype = dtype
+
+    def __repr__(self) -> str:
+        return f"{self.dtype}.nullable()"
 
 
 class _Time(DataType):

@@ -56,7 +56,7 @@ fn places_of(t: base.Table) -> Vec<Place> needs { C } {
 
 /// The result of a query. `held` are the frames that it was given, and `places` the columns of all of them.
 fn Frame.of(move m: exec.Made, held: Vec<Shared<Mutex<Frame>>>, given: [exec.Given], places: [Place]) -> Frame needs { std.Unsafe, C } {
-    let exec.Made { fields, rel, tables } = move m
+    let exec.Made { fields, rel, tables, .. } = move m
     let width = rel.cols.len()
     let rows = blocks_of(rel)
     let owners = Vec.new_linear<Shared<Owner>>()

@@ -1,0 +1,72 @@
+/// The steps that end `DataFrame.split`: rows that break a rule go one way, and all others another.
+namespace exec
+
+/// Which columns the last step hands on. Its arguments are the rules, which are Boolean columns, and then two columns with the reasons. The good rows get
+/// all other columns, and the bad ones those and the reasons. `errors` of the rules decide where a row goes, and the others are only counted. Without arguments there are no rules.
+struct Checks { mine: Vec<u64>, reasons: Vec<u64>, rules: Vec<u64>, errors: u64 }
+
+fn Checks.of(f: Flow, args: [Node], errors: u64) -> Checks fails { base.Error } {
+    let at: Vec<u64> = []
+    for a in args {
+        let .Column(name) = a else { fail garbled() }
+        at.push(find_field(f.cols, name)?)
+    }
+    let rules = at.len() - std.num.min(at.len(), 2)
+    if at.len() == 1 || errors > rules { fail garbled() }
+    for i in at[..rules] { if !(f.cols.fields[i].ty is .Boolean) { fail garbled() } }
+    Checks { mine: [i for i in 0..f.ops.len() if !at.contains(i)], reasons: at[rules..].to_vec(), rules: at[..rules].to_vec(), errors }
+}
+/// What the sink gets, in the order that `base.Fork` wants.
+fn Checks.outs(c: Checks, f: Flow) -> Vec<Emit> {
+    let all = c.bad()
+    base.append<u64>(mut all, c.rules)
+    f.emits(all)
+}
+/// The columns of bad rows.
+fn Checks.bad(c: Checks) -> Vec<u64> {
+    let all = c.mine.clone()
+    base.append<u64>(mut all, c.reasons)
+    all
+}
+/// The fields of what is made: of the good rows, and if there are rules, of the bad ones.
+fn Checks.fields(c: Checks, f: Flow) -> Vec<Vec<base.Field>> { if c.reasons.len() == 0 { [f.fields(c.mine)] } else { [f.fields(c.mine), f.fields(c.bad())] } }
+/// Sinks of one kind, as one.
+fn Checks.fork<S>(c: Checks, move good: S, move bad: Vec<S>) -> base.Fork<S> { base.Fork<S> { good: move good, bad: move bad, reasons: c.reasons.len(), rules: c.rules.len(), errors: c.errors } }
+
+/// Leaves the good rows and then the bad ones, both in the order that they had. The good ones have no reasons, which costs nothing: zeros that nobody writes to take no memory.
+@inline(never)
+fn split(mut f: Flow, mut st: Store, args: [Node], options: [base.Literal]) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if options.len() != 1 || args.len() == 0 { fail garbled() }
+    let .Int(errors) = options[0] else { fail garbled() }
+    let c = Checks.of(f, args, errors.to_u64())?
+    let fields = f.fields(c.bad())
+    if st.dry {
+        f.ops = [f.ops[i] for i in c.bad()]
+        f.cols = Columns.of(move fields)
+        return
+    }
+    check_types(fields)?
+    let sink = c.fork(base.Keep { types: [x.ty for x in f.fields(c.mine)], most: base.BLOCK }, [base.Keep { types: [x.ty for x in fields], most: base.BLOCK }])
+    let parts = with_input<Vec<base.Forked<Vec<base.Block>>>>(f, st, c.outs(f), .Fine) { g, s => try {
+        run<base.ForkWorker<base.KeepWorker>, base.Forked<Vec<base.Block>>, base.Fork<base.Keep>>(g, s, sink, 0, s.units())?
+    } }?
+    let blocks: Vec<base.Block> = []
+    let rest: Vec<base.Block> = []
+    let counts: Vec<Vec<u64>> = []
+    for p in move parts {
+        let base.Forked { good, bad, counts: n } = move p
+        counts.push(move n)
+        for b in move good {
+            if b.rows == 0 { continue }
+            for _ in c.reasons { b.cols.push(base.Column.nulls_of(.String, b.rows)) }
+            blocks.push(move b)
+        }
+        for list in move bad { for b in move list { if b.rows > 0 { rest.push(move b) } } }
+    }
+    Vec.append_move(mut blocks, move rest)
+    st.counts = told(true, c.rules.len(), counts)
+    let part = st.add(base.Table { fields: fields.clone(), blocks: move blocks })
+    f = Flow.new(.Table, Columns.of(move fields), Rel.of(move part))
+}
+/// What all units counted, which is nothing if there are no rules.
+fn told(checked: bool, rules: u64, counts: [Vec<u64>]) -> Vec<u64> { if checked && counts.len() == 0 { Vec.filled(base.TOLD + rules, 0) } else { base.added(counts) } }

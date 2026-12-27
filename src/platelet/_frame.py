@@ -6,16 +6,27 @@ import os
 from struct import unpack_from
 
 from . import _engine, _plan
-from ._args import a_flag, a_separator, a_length, a_text, an_int, flat, named, refuse, selected
+from ._args import a_compression, a_flag, a_separator, a_length, a_text, an_int, flat, named, refuse, selected
 from ._errors import UnsupportedError
 from ._expr import make
 from ._types import NAMES, DataType, Datetime, type_at
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from typing import Any, Iterable, Mapping
+    from typing import Any, Iterable, Mapping, overload
 
+    from ._contract import Contract, Split
     from ._expr import Expr
+else:
+    def overload(f): return f
+
+
+def _a_contract(what, given):
+    from ._contract import Contract
+
+    if not isinstance(given, Contract):
+        raise refuse(what, "a pl.Contract", given)
+    return given
 
 
 def fields_of(schema: bytes) -> dict[str, DataType]:
@@ -151,6 +162,21 @@ class DataFrame:
         """One row for each different value of these columns, or of all: the "first", the "last", or only rows without a double, "none"."""
         return self._then("unique", [] if subset is None else _names("unique", [subset]), [a_text("keep", keep)])
 
+    def check(self, contract: Contract) -> DataFrame:
+        """All rows, with two more columns that say what is wrong with them: the names of the rules that a row breaks, as text with "; " in between, or null. Errors are
+        in `_errors` and warnings in `_warnings`. The frame is as lazy as before. Only a missing column or a wrong type raises, and at once."""
+        return _a_contract("check", contract)._mark(self)
+
+    @overload
+    def split(self, contract: Contract) -> Split: ...
+    @overload
+    def split(self, contract: Contract, *, good: str | os.PathLike[str], rejected: str | os.PathLike[str]) -> Split: ...
+    def split(self, contract: Contract, *, good: str | os.PathLike[str] | None = None, rejected: str | os.PathLike[str] | None = None) -> Split:
+        """Run the query, once, and return the rows without errors, the rejected ones with their reasons as in `check`, and a dict of counts: "rows", "good", "rejected", and in
+        "errors" and "warnings" how many rows break each rule. Given two paths that end in .parquet or .csv, it writes the rows there without holding them in memory, and the two
+        frames read the files."""
+        return _a_contract("split", contract)._divide(self, good, rejected)
+
     # --- Several rows at once, and several frames
 
     def group_by(self, *by: str | Expr | Iterable[str | Expr], **named_by: str | Expr) -> GroupBy:
@@ -269,9 +295,7 @@ class DataFrame:
 
     def write_parquet(self, path: str | os.PathLike[str], *, compression: str = "zstd") -> None:
         """Run the query and write the result to a Parquet file, a row group at a time, so that the result doesn't have to fit in memory."""
-        if a_text("compression", compression) not in (names := ("zstd", "snappy", "gzip", "lz4", "uncompressed", "brotli")):
-            raise ValueError(f"compression must be one of {', '.join(names)}, not {compression!r}")
-        self._write("write_parquet", [path_of("write_parquet", path), compression])
+        self._write("write_parquet", [path_of("write_parquet", path), a_compression(compression)])
 
     def write_csv(self, path: str | os.PathLike[str], *, separator: str = ",", include_header: bool = True) -> None:
         """Run the query and write the result to a CSV file, piece by piece, so that the result doesn't have to fit in memory."""

@@ -274,6 +274,10 @@ frame("join/a text that is computed", lambda pl, f: f.t.select("id", "s").join(f
 case("join/an aggregate among the keys", lambda pl, f: f.t.join(f.u, left_on=pl.col("a").max() - pl.col("a"), right_on="b"),
      tables={"t": {"a": [1, 2, 3, None]}, "u": {"b": [0, 1, 1], "w": [1, 2, 3]}},
      polars_raises=("InvalidOperationError",), diverges="join-keys-may-aggregate", expect=exactly(a=[2, 2, 3], w=[2, 3, 1]))
+for how in ("inner", "left"):
+    case(f"join {how}/a constant key", lambda pl, f, how=how: f.t.with_columns(a=pl.lit(True)).join(f.r, left_on="a", right_on="b", how=how).select("w"),
+         tables={"t": {"a": [1, 2]}, "r": {"b": [True, False, True], "w": [1, 2, 3]}},
+         diverges="join-order-with-a-constant-key", expect=exactly(w=[1, 3, 1, 3]))
 frame("join/a column of the right side that is a key", lambda pl, f: f.t.select("id", "i").join(f.r, left_on=pl.col("i") % 5, right_on="k").drop("i_right"),
       shapes=("65", "1025"), diverges="join-drops-right-keys", expect=lambda table: table.drop_columns(["k"]))
 

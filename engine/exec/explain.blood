@@ -79,6 +79,7 @@ fn show_with(n: Node, parts: [str]) -> str {
             let shown = try { function(name)?.shown } catch { base.Error { .. } => name.clone() }
             if name == "alias" && options.len() == 1 { if options[0] is .Text(to) { return "${parts[0]} as $to" } }
             if parts.len() == 2 && shown.len() <= 2 { return "(${parts[0]} $shown ${parts[1]})" }
+            if name == "broken" { return "broken(${std.text.join(["${shown_literal(options[i])}: ${parts[i]}" for i in 0..std.num.min(parts.len(), options.len())], ", ")})" }
             if parts.len() == 0 { return "$shown()" }
             let rest: Vec<str> = parts[1..].to_vec()
             if name == "over" { rest = shown_over(parts, options) } else { for o in options { rest.push(shown_literal(o)) } }

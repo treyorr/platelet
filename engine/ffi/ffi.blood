@@ -83,10 +83,10 @@ pub fn explain(plan: [u8], to: u64) -> i32 {
     }
 }
 
-/// Runs a plan and answers a frame handle, or zero with the error in `to`. `call` is for `plc_stopped`.
+/// Runs a plan and answers a frame handle, with what came of its rules in `to`, or zero with the error there. `call` is for `plc_stopped`.
 @export("pl_collect")
 pub fn collect(plan: [u8], call: u64, to: u64) -> u64 {
-    provide { C, Calling(call), std.Unsafe, std.sys.SystemFs, std.tasks.PoolTasks } { park(try run(plan), to) }
+    provide { C, Calling(call), std.Unsafe, std.sys.SystemFs, std.tasks.PoolTasks } { park(try run(plan, to), to) }
 }
 
 /// Runs a plan and answers how that went, as `exec.analyze` does.
@@ -138,13 +138,19 @@ fn park(move made: Result<Frame, base.Error>, to: u64) -> u64 needs { C } {
     }
 }
 
-fn run(plan: [u8]) -> Frame needs { C, base.Caller, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { base.Error } {
+/// What came of the rules, if the plan ends in some, goes into `to`: one number after the other.
+fn run(plan: [u8], to: u64) -> Frame needs { C, base.Caller, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { base.Error } {
     let handles = exec.frames(plan)?
     let held = Vec.new_linear<Shared<Mutex<Frame>>>()
     let (given, places) = hold(handles, mut held)
     let cols: Vec<base.ColumnView> = [column_at(p) for p in places]
     let made = try {
         let m = exec.collect(plan, given, cols)?
+        if m.counts.len() > 0 {
+            let told = std.bytes.Bytes.new()
+            for n in m.counts { told.push_u64_le(n) }
+            C.reply(to, told)
+        }
         Frame.of(move m, held, given, places)
     }
     // The views are only good for as long as someone holds the frames.

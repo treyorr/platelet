@@ -65,6 +65,24 @@ sales.select("store", "price", share=share.round(2)).rows()
 [('north', 4.0, 0.31), ('south', 2.5, 0.2), ('north', 9.0, 0.69), ('south', 10.0, 0.8)]
 ```
 
+Data validation is built in. A contract declares columns and rules, and `split` divides the rows by it:
+
+```python
+contract = pl.Contract(
+    {"store": pl.String, "units": pl.Int64, "price": pl.Float64},
+    errors={"price must be positive": pl.col("price") > 0},
+    warnings={"price should be under 9.5": pl.col("price") < 9.5},
+)
+good, rejected, counts = sales.split(contract)
+print(rejected.rows(named=True))
+print(counts["rejected"], counts["errors"], counts["warnings"])
+```
+
+```
+[{'store': 'north', 'units': None, 'price': 9.0, '_errors': 'units must not be null', '_warnings': None}]
+1 {'store must not be null': 0, 'units must not be null': 1, 'price must not be null': 0, 'price must be positive': 0} {'price should be under 9.5': 1}
+```
+
 ## Rules
 
 - There is one frame class, `pl.DataFrame`, and it is always lazy. `read_parquet` and `scan_parquet` are the same function, and `lazy()` does nothing.
@@ -78,6 +96,9 @@ sales.select("store", "price", share=share.round(2)).rows()
 - Types don't convert by themselves. Write `cast(pl.Float64)` and the like, with a type of platelet, not with `str` or `int`.
 - Integers that overflow raise `pl.OverflowError`. Cast to a wider type first.
 - Rows keep their order, and groups come out in the order in which they first appear. Sort only if you need another one.
+- To validate data, make a `pl.Contract(columns, errors={...}, warnings={...})` once and use it with two methods. `frame.check(contract)` returns all rows, still lazy, with the reasons in `_errors` and `_warnings`. `frame.split(contract)` runs the query and returns `(good, rejected, counts)`. With `good="a.parquet", rejected="b.parquet"` it writes files of any size instead of holding the rows.
+- In a contract, columns hold no nulls unless declared so, as in `pl.Float64.nullable()`. Don't write `is_not_null()` rules. Rules are dicts from a name to a condition that good rows meet, and lists of rules don't work. All columns that rules use must be declared.
+- `check` doesn't raise for bad rows. To stop a job, test `counts["rejected"]`. A missing column or a wrong type raises at once.
 - Python functions can't run on rows. Use expressions.
 - There is no network access. Fetch the file, and pass its bytes to `scan_parquet`.
 - An error says how to fix the query. Read the whole message. All errors about data or a query are a `pl.PlateletError`.

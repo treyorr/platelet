@@ -419,13 +419,17 @@ pub fn finish<K: Key + std.Copy>(s: Group<K>, move parts: Vec<Part<K>>, mut alik
     }
     if !s.hashed { if borders<K>(parts) is .Some(links) {
         for l in links { join_border<K>(mut parts, l, s.cells) }
-        return fill_apart<K>(s, move parts, links)?
+        return fill_apart<K>(s.outs, move parts, links)?
     } }
-    std.tasks.par_for_chunks_mut(mut parts.view_of_mut(), 1) { _, mut p => if p[0].ends.len() == 0 {
-        let (order, ends) = partition_groups(p[0].groups, s.part_bits)
-        p[0].order = move order
-        p[0].ends = move ends
-    } }
+    let dealt = std.tasks.par_map(parts) { p => if p.ends.len() == 0 { partition_groups(p.groups, s.part_bits) } else { (Vec.new<u32>(), Vec.new<u32>()) } }
+    let u: u64 = 0
+    for (order, ends) in move dealt {
+        if ends.len() > 0 {
+            parts[u].order = move order
+            parts[u].ends = move ends
+        }
+        u += 1
+    }
     let heaps: Vec<Vec<u8>> = []
     for p in mut parts {
         p.heap_id = heaps.len().to_u32()

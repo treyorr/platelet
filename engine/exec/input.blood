@@ -201,10 +201,10 @@ fn same_columns(first: [base.Field], a: [u8], fields: [base.Field], b: [u8], typ
     out
 }
 
-/// Chooses the columns to read, by their places in the first file, and cuts units.
-fn Files.project(mut s: Files, columns: [u64], bounds: [base.Bound], grain: base.Grain) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+/// Chooses the columns to read, by their places in the first file, and cuts units. `valued` says for which the values matter.
+fn Files.project(mut s: Files, columns: [u64], valued: [bool], bounds: [base.Bound], grain: base.Grain) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let total: u64 = 0
-    for k in 0..s.parquet.len() { total += s.parquet[k].project([s.to[k][c] for c in columns], bounds) }
+    for k in 0..s.parquet.len() { total += s.parquet[k].project([s.to[k][c] for c in columns], valued, bounds) }
     let unit = base.unit_rows(total, grain)
     s.starts = [0]
     for k in 0..s.names.len() {

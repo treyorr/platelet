@@ -1,0 +1,1 @@
+[[1, "lamp", 9.5, null, null], [2, "rope", -1.0, "price must be > 0", null], [3, "drum", 20.0, null, null], [4, "kite", null, "price must not be null", null], [5, "bell", 7.25, null, null]]

@@ -61,7 +61,7 @@ MUTATIONS = [
     Mutation("next_dict", "what a filter knows of a dictionary holds for the next file too",
              "readers[i].dicts = c.readers[i].dicts", "readers[i].dicts = 0"),
     Mutation("next_columns", "every file has its columns where the first one has them",
-             "s.parquet[k].project([s.to[k][c] for c in columns], bounds)", "s.parquet[k].project(columns, bounds)"),
+             "s.parquet[k].project([s.to[k][c] for c in columns], valued, bounds)", "s.parquet[k].project(columns, valued, bounds)"),
     Mutation("next_open", "a worker leaves the files open that it has read",
              "if c.own != base.CLOSED { base.close_file(c.own) }", ""),
     Mutation("half_or", "one side of an | is taken for all of it",
@@ -447,6 +447,32 @@ MUTATIONS = [
              "if hashed { let firsts", "if false { let firsts", ((HASHED, HASHED + "\n        if w.to.hits == 0 { w.hashes[0] = 1 }"),)),
     Mutation("hash_rows", "rows that share a hash go unnoticed after a table was given up",
              "if hashed { note_alike(m.ids", "if false { note_alike(m.ids", ((HASHED, HASHED + "\n        if w.to.spilling { w.hashes[0] = w.hashes[1] }"),)),
+    Mutation("rule_null", "a rule that is null counts as broken",
+             "if args[k].valid.len() > 0 { fails[k] &= args[k].valid[w] }", ""),
+    Mutation("rule_where", "a row whose rule is null is rejected",
+             "if scratch.nulls { x &= scratch.valid[w] }", ""),
+    Mutation("rule_errors", "a warning rejects a row",
+             "if k < errors { fails[w] |= x }", "fails[w] |= x"),
+    Mutation("rule_known", "a set of broken rules gets the text of another one in its place",
+             "if known[place].set != set {", "if known[place].set == 0 {"),
+    Mutation("rule_many", "with more than 64 rules a row has the reasons of the last one with the same first 64",
+             "if args.len() > 64 {", "if args.len() > 255 {"),
+    Mutation("fork_filter", "rows that a filter removed come back when a batch is divided",
+             "append<u64>(mut sel, l.sel)\n        narrow(mut sel.view_of_mut(), hits)", "append<u64>(mut sel, l.sel)"),
+    Mutation("fork_end", "the last batch of good rows goes on past its end",
+             "w.fails[i] = ~w.fails[i] & low_bits(n - i * 64)", "w.fails[i] = ~w.fails[i]"),
+    Mutation("whole_valued", "a column whose values matter isn't read if it has no nulls",
+             "s.whole.push(!valued[i] && s.rows[g] > 0", "s.whole.push(s.rows[g] > 0"),
+    Mutation("whole_nulls", "a column that has some nulls is taken to have none",
+             "if s.nulls is .Some(n) { n == 0 } else { false }", "if s.nulls is .Some(n) { n < c.values } else { false }"),
+    Mutation("whole_unknown", "a column whose nulls the file doesn't count is taken to have none",
+             "if s.nulls is .Some(n) { n == 0 } else { false }", "if s.nulls is .Some(n) { n == 0 } else { true }"),
+    Mutation("whole_never", "a column that is only asked for its nulls is read although the file says that it has none",
+             "s.whole.push(!valued[i] && s.rows[g] > 0", "s.whole.push(false && s.rows[g] > 0"),
+    Mutation("valued_nulls", "an operation gets the values of a column of which only the nulls were asked for",
+             "if !(f is .IsNull) { for a in args { mark_lane", "if f is .Add { for a in args { mark_lane"),
+    Mutation("read_nulls", "the sink gets a column from an operation that only took its nulls",
+             "== m.turn && g.prog.ops[e.op].act is .Lane(x) && g.read[g.place[x]]", "== m.turn"),
 ]
 
 
@@ -486,7 +512,20 @@ def build(tree: Path, name: str, mutation: Mutation | None) -> Path:
     return copy
 
 
-def suite(copy: Path, *options) -> tuple[list[str], str]:
+def whole_suite(copy: Path, parts: int) -> tuple[list[str], str]:
+    """The same as `suite`, in several processes."""
+    with ThreadPoolExecutor(parts) as pool:
+        done = list(pool.map(lambda i: suite(copy, f"--shard={i}/{parts}", part=str(i)), range(parts)))
+    clean(copy)
+    return [f for failed, _ in done for f in failed], next((trouble for _, trouble in done if trouble), "")
+
+
+def clean(copy: Path):
+    for part in ("engine", "build", *(p.name for p in copy.glob("tmp*"))):  # over 500 MB, and pytest would keep the files of its last three runs
+        shutil.rmtree(copy / part, ignore_errors=True)
+
+
+def suite(copy: Path, *options, part="") -> tuple[list[str], str]:
     """The tests that fail with the engine in `copy`, and how the run ended if it didn't end well."""
     env = {**os.environ, "PYTHONPATH": str(copy / "src")}
     used = subprocess.run([sys.executable, "-c", "import platelet; print(platelet.__file__)"], env=env, text=True, capture_output=True)
@@ -494,16 +533,16 @@ def suite(copy: Path, *options) -> tuple[list[str], str]:
         raise Unplantable(f"the suite would not test this copy but {used.stdout or used.stderr}")
     # Everything but what Polars has to pass, random pipelines and the tests of the tests.
     files = [str(p) for p in sorted(TESTS.glob("test_*.py"), key=lambda p: (p.stem != "test_parity", p)) if p.stem != "test_judge"]
-    command = [sys.executable, "-m", "pytest", *files, "-q", "--tb=no", "-rfE", "-p", "no:cacheprovider", f"--basetemp={copy / 'tmp'}",
+    command = [sys.executable, "-m", "pytest", *files, "-q", "--tb=no", "-rfE", "-p", "no:cacheprovider", f"--basetemp={copy / ('tmp' + part)}",
                "-k", "platelet or not test_parity", *options]
     try:
         run = subprocess.run(command, cwd=ROOT, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
     except subprocess.TimeoutExpired:
         return [], "hangs"
     finally:
-        for part in ("engine", "build", "tmp"):  # over 500 MB, and pytest would keep the files of its last three runs
-            shutil.rmtree(copy / part, ignore_errors=True)
-    (copy / "suite.log").write_text(run.stdout)
+        if not part:
+            clean(copy)
+    (copy / f"suite{part}.log").write_text(run.stdout)
     failed = [line.split(" ", 1)[1].split("] - ")[0].strip() for line in run.stdout.splitlines() if line.startswith(("FAILED ", "ERROR "))]
     failed = [f + "]" if "[" in f and not f.endswith("]") else f.split(" - ")[0] for f in failed]
     if run.returncode in (0, 1):
@@ -534,9 +573,9 @@ def main():
     if args.check or len(unplantable) == len(mutations):
         sys.exit(bool(unplantable))
 
-    baseline, trouble = suite(build(args.tree.resolve(), "unchanged", None))
+    baseline, trouble = whole_suite(build(args.tree.resolve(), "unchanged", None), 2 * args.j)
     if trouble:
-        sys.exit(f"without any mutation, the suite {trouble}: see {WORK / 'unchanged' / 'suite.log'}")
+        sys.exit(f"without any mutation, the suite {trouble}: see the logs in {WORK / 'unchanged'}")
     print(f"{'unchanged':12} fails {len(baseline)} tests, which are left out below", flush=True)
     leave_out = [f"--deselect={test}" for test in baseline]
 

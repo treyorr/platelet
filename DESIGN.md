@@ -46,7 +46,25 @@ select  with_columns  filter  group_by(...).agg  group_by(...).len  join  sort  
 drop  rename  collect  explain  schema  columns  to_dict  rows  item  to_numpy
 unpivot  describe
 write_parquet  write_csv  sink_parquet  sink_csv
+check(contract)  split(contract)
 ```
+
+**Data contracts.** `Contract`, `check` and `split` are ours, as Polars has nothing like them. A contract is a declared type for a table, as in Zod, and rules with names that are errors or
+warnings, as in the first release of Databricks' DQX. It is made once and used on any frame. Configuration files, profiles, dashboards and a catalog of ready-made checks stay out,
+because expressions say the same. The decisions:
+
+- There is one way to do each thing. `check` returns a frame like any other, all rows and two columns of reasons, so counting, sorting and filtering by reason need no methods of their own. `split` runs the query
+  and divides the rows. An earlier version had an object between the two, with five methods, of which `summary()` ran the query a second time unnoticed.
+- A column holds no nulls unless its type says `.nullable()`. Schemas that allow nulls by default are where nulls get in.
+- Only the declaration judges the nulls of a column. A rule that is null passes if one of its own columns is null in that row, and otherwise it is broken. So a missing price is one error and not one for every rule about prices, and
+  a text that doesn't parse isn't let through, as `CHECK` in SQL would. `filter` drops a row in both cases. That is the one place where a rule and a filter by it differ.
+- Every rule has a name, which is what people read in the results. Names that are made from the code change with it, and then nothing in last month's file matches.
+- A wrong contract fails where it is made: rules may use declared columns only, and are checked against the declared types. A frame without a column, or with one of another type, fails when it is checked, before
+  any data is read, with everything that is wrong. More columns than declared are fine, and nothing is cast.
+- Every row is on one side. DQX gives rows with warnings to both, so nobody can add the parts up again. Good rows are exactly the input's columns, ready for the next table, and warnings are counted.
+- The reasons are one text with the names of the rules, or null. We have no lists, and text can be searched and written to CSV.
+- `split` returns both halves and the counts from one run. Two lazy frames would read the data twice, since each is a plan of its own. Paths take the place of memory in the same method, and their ending says the format.
+- Nothing raises because of bad rows. When to stop a job is a comparison of two counts, and it differs from job to job.
 
 **Input.** `read_parquet`, `read_csv`, `from_arrow` (any object with an Arrow PyCapsule method) and
 `DataFrame(dict)`. `read_*` is lazy: it reads the footer or a CSV sample for the schema, and pushes
@@ -187,6 +205,9 @@ expressions, the bindings, the footer of a Parquet file, what starts the workers
 in the LLVM IR that Blood hands over as text. It names them by package and function. A name that no longer matches costs size, never correctness. The planner isn't among them: queries
 of a few thousand rows spend most of their time in it.
 
+The script also gives all checks of a function one record of where they are. Blood makes one for each of 20,000, with file and line. So the message of a trap names the function and the values, but no line, and a wheel is 72 KB
+smaller. A build with `PLATELET_SYMBOLS=1` has the lines.
+
 `tests/guard.py` holds what a release must keep: a wheel of at most 2.2 MB, an import that adds little to starting Python (2 to 3 ms on a
 laptop; the limit is 10 ms on Linux and 25 ms on macOS, whose CI runners vary), and no library but the system's C library. Nothing is measured for speed on Linux yet.
 
@@ -302,6 +323,13 @@ have any length, so that has to hold for all of them, and the last may only be s
 **Picks from all over a long column** (`engine/base/regions.blood`) read a line of memory for each value, and have lost the line again when the next one needs it. From a million picks and 32 MB
 of column on, they are sorted by regions of 65,536 rows first. One worker takes all values of a region while it is in its cache, and another puts those of 32,768 rows in their places.
 Whether picks are far apart is seen from a sample of them.
+
+**Rows that go two ways** (`base/fork.blood`, `exec/rules.blood`). `check` is `with_columns` with the function `broken(rule..; name..)`, which makes the reasons. To the engine a rule that is null isn't broken: Python wraps
+those that can be null without a null in their columns in a `coalesce`. `broken` looks at 64 rows at a time, so
+rows that break nothing cost a few operations on bitmaps for each rule, and it keeps the texts of up to 64 sets of broken rules, since rows tend to break the same ones. `split` ends
+the plan with a step that gets the rules as Boolean columns, and hands every batch to a fork: a sink made of two of the same kind. It counts, and passes each half on as the same lanes with
+another selection, so no value is copied to divide a batch, and a batch without bad rows goes on untouched. The sinks behind it are the ones that `collect`, `write_parquet` and `write_csv` use. Rules and reasons
+are operations of the program like any others, so what a rule and a later column have in common is computed once.
 
 A sink is a trait. A source can't be one, because Blood's traits are pure and a source reads files. So every source has
 the same few functions, and `exec` holds a tag and picks the source once per batch and column, which costs nothing
@@ -570,6 +598,10 @@ defines them: not for `>` on floats, since NaN is the largest float and writers 
 how it compared unsigned numbers or text, and cut-off text counts as the bound it is. What is skipped isn't looked at, so
 damage there, or a time that isn't a whole microsecond, goes unnoticed. The page index isn't used.
 
+A query may ask of a column only which rows are null, as `is_not_null()` does and every declared column of a contract. If the statistics of a row group say that there are none, or the file declares the column as required, its
+pages aren't read. A program knows for each lane whether anyone looks at its values (`Stage.valued`), and `Scan.whole` holds the chunks that can be left out. If only the sink does (`Stage.read` is
+false), an operation takes the nulls alone and the sink gets the lane as it came: decoding every declared column for its nulls took as much time as the rules themselves.
+
 **CSV.** Types are inferred from 100 rows at the beginning and at eight more places. Values with leading zeros, such as
 `01234`, stay String, and one that turns up in a column of numbers after all is an error, as is any other value that isn't of
 the column's type. If the first rows hold text of several lines, only they are looked at, since a sample from within such a
@@ -597,7 +629,8 @@ one thread writes 1.1 GB/s here, and two to four write 2.0 to 2.6. Workers prefe
 in memory, and one that is ahead of the others by twice their number does something else or waits before it begins another. So a file larger than memory can be
 written, by `write_*` and `sink_*` alike, which are the same functions, and its bytes don't depend on the timing. The file is written beside its target and renamed, so a failure leaves no half-written file and
 an old one stays as it was, and a query may write to the file it reads. The file is created before the query runs, so that
-a bad path fails first.
+a bad path fails first. With two files, both are complete before either is renamed, the one with the rejected rows first. If the second rename fails, which takes a directory that vanished in the meantime
+or the like, the rejected rows are in place and the good ones aren't: nobody goes on with good rows whose rejected ones are lost.
 
 A unit with 98,304 rows or more left is a Parquet row group. Others are joined first, up to 262,144 rows. A column gets a
 dictionary if that takes less room than its values, up to 65,536 entries. Whole numbers of a small range find their entry in an array, others and text in a hash table. The first 16,384 values tell whether to go on: drawn from 65,536 at random they would show
