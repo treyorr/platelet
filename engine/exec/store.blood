@@ -72,6 +72,44 @@ fn Store.add(mut st: Store, move t: base.Table) -> Part {
     st.tables.push(move t)
     p
 }
+/// How many tables, lists of rows and indexes there are.
+@derive(Copy)
+struct Mark { tables: u64, picks: u64, indexes: u64 }
+fn Store.mark(st: Store) -> Mark { Mark { tables: st.tables.len(), picks: st.picks.len(), indexes: st.indexes.len() } }
+/// Frees what has been added since then, unless `f` or a flow that waits in the store still reads it. Numbers stay as they are. Between two steps of a plan nobody else
+/// has anything that is newer than the plan's begin.
+@inline(never)
+fn Store.release(mut st: Store, since: Mark, f: Flow) {
+    if st.dry { return }
+    let used = Used { since, tables: [false for _ in since.tables..st.tables.len()], picks: [false for _ in since.picks..st.picks.len()], indexes: [false for _ in since.indexes..st.indexes.len()] }
+    used.flow(f)
+    for x in st.ready { used.flow(x.flow) }
+    for x in st.shared { used.flow(x.flow) }
+    for i in 0..used.tables.len() { if !used.tables[i] { st.tables[since.tables + i].blocks = [] } }
+    for i in 0..used.picks.len() { if !used.picks[i] { st.picks[since.picks + i] = [] } }
+    for i in 0..used.indexes.len() {
+        if used.indexes[i] { continue }
+        st.indexes[since.indexes + i].words = []
+        st.indexes[since.indexes + i].texts = []
+    }
+}
+struct Used { since: Mark, tables: Vec<bool>, picks: Vec<bool>, indexes: Vec<bool> }
+fn Used.flow(mut u: Used, f: Flow) {
+    u.parts(f.rel.parts)
+    u.parts(f.beside)
+    for p in f.file.paths { u.parts(p.rel.parts) }
+    // Operations that nothing asks for any more never run.
+    let roots: Vec<u64> = f.tests.clone()
+    for o in f.ops { if o != DEAD { roots.push(o) } }
+    let runs = f.prog.reach(roots)
+    for i in 0..runs.len() { if runs[i] { if f.prog.ops[i].act is .Seek { index, .. } { if index >= u.since.indexes { u.indexes[index - u.since.indexes] = true } } } }
+}
+fn Used.parts(mut u: Used, parts: [Part]) {
+    for p in parts {
+        for x in p.pieces { if x.owner != GIVEN && x.owner >= u.since.tables { u.tables[x.owner - u.since.tables] = true } }
+        if p.picked is .Some(i) { if i >= u.since.picks { u.picks[i - u.since.picks] = true } }
+    }
+}
 fn Part.count(p: Part) -> u64 {
     let n: u64 = 0
     for r in p.rows { n += r }
