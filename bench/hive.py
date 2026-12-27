@@ -92,7 +92,8 @@ def main():
     ours, theirs = queries(library("platelet")), queries(library("polars"))
     print("| | files read | platelet ms | Polars ms | ratio |\n|---|--:|--:|--:|--:|")
     for query in args.only.split(";") if args.only else ours:
-        compare(to_table(theirs[query]().collect(engine="streaming")), to_table(ours[query]().collect()), approx={"l_extendedprice": 1e-9, "l_quantity": 1e-9})
+        want = to_table(theirs[query]().collect(engine="streaming"))
+        compare(want, to_table(ours[query]().collect()), approx={f.name: 1e-9 for f in want.schema if f.name.startswith("l_") and str(f.type) == "double"})
         read = [word for word in ours[query]().explain().splitlines()[0].split(", ") if word.endswith(" files")]
         times = {"platelet": [], "polars": []}
         for i in range(args.rounds):

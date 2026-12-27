@@ -174,6 +174,17 @@ def test_row_groups_are_still_skipped(tmp_path):
     assert len(read) == 1 and "10,000" in read[0] and "1 of 2 files" in read[0]
 
 
+def test_one_file_whose_pages_are_opened_ahead(tmp_path):
+    """One with fewer pages than there are workers has them opened first, those of the filter's columns before the others."""
+    for k in (1, 2):
+        (tmp_path / f"k={k}").mkdir()
+        table = {"a": range(60_000), "b": [f"{i % 1000}" for i in range(60_000)], "x": np.arange(60_000) % 977}
+        pq.write_table(pa.table(table), tmp_path / f"k={k}" / "a.parquet", data_page_size=2**26)
+    ours, theirs = (lib.scan_parquet(tmp_path).filter(lib.col("k") == 2, lib.col("x") < 40) for lib in (pl, polars))
+    compare(to_table(theirs.collect()), to_table(ours))
+    compare(to_table(theirs.select("k", "b").collect()), to_table(ours.select("k", "b")))
+
+
 # --- Sources -------------------------------------------------------------------------------------
 
 
