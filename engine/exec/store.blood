@@ -57,13 +57,15 @@ fn Store.size(st: Store, i: u64) -> u64 {
 }
 
 /// Keeps a list of rows, and answers its number.
-fn Store.list(mut st: Store, move list: Vec<u32>) -> u64 {
+fn Store.list(mut st: Store, move list: Vec<u32>) -> u64 needs { base.Caller } {
+    base.Caller.rest(.Rows(list))
     st.picks.push(move list)
     st.picks.len() - 1
 }
 
 /// Keeps a table, and answers all of it.
-fn Store.add(mut st: Store, move t: base.Table) -> Part {
+fn Store.add(mut st: Store, move t: base.Table) -> Part needs { base.Caller } {
+    for b in t.blocks { b.rest() }
     // Columns must have a type even where there are no rows.
     if t.blocks.len() == 0 { t.blocks.push(base.Block { rows: 0, cols: [base.Column.new(f.ty) for f in t.fields] }) }
     let width = t.fields.len()
@@ -119,7 +121,7 @@ fn Part.count(p: Part) -> u64 {
 fn Rel.of(move p: Part) -> Rel { Rel { rows: p.count(), cols: [base.Spot { shelf: 0, column: i } for i in 0..p.width], parts: [move p] } }
 
 /// Rows `from..from + n`, which exist.
-fn Rel.slice(mut r: Rel, mut st: Store, from: u64, n: u64) {
+fn Rel.slice(mut r: Rel, mut st: Store, from: u64, n: u64) needs { base.Caller } {
     if n == r.rows { return }
     let known: Vec<(u64, u64)> = []      // lists that were cut already
     for p in mut r.parts {
@@ -128,9 +130,9 @@ fn Rel.slice(mut r: Rel, mut st: Store, from: u64, n: u64) {
             for k in known { if k.0 == i { done = .Some(k.1) } }
             if done is .None {
                 let list = st.picks[i].view_of()[from..from + n].to_vec()
-                st.picks.push(move list)
-                known.push((i, st.picks.len() - 1))
-                done = .Some(st.picks.len() - 1)
+                let k = st.list(move list)
+                known.push((i, k))
+                done = .Some(k)
             }
             p.picked = done
             continue
@@ -163,7 +165,7 @@ fn pick_through(picks: [u32], list: [u32], mut out: [u32]) requires list.len == 
 }
 
 /// The rows that a list names, in its order.
-fn Rel.pick(mut r: Rel, mut st: Store, move list: Vec<u32>) needs { std.tasks.Tasks } {
+fn Rel.pick(mut r: Rel, mut st: Store, move list: Vec<u32>) needs { std.tasks.Tasks, base.Caller } {
     r.rows = list.len()
     let known: Vec<(u64, u64)> = []
     let fresh = false
@@ -174,9 +176,9 @@ fn Rel.pick(mut r: Rel, mut st: Store, move list: Vec<u32>) needs { std.tasks.Ta
             if done is .None {
                 let through: Vec<u32> = Vec.filled(list.len(), 0)
                 std.tasks.par_for_chunks_mut(mut through.view_of_mut(), PICKS) { k, mut out => pick_through(st.picks[i], list.view_of()[k * PICKS..k * PICKS + out.len()], mut out) }
-                st.picks.push(move through)
-                known.push((i, st.picks.len() - 1))
-                done = .Some(st.picks.len() - 1)
+                let k = st.list(move through)
+                known.push((i, k))
+                done = .Some(k)
             }
             p.picked = done
         } else {
@@ -186,8 +188,8 @@ fn Rel.pick(mut r: Rel, mut st: Store, move list: Vec<u32>) needs { std.tasks.Ta
         }
     }
     if !fresh { return }
-    st.picks.push(move list)
-    for p in mut r.parts { if p.picked is .Some(i) { if i == DEAD { p.picked = .Some(st.picks.len() - 1) } } }
+    let k = st.list(move list)
+    for p in mut r.parts { if p.picked is .Some(i) { if i == DEAD { p.picked = .Some(k) } } }
 }
 
 /// A value of one row, for constants: a word, a text, and whether it is null.

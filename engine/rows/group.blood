@@ -232,6 +232,23 @@ impl<K: Key + std.Copy + std.Storable> base.Sink<GroupWorker<K>, Part<K>> for Gr
         let (order, ends) = partition_groups(groups, s.part_bits)
         .Some(Part<K> { rows: 0, start: 0, heap_id: 0, groups: move groups, order: move order, ends: move ends, runs: [], reach: .None, more: [], eras: std.mem.take(mut w.eras), alike: [] })
     }
+    fn finished(s: Group<K>, p: Part<K>, tell: (base.Buffer) -> ()) {
+        p.buffers(tell)
+    }
+}
+fn Part.buffers<K: Key + std.Copy>(p: Part<K>, tell: (base.Buffer) -> ()) {
+    p.groups.buffers(tell)
+    for g in p.more { g.buffers(tell) }
+    tell(.Rows(p.order))
+    for r in p.runs {
+        tell(Key.buffer<K>(r.rows.keys))
+        tell(.Words(r.rows.hashes))
+        tell(.Bytes(r.rows.heap))
+        tell(.Bytes(r.rows.key_valid))
+        tell(.Rows(r.rows.rows))
+        for x in r.rows.values { tell(.Words(x)) }
+        for x in r.rows.valid { tell(.Bytes(x)) }
+    }
 }
 
 /// Whether to give up on a unit's table after `n` rows made `groups` groups. Drawing n keys from d equally likely ones repeats about
@@ -452,12 +469,20 @@ pub fn finish<K: Key + std.Copy>(s: Group<K>, move parts: Vec<Part<K>>, mut alik
 fn merge_worker<K: Key + std.Copy>(s: Group<K>, parts: [Part<K>], heaps: [Vec<u8>], q: base.Queue) -> base.Lot<Table<K>> needs { base.Caller } {
     let out = base.Lot.new<Table<K>>()
     let m = Merger { index: Index.new(), ids: Vec.filled(STEP, 0) }
-    while q.take() is .Some(p) { out.put(q, p, .Ok(merge_partition<K>(parts, heaps, p, s.cells, s.seed, s.hashed, mut m))) }
+    while q.take() is .Some(p) {
+        let t = merge_partition<K>(parts, heaps, p, s.cells, s.seed, s.hashed, mut m)
+        t.groups.buffers() { x => base.Caller.rest(x) }
+        out.put(q, p, .Ok(move t))
+    }
     out
 }
 
 fn fill_worker<K: Key + std.Copy>(s: Group<K>, tables: [Table<K>], heaps: [Vec<u8>], units: [Extent], blocks: [Span], q: base.Queue) -> base.Lot<base.Block> needs { base.Caller } {
     let out = base.Lot.new<base.Block>()
-    while q.take() is .Some(i) { out.put(q, i, try fill_block<K>(s, tables, heaps, units, blocks[i])) }
+    while q.take() is .Some(i) {
+        let b = try fill_block<K>(s, tables, heaps, units, blocks[i])
+        if b is .Ok(x) { x.rest() }
+        out.put(q, i, move b)
+    }
     out
 }

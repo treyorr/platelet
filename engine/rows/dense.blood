@@ -152,6 +152,9 @@ impl base.Sink<SlotWorker, Slotted> for NumberSlots {
         base.append<u32>(mut w.now.ids, w.batch.view_of()[0..n])
     }
     fn close(s: NumberSlots, mut w: SlotWorker) -> Slotted fails { base.Error } { std.mem.replace(mut w.now, Slotted { ids: [], first: [], counts: [] }) }
+    fn finished(s: NumberSlots, p: Slotted, tell: (base.Buffer) -> ()) {
+        tell(.Rows(p.ids))
+    }
 }
 @inline(never)
 fn count_slots(ids: [u32], mut counts: [u32]) { for i in ids { counts[i.to_u64()] = counts[i.to_u64()].wrapping_add(1) } }

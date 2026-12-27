@@ -128,6 +128,7 @@ priv fn take_worker<T: Cell + std.Copy + std.Storable>(s: Shelf, column: u64, d:
             else if s.starts[b + 2] >= end { take_two<T>(s.column(b, column).data, s.column(b + 1, column).data, rows, s.starts[b], s.starts[b + 1], mut out) }
             else { take_apart<T>(s, column, rows, mut out) }
         }
+        Caller.rest(.Bytes(xs))
         out.put(q, r, .Ok(move xs))
     }
     out

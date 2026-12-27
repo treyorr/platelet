@@ -17,6 +17,8 @@ pub trait Key {
     fn tag(k: Self, heap_id: u32) -> Self from {};
     fn keep(k: Self, from: [u8], mut to: Vec<u8>) -> Self from {};
     fn blank() -> Self from {};
+    /// A list of keys, for `base.Caller.rest`.
+    fn buffer(ks: [Self]) -> base.Buffer from { ks };
     /// The dictionary of a lane that holds codes.
     fn dict(l: base.Lane) -> [Self] from { l };
     /// The loaded values.
@@ -50,6 +52,7 @@ pub trait Key {
 fn mix(a: u64, b: u64) -> u64 { a.wrapping_mul(b) ^ a.mul_hi(b) }
 
 impl Key for u64 {
+    fn buffer(ks: [u64]) -> base.Buffer { .Words(ks) }
     @inline(always)
     fn hash(k: u64, heap: [u8], seed: base.Seed) -> u64 { mix(k ^ seed.a, seed.b) }
     @inline(always)
@@ -86,6 +89,7 @@ impl Key for u64 {
     fn of_number(n: u64) -> u64 { n }
 }
 impl Key for base.View {
+    fn buffer(ks: [base.View]) -> base.Buffer { .Views(ks) }
     @inline(always)
     fn hash(k: base.View, heap: [u8], seed: base.Seed) -> u64 { base.View.hash(k, heap, seed) }
     @inline(always)
@@ -142,6 +146,12 @@ struct Groups<K> {
     cells: Vec<Vec<u64>>   // state, one array per `Cell`
 }
 fn Groups.new<K: std.Copy>(cells: u64, seed: base.Seed) -> Groups<K> { Groups<K> { seed, keys: [], heap: [], first: [], null: NONE, cells: [[] for _ in 0..cells] } }
+fn Groups.buffers<K: Key + std.Copy>(g: Groups<K>, tell: (base.Buffer) -> ()) {
+    tell(Key.buffer<K>(g.keys))
+    tell(.Bytes(g.heap))
+    tell(.Rows(g.first))
+    for c in g.cells { tell(.Words(c)) }
+}
 
 /// The hash index over a `Groups`: high half the hash's tag, low half the group id plus one. A worker
 /// keeps one and clears it between tables. The table index comes from the hash bits above the tag,

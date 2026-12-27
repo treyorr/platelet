@@ -104,6 +104,9 @@ def build():
         # memory.c replaces malloc, and the sanitizer has to see every block.
         cmd += ["-DPLATELET_PLAIN_MALLOC", "-g", "-fno-omit-frame-pointer", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-shared-libasan"]
         cmd = [arg for arg in cmd if arg != "-Wl,--strip-all"]
+    if os.environ.get("PLATELET_STRICT_REST") == "1":
+        # For tests: whoever writes to a buffer that the engine said was finished ends the process.
+        cmd.append("-DPLATELET_STRICT_REST")
     if os.environ.get("PLATELET_SYMBOLS") == "1":
         # For profilers, which then name the functions.
         cmd = [arg for arg in cmd if arg not in ("-Wl,-x", "-Wl,--strip-all")]

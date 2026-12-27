@@ -98,6 +98,12 @@ impl<K: Key + std.Copy + std.Storable> base.Sink<HoldWorker<K>, Held<K>> for Hol
         }
         h
     }
+    fn finished(s: Hold<K>, p: Held<K>, tell: (base.Buffer) -> ()) {
+        tell(Key.buffer<K>(p.keys))
+        tell(.Bytes(p.heap))
+        tell(.Rows(p.at))
+        tell(.Words(p.bits))
+    }
 }
 /// Whether the keys are numbers that can be places.
 fn Hold.numbers<K>(s: Hold<K>) -> bool { s.types.len() == 1 && !(s.types[0].kind() is .Text) && !(s.types[0].kind() is .Float) }
@@ -291,6 +297,8 @@ fn deal_worker<K: Key + std.Copy>(ix: Lookup<K>, count: u64, sides: [Held<K>], q
         let ends = starts(mut counts)
         let d = Dealt<K> { keys: Vec.filled(n, Key.blank<K>()), at: Vec.filled(n, 0), ends: move ends }
         deal<K>(sides[u].keys, sides[u].at, to.view_of()[0..n], mut counts.view_of_mut(), mut d.keys.view_of_mut(), mut d.at.view_of_mut())
+        base.Caller.rest(Key.buffer<K>(d.keys))
+        base.Caller.rest(.Rows(d.at))
         out.put(q, u, .Ok(move d))
     }
     out
@@ -317,6 +325,9 @@ fn shard_worker<K: Key + std.Copy + std.Storable>(ix: Lookup<K>, sides: [Held<K>
         }
         let x = build_shard<K>(ix, p, sides, dealt, begins, need is .Rows, mut spots)
         if !x.1 { twice.store(true, .Relaxed) }
+        for list in [x.0.heads.view_of(), x.0.starts.view_of(), x.0.list.view_of()] { base.Caller.rest(.Rows(list)) }
+        base.Caller.rest(Key.buffer<K>(x.0.keys))
+        base.Caller.rest(.Bytes(x.0.heap))
         out.put(q, p, .Ok(move x))
     }
     out
@@ -701,6 +712,11 @@ impl<K: Key + std.Copy + std.Storable> base.Sink<ProbeWorker, Met> for Probe<K> 
         w.now.out += kept
     }
     fn close(s: Probe<K>, mut w: ProbeWorker) -> Met fails { base.Error } { std.mem.replace(mut w.now, Met.new()) }
+    fn finished(s: Probe<K>, p: Met, tell: (base.Buffer) -> ()) {
+        tell(.Rows(p.left))
+        tell(.Rows(p.right))
+        tell(.Words(p.hits))
+    }
 }
 
 /// The rows that found something, or nothing if `lost`, and what. Answers how many.

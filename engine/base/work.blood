@@ -112,6 +112,8 @@ pub trait Sink<W, P> {
     /// `expected` guesses from the input alone how many rows the whole unit will bring.
     fn take(s: Self, mut w: W, lanes: [Lane], n: u64, expected: u64) fails { Error };
     fn close(s: Self, mut w: W) -> P from {} fails { Error };
+    /// Names the large buffers of what `close` answered. Nobody writes to them any more.
+    fn finished(s: Self, p: P, tell: (Buffer) -> ()) {}
     /// What a worker has kept to itself, once it gets no more units.
     fn rest(s: Self, mut w: W) -> Option<P> from {} { .None }
 }
@@ -141,5 +143,8 @@ impl Sink<KeepWorker, Vec<Block>> for Keep {
     fn close(s: Keep, mut w: KeepWorker) -> Vec<Block> fails { Error } {
         w.finish()
         std.mem.take(mut w.full)
+    }
+    fn finished(s: Keep, p: Vec<Block>, tell: (Buffer) -> ()) {
+        for b in p { b.buffers(tell) }
     }
 }

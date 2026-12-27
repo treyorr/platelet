@@ -27,6 +27,10 @@ pub fn Seed.key(s: Seed) -> std.crypto.SipKey {
     std.crypto.SipKey.from_bytes(k)
 }
 
+/// All of a list, whatever it is of.
+@derive(Copy)
+pub enum Buffer { Bytes([u8]), Rows([u32]), Words([u64]), Views([View]) }
+
 pub shareable service Caller {
     fn seed() -> Seed
     /// Whether the query should give up. Workers ask before every batch, and what they give up with doesn't matter.
@@ -38,6 +42,10 @@ pub shareable service Caller {
     fn clock() -> u64
     /// The most bytes that the engine had in use since this was last asked.
     fn peak() -> u64
+    /// How many bytes went to the spill file since this was last asked.
+    fn spilled() -> u64
+    /// Nobody will write to the buffer any more. It may go to the spill file, and is read as before.
+    fn rest(b: Buffer)
 }
 
 /// A caller that never stops anything, for tests and for calls that are short.
@@ -47,4 +55,6 @@ pub layer Alone(raw: u64): Caller {
     fn listens() -> bool { false }
     fn clock() -> u64 { 0 }
     fn peak() -> u64 { 0 }
+    fn spilled() -> u64 { 0 }
+    fn rest(b: Buffer) {}
 }

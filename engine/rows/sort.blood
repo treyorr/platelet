@@ -60,6 +60,15 @@ impl base.Sink<PileWorker, Vec<Stack>> for Pile {
         s.finish(mut w)
         std.mem.take(mut w.full)
     }
+    fn finished(s: Pile, p: Vec<Stack>, tell: (base.Buffer) -> ()) {
+        for x in p { for h in x.keys {
+            tell(.Words(h.words))
+            tell(.Bytes(h.valid))
+            tell(.Views(h.views))
+            tell(.Bytes(h.heap))
+            tell(.Words(h.raw))
+        } }
+    }
 }
 fn Pile.finish(s: Pile, mut w: PileWorker) {
     if w.now.rows == 0 { return }
@@ -339,6 +348,10 @@ fn split_worker(p: Plan, stacks: [Stack], ids: [u32], starts_at: [u64], cuts: [u
         }
         if !numbers { scatter_by(to.view_of()[0..n], words.view_of()[0..n], counts, mut s.words.view_of_mut()) }
         else { place_rows(to.view_of()[0..n], words.view_of()[0..n], starts_at[u].to_u32(), mut counts.view_of_mut(), mut s.rows.view_of_mut(), mut s.words.view_of_mut()) }
+        base.Caller.rest(.Rows(s.rows))
+        base.Caller.rest(.Words(s.words))
+        for x in s.cols { base.Caller.rest(.Words(x)) }
+        for x in s.valid { base.Caller.rest(.Bytes(x)) }
         out.put(q, u, .Ok(move s))
     }
     out
@@ -482,6 +495,8 @@ fn range_worker(p: Plan, stacks: [Stack], parts: [Split], starts: [u64], carried
             if flags.len() > 0 { for i in 0..n { if flags[s.rows[i].to_u64()] == 0 { col.set_null(i) } } }
             done.block.cols.push(move col)
         }
+        base.Caller.rest(.Rows(done.rows))
+        done.block.rest()
         out.put(q, r, .Ok(move done))
     }
     out

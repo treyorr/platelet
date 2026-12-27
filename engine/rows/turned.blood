@@ -52,6 +52,10 @@ impl<K: Key + std.Copy + std.Storable> base.Sink<TurnWorker, Caught> for Turn<K>
         w.rows += n
     }
     fn close(s: Turn<K>, mut w: TurnWorker) -> Caught fails { base.Error } { w.dealt(s.shift, s.ranges) }
+    fn finished(s: Turn<K>, p: Caught, tell: (base.Buffer) -> ()) {
+        tell(.Rows(p.right))
+        tell(.Rows(p.lost))
+    }
 }
 /// The pairs of a batch, without those that found nothing. Answers how many.
 @inline(never)

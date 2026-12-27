@@ -404,7 +404,7 @@ fn shift(mut f: Flow, mut st: Store, x: Val, with: Node, options: [base.Literal]
     f.attach(move part, 0, field)
 }
 /// So many rows of the constant `z`.
-fn gap_part(f: Flow, mut st: Store, z: Val, field: base.Field, rows: u64) -> Part {
+fn gap_part(f: Flow, mut st: Store, z: Val, field: base.Field, rows: u64) -> Part needs { base.Caller } {
     let blocks: Vec<base.Block> = []
     let left = rows
     while left > 0 {
@@ -426,7 +426,7 @@ fn gap_part(f: Flow, mut st: Store, z: Val, field: base.Field, rows: u64) -> Par
     st.add(base.Table { fields: [field.clone()], blocks: move blocks })
 }
 /// All rows a few places further `down` or up, without a copy: blocks have other edges, and `gap` stands where no row came to.
-fn moved(mut st: Store, move part: Part, move gap: Part, down: bool) -> Part {
+fn moved(mut st: Store, move part: Part, move gap: Part, down: bool) -> Part needs { base.Caller } {
     let (rows, lost) = (part.count(), gap.count())
     if lost == 0 { return part }
     let r = Rel.of(move part)

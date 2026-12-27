@@ -148,7 +148,7 @@ fn marks_of(list: [u32], n: u64) -> Vec<u64> {
 }
 
 /// The rows of the parts that the numbers in column `at` of the groups stand for, as another part.
-fn Brief.show(b: Brief, f: Flow, mut st: Store, groups: Part, at: u64) -> Part needs { std.tasks.Tasks } {
+fn Brief.show(b: Brief, f: Flow, mut st: Store, groups: Part, at: u64) -> Part needs { base.Caller, std.tasks.Tasks } {
     let list: Vec<u32> = []
     for k in 0..groups.rows.len() {
         let c = piece_view(st, groups.pieces[k * groups.width + at], groups.rows[k])
@@ -185,7 +185,7 @@ fn shown_by_row(f: Flow, keys: [Val], briefs: u64) -> Vec<u64> {
     out
 }
 /// Adds the parts that keys are from to a result, with the first row of each group. Column `at` of the first part numbers those rows.
-fn pick_keys(f: Flow, mut st: Store, keys: [Val], shown: [u64], mut out: Rel, at: u64) needs { std.tasks.Tasks } {
+fn pick_keys(f: Flow, mut st: Store, keys: [Val], shown: [u64], mut out: Rel, at: u64) needs { base.Caller, std.tasks.Tasks } {
     let list = numbers_of(st, out.parts[0], at, out.rows)
     let r = Rel.none()
     let parts: Vec<u64> = []

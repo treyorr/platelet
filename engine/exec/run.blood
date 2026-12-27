@@ -71,7 +71,9 @@ fn run_unit<W, P, S: base.Sink<W, P>>(g: Stage, s: Input, sink: S, unit: u64, ma
         base.Sink.take<S>(sink, mut w, lanes, m.kept, (hits.to_f64() / seen.to_f64() * rows.to_f64()).to_u64())?
     }
     if s.meter.len() > 0 { s.meter[0].add(seen, hits) }
-    base.Sink.close<S>(sink, mut w)?
+    let out = base.Sink.close<S>(sink, mut w)?
+    base.Sink.finished<S>(sink, out) { b => base.Caller.rest(b) }
+    out
 }
 
 fn worker<W, P, S: base.Sink<W, P>>(g: Stage, s: Input, sink: S, first: u64, marks: [Vec<u64>], units: base.Queue) -> base.Lot<P> needs { std.sys.Fs, base.Caller } {

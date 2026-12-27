@@ -16,6 +16,15 @@ pub struct Column {
 }
 pub struct Block { pub rows: u64, pub cols: Vec<Column> }
 pub struct Table { pub fields: Vec<Field>, pub blocks: Vec<Block> }
+/// See `Caller.rest`.
+pub fn Block.rest(b: Block) needs { Caller } { b.buffers() { x => Caller.rest(x) } }
+pub fn Block.buffers(b: Block, tell: (Buffer) -> ()) {
+    for c in b.cols {
+        tell(.Bytes(c.data))
+        tell(.Bytes(c.heap))
+        tell(.Bytes(c.valid))
+    }
+}
 
 /// A borrowed column, of ours or of anyone who has it in Arrow's layout. `shift` is the place of the first row's bit
 /// in `valid`, and in `data` for Booleans. Nothing past the last row is read. `words` and `views` are `data` once more as numbers of 8 bytes

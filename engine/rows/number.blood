@@ -40,6 +40,11 @@ impl<K: Key + std.Copy + std.Storable> base.Sink<NumberWorker<K>, Numbered<K>> f
         out.ends = move ends
         out
     }
+    fn finished(s: Number<K>, p: Numbered<K>, tell: (base.Buffer) -> ()) {
+        p.groups.buffers(tell)
+        tell(.Rows(p.ids))
+        tell(.Rows(p.order))
+    }
 }
 
 /// One partition of all units: what the groups of each became, in the order of the unit's `order`.
@@ -160,6 +165,7 @@ fn name_worker<K: Key + std.Copy>(parts: [Numbered<K>], matched: [Matched], fres
             let from = matched[p].from[u].to_u64()
             for i in a..b { if matched[p].to[from + i - a] >= old { names.push(bases[u] + fresh[u].rank(parts[u].order[i].to_u64())) } }
         }
+        base.Caller.rest(.Rows(names))
         out.put(q, p, .Ok(move names))
     }
     out
@@ -193,6 +199,7 @@ fn number_worker<K: Key + std.Copy>(parts: [Numbered<K>], matched: [Matched], fr
                 next = next.wrapping_add(1)
             }
         }
+        base.Caller.rest(.Rows(ids))
         out.put(q, u, .Ok(Unit { ids: move ids, firsts: move firsts, counts: move counts }))
     }
     out
@@ -245,6 +252,7 @@ fn distinct_worker<K: Key + std.Copy>(parts: [Numbered<K>], matched: [Matched], 
                 left &= left - 1
             }
         }
+        base.Caller.rest(.Rows(list))
         out.put(q, u, .Ok(move list))
     }
     out

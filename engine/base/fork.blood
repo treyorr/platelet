@@ -75,6 +75,10 @@ impl<W, P, S: Sink<W, P>> Sink<ForkWorker<W>, Forked<P>> for Fork<S> {
         for i in 0..s.bad.len() { bad.push(Sink.close<S>(s.bad[i], mut w.bad[i])?) }
         Forked<P> { good: Sink.close<S>(s.good, mut w.good)?, bad: move bad, counts: std.mem.take(mut w.counts) }
     }
+    fn finished(s: Fork<S>, p: Forked<P>, tell: (Buffer) -> ()) {
+        Sink.finished<S>(s.good, p.good, tell)
+        for i in 0..p.bad.len() { Sink.finished<S>(s.bad[i], p.bad[i], tell) }
+    }
 }
 
 /// The counts of all units together.

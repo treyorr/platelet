@@ -113,6 +113,7 @@ fn ranked_worker(found: [Kinds], ranks: [Vec<u32>], q: base.Queue) -> base.Lot<V
         let words: Vec<u64> = Vec.filled(found[u].codes.len(), 0)
         // If all rows are null there are no ranks.
         if ranks[u].len() > 0 { name_ranks(found[u].codes, ranks[u], mut words.view_of_mut()) }
+        base.Caller.rest(.Words(words))
         out.put(q, u, .Ok(move words))
     }
     out
@@ -168,6 +169,7 @@ fn behind_worker(stacks: [Stack], k: u64, skip: u64, q: base.Queue) -> base.Lot<
         let words: Vec<u64> = Vec.filled(h.views.len(), 0)
         words_behind(h, skip, mut words.view_of_mut())
         let (low, high) = extent(words, h.valid)
+        base.Caller.rest(.Words(words))
         out.put(q, u, .Ok(Behind { words: move words, low, high }))
     }
     out

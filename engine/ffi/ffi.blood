@@ -15,6 +15,11 @@ priv shareable extern service C {
     fn listens(call: u64) -> i32 = "plc_listens"
     fn clock() -> u64 = "plc_clock"
     fn peak() -> u64 = "plc_peak"
+    fn spilled() -> u64 = "plc_spilled"
+    fn rest_bytes(xs: [u8]) = "plc_rest"
+    fn rest_rows(xs: [u32]) = "plc_rest"
+    fn rest_words(xs: [u64]) = "plc_rest"
+    fn rest_views(xs: [base.View]) = "plc_rest"
 }
 
 /// Whoever made a call, a `Call` in `csrc/shim.h`. It is zero for one that is too short to be stopped.
@@ -24,6 +29,15 @@ layer Calling(call: u64): base.Caller needs { C } {
     fn listens() -> bool { call != 0 && C.listens(call) != 0 }
     fn clock() -> u64 { C.clock() }
     fn peak() -> u64 { C.peak() }
+    fn spilled() -> u64 { C.spilled() }
+    fn rest(b: base.Buffer) {
+        match b {
+            .Bytes(xs) => C.rest_bytes(xs),
+            .Rows(xs) => C.rest_rows(xs),
+            .Words(xs) => C.rest_words(xs),
+            .Views(xs) => C.rest_views(xs),
+        }
+    }
 }
 
 const OK: i32 = 1
