@@ -92,7 +92,7 @@ alias cast  filter unique  sum mean min max count len n_unique std var median qu
 is_null is_not_null is_nan is_in is_between fill_null fill_nan abs round clip
 over shift diff pct_change forward_fill backward_fill cum_sum cum_min cum_max cum_count rank
 rolling_sum rolling_mean rolling_min rolling_max
-str: contains starts_with ends_with replace replace_all slice to_lowercase to_uppercase strip_chars len_chars to_date
+str: contains starts_with ends_with replace replace_all slice to_lowercase to_uppercase strip_chars len_chars to_date to_datetime
 dt:  year month day hour weekday truncate
 ```
 
@@ -144,6 +144,8 @@ is a column name, keyword arguments included: `select(total="revenue")` renames.
 - Timestamps in milliseconds are read as microseconds. Nanoseconds are too if nothing is lost, and raise `CastError` otherwise.
 - CSV values with leading zeros are text.
 - CSV integers beyond `Int64` are inferred as `UInt64` if they fit, else String.
+- `str.to_date` and `str.to_datetime` take `strict=False`, which makes a value that they can't read null. Without a format, `to_datetime` reads the ISO forms of
+  `schema_overrides` (section 8) and no zone. Its format letters are chrono's: `%f` is nanoseconds, `%.f` a fraction with its point; microseconds are kept.
 - `str.contains` and `str.replace` take a regular expression, or plain text with `literal=True`.
 - The mean and median of a Date, Datetime or Duration are exact, rounded down to a microsecond.
 

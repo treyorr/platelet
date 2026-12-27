@@ -564,10 +564,13 @@ fn lower_text(mut p: Program, g: Function, v: Val, options: [base.Literal]) -> V
             }
             kernel(mut p, "strip ${set is .None} $t", shown, .Strip(move set), [v.clone()], .String, "")
         },
-        .ToDate => {
+        .ToDate | .ToDatetime => {
+            let times = g.role is .ToDatetime
             let format: Option<Vec<u8>> = .None
-            if options[0] is .Text(x) { format = .Some(scalar.date_format(x)?) }
-            kernel(mut p, "to_date ${format is .None} $t", shown, .ToDate(move format), [v.clone()], .Date, "")
+            if options[0] is .Text(x) { format = .Some(scalar.date_format(x, times)?) }
+            let .Bool(strict) = options[1] else { fail garbled() }
+            let ty: base.Type = if times { .Datetime } else { .Date }
+            kernel(mut p, "$shown $strict ${format is .None} $t", shown, .ToTime { format: move format, times, strict }, [v.clone()], ty, "")
         },
         _ => fail garbled(),
     }
@@ -618,7 +621,7 @@ fn cast(mut p: Program, x: Val, options: [base.Literal]) -> Val fails { base.Err
         if v.note == zone { return v }
         return Val { note: zone.clone(), plain: false, ..v }
     }
-    if !scalar.can_convert(v.ty, to) { fail base.mismatch("cannot cast ${v.shown()} to ${to.name()}${if v.ty is .String && (to is .Date || to is .Datetime) { "\n  to read dates: .str.to_date()" } else { "" }}") }
+    if !scalar.can_convert(v.ty, to) { fail base.mismatch("cannot cast ${v.shown()} to ${to.name()}${if v.ty is .String && to is .Date { "\n  to read dates: .str.to_date()" } else if v.ty is .String && to is .Datetime { "\n  to read times: .str.to_datetime()" } else { "" }}") }
     if v.ty is .Datetime { in_utc(v, "a cast to ${to.name()}")? }
     if time_of(v.ty) && !(to is .String) && !time_of(to) {
         // Days and microseconds are whole numbers.

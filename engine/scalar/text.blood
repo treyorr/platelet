@@ -62,17 +62,17 @@ fn of_text(g: Function, args: [Arg], n: u64, mut out: base.Register, mut bad: Ba
             }
             return
         },
-        .ToDate(format) => {
+        .ToTime { format, times, .. } => {
             base.grow(mut out.words, n + 1, 0)
             for i in 0..n {
                 out.words[i] = 0
                 if !base.has(a.valid, i) { continue }
                 spill(a.views[i], mut small)
                 let t = text_of(a.views[i], a.heap, small)
-                let day = if format is .Some(p) { read_date(p, t) } else { guess_date(t) }
-                if day is .Some(d) { out.words[i] = d.to_u64() } else { miss(mut bad, i, n) }
+                let x = if times { a_datetime(format, t) } else if format is .Some(p) { read_date(p, t) ?? NO_TIME } else { guess_date(t) ?? NO_TIME }
+                if x == NO_TIME { miss(mut bad, i, n) } else { out.words[i] = x.to_u64() }
             }
-            check_range(.Date, out.words, n, mut bad)
+            if !times { check_range(.Date, out.words, n, mut bad) }
             return
         },
         _ => (),

@@ -909,10 +909,28 @@ The number of characters, that is, Unicode code points.
 ### `Expr.str.to_date`
 
 ```python
-Expr.str.to_date(format: str | None = None) -> Expr
+Expr.str.to_date(
+    format: str | None = None,
+    *,
+    strict: bool = True,
+) -> Expr
 ```
 
-The text read as a date, such as `"%d/%m/%Y"`; without a format, as one of the usual ones.
+The text read as a date, such as `"%d/%m/%Y"`; without a format, as one of the usual ones. One that isn't a date raises, or becomes null if
+`strict` is False.
+
+### `Expr.str.to_datetime`
+
+```python
+Expr.str.to_datetime(
+    format: str | None = None,
+    *,
+    strict: bool = True,
+) -> Expr
+```
+
+The text read as a `Datetime` without a time zone, such as `"%d/%m/%Y %H:%M"`; without a format, as `2024-01-02 03:04:05`, with a space or a
+`T`, up to nine digits of a second, without the seconds, or the date alone. One that isn't a time raises, or becomes null if `strict` is False.
 
 ## Time
 

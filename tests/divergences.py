@@ -90,6 +90,11 @@ DIVERGENCES = {
         "every value may begin with the year or the day, and the year has four digits",
         "a guess that depends on the first row, or reads one date as another, is a silent wrong number",
     ),
+    "to_datetime-leap-seconds": Divergence(
+        'to_datetime reads "03:04:60" as 03:05:00',
+        "CastError",
+        "a time that isn't the one written is a silent wrong number",
+    ),
     "csv-big-integers": Divergence(
         "CSV integers beyond Int64 are read as Int128",
         "UInt64 if every value of the column fits, else String",

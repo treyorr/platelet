@@ -223,7 +223,7 @@ struct Bad { any: bool, bits: Vec<u64> }                the rows where a functio
 choose_bad(args: [Arg], of: [[u64]], n, mut bad)        for When: which of its arguments' bad rows count
 can_convert(from: Type, to: Type) -> bool   limits(ty: Type) -> (u64, u64)       which casts there are; the least and greatest integer
 write_value(ty, zoned: bool, x: u64, mut t: str)        a value as a cast to String writes it
-Pattern.of(text, literal: bool, with: str) -> Pattern ! Set.of_text(texts: [str]) -> Set   Every.of(text) -> Every !   date_format(text) -> Vec<u8> !
+Pattern.of(text, literal: bool, with: str) -> Pattern ! Set.of_text(texts: [str]) -> Set   Every.of(text) -> Every !   date_format(text, times: bool) -> Vec<u8> !
 ```
 
 A function checks no types: `exec` does, and converts the arguments first. Rows where it fails aren't errors yet, because the row may
@@ -319,6 +319,6 @@ window    over(x, key.., order..; how many order, descending, nulls last)   shif
 text      str.contains(x; pattern, literal)   str.starts_with str.ends_with (x; text)
           str.replace str.replace_all (x; pattern, value, literal)   str.slice(x; offset, length or null)
           str.to_lowercase str.to_uppercase str.len_chars (x)   str.strip_chars(x; characters or null)
-          str.to_date(x; format or null)
+          str.to_date str.to_datetime (x; format or null, strict)
 time      dt.year dt.month dt.day dt.hour dt.weekday (x)   dt.truncate(x; every)
 ```
