@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import os
 import re
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from errno import ELOOP
 
 from . import _engine
 from ._args import refuse
 from ._errors import ColumnNotFoundError, ParseError, UnsupportedError
 from ._frame import fields_of
+from ._plan import _DAY, _EPOCH, _US
 from ._types import Boolean, Date, Datetime, Float64, Int64, String, UInt64, by_name, encode_schema
 
 NULL = "__HIVE_DEFAULT_PARTITION__"
@@ -166,7 +167,7 @@ def _whole(ty):
 def _time(text):
     """Microseconds. What a time says beyond them is cut off, as in Polars."""
     whole, _, part = text.partition(".")
-    return (datetime.fromisoformat(whole) - datetime(1970, 1, 1)) // timedelta(microseconds=1) + int(part[:6].ljust(6, "0"))
+    return (datetime.fromisoformat(whole) - _EPOCH) // _US + int(part[:6].ljust(6, "0"))
 
 
 _float = _checked(_FLOAT, float)
@@ -175,6 +176,6 @@ _READ = {
     "Float32": _float,
     "Float64": _float,
     "String": str,
-    "Date": _checked(_DATE, lambda text: date.fromisoformat(text).toordinal() - date(1970, 1, 1).toordinal()),
+    "Date": _checked(_DATE, lambda text: date.fromisoformat(text).toordinal() - _DAY),
     "Datetime": _checked(lambda text: _TIME(text) or _DATE(text), _time),
 }

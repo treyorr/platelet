@@ -10,21 +10,7 @@ const SIGN: u64 = 0x8000000000000000
 @derive(Copy)
 struct Range { low: u64, high: u64, odd: bool }
 
-/// Numbers of this type as unsigned ones that sort the same way. Floats of 32 bits move up, so that both widths have their sign at the top. Zeros of the two signs are
-/// neighbours.
-@inline(always)
-@overflow(wrap)
-fn key_of(ty: base.Type, x: u64) -> u64 {
-    match ty.kind() {
-        .Int => x ^ SIGN,
-        .Float => {
-            let up = if ty is .Float32 { x << 32 } else { x }
-            up ^ (0 - (up >> 63) | SIGN)
-        },
-        _ => x,
-    }
-}
-/// The value that has this key.
+/// The value that has key `k`: numbers with their sign bit flipped, and floats of 32 bits moved down.
 @overflow(wrap)
 fn of_key(ty: base.Type, k: u64) -> u64 {
     match ty.kind() {
@@ -63,7 +49,7 @@ fn range_with(xs: [u8], flip: u64) -> Range {
     }
     Range { low, high, odd: false }
 }
-/// The keys of `key_of`. NaN is beyond infinity on either side.
+/// The keys of floats, as `of_key` reverses them. NaN is beyond infinity on either side.
 @inline(always)
 @overflow(wrap)
 fn range_of_floats(xs: [u8], up: u64) -> Range {

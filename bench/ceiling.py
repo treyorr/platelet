@@ -18,7 +18,6 @@ import argparse
 import concurrent.futures
 import ctypes
 import ctypes.util
-import importlib.util
 import os
 import re
 import resource
@@ -31,10 +30,9 @@ from pathlib import Path
 import numpy as np
 import pyarrow.parquet as pq
 
-ROOT = Path(__file__).parent.parent
-_spec = importlib.util.spec_from_file_location("bench_pdsh", ROOT / "bench" / "pdsh.py")
-pdsh = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(pdsh)  # it puts tests/ on the path
+from common import ROOT, library, module
+
+pdsh = module("pdsh")
 THREADS = os.cpu_count()
 
 
@@ -270,7 +268,7 @@ def main():
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--out")
     args = parser.parse_args()
-    pl, zstd = pdsh.library("platelet"), shared("zstd")
+    pl, zstd = library("platelet"), shared("zstd")
     with tempfile.TemporaryDirectory() as tmp:
         c = compiled(tmp)
         speed = bandwidth(c, args.runs)

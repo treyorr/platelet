@@ -15,7 +15,7 @@ DataFrame library: Python API in `src/platelet`, engine in Blood under `engine/`
 - Only `engine/ffi` and `csrc/` handle raw addresses. No other Blood package declares FFI or uses `std.Unsafe`.
 - Bad input fails with a typed error. A trap leaks memory, so a trap that a user or a file can reach is a bug.
 - Operators work on slices. `Shared` appears only in frames that Python can hold.
-- `engine/exec/functions.blood` is the one table of function names, type rules and kernels.
+- `engine/exec/functions.blood` is the one table of function names, roles and arity. Type rules are in `engine/exec/lower.blood`, kernels in `engine/scalar` and `engine/rows`.
 - Results don't depend on the thread count, float sums and row order included.
 - A result that differs from Polars is either listed in `tests/divergences.py` or a bug.
 - Never weaken a test or a benchmark to make platelet look better. Compare with Polars' streaming engine on all threads, and check the output before reporting a time.

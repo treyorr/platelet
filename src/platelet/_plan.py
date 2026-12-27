@@ -6,7 +6,7 @@ from datetime import date, datetime, timedelta, timezone
 from struct import pack
 
 _DAY = date(1970, 1, 1).toordinal()
-_MIDNIGHT = datetime(1970, 1, 1)
+_EPOCH = datetime(1970, 1, 1)
 _US = timedelta(microseconds=1)
 
 
@@ -37,7 +37,7 @@ def literal(value) -> bytes:
     if isinstance(value, datetime):
         zone = zone_of(value)
         if zone is not None:
-            start = _MIDNIGHT.replace(tzinfo=timezone.utc) if zone else _MIDNIGHT
+            start = _EPOCH.replace(tzinfo=timezone.utc) if zone else _EPOCH
             return b"\x07" + pack("<q", (value - start) // _US) + text(zone)
     elif isinstance(value, date):
         return b"\x06" + pack("<q", value.toordinal() - _DAY)

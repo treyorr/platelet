@@ -50,7 +50,7 @@ fn write_step(name: str, args: [Node], options: [base.Literal], held: bool, dear
         list.push(if name == "group_by" && i == keys { "-> ${show_node(args[i])}" } else { show_node(args[i]) })
     }
     if name == "slice" || name == "tail" || name == "rename" { for o in options { list.push(shown_literal(o)) } }
-    let holds = if name == "sort" || name == "unique" || name == "concat" || held { "  [holds all rows]" } else if name == "group_by" { "  [holds one row per group]" } else { "" }
+    let holds = if name == "sort" || name == "unique" || name == "concat" || name == "tail" || held { "  [holds all rows]" } else if name == "group_by" { "  [holds one row per group]" } else { "" }
     out.push("$indent$name ${std.text.join(list, ", ")}$holds")
 }
 /// The number of rows that are shared, from one.
