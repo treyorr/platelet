@@ -142,7 +142,7 @@ filter ("city" == "Oslo")
 ```
 
 The types come from the names of all folders: `month=01` is a number. `hive_schema` gives others, as in `pl.scan_parquet("stores", hive_schema={"zip": pl.String})`.
-For a path with wildcards or a list of files, add `hive_partitioning=True`. Files and folders whose names begin with `_` or `.` are skipped.
+For a path with wildcards or a list of files, add `hive_partitioning=True`. Files and folders whose names begin with `_` or `.` are skipped. Other names in the folder have to be Parquet files.
 
 ## Write files
 

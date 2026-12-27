@@ -44,7 +44,7 @@ A frame over Parquet files. Only their footers are read until the query runs.
 
 `source` is a path, which may have the wildcards `*`, `?`, `[..]` and `**`, a folder, the bytes of a file, an open file, or a list of these.
 Many files are read as if they were one, in the order of the list, or of their names for a folder or a path with wildcards. They must have
-the same columns.
+the same columns. A folder holds only `.parquet` files; other names are a `ParseError`. Names that begin with `_` or `.` are skipped.
 
 `hive_partitioning` makes columns of folders such as `year=2026`, and a filter on them leaves out files without opening them. By default that is done if
 the source is a folder. Then only the footer of the first file is read until the query runs. `hive_schema` gives types that aren't to be inferred:

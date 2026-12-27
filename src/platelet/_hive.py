@@ -19,14 +19,20 @@ _DATE = re.compile(r"\d{4}-\d\d-\d\d", re.ASCII).fullmatch
 
 
 def files_in(folder: bytes) -> list[bytes]:
-    """All files below a folder, sorted as text. Names that begin with `_` or `.` are left out, as whoever writes such folders means them to be."""
+    """Parquet files below a folder, sorted as text. Names that begin with `_` or `.` are left out, as whoever writes such folders means them to be."""
     def stop(error):
         raise error
 
     found = []
     for at, folders, names in os.walk(folder, onerror=stop, followlinks=True):
         folders[:] = [f for f in folders if not f.startswith((b"_", b".")) or b"=" in f]
-        found += [os.path.join(at, n) for n in names if not n.startswith((b"_", b"."))]
+        for n in names:
+            if n.startswith((b"_", b".")):
+                continue
+            path = os.path.join(at, n)
+            if not n.lower().endswith(b".parquet"):
+                raise ParseError(f"{os.fsdecode(path)} is not a Parquet file\n  a folder that scan_parquet reads holds only .parquet files")
+            found.append(path)
     return sorted(found)
 
 

@@ -250,6 +250,19 @@ def test_links_are_followed(sales, tmp_path):
     assert pl.scan_parquet(tmp_path / "all").select("year").unique().rows() == [(7,)]
 
 
+def test_a_folder_holds_only_parquet(sales):
+    (sales / "README.md").write_text("notes")
+    with pytest.raises(pl.ParseError, match="README.md is not a Parquet file"):
+        pl.scan_parquet(sales)
+    (sales / "README.md").unlink()
+    (sales / "year=2024/month=01/notes.txt").write_text("x")
+    with pytest.raises(pl.ParseError, match="notes.txt is not a Parquet file"):
+        pl.scan_parquet(sales)
+    (sales / "year=2024/month=01/notes.txt").unlink()
+    (sales / "_SUCCESS").write_text("")
+    assert pl.scan_parquet(sales).height == 36
+
+
 def test_a_folder_that_cannot_be_read(sales, tmp_path):
     (tmp_path / "empty" / "k=1").mkdir(parents=True)
     with pytest.raises(FileNotFoundError, match="empty"):

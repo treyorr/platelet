@@ -77,7 +77,8 @@ don't fit are a `ParseError` that names both. Paths with wildcards are sorted as
 bytes, and we read them where they are.
 
 **Folders that name columns**, as in `sales/year=2026/month=1/a.parquet`, which Hive began and most tools write. `scan_parquet("sales")` has the columns `year`
-and `month`, and a filter on them leaves files out before they are opened. The two parameters are those of Polars, `hive_partitioning` and `hive_schema`, and so is
+and `month`, and a filter on them leaves files out before they are opened. Names in the folder that aren't `_` or `.` and aren't `.parquet` files are a
+`ParseError`. The two parameters are those of Polars, `hive_partitioning` and `hive_schema`, and so is
 the default: the folders count if the source is one folder, and only those below it. For a pattern, a file or a list one asks for them, and then all folders of
 a path count. `try_parse_hive_dates` isn't there, since `hive_schema={"day": pl.String}` says the same about one column. Nor is writing into such folders. It
 would need a sink that keeps a file open for each key and bounds what all of them hold, which is a lot of code, while a loop over the keys with
