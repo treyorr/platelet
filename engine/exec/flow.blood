@@ -77,7 +77,7 @@ fn with_input<T>(f: Flow, st: Store, outs: [Emit], grain: base.Grain, work: (Sta
     }
     let layouts = layouts_of(f)
     let views = views_of(f, st)
-    let shelves = shelves_of(f, st, layouts, views)
+    let shelves = shelves_of(f, st.picks, layouts, views)
     let spots: Vec<base.Spot> = [f.rel.cols[c] for c in g.columns]
     let done = work(g, Input { indexes: st.indexes, kind: .Table, table: base.TableScan.of(shelves, spots, f.rel.rows, grain, g.valued), files: [], opened: [], meter })?
     tell_lines(meter, f, st)
@@ -97,18 +97,19 @@ fn read_files(f: Flow, sources: [base.Source], g: Stage, grain: base.Grain) -> F
 fn layouts_of(f: Flow) -> Vec<base.Layout> { [base.Layout.of(p.rows) for p in f.rel.parts] }
 /// The blocks' columns, part after part.
 @inline(never)
-fn views_of(f: Flow, st: Store) -> Vec<base.ColumnView> from { f, st } {
+fn views_of(f: Flow, st: Store) -> Vec<base.ColumnView> from { st } {
     let views: Vec<base.ColumnView> = []
     for p in f.rel.parts { for i in 0..p.pieces.len() { views.push(piece_view(st, p.pieces[i], p.rows[i / p.width])) } }
     views
 }
+/// The first of `picks` is empty, for parts that don't pick.
 @inline(never)
-fn shelves_of(f: Flow, st: Store, layouts: [base.Layout], views: [base.ColumnView]) -> Vec<base.Shelf> from { f, st, layouts, views } {
+fn shelves_of(f: Flow, picks: [Vec<u32>], layouts: [base.Layout], views: [base.ColumnView]) -> Vec<base.Shelf> from { picks, layouts, views } {
     let shelves: Vec<base.Shelf> = []
     let at: u64 = 0
     for i in 0..layouts.len() {
         let end = at + f.rel.parts[i].pieces.len()
-        shelves.push(base.Shelf.of(layouts[i], f.rel.parts[i].width, views[at..end], f.rel.parts[i].picked is .Some(_), picks_of(st, f.rel.parts[i])))
+        shelves.push(base.Shelf.of(layouts[i], f.rel.parts[i].width, views[at..end], f.rel.parts[i].picked is .Some(_), picks[f.rel.parts[i].picked ?? 0]))
         at = end
     }
     shelves

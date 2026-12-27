@@ -56,9 +56,6 @@ fn Store.size(st: Store, i: u64) -> u64 {
     n
 }
 
-/// The rows that a part picks. The first list of a store is empty, for parts that don't.
-fn picks_of(st: Store, p: Part) -> [u32] from { st } { st.picks[if p.picked is .Some(i) { i } else { 0 }].view_of() }
-
 /// Keeps a list of rows, and answers its number.
 fn Store.list(mut st: Store, move list: Vec<u32>) -> u64 {
     st.picks.push(move list)

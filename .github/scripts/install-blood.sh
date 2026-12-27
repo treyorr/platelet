@@ -2,12 +2,12 @@
 # Installs the pinned Blood into the directory given, which then holds `blood` and its std-store.
 # The checksums are those of SHA256SUMS.txt of the release, so that a changed download is refused.
 set -eu
-version=0.0.23
+version=0.0.24
 dir=$1
 case "$(uname -s) $(uname -m)" in
-    "Darwin arm64") host=macos-arm64 sum=f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355 ;;
-    "Linux x86_64") host=linux-x86_64 sum=22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a ;;
-    "Linux aarch64") host=linux-arm64 sum=d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e ;;
+    "Darwin arm64") host=macos-arm64 sum=092cfc0b1a1b47b59e237d0ccf419a0c39ccc57e2f88b348fea947490574fac7 ;;
+    "Linux x86_64") host=linux-x86_64 sum=e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94 ;;
+    "Linux aarch64") host=linux-arm64 sum=668b100fa33ad18a6ecd06977bf758c0c24eccdcdf2ea8f813d37d83c7f483d9 ;;
     *) echo "no Blood $version for $(uname -s) $(uname -m)" >&2; exit 1 ;;
 esac
 if [ -x "$dir/blood" ] && "$dir/blood" --version | grep -q "^blood $version "; then exit 0; fi

@@ -563,3 +563,10 @@ Tried and reverted:
 
 The steps above took Linux x86-64 to 2,248,000 bytes, 48 KB over the limit, which stayed where it is. What starts and ends a step (tasks, the combining of units, the runtime's sorts) is now built for size
 like the bindings: 2,160,385 bytes. PDS-H at SF 1 takes 0.999 of the time that it took before.
+
+### Blood 0.0.23 to 0.0.24
+
+Kept. The release checks borrows more strictly and refused 13 definitions. Two had `from` clauses that named more than the result holds. The others came from generic structs with many fields,
+which the compiler now takes to borrow from any argument, so what fills a block no longer holds whole parts, only their groups. New time / old time in the geometric mean of `bench/ab.py`:
+PDS-H at SF 1 1.004 with 0.99 of the memory, and the 25 core queries 0.987 with 1.00. On macOS the library goes from 4,403,776 to 4,222,064 bytes, but compresses no better.
+Grouping 30 million rows of a file by a sorted key takes 848 MiB, against 833: a first version, which freed the groups only at the end, took 1,100.
