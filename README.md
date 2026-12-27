@@ -66,7 +66,7 @@ listed](https://github.com/treyorr/platelet/blob/main/docs/benchmarks.md#pds-h-q
 
 ## Not yet
 
-Windows, nested types, cloud storage and spilling to disk. Joins, sorts and large group-bys must fit in memory; use Polars when they don't.
+Microsoft Windows, nested types, cloud storage and spilling to disk. Joins, sorts and large group-bys must fit in memory; use Polars when they don't.
 
 ## More
 

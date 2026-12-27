@@ -606,7 +606,8 @@ Grouping 30 million rows of a file by a sorted key takes 848 MiB, against 833: a
 - **Nulls without values.** `is_null` on a column that also goes to the sink decoded all its values into a register first. 16 declared columns without rules cost 131 ms of CPU time in a `split` of 6 million rows, and now 11.
 - CSV is dearer than in the table above it, because the disk no longer hides the difference: `filter` takes 59 ms here.
 - `is_in` on text still asks every row in an expression, and a filter only the dictionary. That stays the next thing to improve in the count.
-- Plain queries didn't change: new / old time PDS-H at SF 1 0.991 (before the step above) and the 25 core queries 0.998, memory 0.99 and 1.00. `spike` alone is steadily at 1.04, 0.25 ms, for no known reason.
+- Plain queries didn't change: new / old time PDS-H at SF 1 0.991 (before the step above) and the 25 core queries 0.998, memory 0.99 and 1.00. Against 0.2.0, built with Blood 0.0.23, a second
+  measurement gave PDS-H 1.009 and the core queries 0.962. `spike` was at 1.04 in a few runs, and at 0.99 to 1.00 against both older builds in 24 rounds.
 - `import platelet` takes 6.5 ms on Linux under emulation, as before. Under load the guard measured 18.
 - **One place to trap per function.** `small_cc.py` lets all checks of a function share a call that never returns, which names the check but not the line; `PLATELET_SYMBOLS=1` keeps the lines. The Linux x86-64 wheel goes
-  from 2,197,243 to 2,102,811 bytes, and the library on macOS from 4,271,984 to 3,923,056.
+  from 2,197,243 to 2,102,811 bytes, and the library on macOS from 4,271,984 to 3,923,056. Measured alone, this saves 72 KB of the 94.

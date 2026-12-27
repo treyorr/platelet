@@ -40,7 +40,7 @@ def named(more: dict) -> list[bytes]:
 
 def refuse(what: str, takes: str, v, polars: bool = False):
     """The error for a wrong Python type. `polars` says that Polars takes it."""
-    return (UnsupportedError if polars else TypeError)(f"{what} takes {takes}{' for now' if polars else ''}, not {_a(kind(v))}")
+    return (UnsupportedError if polars else TypeError)(f"{what} takes {takes}{' for now' if polars else ''}, not {f'the class {v.__name__}' if isinstance(v, type) else _a(kind(v))}")
 
 
 def _a(word: str) -> str:

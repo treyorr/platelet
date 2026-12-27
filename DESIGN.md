@@ -205,7 +205,7 @@ expressions, the bindings, the footer of a Parquet file, what starts the workers
 in the LLVM IR that Blood hands over as text. It names them by package and function. A name that no longer matches costs size, never correctness. The planner isn't among them: queries
 of a few thousand rows spend most of their time in it.
 
-The script also gives all checks of a function one record of where they are. Blood makes one for each of 20,000, with file and line. So the message of a trap names the function and the values, but no line, and a wheel is 70 KB
+The script also gives all checks of a function one record of where they are. Blood makes one for each of 20,000, with file and line. So the message of a trap names the function and the values, but no line, and a wheel is 72 KB
 smaller. A build with `PLATELET_SYMBOLS=1` has the lines.
 
 `tests/guard.py` holds what a release must keep: a wheel of at most 2.2 MB, an import that adds little to starting Python (2 to 3 ms on a

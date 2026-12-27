@@ -92,7 +92,9 @@ print(rejected.select("id", "_errors").rows())
 [(2, 'price must be positive'), (3, 'discount must be below price'), (None, 'id must not be null')]
 ```
 
-The data is read once. The paths end in `.parquet` or `.csv`, both the same, and the two frames that come back read the new files. Both files are always written, even if one has no rows. If the query fails neither is, and older files with these names stay as they were.
+The data is read once. The paths end in `.parquet` or `.csv`, both the same, and the two frames that come back read the new files. Both files are always written, even if one has no rows. They replace older files with these names, which stay as they were if the query fails.
+
+A CSV file doesn't hold types, so one without rows reads back as columns of text. Write Parquet if the next step depends on the types.
 
 ## Columns, types and nulls
 
@@ -112,9 +114,13 @@ platelet.ColumnNotFoundError: the frame breaks the contract
 
 Columns that the contract doesn't name go through. Nothing is converted: cast first, then check.
 
+This matters for CSV files, whose types come from their values. A price column that holds only whole numbers is `Int64` that day, and a contract that says `Float64` raises. If a column may do that, write `.with_columns(price=pl.col("price").cast(pl.Float64))` before `check` or `split`.
+
 Mistakes in the contract itself, such as a rule about a column that isn't declared, raise on the line that makes it and not in tonight's job.
 
 **A null breaks one rule, not five.** The declaration has already said whether a column may be null. So a rule leaves a row alone where one of the rule's own columns is null, as `discount must be below price` does above for orders without a discount. If a rule is null for any other reason, such as a text that `cast(..., strict=False)` can't read, the row breaks it. This differs from `filter`, which drops all rows for which a condition is null.
+
+NaN isn't null. It is larger than any other number, so it passes `price > 0`. Add a rule with `~pl.col("price").is_nan()` if there may be any.
 
 ## Recipes
 
@@ -148,7 +154,7 @@ fixed.split(orders).good.rows()
 [(2, 1.0, None, 2)]
 ```
 
-**Unique keys.** Windows and aggregates work in rules:
+**Unique keys.** Window functions and aggregates work in rules:
 
 ```python
 payments = pl.DataFrame({"id": [1, 1, 2], "paid": [5.0, 5.0, 7.0]})

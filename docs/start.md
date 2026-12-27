@@ -222,7 +222,7 @@ To get an error in place of a killed process when memory runs out, [set a limit]
 
 ## Not there yet
 
-Windows, lists and structs, `Decimal`, cloud storage and spilling to disk. Joins, sorts and large group-bys must fit in memory; use Polars when they don't.
+Microsoft Windows, lists and structs, `Decimal`, cloud storage and spilling to disk. Joins, sorts and large group-bys must fit in memory; use Polars when they don't.
 The [full list](api.md#not-there-yet) has the rest.
 
 ## Next

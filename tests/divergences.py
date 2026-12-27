@@ -156,6 +156,11 @@ DIVERGENCES = {
         "any expression with a value for each row is a key",
         "with_columns() would compute it before the join, and so does this",
     ),
+    "join-order-with-a-constant-key": Divergence(
+        "if every column that is read from the left side repeats one value, as after lit() or max(), the pairs are in the order of the right side, even with maintain_order='left_right'",
+        "they are in the order of the left side, as in every other join",
+        "how a key was computed, or which columns are used later, can't change the order of the rows",
+    ),
     "join-float-widths": Divergence(
         "Float32 keys join with Float64 keys",
         "TypeMismatchError",

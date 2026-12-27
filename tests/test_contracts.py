@@ -298,7 +298,7 @@ A = pl.col("a")
 
 @pytest.mark.parametrize("given, error, text", [
     (dict(columns=[("a", pl.Int64)]), TypeError, "columns takes a dict such as"),
-    (dict(columns={"a": int}), TypeError, 'the column "a" takes a type'),
+    (dict(columns={"a": int}), TypeError, 'the column "a" takes a type such as pl.Int64, not the class int'),
     (dict(columns={"a": "Int64"}), TypeError, 'the column "a" takes a type'),
     (dict(columns={1: pl.Int64}), TypeError, "names that are text"),
     (dict(errors=A > 0), TypeError, "errors takes a dict such as"),
