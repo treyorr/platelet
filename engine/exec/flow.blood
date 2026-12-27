@@ -63,6 +63,11 @@ fn Flow.settled(f: Flow) -> bool { f.kind is .Nothing || (f.kind is .Table && f.
 /// Opens the source and runs `work` on it. `grain` says how it is cut.
 /// Every `T` has its own copy of this function, so what doesn't depend on it is in others.
 fn with_input<T>(f: Flow, st: Store, outs: [Emit], grain: base.Grain, work: (Stage, Input) -> Result<T, base.Error>) -> T needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let some: Vec<Flow> = f.with_paths(st)?
+    with_source<T>(if some.len() > 0 { some[0] } else { f }, st, outs, grain, work)?
+}
+@inline(never)
+fn with_source<T>(f: Flow, st: Store, outs: [Emit], grain: base.Grain, work: (Stage, Input) -> Result<T, base.Error>) -> T needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let g = Stage.of(f.prog, f.tests, outs)
     let meter = Meter.of(st)
     if f.kind is .Parquet || f.kind is .Csv {
@@ -86,9 +91,16 @@ fn with_input<T>(f: Flow, st: Store, outs: [Emit], grain: base.Grain, work: (Sta
 @inline(never)
 fn read_files(f: Flow, sources: [base.Source], g: Stage, grain: base.Grain) -> Files from { sources } needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let files = Files.read(f.file, sources)?
+    if f.file.paths.len() > 0 {
+        let p = f.file.paths[0]
+        files.told = Told.of(p, g.columns)
+        let bounds: Vec<base.Bound> = [base.Bound { column: files.told.own(b.column), ..b.clone() } for b in g.filter.bounds if files.told.own(b.column) != DEAD]
+        files.project([c for c in g.columns if !p.told[c]], [g.valued[i] for i in 0..g.columns.len() if !p.told[g.columns[i]]], bounds, grain)?
+        return files
+    }
     if (Schema { grouped: false, fields: files.fields(0) }).encode() != f.file.schema {
-        let (what, them) = if sources.len() == 1 { (f.file.shown(), "it was scanned: its columns are different now\n  scan it again") } else { ("the files", "they were scanned: their columns are different now\n  scan them again") }
-        fail base.Error { class: "ParseError", text: "$what changed after $them" }
+        if sources.len() == 1 { fail changed(f.file.shown(), "it was", "it") }
+        fail changed("the files", "they were", "them")
     }
     files.project(g.columns, g.valued, g.filter.bounds, grain)?
     files
@@ -203,6 +215,7 @@ fn Flow.restart(mut f: Flow) needs { base.Caller } {
     f.numbers = []
     f.unfiltered = []
     f.filtered = []
+    f.file.paths = []
     f.forget()
     f.all_lanes()
 }

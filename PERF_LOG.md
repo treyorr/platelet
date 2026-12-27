@@ -129,6 +129,7 @@ add a 128-bit variant to most kernels. Either would use up most of what is left,
 - `bench/operators.py` times single operators on 20M rows in memory, on Polars and platelet. `PYTHONPATH` picks another build.
 - `bench/ceiling.py` says how far queries, copies and operators are from what the machine can do at all.
 - `bench/sinks.py polars NAME --dir DIR` compares two builds, or one and Polars, on writing files. It checks that they hold the same rows before it times them.
+- `bench/hive.py` times queries over folders such as `year=1995/month=3` against Polars, and says how many files each reads.
 
 - `bench/ab.py` compares two builds of platelet, which is steadier than a comparison with Polars. Two copies of one build differ by 0.5% on the mean of
   the 22 queries and by up to 6% on one query, so a smaller difference on one query means nothing.
@@ -611,3 +612,28 @@ Grouping 30 million rows of a file by a sorted key takes 848 MiB, against 833: a
 - `import platelet` takes 6.5 ms on Linux under emulation, as before. Under load the guard measured 18.
 - **One place to trap per function.** `small_cc.py` lets all checks of a function share a call that never returns, which names the check but not the line; `PLATELET_SYMBOLS=1` keeps the lines. The Linux x86-64 wheel goes
   from 2,197,243 to 2,102,811 bytes, and the library on macOS from 4,271,984 to 3,923,056. Measured alone, this saves 72 KB of the 94.
+
+### Folders that choose files
+
+`bench/hive.py`, lineitem at SF 1 in one file for each month (84) or day (2,526), files in the page cache. Warm medians in ms of three rounds of five runs, with the time to find the files.
+
+| | files read | platelet | Polars | ratio |
+|---|--:|--:|--:|--:|
+| all | 84 of 84 | 11.1 | 18.6 | 0.59 |
+| all, grouped by year and month | 84 of 84 | 7.4 | 13.7 | 0.54 |
+| all, `hive_partitioning=False` | 84 | 11.4 | 18.5 | 0.62 |
+| one year | 12 of 84 | 3.4 | 5.6 | 0.61 |
+| one month | 1 of 84 | 2.1 | 3.4 | 0.63 |
+| the same month, by a date in the files | 84 | 3.7 | 5.3 | 0.71 |
+| a condition on folders and rows | 13 of 84 | 3.9 | 7.6 | 0.52 |
+| nothing | 0 of 84 | 1.6 | 2.2 | 0.72 |
+| one day | 1 of 2,526 | 45.2 | 48.4 | 0.93 |
+| all days | 2,526 of 2,526 | 97.1 | 111.7 | 0.87 |
+
+Leaving files out saves less than one might think where the statistics of row groups do the same and footers are in memory: 2.1 ms against 3.7. With thousands of files the time goes to the
+system, which lists the folders: 43 of the 49 ms of CPU that `scan_parquet` takes for 2,526 of them. The types, the filter and the one file come to about 3 ms.
+
+Other scans are as fast as before, by `bench/ab.py` against 0.2.0: PDS-H at SF 1 0.994, 25 core queries 1.007, peak memory 0.98 and 0.99. `spike` showed 1.19 and `j4` 1.18 in that run, and 1.00 and 1.04
+when repeated with nine rounds of nine runs. The Linux x86-64 wheel went from 2,160,394 to 2,173,994 bytes.
+
+On top of contracts and Blood 0.0.24, against that branch alone: PDS-H at SF 1 1.008, 25 core queries 0.997, peak memory 0.98 and 1.00, and the table above comes out the same within 0.05. The wheel has 2,115,263 bytes.

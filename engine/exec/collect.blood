@@ -16,7 +16,10 @@ fn list_frames(nodes: [Node], mut out: Vec<u64>) {
         if n is .Plan { nodes: inner, .. } { list_frames(inner, mut out) }
         if n is .Call { name, args, options } {
             if name == "frame" && options.len() == 1 { if options[0] is .Int(h) { if !out.contains(h.to_u64()) { out.push(h.to_u64()) } } }
-            if name == "scan_parquet" || name == "scan_csv" { for a in args { if a is .Value(.Int(h)) { if !out.contains(h.to_u64()) { out.push(h.to_u64()) } } } }
+            if name == "scan_parquet" || name == "scan_csv" {
+                for a in args { if a is .Value(.Int(h)) { if !out.contains(h.to_u64()) { out.push(h.to_u64()) } } }
+                for o in options { if o is .Int(h) { if !out.contains(h.to_u64()) { out.push(h.to_u64()) } } }
+            }
             list_frames(args, mut out)
         }
     }
@@ -64,16 +67,20 @@ fn start(n: Node, mut st: Store) -> Flow needs { base.Caller } fails { base.Erro
         if name == "frame" {
             if options.len() != 1 { fail garbled() }
             let .Int(h) = options[0] else { fail garbled() }
-            for g in st.frames { if g.handle == h.to_u64() { return from_given(g.clone(), mut st) } }
-            fail base.broken("a plan refers to a frame that is gone")
+            return from_handle(h.to_u64(), mut st)?
         }
         if name == "shared" { return from_shared(options, st)? }
     }
     let file = file_of(n)?
     let Schema { fields, .. } = Schema.decode(file.schema)?
+    if file.frame is .Some(h) { file.paths = [paths_of(file, h, fields, mut st)?] }
     let f = Flow.new(if st.dry { .Nothing } else { file.kind }, Columns.of(move fields), Rel.none())
     f.file = move file
     f
+}
+fn from_handle(h: u64, mut st: Store) -> Flow needs { base.Caller } fails { base.Error } {
+    for g in st.frames { if g.handle == h { return from_given(g.clone(), mut st) } }
+    fail base.broken("a plan refers to a frame that is gone")
 }
 fn from_given(move g: Given, mut st: Store) -> Flow needs { base.Caller } {
     let width = g.fields.len()

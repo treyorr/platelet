@@ -10,8 +10,11 @@ It is the parts of the Polars API that analytical queries are made of, under the
 **Input** `DataFrame(dict)` `scan_parquet` `scan_csv` `read_parquet` `read_csv` `from_arrow` (a table of any library that hands out Arrow streams, such as
 pyarrow, Polars and DuckDB)
 
-`scan_parquet` and `scan_csv` take a path, a path with wildcards (`"logs/**/*.parquet"`), the bytes of a file, an open file, or a list of these. Many files are
+`scan_parquet` and `scan_csv` take a path, a path with wildcards (`"logs/**/*.parquet"`), for Parquet a folder, the bytes of a file, an open file, or a list of these. Many files are
 read one after another as if they were one, a piece at a time, and need the same columns.
+
+Folders such as `sales/year=2026/month=1` become the columns `year` and `month` of `scan_parquet("sales")`, and a filter on them leaves files out without opening them. `explain()` shows it: `4 of 84 files`. `hive_schema={"month": pl.String}` sets types that would be inferred, and `hive_partitioning=True` does the
+same for a path with wildcards, a file or a list. There is no function that writes such folders: write a file for each key, as [here](start.md#folders-that-name-columns).
 
 **Expressions** `col` (also `col.name`) `lit` `when` `len` `concat` `coalesce`, `sum` `mean` `min` `max` of one column name, operators, and `not_` `alias` `cast` `sum` `mean` `min` `max` `count` `n_unique` `unique` `filter` (inside an aggregate) `std` `var` `median` `quantile` `first`
 `last` `is_null` `is_not_null` `is_nan` `is_in` `is_between` `fill_null` `fill_nan` `abs` `round` `clip` `over` `shift` `diff` `pct_change` `forward_fill` `backward_fill` `cum_sum` `cum_min` `cum_max` `cum_count` `rolling_sum` `rolling_mean` `rolling_min` `rolling_max` `rank`

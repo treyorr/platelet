@@ -330,8 +330,11 @@ def test_os_errors_say_which_and_where(pl, tmp_path):
     with pytest.raises(FileNotFoundError) as e:
         pl.scan_parquet(tmp_path / "none")
     assert (e.value.errno, e.value.filename) == (errno.ENOENT, str(tmp_path / "none"))
+    with pytest.raises(FileNotFoundError) as e:
+        pl.scan_parquet(tmp_path)  # a folder is a source, but this one is empty
+    assert (e.value.errno, e.value.filename) == (errno.ENOENT, str(tmp_path))
     with pytest.raises(IsADirectoryError) as e:
-        pl.scan_parquet(tmp_path)
+        pl.scan_csv(tmp_path)
     assert (e.value.errno, e.value.filename) == (errno.EISDIR, str(tmp_path))
 
 

@@ -230,7 +230,7 @@ be filtered out later in the batch, or `when` may choose another branch.
 scan(source: [u8]) -> Schema needs F, C !                  the schema of a file; source is one node
 check(schema: [u8], step: [u8]) -> Vec<u8> needs F, T, C !      the schema after a step; reads no file and starts no worker
 frames(plan: [u8]) -> Vec<u64> !                        the handles in a plan
-explain(plan: [u8], given: [Given]) -> str needs F, T, C !      how it would run; reads nothing either
+explain(plan: [u8], given: [Given], cols: [ColumnView]) -> str needs F, T, C !      how it would run; reads no file either
 collect(plan: [u8], given: [Given], cols: [ColumnView]) -> Made needs F, T, C !
 struct Given { handle, fields: Vec<Field>, rows: Vec<u64>, at, full }            a frame; its columns are cols[at..], and it keeps `full` rows alive
 struct Made { fields: Vec<Field>, rel: Rel, tables: Vec<Table>, counts: Vec<u64> }                   a result, whose columns lie in `tables` or are still those of a frame.
@@ -249,6 +249,7 @@ Rel      rows made of parts of those tables, side by side
 Program  expressions over the columns of an input, each operation once
 early    a plan with its filters moved to where rows come from
 lighten  tests one side of a join for the keys of the other
+Paths    what the folders of a scan's files say, one row for each file; tests on it alone choose the files before they are opened
 arrange  that for a plan and all in it, with marks around what it has twice
 Flow     a source (rows in memory or a File), a program, the tests its rows must pass, and what each column of the frame is made of
 settle   runs a flow and leaves one that reads what came out
@@ -277,7 +278,8 @@ What Python writes and `exec/functions.blood` answers. Arguments are nodes; what
 
 ```
 sources   scan_parquet(files.. )   frame(; handle)   scan_csv(files.. ; separator, has_header, null_values.. )      a file is a path as Bytes, or
-          the handle of a frame of one UInt8 column that has its bytes
+          the handle of a frame of one UInt8 column that has its bytes. Then the schema, and for
+          scan_parquet the handle of a frame with a row for each file, whose columns the scan has too
 
 steps     filter(predicate..)                 select(expr..)                 with_columns(expr..)
           group_by(key.., aggregate..; number of keys)

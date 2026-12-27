@@ -71,6 +71,7 @@ The query runs when the data is needed: by `collect()`, by `rows()` or `to_dict(
 
 - a path,
 - a path with wildcards, such as `"logs/**/*.parquet"`,
+- a folder of Parquet files,
 - the bytes of a file (`bytes`, `bytearray` or `memoryview`),
 - an open file,
 - or a list of these.
@@ -118,6 +119,30 @@ pl.scan_parquet(data).select(pl.len()).collect().item()
 ```
 2
 ```
+
+### Folders that name columns
+
+Large tables often come as folders such as `year=2026/month=1`. Pass the outermost folder, and `year` and `month` are columns. A filter on them leaves out
+whole files, which are never opened. `explain()` says how many are left:
+
+```python
+import os
+
+for (city,) in trips.select("city").unique().rows():
+    os.makedirs(f"trips/city={city}")
+    trips.filter(pl.col("city") == city).drop("city").write_parquet(f"trips/city={city}/part.parquet")
+
+oslo = pl.scan_parquet("trips").filter(pl.col("city") == "Oslo")
+print(oslo.explain())
+```
+
+```
+scan_parquet trips/city=Lima/part.parquet and 2 more: all 2 columns, 1 of 3 files
+filter ("city" == "Oslo")
+```
+
+The types come from the names of all folders: `month=01` is a number. `hive_schema` gives others, as in `pl.scan_parquet("stores", hive_schema={"zip": pl.String})`.
+For a path with wildcards or a list of files, add `hive_partitioning=True`. Files and folders whose names begin with `_` or `.` are skipped. Other names in the folder have to be Parquet files.
 
 ## Write files
 

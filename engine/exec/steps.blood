@@ -78,6 +78,7 @@ fn filter(mut f: Flow, mut st: Store, args: [Node]) needs { std.sys.Fs, std.task
         }
         add_tests(mut f, c.op)
     }
+    if f.file.paths.len() > 0 { add_told(mut f, nodes)? }
 }
 /// Every part of an `&` is a test of its own.
 fn add_tests(mut f: Flow, op: u64) {

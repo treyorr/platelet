@@ -7,7 +7,7 @@ import polars
 import pyarrow as pa
 import pytest
 
-import cases_errors, cases_exprs, cases_frames, cases_io, cases_large  # noqa: E401, F401 (they fill CASES)
+import cases_errors, cases_exprs, cases_frames, cases_hive, cases_io, cases_large  # noqa: E401, F401 (they fill CASES)
 import fuzz
 from compare import Mismatch, compare, compare_values, to_table
 from harness import CASES, Case, Library, Outcome, Polars, judge, missing_feature, reference

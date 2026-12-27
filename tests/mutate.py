@@ -34,6 +34,25 @@ class Mutation(NamedTuple):
 HASHED = "// Rows are grouped by the hash instead of the keys."
 
 MUTATIONS = [
+    Mutation("paths_kept", "files that a filter rules out by their folders are opened all the same",
+             "if ours.len() == 0 { return out }", "if ours.len() < DEAD { return out }"),
+    Mutation("paths_rows", "after some files are left out, the others get the folders of the first ones",
+             "out.file.paths[0].rows = move picks", "let _ = move picks"),
+    Mutation("paths_dict", "what a filter found for the folder of one file holds for the next one",
+             "codes: t.zeros.view_of()[0..rows], dict: file + 1", "codes: t.zeros.view_of()[0..rows], dict: 1"),
+    Mutation("paths_null", "a null among the folders is whatever lies in its place",
+             "let null = v.values.nulls && !base.has(v.values.valid, file)", "let null = false"),
+    Mutation("paths_implied", "a condition on folders and rows leaves out no files",
+             "if f.file.paths.len() > 0 { add_told(mut f, nodes)? }", ""),
+    Mutation("paths_bounds", "row groups are skipped by a column of the file that the folders replace",
+             "[base.Bound { column: files.told.own(b.column), ..b.clone() } for b in g.filter.bounds if files.told.own(b.column) != DEAD]",
+             "[b.clone() for b in g.filter.bounds if files.told.own(b.column) != DEAD]"),
+    Mutation("paths_valued", "a column that only counts for its nulls is mistaken for its neighbour, for the folders have one too",
+             "[g.valued[i] for i in 0..g.columns.len() if !p.told[g.columns[i]]]", "g.valued.clone()"),
+    Mutation("paths_asked", "the pages of a single file are opened ahead for the columns of its folders too",
+             "[g.asked[i] for i in 0..g.asked.len() if s.files[0].told.own(i) != DEAD]", "g.asked.clone()"),
+    Mutation("paths_shown", "explain counts all files as read",
+             'if name == "filter" { left = f.choose(st).file.names.len() }', ""),
     Mutation("outer_push", "a filter moves to the side of a join that may have found nothing",
              "if inner && !j.join.once_right && only_reads(now, theirs)", "if !j.join.once_right && only_reads(now, theirs)"),
     Mutation("window_push", "a filter moves in front of a step that sees several rows",
@@ -545,6 +564,8 @@ def suite(copy: Path, *options, part="") -> tuple[list[str], str]:
     (copy / f"suite{part}.log").write_text(run.stdout)
     failed = [line.split(" ", 1)[1].split("] - ")[0].strip() for line in run.stdout.splitlines() if line.startswith(("FAILED ", "ERROR "))]
     failed = [f + "]" if "[" in f and not f.endswith("]") else f.split(" - ")[0] for f in failed]
+    if run.returncode == 1 and not failed:  # conftest.py ends a run that is stuck with this number, too
+        return [], "gets stuck"
     if run.returncode in (0, 1):
         return failed, ""
     return failed, f"crashes (exit {run.returncode})" if run.returncode < 0 else f"pytest exit {run.returncode}"

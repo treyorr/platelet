@@ -97,8 +97,9 @@ def encode_schema(schema: dict[str, DataType]) -> bytes:
     """`Schema.encode` in engine/exec/decode.blood."""
     out = [b"\0", len(schema).to_bytes(4, "little")]
     for name, ty in schema.items():
-        out.append(bytes([NAMES.index(ty.name)]))
-        for text in (name, repr(ty), ty.note):
+        known = ty.name in NAMES
+        out.append(bytes([NAMES.index(ty.name) if known else len(NAMES)]))
+        for text in (name, repr(ty), ty.note if known else ty.name):
             try:
                 b = text.encode()
             except UnicodeEncodeError:

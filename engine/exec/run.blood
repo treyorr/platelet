@@ -101,19 +101,20 @@ fn prepare(g: Stage, s: Input, from: u64, to: u64, mut opened: Vec<parquet.Opene
     if !(s.kind is .Parquet) || s.files[0].names.len() != 1 || !s.files[0].parquet[0].shares_pages() { return }
     let src = s.files[0].sources[0]
     opened.push(parquet.Opened.of(s.files[0].parquet[0]))
+    let asked: Vec<bool> = [g.asked[i] for i in 0..g.asked.len() if s.files[0].told.own(i) != DEAD]
     let some = false
     let rest = false
-    for a in g.asked {
+    for a in asked {
         some = some || a
         rest = rest || !a
     }
     if some && rest {
-        s.files[0].parquet[0].open_pages(src, mut opened[0], g.asked, from, to, [])?
+        s.files[0].parquet[0].open_pages(src, mut opened[0], asked, from, to, [])?
         let q = base.Queue.of(to - from)
         let t = s.with(opened)
         marks = base.in_order(std.tasks.run_workers(q.width()) { _ => mark_worker(g, t, from, q) })?
     }
-    let all: Vec<bool> = [true for _ in g.asked]
+    let all: Vec<bool> = [true for _ in asked]
     s.files[0].parquet[0].open_pages(src, mut opened[0], all, from, to, marks)?
 }
 fn mark_worker(g: Stage, s: Input, first: u64, q: base.Queue) -> base.Lot<Vec<u64>> needs { std.sys.Fs, base.Caller } {
