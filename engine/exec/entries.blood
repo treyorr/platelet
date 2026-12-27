@@ -39,7 +39,7 @@ fn lane_in(s: Input, c: Cursor, m: Machine, lane: u64) -> base.Lane from { s, c,
 /// Narrows the rows that count to those that pass test `t`, if it can be done by entry.
 fn by_entry(g: Stage, s: Input, t: u64, mut c: Cursor, mut m: Machine) -> bool needs { std.sys.Fs } fails { base.Error } {
     let .Some(x) = g.alone[t] else { return false }
-    load(g, s, x, mut c, mut m)?
+    load(s, x, mut c, mut m)?
     let dict = c.lane(s, x).dict
     if !(c.lane(s, x).held is .Codes) { return false }
     if m.answers[t].dict != dict {

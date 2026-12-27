@@ -230,7 +230,7 @@ pub fn lookup<K: Key + std.Copy + std.Storable>(s: Hold<K>, move sides: Vec<Held
     }
     let q = base.Queue.of(count)
     let twice = Atomic.new(false)
-    let made = base.in_order(std.tasks.run_workers(q.width()) { _ => shard_worker<K>(ix, count, sides, dealt, begins, s.need, twice, q) })?
+    let made = base.in_order(std.tasks.run_workers(q.width()) { _ => shard_worker<K>(ix, sides, dealt, begins, s.need, twice, q) })?
     for m in move made {
         let (shard, once) = move m
         ix.unique = ix.unique && once
@@ -306,7 +306,7 @@ fn deal<K: std.Copy>(keys: [K], at: [u32], to: [u16], mut next: [u32], mut out: 
     }
 }
 
-fn shard_worker<K: Key + std.Copy + std.Storable>(ix: Lookup<K>, count: u64, sides: [Held<K>], dealt: [Dealt<K>], begins: [u64], need: Need, twice: Atomic<bool>, q: base.Queue) -> base.Lot<(Shard<K>, bool)> needs { base.Caller } {
+fn shard_worker<K: Key + std.Copy + std.Storable>(ix: Lookup<K>, sides: [Held<K>], dealt: [Dealt<K>], begins: [u64], need: Need, twice: Atomic<bool>, q: base.Queue) -> base.Lot<(Shard<K>, bool)> needs { base.Caller } {
     let out = base.Lot.new<(Shard<K>, bool)>()
     let spots: Vec<u32> = []
     while q.take() is .Some(p) {

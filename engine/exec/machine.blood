@@ -106,7 +106,7 @@ fn Machine.begin(mut m: Machine, rows: u64) {
 /// The rows that count, as a lane has them.
 fn Machine.chosen(m: Machine) -> [u64] from { m } { m.sel.view_of()[0..if m.kept < m.rows { base.words(m.rows) } else { 0 }] }
 
-fn load(g: Stage, s: Input, lane: u64, mut c: Cursor, mut m: Machine) needs { std.sys.Fs } fails { base.Error } {
+fn load(s: Input, lane: u64, mut c: Cursor, mut m: Machine) needs { std.sys.Fs } fails { base.Error } {
     if m.loaded[lane] { return }
     c.load(s, lane)?
     m.loaded[lane] = true
@@ -116,7 +116,7 @@ fn load(g: Stage, s: Input, lane: u64, mut c: Cursor, mut m: Machine) needs { st
 fn compute(g: Stage, s: Input, ops: [u64], mut c: Cursor, mut m: Machine) needs { std.sys.Fs } fails { base.Error } {
     for i in ops {
         if m.slots[i].turn == m.turn { continue }
-        if g.prog.ops[i].act is .Lane(x) { load(g, s, g.place[x], mut c, mut m)? }
+        if g.prog.ops[i].act is .Lane(x) { load(s, g.place[x], mut c, mut m)? }
         let r = std.mem.replace(mut m.slots[i].r, base.Register.new())
         let bad = std.mem.replace(mut m.slots[i].bad, scalar.Bad.new())
         let seeker = std.mem.replace(mut m.seeker, rows.Seeker.new())

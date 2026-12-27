@@ -154,7 +154,7 @@ def test_repr_and_explain_never_run_the_query(pl):
 
 def test_explain_says_what_holds_all_rows(pl):
     f, a = pl.from_arrow(pa.table({"a": [1, 2], "b": [1, 2]})), pl.col("a")
-    holds = [f.sort("a"), f.unique(), f.with_columns(a - a.mean()), f.select(a.shift(1)), f.filter(a.rank() < 2), f.group_by("b").agg(a.median())]
+    holds = [f.sort("a"), f.unique(), f.with_columns(a - a.mean()), f.select(a.shift(1)), f.filter(a.rank() < 2), f.group_by("b").agg(a.median()), f.tail(1)]
     streams = [f.select(a.sum()), f.filter(a > 1), f.with_columns(a + 1), f.group_by("b").agg(a.mean()), f.head(1)]
     for q in holds:
         assert "holds all rows" in q.explain(), q.explain()

@@ -262,15 +262,15 @@ fn compare(mut p: Program, op: base.Compare, shown: str, x: Val, y: Val) -> Val 
             }
         }
     }
-    if a.lit is .Some(l) { a = if b.lit is .None { beside_compared(mut p, l, b, y, x, shown)? } else { typed(mut p, a)? } }
-    if b.lit is .Some(l) { b = beside_compared(mut p, l, a, x, y, shown)? }
+    if a.lit is .Some(l) { a = if b.lit is .None { beside_compared(mut p, l, b, y, x)? } else { typed(mut p, a)? } }
+    if b.lit is .Some(l) { b = beside_compared(mut p, l, a, x, y)? }
     let same = (a.ty == b.ty && (a.note == "") == (b.note == "")) || (is_number(a.ty) && is_number(b.ty))
     if !same { fail no_compare(x, y) }
     if a.ty != b.ty && is_int(a.ty) && is_int(b.ty) && wider(a.ty, b.ty) is .None { fail no_compare(x, y) }
     let key = shown
     kernel(mut p, key, shown, .Compare(op), [a, b], .Boolean, "")
 }
-fn beside_compared(mut p: Program, l: base.Literal, v: Val, x: Val, y: Val, shown: str) -> Val fails { base.Error } {
+fn beside_compared(mut p: Program, l: base.Literal, v: Val, x: Val, y: Val) -> Val fails { base.Error } {
     let (ty, _) = own_type(l)?
     if is_number(ty) && is_number(v.ty) {
         if ty is .Float64 && is_int(v.ty) { return typed(mut p, literal_value(l))? }
@@ -367,7 +367,7 @@ fn lower_call(mut p: Program, g: Function, vals: Vec<Val>, options: [base.Litera
         },
         .And | .Or => {
             let and = g.role is .And
-            let both = pair_up(mut p, vals, shown)?
+            let both = pair_up(mut p, vals)?
             let (a, b) = (both[0].clone(), both[1].clone())
             if a.ty is .Boolean && b.ty is .Boolean { return kernel(mut p, shown, shown, if and { .And } else { .Or }, [a, b], .Boolean, "") }
             let ty: Option<base.Type> = if is_int(a.ty) && is_int(b.ty) { wider(a.ty, b.ty) } else { .None }
@@ -442,7 +442,7 @@ fn choose(mut p: Program, shown: str, args: [Val]) -> Val {
     kernel(mut p, "when", shown, .When, args, last.ty, last.note)
 }
 /// Gives a literal the type of the other side, if it can have it.
-fn pair_up(mut p: Program, vals: [Val], shown: str) -> Vec<Val> fails { base.Error } {
+fn pair_up(mut p: Program, vals: [Val]) -> Vec<Val> fails { base.Error } {
     let out: Vec<Val> = []
     for i in 0..2u64 {
         if vals[i].lit is .Some(l) {

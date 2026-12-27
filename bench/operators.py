@@ -16,7 +16,8 @@ from pathlib import Path
 
 import numpy as np
 
-ROOT = Path(__file__).parent.parent
+from common import ROOT, library
+
 sys.path.insert(0, str(ROOT / "tests"))
 CHECKED = 300_000
 
@@ -60,16 +61,6 @@ def cases(pl, t):
         "unique": t.select("many").unique("many", keep="first", **({"maintain_order": True} if pl.__name__ == "polars" else {})),
     }
     return out
-
-
-def library(name):
-    if name == "platelet":
-        from harness import import_platelet
-
-        return import_platelet()
-    import polars
-
-    return polars
 
 
 def collect(pl, query):

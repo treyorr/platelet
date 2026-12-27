@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from struct import unpack_from
+
+from ._plan import _DAY, _EPOCH, _US
 
 ROWS, COLUMNS, WIDTH = 10, 12, 32
 OPERATORS = {"add": "+", "sub": "-", "mul": "*", "truediv": "/", "floordiv": "//", "mod": "%", "eq": "==", "ne": "!=", "lt": "<",
@@ -57,10 +59,10 @@ class _Reader:
         if kind == 2:
             return str(n)
         if kind == 6:
-            return repr(date.fromordinal(n + date(1970, 1, 1).toordinal())) if -719162 <= n <= 2932896 else f"<day {n}>"
+            return repr(date.fromordinal(n + _DAY)) if -719162 <= n <= 2932896 else f"<day {n}>"
         if kind == 7:
             zone = self.text().decode()
-            return f"{datetime(1970, 1, 1) + timedelta(microseconds=n)}{' ' * bool(zone)}{zone}"
+            return f"{_EPOCH + n * _US}{' ' * bool(zone)}{zone}"
         return repr(timedelta(microseconds=n))
 
 

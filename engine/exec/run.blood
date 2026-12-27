@@ -10,7 +10,7 @@ fn select(g: Stage, s: Input, mut c: Cursor, mut m: Machine) needs { std.sys.Fs 
         for op in ops {
             if op is .Leaf(l) {
                 let lane = g.filter.leaves[l].lane
-                load(g, s, lane, mut c, mut m)?
+                load(s, lane, mut c, mut m)?
                 test_leaf(c.lane(s, lane), g.filter.leaves[l], mut m.verdicts[l], mut m.scratch, mut m.masks.slice_mut(depth * nw, depth * nw + nw))
                 depth += 1
             } else {
@@ -64,7 +64,7 @@ fn run_unit<W, P, S: base.Sink<W, P>>(g: Stage, s: Input, sink: S, unit: u64, ma
         if m.kept == 0 { continue }
         compute(g, s, g.rest, mut c, mut m)?
         for e in g.outs {
-            if g.prog.ops[e.op].act is .Lane(x) { load(g, s, g.place[x], mut c, mut m)? }
+            if g.prog.ops[e.op].act is .Lane(x) { load(s, g.place[x], mut c, mut m)? }
             else { no_bad(g, s, c, m, e.op)? }
         }
         let lanes: Vec<base.Lane> = [emitted(g, s, c, m, e) for e in g.outs]
