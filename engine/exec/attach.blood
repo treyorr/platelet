@@ -11,7 +11,7 @@ fn attach(mut f: Flow, mut g: Flow, mut st: Store, j: Joined, args: [Node], want
     if ours.rows >= theirs.rows {
         if f.settled() { return false }
         let .Some(row) = looked_up(mut f, mut g, mut st, j, args, false)? else { return false }
-        let far = far_columns(mut f, g, row)
+        let far = far_columns(mut f, g, row, how is .Inner)
         let ops = f.ops.clone()
         for i in j.right { ops.push(far[i]) }
         return joined(mut f, move ops, j, want)
@@ -19,7 +19,7 @@ fn attach(mut f: Flow, mut g: Flow, mut st: Store, j: Joined, args: [Node], want
     // Rows come in the order of the larger side.
     if !loose || !(how is .Inner) || g.settled() || j.once_right { return false }
     let .Some(row) = looked_up(mut g, mut f, mut st, j, args, true)? else { return false }
-    let ops = far_columns(mut g, f, row)
+    let ops = far_columns(mut g, f, row, true)
     for i in j.right { ops.push(g.ops[i]) }
     std.mem.swap(mut f, mut g)
     joined(mut f, move ops, j, want)
@@ -68,8 +68,8 @@ fn looked_up(mut f: Flow, mut g: Flow, mut st: Store, j: Joined, args: [Node], s
     }
     .Some(f.prog.seek(index, mine))
 }
-/// The columns of `g`, whose rows are in memory, as operations of `f`.
-fn far_columns(mut f: Flow, g: Flow, row: u64) -> Vec<u64> {
+/// The columns of `g`, whose rows are in memory, as operations of `f`. `every`: no row that comes that far has none in `g`.
+fn far_columns(mut f: Flow, g: Flow, row: u64, every: bool) -> Vec<u64> {
     let first = f.beside.len()
     let ops: Vec<u64> = []
     for i in 0..g.ops.len() {
@@ -78,8 +78,77 @@ fn far_columns(mut f: Flow, g: Flow, row: u64) -> Vec<u64> {
             continue
         }
         let at = g.rel.cols[g.lane_at(g.ops[i])]
-        ops.push(f.prog.far(row, first + at.shelf, at.column, g.cols.fields[i]))
+        ops.push(f.prog.far(row, every, first + at.shelf, at.column, g.cols.fields[i]))
     }
     for p in g.rel.parts { f.beside.push(p.clone()) }
     ops
+}
+
+/// Columns that a flow looks up, and that needn't be copied when its rows are held: `row` is the operation that finds their rows, and `columns` which of the flow's they are.
+struct Apart { row: u64, columns: Vec<u64> }
+/// Those of `live` for which a list of row numbers is shorter than their values: texts, or several from the same row.
+@inline(never)
+fn Flow.apart(f: Flow, live: [u64]) -> Vec<Apart> {
+    let out: Vec<Apart> = []
+    for i in live {
+        let .Far { place, .. } = f.prog.ops[f.ops[i]].act else { continue }
+        let .Place { row, .. } = f.prog.ops[place].act else { continue }
+        if f.prog.ops[f.ops[i]].ty != f.cols.fields[i].ty { continue }
+        let known = false
+        for a in mut out {
+            if a.row != row { continue }
+            a.columns.push(i)
+            known = true
+        }
+        if !known { out.push(Apart { row, columns: [i] }) }
+    }
+    [a.clone() for a in out if a.columns.len() > 1 || f.cols.fields[a.columns[0]].ty.kind() is .Text]
+}
+/// Holds the rows of a flow, but of the columns in `apart` only which rows they are from.
+@inline(never)
+fn settle_apart(mut f: Flow, mut st: Store, live: [u64], apart: [Apart], limit: u64) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let near: Vec<u64> = []
+    for i in live {
+        let gone = false
+        for a in apart { gone = gone || a.columns.contains(i) }
+        if !gone { near.push(i) }
+    }
+    let outs = f.emits(near)
+    let fields = f.fields(near)
+    for a in apart {
+        outs.push(Emit { op: f.prog.add("row ${a.row}", silent(.Row { row: a.row }, .UInt32)), ty: .UInt32, nulls: false })
+        fields.push(base.Field.of("", .UInt32))
+    }
+    let all = st.add(keep(f, st, outs, fields, limit)?)
+    let rel = Rel { rows: all.count(), parts: [], cols: [base.Spot { shelf: 0, column: 0 } for _ in live] }
+    for k in 0..live.len() { for c in 0..near.len() { if near[c] == live[k] { rel.cols[k] = base.Spot { shelf: 0, column: c } } } }
+    let lists: Vec<u64> = []
+    for a in 0..apart.len() {
+        let list = numbers_of(st, all, near.len() + a, rel.rows)
+        lists.push(st.list(move list))
+    }
+    // The numbers are in the lists now.
+    let owner = st.tables.len() - 1
+    for b in mut st.tables[owner].blocks { b.cols.truncate(near.len()) }
+    st.tables[owner].fields.truncate(near.len())
+    rel.parts.push(Part { width: near.len(), rows: all.rows.clone(), pieces: [Piece { owner, at: i, from: 0 } for i in 0..near.len() * all.rows.len()], picked: .None })
+    for a in 0..apart.len() {
+        // Parts that the row numbers go through a list of their own to.
+        let known: Vec<(u64, u64)> = []
+        for i in apart[a].columns {
+            let .Far { part, column, .. } = f.prog.ops[f.ops[i]].act else { fail garbled() }
+            let shelf: Option<u64> = .None
+            for k in known { if k.0 == part { shelf = .Some(k.1) } }
+            if shelf is .None {
+                let one = Rel { rows: 0, parts: [f.beside[part].clone()], cols: [] }
+                if f.beside[part].picked is .Some(_) { one.pick(mut st, st.picks[lists[a]].clone()) } else { one.parts[0].picked = .Some(lists[a]) }
+                shelf = .Some(rel.parts.len())
+                known.push((part, rel.parts.len()))
+                for p in move one.parts { rel.parts.push(move p) }
+            }
+            for k in 0..live.len() { if live[k] == i { rel.cols[k] = base.Spot { shelf: shelf ?? 0, column } } }
+        }
+    }
+    f.rel = move rel
+    f.rel.tidy()
 }

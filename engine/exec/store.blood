@@ -98,6 +98,7 @@ fn Used.flow(mut u: Used, f: Flow) {
     u.parts(f.rel.parts)
     u.parts(f.beside)
     for p in f.file.paths { u.parts(p.rel.parts) }
+    for n in f.numbers { if n.list >= u.since.picks { u.picks[n.list - u.since.picks] = true } }
     // Operations that nothing asks for any more never run.
     let roots: Vec<u64> = f.tests.clone()
     for o in f.ops { if o != DEAD { roots.push(o) } }

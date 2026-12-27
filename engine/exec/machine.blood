@@ -171,7 +171,13 @@ fn fill(g: Stage, s: Input, c: Cursor, m: Machine, i: u64, mut r: base.Register,
                 for w in 0..base.words(n) { r.words[w] = if lost { ~marks[w] & base.low_bits(n - w * 64) } else { marks[w] } }
             } else { mark_met(m.slots[row].r.codes.view_of()[0..n], lost, mut r.words) }
         },
-        .Place { row, part } => base.find(s.beside[part], m.slots[row].r.codes.view_of()[0..n], mut r),
+        .Row { row } => {
+            base.grow(mut r.words, n, 0)
+            r.rows = n
+            r.nulls = false
+            for k in 0..n { r.words[k] = m.slots[row].r.codes[k].to_u64() }
+        },
+        .Place { row, part, .. } => base.find(s.beside[part], m.slots[row].r.codes.view_of()[0..n], mut r),
         .Far { place, part, column } => base.fetch(s.beside[part], column, m.slots[place].r, mut r),
     }
 }
