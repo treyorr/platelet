@@ -10,7 +10,7 @@
  * What doesn't fit goes to a file. The engine says of a block that it has finished it (`plc_rest`): it will only be read from then on. Once more is
  * in use than the budget, the oldest of these are written to the file, which then takes the place of their pages, at the same address. Nobody
  * who reads them has to know: the kernel reads pages back when they are touched, and drops them when it needs the memory. If that isn't enough, new
- * blocks are pages of the file from the start. So every operator works on more than the memory holds, and does what it always does.
+ * blocks are pages of files from the start. So every operator works on more than the memory holds, and does what it always does.
  *
  * There may be a limit on what is in use. `malloc` never refuses because of it: a query asks between batches, and gives up in good order.
  *
@@ -46,13 +46,14 @@
 
 enum {
     LARGE = 1 << 17,   /* bytes; the C library has the rest */
-    HUGE = 1 << 20,    /* from here on a new block may be pages of the file */
+    HUGE = 1 << 20,    /* from here on a new block may be pages of a file */
     CLASSES = 80,      /* four sizes for every power of two, up to 128 GiB */
     SLOTS = 1 << 16
 };
 static const size_t MOST = (size_t)1 << 36;
 static const off_t FILE_MOST = (off_t)1 << 43;
 static const uint64_t IDLE = 1000000000ull, STALE = 10000000000ull;
+static const uint64_t SPARE = 1 << 26;  /* of the disk stays free for everybody else */
 
 /* Every block that we got from the system, by address, in a table with open addressing. */
 typedef struct {
@@ -62,7 +63,7 @@ typedef struct {
     int32_t next;      /* 1 + the slot of the next one in the list, if the block was freed or rests */
     int32_t prev;      /* the same for the one before, if it rests */
     int32_t state;
-    uint32_t file;     /* which file has it, if FILED: a child of fork has another one than its parent */
+    uint32_t file;     /* which file has it, if FILED: a child of fork has another one than its parent. 0: one for itself */
     off_t place;       /* and where */
     size_t span;       /* and how many bytes of it */
     uint32_t forks;    /* how often the process had forked when the pages were new */
@@ -95,7 +96,7 @@ static int waiting, forked;           /* whether `cool` is going to run, and whe
 
 #ifdef __APPLE__
 static const size_t PAGE = 1 << 14;
-static const uint64_t SPARE = 1 << 30;
+
 static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
 static void lock_pool(void) { os_unfair_lock_lock(&lock); }
 static void unlock_pool(void) { os_unfair_lock_unlock(&lock); }
@@ -115,7 +116,7 @@ static void release_pages(void *p, size_t n, int shared) {
 }
 static void reclaim_pages(void *p, size_t n) { tell(p, n, MADV_FREE_REUSE); }
 #else
-static const uint64_t SPARE = 1 << 26;
+
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static void lock_pool(void) { pthread_mutex_lock(&lock); }
 static void unlock_pool(void) { pthread_mutex_unlock(&lock); }
@@ -431,10 +432,10 @@ static size_t allowed(void) {
     return budget;
 }
 
-/* The file, which is made when it is first needed, with the lock. It has no name, so that nothing is left when the process ends in any way. */
-static int open_file(void) {
-    if (file >= 0) return 1;
-    if (folder && !*folder) return 0;
+/* A file of `size` bytes, or -1. It has no name, so that nothing is left when the process ends in any way. With `solid` it has its place on the disk
+ * already, and otherwise it is one hole. It reads `folder`, so it is called with the lock. */
+static int new_file(off_t size, int solid) {
+    if (folder && !*folder) return -1;
     const char *in = folder, *tmp = getenv("TMPDIR");
     char name[4096];
     if (!in) {
@@ -444,24 +445,29 @@ static int open_file(void) {
         if (!statfs(in, &fs) && fs.f_type == 0x01021994) in = "/var/tmp";  /* a tmpfs, which is memory */
 #endif
     }
-    if (snprintf(name, sizeof name, "%s/platelet-XXXXXX", in) >= (int)sizeof name) return 0;
-    file = mkstemp(name);
-    if (file < 0) return 0;
+    if (snprintf(name, sizeof name, "%s/platelet-XXXXXX", in) >= (int)sizeof name) return -1;
+    int f = mkstemp(name), good = f >= 0;
+    if (!good) return -1;
     unlink(name);
-    fcntl(file, F_SETFD, FD_CLOEXEC);
-    /* As long as it will ever get, and one hole for now. To make it longer later has to wait for everybody who writes. */
-    if (!ftruncate(file, FILE_MOST)) return 1;
-    close(file);
-    file = -1;
-    return 0;
+    fcntl(f, F_SETFD, FD_CLOEXEC);
+#ifdef __APPLE__
+    fstore_t place = {.fst_flags = F_ALLOCATEALL, .fst_posmode = F_PEOFPOSMODE, .fst_length = size};
+    good = !solid || !fcntl(f, F_PREALLOCATE, &place);
+#else
+    good = !solid || !fallocate(f, 0, 0, size);
+#endif
+    if (good && !ftruncate(f, size)) return f;
+    close(f);
+    return -1;
 }
 static size_t pages(size_t n) { return (n + page_size() - 1) & ~(page_size() - 1); }
 
 /* A place in the file for `n` bytes, or -1. It is called with the lock. */
 static off_t reserve(size_t n) {
     struct statvfs fs;
-    if (refused || !open_file() || file_end + (off_t)n > FILE_MOST) return -1;
-    /* Some of the disk stays free for everybody else, and more where `map_file` can't have its place for sure. */
+    /* The file is as long as it will ever get. To make it longer later has to wait for everybody who writes. */
+    if (file < 0) file = new_file(FILE_MOST, 0);
+    if (refused || file < 0 || file_end + (off_t)n > FILE_MOST) return -1;
     if (fstatvfs(file, &fs) || (uint64_t)fs.f_bavail * fs.f_frsize < (uint64_t)n + SPARE) {
         refused = 1;
         return -1;
@@ -571,30 +577,23 @@ static void spill(size_t more) {
     }
     unlock_pool();
 }
-/* A new block that is pages of the file, if the memory has no room for it. The disk must have room for all of it now, since a write to a page that it
- * can't take ends the process. */
+/* A new block that is pages of a file, if the memory has no room for it. It has a file for itself, whose place on the disk is there from the start:
+ * a write to a page that the disk can't take ends the process, and macOS hangs for seconds when several threads write to pages of a hole. */
 static void *map_file(size_t n, int c) {
     size_t all = bytes_of(c);
     lock_pool();
-    off_t at = live + n > allowed() ? reserve(all) : -1;
-    int f = file;
-    uint32_t of = files;
+    int f = live + n > allowed() && !refused ? new_file((off_t)all, 1) : -1;
     unlock_pool();
-    if (at < 0) return NULL;
-#ifdef __APPLE__
-    int room = 1;
-#else
-    int room = !fallocate(f, 0, at, (off_t)all);
-#endif
-    void *p = room ? mmap(NULL, all, PROT_READ | PROT_WRITE, MAP_SHARED, f, at) : MAP_FAILED;
-    if (p != MAP_FAILED) {
-        lock_pool();
-        room = note((Slot){.at = (uintptr_t)p, .used = n, .class = c, .state = FILED, .file = of, .place = at, .span = all});
-        unlock_pool();
-        if (room) return p;
-        munmap(p, all);
-    }
-    leave(of, at, all);
+    if (f < 0) return NULL;
+    void *p = mmap(NULL, all, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0);
+    close(f);  /* the mapping keeps it */
+    if (p == MAP_FAILED) return NULL;
+    lock_pool();
+    int room = note((Slot){.at = (uintptr_t)p, .used = n, .class = c, .state = FILED, .span = all});
+    if (room) written += all;
+    unlock_pool();
+    if (room) return p;
+    munmap(p, all);
     return NULL;
 }
 
