@@ -109,8 +109,8 @@ def test_files_from_what_is_in_a_file(pl, tables, tmp_path):
     f, g = tables
     query = f.join(g, on="id").sort("key", "y")
     query.write_parquet(tmp_path / "all.parquet")
-    # What a writer is working on can't go to a file, so this needs a little more.
-    pl.set_memory_limit(90 * MB)
+
+    pl.set_memory_limit(60 * MB)
     spilled()
     query.write_parquet(tmp_path / "little.parquet")
     assert spilled() > 5 * MB

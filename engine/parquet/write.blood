@@ -110,7 +110,7 @@ pub fn Press.begin(d: Press, n: u64) {
 pub fn Press.full(d: Press, i: u64) -> bool { d.out.behind() || d.front.with { mut f => f.units.full(i, d.room) } }
 pub fn Press.idle(d: Press) -> bool { d.out.idle() }
 /// Takes what unit `i` left.
-pub fn Press.give(d: Press, i: u64, move blocks: Vec<base.Block>) {
+pub fn Press.give(d: Press, i: u64, move blocks: Vec<base.Block>) needs { base.Caller } {
     let _ = d.given.fetch_add(1, .SeqCst)
     let parts: Vec<Part> = []
     for b in move blocks {
@@ -148,7 +148,7 @@ fn Press.send(d: Press, move tasks: Vec<Task>) {
     }
 }
 /// Puts row groups into the file's line.
-fn Press.place(d: Press, move groups: Vec<Making>) {
+fn Press.place(d: Press, move groups: Vec<Making>) needs { base.Caller } {
     for g in move groups {
         let Making { place, rows, made, .. } = move g
         let .Some(k) = place else { continue }
@@ -165,13 +165,14 @@ fn Press.place(d: Press, move groups: Vec<Making>) {
             }
         }
         let _ = d.placed.send((k, Placed { rows, len, columns: move columns }))
+        for b in parts { base.Caller.rest(.Bytes(b)) }
         d.out.expect(1)
         d.out.put(k, move parts)
     }
 }
 /// Does something that is waiting to be done, or answers that there is nothing. Writing comes first, since it frees memory. If something `failed` already, columns
 /// are still encoded, so that of several failures it is always the same one that is told. A failure comes with the unit that it belongs to.
-pub fn Press.work(d: Press, failed: bool, mut e: Encoder) -> Result<bool, (u64, base.Error)> needs { std.sys.Fs } {
+pub fn Press.work(d: Press, failed: bool, mut e: Encoder) -> Result<bool, (u64, base.Error)> needs { std.sys.Fs, base.Caller } {
     let wrote = try d.out.write(failed)
     match move wrote {
         .Ok(did) => if did { return .Ok(true) },

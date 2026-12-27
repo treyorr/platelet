@@ -361,11 +361,9 @@ static void count(int c) {
     fit(c);
 }
 
-static size_t allowed(void);
 size_t plc_in_use(void) { return atomic_load_explicit(&live, memory_order_relaxed); }
 int plc_full(void) { return refused; }
 void plc_set_budget(size_t bytes) { budget = bytes; }
-uint64_t plc_budget(void) { return allowed(); }
 size_t plc_limit(void) { return atomic_load_explicit(&limit, memory_order_relaxed); }
 uint64_t plc_peak(void) {
     lock_pool();
@@ -424,12 +422,17 @@ static size_t all_memory(void) {
     return most;
 }
 /* Three quarters of the limit, so that what can't go to the file has the rest, or else 70% of the memory. */
+uint64_t plc_budget(void) {
+    static _Atomic size_t memory;
+    size_t most = atomic_load_explicit(&limit, memory_order_relaxed);
+    if (most != SIZE_MAX) return most / 4 * 3;
+    if (!memory) memory = all_memory();
+    return memory / 10 * 7;
+}
 static size_t allowed(void) {
     size_t n = atomic_load_explicit(&budget, memory_order_relaxed);
-    if (n) return n;
-    n = limit == SIZE_MAX ? all_memory() / 10 * 7 : limit / 4 * 3;
-    budget = n ? n : 1;
-    return budget;
+    if (!n) budget = n = plc_budget() ? plc_budget() : 1;
+    return n;
 }
 
 /* A file of `size` bytes, or -1. It has no name, so that nothing is left when the process ends in any way. With `solid` it has its place on the disk

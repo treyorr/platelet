@@ -89,7 +89,7 @@ fn end(mut st: Store, move files: Vec<base.Closed>, move done: Result<Vec<u64>, 
     }
 }
 /// How many workers to start. There is more to do than the units, but a few rows aren't worth waking everyone.
-fn hands(s: Input) -> u64 needs { std.tasks.Tasks } { if s.total() < CROWD { 1 } else { std.tasks.Tasks.width() } }
+fn hands(g: Stage, s: Input) -> u64 needs { std.tasks.Tasks, base.Caller } { if s.total() < CROWD { 1 } else { base.hands(g.load()) } }
 const CROWD: u64 = 32768
 
 fn write_parquet(g: Stage, s: Input, sink: base.Fork<base.Keep>, how: parquet.Write, presses: [parquet.Press]) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
@@ -99,7 +99,7 @@ fn write_parquet(g: Stage, s: Input, sink: base.Fork<base.Keep>, how: parquet.Wr
     let marks: Vec<Vec<u64>> = []
     prepare(g, s, 0, units.n, mut opened, mut marks)?
     let t = s.with(opened)
-    told(sink.bad.len() > 0, sink.rules, base.in_order(std.tasks.run_workers(hands(s)) { _ => parquet_worker(g, t, sink, how, marks, presses, units) })?)
+    told(sink.bad.len() > 0, sink.rules, base.in_order(std.tasks.run_workers(hands(g, s)) { _ => parquet_worker(g, t, sink, how, marks, presses, units) })?)
 }
 fn write_csv(g: Stage, s: Input, sink: base.Fork<platelet.csv.Write>, presses: [base.Press]) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let units = base.Queue.of(s.units())
@@ -108,7 +108,7 @@ fn write_csv(g: Stage, s: Input, sink: base.Fork<platelet.csv.Write>, presses: [
     let marks: Vec<Vec<u64>> = []
     prepare(g, s, 0, units.n, mut opened, mut marks)?
     let t = s.with(opened)
-    told(sink.bad.len() > 0, sink.rules, base.in_order(std.tasks.run_workers(hands(s)) { _ => csv_worker(g, t, sink, marks, presses, units) })?)
+    told(sink.bad.len() > 0, sink.rules, base.in_order(std.tasks.run_workers(hands(g, s)) { _ => csv_worker(g, t, sink, marks, presses, units) })?)
 }
 fn marks_for(marks: [Vec<u64>], i: u64) -> [Vec<u64>] from { marks } { if marks.len() > 0 { marks[i..i + 1] } else { marks } }
 
@@ -143,6 +143,7 @@ fn parquet_worker(g: Stage, s: Input, sink: base.Fork<base.Keep>, how: parquet.W
                 out.put(units, i, try {
                     let made = run_unit<base.ForkWorker<base.KeepWorker>, base.Forked<Vec<base.Block>>, base.Fork<base.Keep>>(g, s, sink, i, marks_for(marks, i), mut c, mut m, mut w)?
                     let base.Forked { good, bad, counts } = move made
+                    for b in good { b.rest() }
                     presses[0].give(i, move good)
                     for b in move bad { presses[1].give(i, move b) }
                     move counts
@@ -187,6 +188,7 @@ fn csv_worker(g: Stage, s: Input, sink: base.Fork<platelet.csv.Write>, marks: [V
                 out.put(units, i, try {
                     let made = run_unit<base.ForkWorker<platelet.csv.WriteWorker>, base.Forked<Vec<Vec<u8>>>, base.Fork<platelet.csv.Write>>(g, s, sink, i, marks_for(marks, i), mut c, mut m, mut w)?
                     let base.Forked { good, bad, counts } = move made
+                    for b in good { base.Caller.rest(.Bytes(b)) }
                     presses[0].put(i, move good)
                     for b in move bad { presses[1].put(i, move b) }
                     move counts

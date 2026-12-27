@@ -32,11 +32,14 @@ pub fn Queue.take(q: Queue) -> Option<u64> needs { Caller } {
     while Caller.listens() && !std.tasks.scope_cancelled() && !q.idle.wait_timeout(NAP) { if Caller.stopped() { break } }
     .None
 }
-/// How many workers to start. If there is little memory it is fewer, so that all of what they are working on fits: that can't go to the spill file.
+/// How many workers to start.
 pub fn Queue.width(q: Queue) -> u64 needs { std.tasks.Tasks, Caller } { q.width_for(0) }
 /// The same where each needs about so many bytes.
-pub fn Queue.width_for(q: Queue, bytes: u64) -> u64 needs { std.tasks.Tasks, Caller } {
-    std.num.clamp(std.num.min(std.tasks.Tasks.width(), q.n), 1, std.num.max(Caller.budget() / std.num.max(bytes, LOAD), 1))
+pub fn Queue.width_for(q: Queue, bytes: u64) -> u64 needs { std.tasks.Tasks, Caller } { std.num.max(std.num.min(hands(bytes), q.n), 1) }
+/// How many workers there may be that need about so many bytes each. If there is little memory it is fewer than there are threads, so that all of what
+/// they are working on fits: that can't go to the spill file.
+pub fn hands(bytes: u64) -> u64 needs { std.tasks.Tasks, Caller } {
+    std.num.clamp(Caller.budget() / std.num.max(bytes, LOAD), 1, std.num.max(std.tasks.Tasks.width(), 1))
 }
 const LOAD: u64 = 16777216
 
