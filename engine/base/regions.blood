@@ -17,12 +17,12 @@ struct Dealt { rows: Vec<u32>, to: Vec<u32>, ends: Vec<u32> }
 /// The picks of all tiles. `at` tells for a region and a tile where the tile's values begin among the region's, with one more for the end.
 struct Deal { bits: u64, regions: u64, tiles: Vec<Dealt>, at: Vec<u32> }
 
-/// Whether the first `n` picks of a shelf are far apart from each other, and the shelf so long that this matters.
-fn picks_far(s: Shelf, n: u64) -> bool {
+/// Whether the first `n` picks of a shelf are far apart from each other, and the shelf so long that this matters. `outgrown` says whether the memory can't hold it.
+fn picks_far(s: Shelf, n: u64, outgrown: bool) -> bool {
     if !s.picked || n < FAR_PICKS { return false }
     let rows = s.starts[s.blocks()]
-    // With fewer picks, most lines are read for a single one anyway.
-    if rows * 16 < FAR_BYTES || n * 4 < rows { return false }
+    // With fewer picks, most lines are read for a single one anyway, or most pages if they come from a file.
+    if rows * 16 < FAR_BYTES || n * (if outgrown { 256 } else { 4 }) < rows { return false }
     let far: u64 = 0
     for w in 0..16u64 {
         let from = n / 16 * w
@@ -38,6 +38,19 @@ fn by_region(s: Shelf, column: u64) -> bool {
     let w = s.cols[column].ty.width()
     !(s.cols[column].ty is .Boolean) && w >= 4 && s.starts[s.blocks()] * w >= FAR_BYTES
 }
+
+/// Whether these columns of a shelf are more than the memory has room for beside everything else.
+fn outgrown(s: Shelf, columns: [u64]) -> bool needs { Caller } {
+    let bytes: u64 = 0
+    for c in columns {
+        bytes += s.starts[s.blocks()] * s.cols[c].ty.width()
+        for b in 0..s.blocks() { bytes += s.column(b, c).heap.len() }
+    }
+    bytes > Caller.budget() / 2
+}
+
+/// Whether the memory can't hold the columns of the only shelf, and its rows are picked in no order: then every batch of a pipeline would read pages from all of the file.
+pub fn TableScan.thrashes(s: TableScan) -> bool needs { Caller } { s.shelves[0].picked && outgrown(s.shelves[0], [x.column for x in s.spots]) && picks_far(s.shelves[0], s.total, true) }
 
 fn deal_picks(s: Shelf, n: u64) -> Deal needs { std.tasks.Tasks, Caller } fails { Error } {
     let rows = s.starts[s.blocks()]

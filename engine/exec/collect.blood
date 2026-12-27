@@ -102,6 +102,8 @@ fn evaluate(nodes: [Node], mut st: Store, want: Wanted, mut out: Vec<Flow>) need
     st.source_line(nodes, r, mut out[k])?
     for i in 1..nodes.len() {
         prune(mut out[k], r.wants[i - 1])
+        // A step that takes a few of the rows does so first.
+        if i > 1 && !(nodes[i] is .Call { name, .. } && (name == "slice" || name == "tail")) { out[k].gather(mut st)? }
         let was = st.begin_step(nodes, i, r)?
         let _ = apply(mut out[k], mut st, nodes[i], r.wants[i], r.found[i])?
         st.end_step(was, mut out[k], nodes[i])
