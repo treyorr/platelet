@@ -304,7 +304,7 @@ def test_a_filter_reads_only_what_it_needs(tmp_path, kind, op, literal, groups):
 # --- Damage
 
 DAMAGE = """
-import random, sys, tempfile
+import random, sys
 from pathlib import Path
 sys.path[:0] = [{tests!r}]
 from harness import import_platelet

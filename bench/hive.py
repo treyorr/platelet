@@ -15,7 +15,7 @@ import sys
 import time
 from datetime import date
 
-from ab import ROOT, module
+from common import ROOT, library, module
 
 DATA = ROOT / ".cache" / "data" / "hive"
 
@@ -56,19 +56,8 @@ def make(paths):
         unfinished.rename(DATA / name)
 
 
-def library(name):
-    if name == "polars":
-        import polars
-
-        return polars
-    sys.path.insert(0, str(ROOT / "src"))
-    import platelet
-
-    return platelet
-
-
 def serve(name, query, runs):
-    q, times = queries(library(name))[query], []
+    q, times = queries(library("now" if name == "platelet" else name))[query], []
     for _ in range(runs + 1):
         start = time.perf_counter()
         q().collect(**({"engine": "streaming"} if name == "polars" else {}))
@@ -89,7 +78,7 @@ def main():
     sys.path.insert(0, str(ROOT / "tests"))
     from compare import compare, to_table
 
-    ours, theirs = queries(library("platelet")), queries(library("polars"))
+    ours, theirs = queries(library("now")), queries(library("polars"))
     print("| | files read | platelet ms | Polars ms | ratio |\n|---|--:|--:|--:|--:|")
     for query in args.only.split(";") if args.only else ours:
         want = to_table(theirs[query]().collect(engine="streaming"))

@@ -89,6 +89,7 @@ except pl.MemoryLimitError:
 The limit counts what queries work on and every frame that is alive, but not data that a frame shares with NumPy or Arrow. The environment variable
 `PLATELET_MEMORY_LIMIT` sets it too. Memory that a query has freed stays with the process for the next one, and goes back to the system after a second
 without a query.
+A table held between steps can have at most 4,294,967,294 rows; a query that would need more stops with `UnsupportedError`.
 
 ## Differences from Polars
 
@@ -109,7 +110,7 @@ Data contracts (`Contract`, `check`, `split` and `nullable`) are platelet's own.
 ## Not there yet
 
 - Windows, Intel Macs and Linux with musl.
-- Spilling to disk. Joins, sorts, `unique`, windows, medians and group-bys with very many groups hold their rows in memory. `explain()` says which steps do. Polars
+- Spilling to disk. Joins, sorts, `unique`, `tail`, windows, medians and group-bys with very many groups hold their rows in memory, and so does `concat` when another step follows it. `explain()` says which steps do. Polars
   spills, so use it for those when the data is larger than memory.
 - Lists, structs, `Decimal` and `Categorical`. A Parquet file may have such columns as long as the query doesn't touch them.
 - `filter` of an expression outside an aggregate, and `first()` or `last()` of one.

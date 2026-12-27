@@ -107,6 +107,7 @@ touch them.
 
 Where a rule isn't listed here, Polars 2.2.0 decides, and `tests/test_parity.py` checks it. The deliberate
 differences are listed once in `tests/divergences.py`; a difference that isn't in that list is a bug.
+A test that stops at a missing feature fails unless its id is listed in `tests/not_yet.txt`, where it is skipped instead; that list only shrinks.
 
 **Missing values.** Null is the only missing value. NaN is an ordinary float: equal to itself, greater
 than every other float, and never skipped. So `max` agrees with the last row of a sort. `fill_nan(None)`
@@ -188,7 +189,7 @@ number and file name. An argument of a wrong Python type is a `TypeError`, unles
 ## 5. Layers
 
 ```
-src/platelet/     Python: DataFrame, Expr, errors. Builds plans as bytes; holds no query logic
+src/platelet/     Python: DataFrame, Expr, errors. Composes steps into plans as bytes; the engine decides names, types and results
 csrc/_engine.c    CPython stable ABI: capsules, exceptions, GIL release
 csrc/values.c     Python values in and out of frames
 csrc/shim.c       the few things Blood can't express: slice addresses, the Arrow structs and their release calls
@@ -208,6 +209,9 @@ engine/base       types, columns, batches, bitmaps, text views, errors, files, w
 Blood package, so a type error in one doesn't stop work on another, and none but `ffi` declares foreign functions,
 so the compiler refuses unsafe code everywhere else. `engine/CONTRACT.md` lists what a package may use of another. The CSV
 package is called `platelet.csv`, because `csv` is Blood's own.
+
+Python composes the steps it has to: right joins, `unpivot`, `describe`, data contracts and Hive folders are built into plans there.
+The engine still decides column names, types and results for every step.
 
 Blood builds to a static library, and clang links it with the C files into one
 `_engine.abi3.so`. There is one wheel per platform (`cp310-abi3`) and it links nothing but libc. We don't

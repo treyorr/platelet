@@ -6,7 +6,6 @@ and `--seed S --rounds 1` runs a round again. It needs platelet and what the tes
 """
 
 import argparse
-import os
 import random
 import subprocess
 import sys

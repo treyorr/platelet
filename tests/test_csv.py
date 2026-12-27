@@ -7,7 +7,6 @@ import subprocess
 import sys
 
 import polars
-import pyarrow as pa
 import pytest
 
 from compare import compare, normalise, to_table

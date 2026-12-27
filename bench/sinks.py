@@ -9,7 +9,6 @@ a process isn't counted. The file is on disk, not synced, and removed after ever
 import argparse
 import json
 import os
-import shutil
 import statistics
 import subprocess
 import sys
@@ -17,7 +16,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from ab import KEPT, ROOT, module
+from common import ROOT, library, module
 
 
 def cases(pl, tables):
@@ -32,17 +31,6 @@ def cases(pl, tables):
     out = {f"parquet_copy_{c}": (copy, "sink_parquet", {"compression": c}) for c in ("zstd", "snappy", "lz4", "uncompressed")}
     out |= {f"parquet_{n}": (q, "sink_parquet", {}) for n, q in (("numbers", numbers), ("filter", some), ("join", joined), ("group", grouped))}
     return out | {f"csv_{n}": (q, "sink_csv", {}) for n, q in (("copy", copy), ("numbers", numbers), ("filter", some))}
-
-
-def library(name):
-    if name == "polars":
-        import polars
-
-        return polars
-    sys.path.insert(0, str(ROOT / "src" if name == "now" else KEPT / name))
-    import platelet
-
-    return platelet
 
 
 def write(name, pl, case, path):

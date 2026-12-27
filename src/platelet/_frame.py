@@ -6,7 +6,7 @@ import os
 from struct import unpack_from
 
 from . import _engine, _plan
-from ._args import a_compression, a_flag, a_separator, a_length, a_text, an_int, flat, named, refuse, selected
+from ._args import a_compression, a_flag, a_separator, a_length, a_text, an_int, flat, named, refuse, selected, value
 from ._errors import UnsupportedError
 from ._expr import make
 from ._types import NAMES, DataType, Datetime, type_at
@@ -138,7 +138,7 @@ class DataFrame:
 
     def filter(self, *predicates: Expr | Iterable[Expr]) -> DataFrame:
         """The rows where every predicate is true. Null isn't true."""
-        return self._then("filter", map(_value, flat(predicates)))
+        return self._then("filter", map(value, flat(predicates)))
 
     def head(self, n: int = 5) -> DataFrame:
         """The first `n` rows."""
@@ -342,10 +342,6 @@ class GroupBy:
 
 DataFrame.__module__ = "platelet"
 LazyFrame = DataFrame  # for annotations in code written for Polars
-
-
-def _value(v):
-    return getattr(v, "_node", None) or _plan.constant(v)
 
 
 def _names(what, items):

@@ -505,20 +505,6 @@ fn copy_near(mut out: [u8], to: u64, d: u64, ml: u64) {
     while i < ml { move16(mut out, to + i - far, to + i); i += 16 }
 }
 
-/// Copies one sequence of any length. `out` has 64 bytes after `end`, and `lits` as many after `have`.
-@inline(never)
-@overflow(wrap)
-fn copy_long(lits: [u8], cur: u64, have: u64, ll: u64, mut out: [u8], pos: u64, end: u64, d: u64, ml: u64) fails { Unfit } {
-    if pos > end || cur > have || ll > have - cur || ll > end - pos { fail Unfit {} }
-    let x: u64 = 0
-    while x < ll { copy16(lits, cur + x, mut out, pos + x); x += 16 }
-    let to = pos + ll
-    if d - 1 >= to || ml > end - to { fail Unfit {} }
-    if d < 16 { copy_near(mut out, to, d, ml); return }
-    x = 0
-    while x < ml { move16(mut out, to - d + x, to + x); x += 16 }
-}
-
 @derive(Copy)
 struct State { ls: u64, ms: u64, os: u64, p: u64, pos: u64, cur: u64, ra: u64, rb: u64, rc: u64 }
 

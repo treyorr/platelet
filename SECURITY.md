@@ -1,7 +1,7 @@
 # Security Policy
 
 ## Supported Versions
-`platelet` is currently in alpha (`0.1.x`). Security fixes target the latest alpha release on `main`.
+`platelet` is currently in alpha. Security fixes target the latest release on `main`.
 
 ## Reporting a Vulnerability
 Please do **not** open a public GitHub issue for security vulnerabilities (such as memory safety bugs, parser crashes on untrusted Parquet/CSV input, or arbitrary code execution).
