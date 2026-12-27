@@ -37,7 +37,7 @@ from ._types import (
     UInt64,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "Boolean", "CastError", "ColumnNotFoundError", "Contract", "DataFrame", "DataType", "Date", "Datetime", "DuplicateColumnError", "Duration",
