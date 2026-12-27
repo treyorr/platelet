@@ -80,8 +80,8 @@ bytes, and we read them where they are.
 and `month`, and a filter on them leaves files out before they are opened. The two parameters are those of Polars, `hive_partitioning` and `hive_schema`, and so is
 the default: the folders count if the source is one folder, and only those below it. For a pattern, a file or a list one asks for them, and then all folders of
 a path count. `try_parse_hive_dates` isn't there, since `hive_schema={"day": pl.String}` says the same about one column. Nor is writing into such folders. It
-would need a sink that keeps a file open for each key and bounds what all of them hold, which is more code than the wheel has room for, and a loop over the keys with
-`filter(..).drop(..).write_parquet(..)` does it in four lines.
+would need a sink that keeps a file open for each key and bounds what all of them hold, which is a lot of code, while a loop over the keys with
+`filter(..).drop(..).write_parquet(..)` does it in four lines. The loop reads the source once per key, so many keys are the reason to add it one day.
 
 **Expressions.** `col lit when len concat coalesce`, `sum mean min max` of a column's name, operators `+ - * / // % == != < <= > >= & | ~`
 (`not_` is `~`), and:
