@@ -138,6 +138,31 @@ Oslo        8.1
 Lima       12.0
 ```
 
+## Check data
+
+`check` takes rules that rows should follow. It marks the rows that break them, or divides good rows and rejected ones into two frames or files while it reads the data once.
+
+```python
+summary = (
+    pl.scan_parquet("day-*.parquet")
+    .check({"has a distance": pl.col("km").is_not_null(), "is a trip": pl.col("km") > 0})
+    .sink_parquet("good.parquet", "rejected.parquet")
+)
+print(summary)
+pl.scan_parquet("rejected.parquet").select("city", "km", "_errors").collect()
+```
+
+```
+{'rows': 4, 'passed': 3, 'warned': 0, 'failed': 1, 'errors': {'has a distance': 1, 'is a trip': 0}, 'warnings': {}}
+platelet.DataFrame: 1 row x 3 columns
+city         km  _errors
+String  Float64  String
+------  -------  --------------
+Rome       null  has a distance
+```
+
+[Data contracts](contracts.md) has the rest: warnings, nulls, types and counts.
+
 ## Get data out
 
 ```python
@@ -203,4 +228,5 @@ The [full list](api.md#not-there-yet) has the rest.
 - [API reference](reference.md): every function and method.
 - [Coding agents](agents.md): what an agent needs to write platelet code.
 - [AWS Lambda](lambda.md): query objects in S3.
+- [Data contracts](contracts.md): rules for rows, and what becomes of the rows that break them.
 - [Databases](databases.md): DuckDB, `sqlite3` and ADBC.

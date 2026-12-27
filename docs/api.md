@@ -5,6 +5,8 @@ It is the parts of the Polars API that analytical queries are made of, under the
 **Frames** `select` `with_columns` `filter` `group_by().agg` `group_by().len` `join` `sort` `unique` `head` `tail` `slice` `drop` `rename` `collect` `explain` `schema` `columns` `height` `unpivot` `describe`
 `to_dict` `rows` `item` `to_numpy` `write_parquet` `write_csv` `sink_parquet` `sink_csv`
 
+**[Data contracts](contracts.md)** `check()` and then `annotate` `split` `sink_parquet` `sink_csv` `summary`
+
 **Input** `DataFrame(dict)` `scan_parquet` `scan_csv` `read_parquet` `read_csv` `from_arrow` (a table of any library that hands out Arrow streams, such as
 pyarrow, Polars and DuckDB)
 
@@ -98,6 +100,8 @@ Where platelet gives another answer than Polars 2.2.0, it is on purpose:
 - In CSV, a carriage return after a closing quote must be followed by a newline. Polars reads `"x"\r,y`; platelet refuses it.
 
 [tests/divergences.py](../tests/divergences.py) has the whole list with the reasons.
+
+`check()` is platelet's own. Polars has nothing like it.
 
 ## Not there yet
 

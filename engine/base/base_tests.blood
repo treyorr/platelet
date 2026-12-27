@@ -348,3 +348,50 @@ test "cells hold what is pushed" {
         }
     }
 }
+
+test "a fork puts every row in one place and counts why" {
+    let n: u64 = 300
+    let xs: Vec<u64> = [i * 3 for i in 0u64..n]
+    let why: Vec<u64> = [i + 1000 for i in 0u64..n]
+    let x = Register { rows: n, words: xs.clone(), views: [], codes: [], heap: [], valid: [], nulls: false }
+    let y = Register { rows: n, words: why.clone(), views: [], codes: [], heap: [], valid: [], nulls: false }
+    let keep = Keep { types: [.UInt64], most: 1 << 20 }
+    let fork = Fork<Keep> { good: keep, bad: [Keep { types: [.UInt64, .UInt64], most: 1 << 20 }], reasons: 1, rules: 2, errors: 1 }
+    let w = Sink.start<Fork<Keep>>(fork)
+    for some in [0u64, 0x8000000000000001, 0x5555555555555555, std.u64.MAX] { for holds in [0u64, 0xfffffffffffffffe, 0x3333333333333333, std.u64.MAX] { for valid in [0u64, 0x0f0f0f0f0f0f0f0f, std.u64.MAX] {
+        let sel: Vec<u64> = [some.rotate_left(k) & low_bits(n - k * 64) for k in 0u64..words(n)]
+        let bits: Vec<u64> = [holds & low_bits(n - k * 64) for k in 0u64..words(n)]
+        let flags: Vec<u64> = [valid & low_bits(n - k * 64) for k in 0u64..words(n)]
+        let a = Register { rows: n, words: bits.clone(), views: [], codes: [], heap: [], valid: flags.clone(), nulls: true }
+        let b = Register { rows: n, words: [bits[k].rotate_left(1) & low_bits(n - k * 64) for k in 0u64..words(n)], views: [], codes: [], heap: [], valid: [], nulls: false }
+        let (good, bad, reasons): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+        let want: Vec<u64> = [0, 0, 0, 0, 0]
+        for i in 0..n { if some == 0 || has(sel, i) {
+            let fails = has(flags, i) && !has(bits, i)
+            let warns = !has(b.words, i)
+            want[0] += 1
+            if fails { want[2] += 1 } else if warns { want[1] += 1 }
+            if fails { want[3] += 1 }
+            if warns { want[4] += 1 }
+            if fails {
+                bad.push(xs[i])
+                reasons.push(why[i])
+            } else { good.push(xs[i]) }
+        } }
+        // Without a selection all rows count.
+        let kept = want[0]
+        let chosen = if some == 0 { sel.view_of()[0..0] } else { sel.view_of() }
+        let lanes: Vec<Lane> = [Lane { kept, sel: chosen, ..l } for l in [x.lane(.UInt64), y.lane(.UInt64), a.bits(), b.bits()]]
+        Sink.open<Fork<Keep>>(fork, mut w, 0)
+        Sink.take<Fork<Keep>>(fork, mut w, lanes, kept, kept)?
+        let got = Sink.close<Fork<Keep>>(fork, mut w)?
+        assert got.counts == want
+        assert got.good.len() == 1 && got.bad.len() == 1 && got.bad[0].len() == 1
+        assert got.good[0].rows == good.len() && got.bad[0][0].rows == bad.len()
+        assert listed(one_block(got.good[0].cols[0].view()), .UInt64) == ["$v" for v in good]
+        assert listed(one_block(got.bad[0][0].cols[0].view()), .UInt64) == ["$v" for v in bad]
+        assert listed(one_block(got.bad[0][0].cols[1].view()), .UInt64) == ["$v" for v in reasons]
+    } } }
+    assert added([[1, 2, 3], [10, 20, 30]]) == [11, 22, 33]
+    assert added([]).len() == 0
+}

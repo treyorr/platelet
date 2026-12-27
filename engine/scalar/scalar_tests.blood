@@ -5,3 +5,22 @@ test "numbers are written as Polars writes them" {
         assert shown(.Float64, x.to_bits()) == want
     }
 }
+
+test "a row names the rules that it breaks" {
+    let n: u64 = 200
+    for count in [1u64, 3, 64, 70] {
+        let names: Vec<str> = ["rule number $k" for k in 0u64..count]
+        let bits: Vec<Vec<u64>> = [[(0x9E3779B97F4A7C15u64.rotate_left((k * 7 + w * 11) & 63) | 0x00ff00ff00ff00ff) & base.low_bits(n - w * 64) for w in 0u64..base.words(n)] for k in 0u64..count]
+        let valid: Vec<Vec<u64>> = [if k % 3 == 0 { [] } else { [0xfffff0ffffff0fffu64.rotate_left(k & 63) & base.low_bits(n - w * 64) for w in 0u64..base.words(n)] } for k in 0u64..count]
+        let none: Vec<base.View> = []
+        let args: Vec<Arg> = [Arg { ty: .Boolean, words: bits[k], views: none, heap: [], valid: valid[k], same: false } for k in 0..count]
+        let out = base.Register.new()
+        broken(names, args, n, mut out)?
+        for i in 0..n {
+            let want: Vec<str> = []
+            for k in 0..count { if !base.has(bits[k], i) && (valid[k].len() == 0 || base.has(valid[k], i)) { want.push(names[k].clone()) } }
+            assert base.has(out.valid, i) == (want.len() > 0)
+            if want.len() > 0 { assert out.views[i].text(out.heap) == std.text.join(want, "; ") }
+        }
+    }
+}

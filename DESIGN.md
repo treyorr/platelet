@@ -46,7 +46,21 @@ select  with_columns  filter  group_by(...).agg  group_by(...).len  join  sort  
 drop  rename  collect  explain  schema  columns  to_dict  rows  item  to_numpy
 unpivot  describe
 write_parquet  write_csv  sink_parquet  sink_csv
+check(...).annotate  .split  .sink_parquet  .sink_csv  .summary
 ```
+
+**Data contracts.** `check(errors, warnings, schema=)` is ours, as Polars has nothing like it. The model is the first release of Databricks' DQX: a rule is an expression with a name, an
+error or a warning, and rows are marked or divided. What came later there stays out: configuration files, profiles, dashboards and a catalog of ready-made
+checks, because expressions say the same. The decisions:
+
+- A rule says what good rows are, like a predicate of `filter`, and one that is null isn't broken, like `CHECK` in SQL. Otherwise every rule about a column with nulls would be
+  a rule against nulls too, and the reasons would be wrong. DQX does the same.
+- Every row is on one side. DQX gives rows with warnings to both, so nobody can add the parts up again. Here good rows are exactly the input's columns, ready for the next table, and warnings are counted.
+  Who wants them for each row has `annotate()`.
+- The reasons are one text with the names of the rules, or null. We have no lists, and text can be searched and written to CSV.
+- The two outputs come from one method that runs the query once. Two lazy frames would read the data twice, since each is a plan of its own. The summary comes along for the same reason.
+- There is no class for a contract. The arguments fit into a dict, and a function that takes a frame is as good.
+- `schema` compares names and types when `check` is called and lists all that is wrong. It allows more columns than it has, and doesn't cast.
 
 **Input.** `read_parquet`, `read_csv`, `from_arrow` (any object with an Arrow PyCapsule method) and
 `DataFrame(dict)`. `read_*` is lazy: it reads the footer or a CSV sample for the schema, and pushes
@@ -302,6 +316,12 @@ have any length, so that has to hold for all of them, and the last may only be s
 **Picks from all over a long column** (`engine/base/regions.blood`) read a line of memory for each value, and have lost the line again when the next one needs it. From a million picks and 32 MB
 of column on, they are sorted by regions of 65,536 rows first. One worker takes all values of a region while it is in its cache, and another puts those of 32,768 rows in their places.
 Whether picks are far apart is seen from a sample of them.
+
+**Rows that go two ways** (`base/fork.blood`, `exec/rules.blood`). `annotate` is `with_columns` with the function `broken(rule..; name..)`, which makes the reasons. It looks at 64 rows at a time, so
+rows that break nothing cost a few operations on bitmaps for each rule, and it keeps the texts of up to 64 sets of broken rules, since rows tend to break the same ones. `split` and the
+two-file sinks end the plan with a step that gets the rules as Boolean columns, and hands every batch to a fork: a sink made of two of the same kind. It counts, and passes each half on as the same lanes with
+another selection, so no value is copied to divide a batch, and a batch without bad rows goes on untouched. The sinks behind it are the ones that `collect`, `write_parquet` and `write_csv` use. Rules and reasons
+are operations of the program like any others, so what a rule and a later column have in common is computed once. `summary` is a `select` of counts and needs no fork.
 
 A sink is a trait. A source can't be one, because Blood's traits are pure and a source reads files. So every source has
 the same few functions, and `exec` holds a tag and picks the source once per batch and column, which costs nothing
@@ -597,7 +617,8 @@ one thread writes 1.1 GB/s here, and two to four write 2.0 to 2.6. Workers prefe
 in memory, and one that is ahead of the others by twice their number does something else or waits before it begins another. So a file larger than memory can be
 written, by `write_*` and `sink_*` alike, which are the same functions, and its bytes don't depend on the timing. The file is written beside its target and renamed, so a failure leaves no half-written file and
 an old one stays as it was, and a query may write to the file it reads. The file is created before the query runs, so that
-a bad path fails first.
+a bad path fails first. With two files, both are complete before either is renamed, the one with the rejected rows first. If the second rename fails, which takes a directory that vanished in the meantime
+or the like, the rejected rows are in place and the good ones aren't: nobody goes on with good rows whose rejected ones are lost.
 
 A unit with 98,304 rows or more left is a Parquet row group. Others are joined first, up to 262,144 rows. A column gets a
 dictionary if that takes less room than its values, up to 65,536 entries. Whole numbers of a small range find their entry in an array, others and text in a hash table. The first 16,384 values tell whether to go on: drawn from 65,536 at random they would show

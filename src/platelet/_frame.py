@@ -6,7 +6,7 @@ import os
 from struct import unpack_from
 
 from . import _engine, _plan
-from ._args import a_flag, a_separator, a_length, a_text, an_int, flat, named, refuse, selected
+from ._args import a_compression, a_flag, a_separator, a_length, a_text, an_int, flat, named, refuse, selected
 from ._errors import UnsupportedError
 from ._expr import make
 from ._types import NAMES, DataType, Datetime, type_at
@@ -15,6 +15,7 @@ TYPE_CHECKING = False
 if TYPE_CHECKING:
     from typing import Any, Iterable, Mapping
 
+    from ._check import Checked
     from ._expr import Expr
 
 
@@ -151,6 +152,16 @@ class DataFrame:
         """One row for each different value of these columns, or of all: the "first", the "last", or only rows without a double, "none"."""
         return self._then("unique", [] if subset is None else _names("unique", [subset]), [a_text("keep", keep)])
 
+    def check(self, errors: Expr | Iterable[Expr] | Mapping[str, Expr] | None = None, warnings: Expr | Iterable[Expr] | Mapping[str, Expr] | None = None, *,
+              schema: Mapping[str, DataType] | None = None, errors_column: str = "_errors", warnings_column: str = "_warnings") -> Checked:
+        """Rules that rows should follow, each a condition that must hold. Call `annotate`, `split`, `sink_parquet`, `sink_csv` or `summary` on what comes
+        back. A row that breaks one of `errors` is rejected. One that only breaks some of `warnings` is marked or counted. As with CHECK in SQL, a condition that is null
+        isn't broken: use `is_not_null()` for values that must be there. A rule is called what its key in a dict or its alias says, or else as it is written.
+        `schema` gives columns that must be there, and their types, which is checked at once."""
+        from ._check import check
+
+        return check(self, errors, warnings, schema, errors_column, warnings_column)
+
     # --- Several rows at once, and several frames
 
     def group_by(self, *by: str | Expr | Iterable[str | Expr], **named_by: str | Expr) -> GroupBy:
@@ -269,9 +280,7 @@ class DataFrame:
 
     def write_parquet(self, path: str | os.PathLike[str], *, compression: str = "zstd") -> None:
         """Run the query and write the result to a Parquet file, a row group at a time, so that the result doesn't have to fit in memory."""
-        if a_text("compression", compression) not in (names := ("zstd", "snappy", "gzip", "lz4", "uncompressed", "brotli")):
-            raise ValueError(f"compression must be one of {', '.join(names)}, not {compression!r}")
-        self._write("write_parquet", [path_of("write_parquet", path), compression])
+        self._write("write_parquet", [path_of("write_parquet", path), a_compression(compression)])
 
     def write_csv(self, path: str | os.PathLike[str], *, separator: str = ",", include_header: bool = True) -> None:
         """Run the query and write the result to a CSV file, piece by piece, so that the result doesn't have to fit in memory."""

@@ -30,6 +30,7 @@ uint64_t plc_slice(uint64_t addr, uint64_t n) {
 
 void plc_reply(uint64_t to, const uint8_t *bytes, size_t n) {
     Reply *r = (Reply *)(uintptr_t)to;
+    free(r->data);
     r->data = malloc(n + 1);
     if (!r->data) {
         r->lost = 1;

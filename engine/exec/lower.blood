@@ -334,6 +334,23 @@ fn lower_leaf(f: Flow, n: Node, mut out: Vec<Val>) fails { base.Error } {
 }
 fn is_wide(r: Role) -> bool { r is .Rows || r is .Reduce(_) || r is .Over || r is .Shift || r is .Rank || r is .Running(_) || r is .Rolling(_) || r is .Filled(_) }
 
+/// The names of the rules that a row breaks.
+@inline(never)
+fn lower_broken(mut p: Program, shown: str, vals: Vec<Val>, options: [base.Literal]) -> Val fails { base.Error } {
+    let names: Vec<str> = []
+    let args: Vec<Val> = []
+    for i in 0..vals.len() {
+        let .Text(name) = options[i] else { fail garbled() }
+        let v = if vals[i].lit is .Some(.Null) { constant(mut p, 0, "", true, .Boolean, "") } else { typed(mut p, vals[i])? }
+        if !(v.ty is .Boolean) { fail base.mismatch("rule \"$name\" needs a Boolean, not ${vals[i].shown()}\n  a rule says what must hold, such as pl.col(\"x\") > 0") }
+        names.push(name.clone())
+        args.push(v)
+    }
+    // Names of any kind may follow each other, so the key says how long they are.
+    let key: Vec<str> = ["${n.len()} $n" for n in names]
+    kernel(mut p, "broken ${std.text.join(key, " ")}", shown, .Broken(move names), args, .String, "")
+}
+
 fn lower_call(mut p: Program, g: Function, vals: Vec<Val>, options: [base.Literal]) -> Val fails { base.Error } {
     let shown = g.shown
     match g.role {
@@ -408,6 +425,7 @@ fn lower_call(mut p: Program, g: Function, vals: Vec<Val>, options: [base.Litera
             args.push(all[all.len() - 1].clone())
             choose(mut p, shown, args)
         },
+        .Broken => lower_broken(mut p, shown, vals, options)?,
         .Filter => fail base.unsupported("filter() changes how many values there are, and can only stand inside an aggregate\n  filter the frame, or aggregate: pl.col(\"a\").filter(...).sum()"),
         .Unique => fail base.unsupported("unique() changes how many values there are, and can only stand alone in select()\n  for whole rows: .unique(\"a\")"),
         _ => lower_one(mut p, g, vals, options)?,

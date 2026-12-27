@@ -123,13 +123,33 @@ pub fn NewFile.drop(move f: NewFile) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.close(move fd)
     let _ = try std.sys.Fs.remove_os(temp)
 }
-/// Places the file if all went well, and else drops it and passes the failure on.
-pub fn NewFile.settle(move f: NewFile, move done: Result<(), Error>) needs { std.sys.Fs } fails { Error } {
-    match move done {
-        .Ok(_) => f.place()?,
-        .Err(e) => {
-            f.drop()
-            fail move e
-        },
+/// A file that everything is in, or the first failure on the way there.
+pub linear struct Closed { file: NewFile, done: Result<(), Error> }
+/// Creates files for all paths, or none.
+pub fn create_all(paths: [Vec<u8>]) -> Vec<NewFile> needs { std.sys.Fs } fails { Error } {
+    let out = Vec.new_linear<NewFile>()
+    for p in paths {
+        match move try NewFile.create(p) {
+            .Ok(f) => out.push_linear(move f),
+            .Err(e) => {
+                Vec.drain_with(move out) { move f => f.drop() }
+                fail move e
+            },
+        }
     }
+    out
+}
+/// Places files, the last one first, if all went well with every one. Else it drops them and passes the failure on: `bad`, if there is one already.
+pub fn settle(move files: Vec<Closed>, move bad: Option<Error>) needs { std.sys.Fs } fails { Error } {
+    let ready = Vec.new_linear<NewFile>()
+    Vec.drain_with(move files) { move c =>
+        let Closed { file, done } = move c
+        if move done is .Err(e) { if bad is .None { bad = .Some(move e) } }
+        ready.push_linear(move file)
+    }
+    ready.reverse()
+    Vec.drain_with(move ready) { move f =>
+        if bad is .None { if move (try f.place()) is .Err(e) { bad = .Some(move e) } } else { f.drop() }
+    }
+    if move bad is .Some(e) { fail move e }
 }

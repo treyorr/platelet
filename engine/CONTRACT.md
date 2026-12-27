@@ -56,8 +56,11 @@ file_size(fd) -> u64 needs F fails { Refused }
 read_file(fd, at, n, mut to: Bytes) -> u64 needs F fails { Refused }             appends; fewer than n only at the end
 struct Refused { errno: i32 }   show_path(path: [u8]) -> str                     for os_error; for messages
 NewFile.create(path: [u8]) -> NewFile needs F !         linear; written beside the file it will replace
-NewFile.write(f, bytes: [u8]) needs F !                 then one of the two:
+create_all(paths: [Vec<u8>]) -> Vec<NewFile> needs F !  all or none
+NewFile.write_at(f, at, bytes: [u8]) needs F !          by any number of workers
 NewFile.place(move f) needs F !   NewFile.drop(move f) needs F
+struct Closed { file: NewFile, done: Result<(), Error> }                         linear; what `Press.finish` leaves, of this package and of parquet
+settle(move files: Vec<Closed>, move bad: Option<Error>) needs F !               places all, the last one first, or drops all if anything failed
 push_float(mut to: Bytes, x, small: bool, mut raw: str)                          as Polars writes numbers; small: a Float32
 push_date(mut to, day: i64)   push_time(mut to, us: i64, between: u8)            2024-01-02, and with 03:04:05.000000 after `between`
 
@@ -132,6 +135,15 @@ trait Sink<W, P> {                                      W: what a worker reuses.
     close(s, mut w) -> P !                              the unit ends
 }
 struct Keep { types: Vec<Type>, most: u64 }             implements Sink<KeepWorker, Vec<Block>>: a frame, in blocks of at most so many rows
+```
+
+```
+struct Fork<S> { good: S, bad: Vec<S>, reasons, rules, errors }                  implements Sink<ForkWorker<W>, Forked<P>> for any sink S
+                                                        lanes: those for `good`, `reasons` more for `bad`, then the rules, which are Booleans.
+                                                        A row that breaks one of the first `errors` rules goes to `bad`
+Fork.none<S>(move good: S) -> Fork<S>                   no rules, and all rows to one sink
+struct Forked<P> { good: P, bad: Vec<P>, counts: Vec<u64> }                      counts: rows, warned, failed, then one for each rule. const TOLD = 3
+added(counts: [Vec<u64>]) -> Vec<u64>                   of all units
 ```
 
 What becomes of the parts, in unit order, is a function of the sink's own: `rows.finish`, or `Write.finish`, which writes a file.
@@ -220,7 +232,8 @@ frames(plan: [u8]) -> Vec<u64> !                        the handles in a plan
 explain(plan: [u8], given: [Given]) -> str needs F, T, C !      how it would run; reads nothing either
 collect(plan: [u8], given: [Given], cols: [ColumnView]) -> Made needs F, T, C !
 struct Given { handle, fields: Vec<Field>, rows: Vec<u64>, at, full }            a frame; its columns are cols[at..], and it keeps `full` rows alive
-struct Made { fields: Vec<Field>, rel: Rel, tables: Vec<Table> }                 a result, whose columns lie in `tables` or are still those of a frame
+struct Made { fields: Vec<Field>, rel: Rel, tables: Vec<Table>, counts: Vec<u64> }                   a result, whose columns lie in `tables` or are still those of a frame.
+                                                        counts: of `Forked`, if the plan divides rows, else empty
 struct Rel { rows, parts: Vec<Part>, cols: Vec<Spot> }   struct Part { width, rows: Vec<u64>, pieces: Vec<Piece> }
 struct Piece { owner, at, from }                        owner GIVEN: cols[at], else column at % width of block at / width of tables[owner]
 frame_of(given: [Given], at) -> u64                     which frame cols[at] is from
@@ -246,7 +259,7 @@ Stage    the operations one run needs, in order   Machine   one worker's buffers
 ## _engine, for Python
 
 ```
-scan(source: bytes) -> bytes   check(schema: bytes, step: bytes) -> bytes   collect(plan: bytes) -> Frame
+scan(source: bytes) -> bytes   check(schema: bytes, step: bytes) -> bytes   collect(plan: bytes) -> Frame, or (Frame, counts: bytes) if the plan divides rows: UInt64, little-endian
 from_arrow(capsule) -> Frame                            takes an "arrow_array_stream" capsule
 from_batch(schema, array) -> Frame                      takes the capsules of __arrow_c_array__
 arrow_schema(schema: bytes) -> capsule                  width(capsule) -> int       the columns of an "arrow_schema" capsule
@@ -277,8 +290,12 @@ steps     filter(predicate..)                 select(expr..)                 wit
 
           write_parquet(; path, compression)                                 the last step, and only in collect does it write;
           write_csv(; path, separator, include_header)                       the frame that comes back has no rows
+          split(rule column.., errors column, warnings column; number of errors)
+                                              also the last step: the good rows, then the bad ones. The first rules are errors
+          write_parquet and write_csv take the same columns, and as more options the path for bad rows and the number of errors
 
 naming    alias(x; name)
+rules     broken(rule..; name..)               the names of the rules that are false, with "; " in between, or null
 number    add sub mul truediv floordiv mod (x, y)   neg(x)   abs(x)   round(x; decimals)   clip(x, low or null, high or null)
 compare   eq ne lt le gt ge (x, y)   is_between(x, low, high; closed)   is_in(x; value..)     closed: both left right none
 logic     and or (x, y)   not(x)

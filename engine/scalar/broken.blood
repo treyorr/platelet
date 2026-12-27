@@ -1,0 +1,58 @@
+/// Why rows are refused: the names of the rules that they break.
+namespace scalar
+
+/// Rows tend to break the same rules, so the texts of as many sets of rules are kept, each in the place that its bits give it. Beyond 64 rules nothing is.
+const SETS: u64 = 64
+@derive(Copy)
+struct Known { set: u64, text: base.View }
+
+/// A rule that is null isn't broken.
+@inline(never)
+@overflow(wrap)
+fn broken(names: [str], args: [Arg], n: u64, mut out: base.Register) fails { base.Error } {
+    base.grow(mut out.valid, base.words(n) + 1, 0)
+    base.grow(mut out.views, n + 64, base.NO_VIEW)
+    for i in 0..n { out.views[i] = base.NO_VIEW }
+    out.heap.clear()
+    out.nulls = true
+    let known: Vec<Known> = Vec.filled(SETS, Known { set: 0, text: base.NO_VIEW })
+    let fails: Vec<u64> = Vec.filled(args.len(), 0)
+    for w in 0..base.words(n) {
+        let any: u64 = 0
+        for k in 0..args.len() {
+            fails[k] = ~args[k].words[w] & base.low_bits(n - w * 64)
+            if args[k].valid.len() > 0 { fails[k] &= args[k].valid[w] }
+            any |= fails[k]
+        }
+        out.valid[w] = any
+        while any != 0 {
+            let at = any.trailing_zeros()
+            any &= any - 1
+            let i = w * 64 + at
+            if args.len() > 64 {
+                spell(names, fails, at, mut out, i)
+                if out.heap.len() > base.MAX_HEAP { check_heap(out)? }
+                continue
+            }
+            let set: u64 = 0
+            for k in 0..args.len() { set |= ((fails[k] >> at) & 1) << k }
+            let place = (set * 0x9e3779b97f4a7c15) >> 58
+            if known[place].set != set {
+                spell(names, fails, at, mut out, i)
+                if out.heap.len() > base.MAX_HEAP { check_heap(out)? }
+                known[place] = Known { set, text: out.views[i] }
+            }
+            out.views[i] = known[place].text
+        }
+    }
+}
+/// The names of the rules whose bit `at` is set, as the text of row `i`.
+fn spell(names: [str], fails: [u64], at: u64, mut out: base.Register, i: u64) {
+    let from = out.heap.len()
+    for k in 0..names.len() {
+        if (fails[k] >> at) & 1 == 0 { continue }
+        if out.heap.len() > from { out.heap.push_bytes(std.bytes.of_str("; ")) }
+        out.heap.push_bytes(std.bytes.of_str(names[k]))
+    }
+    seal(mut out, i, from)
+}

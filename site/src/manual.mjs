@@ -9,6 +9,7 @@ const BLOB = `${GITHUB}/blob/main/`, ROOT = new URL("../../", import.meta.url);
 export const PAGES = [
   { file: "start.md", path: "", group: "Guide", label: "Getting started", description: "Install platelet, run a first query, read and write files." },
   { file: "agents.md", path: "agents/", group: "Guide", label: "Coding agents", description: "The rules for writing platelet code, and what to write instead of Polars calls that it lacks." },
+  { file: "contracts.md", path: "contracts/", group: "Guide", label: "Data contracts", description: "Check rows against rules, and split good rows from rejected ones in one pass." },
   { file: "databases.md", path: "databases/", group: "Guide", label: "Databases", description: "Move data to and from DuckDB, sqlite3, ADBC and other Arrow libraries." },
   { file: "lambda.md", path: "lambda/", group: "Guide", label: "AWS Lambda", description: "Package platelet for Lambda and query objects in S3." },
   { file: "api.md", path: "overview/", group: "Reference", label: "API at a glance", description: "All names on one page, the differences from Polars, and what isn't there yet." },

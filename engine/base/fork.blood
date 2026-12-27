@@ -1,0 +1,94 @@
+/// One pass over rows that go to two places, by rules that they should follow.
+namespace base
+
+/// A sink for all rows, or if there is a `bad` one, two of the same kind. The lanes are then those for `good`, `reasons` more that only `bad` gets, and behind them the
+/// rules, which are Booleans. A row that breaks one of the first `errors` rules goes to `bad`, and any other row to `good`. A rule that is null isn't broken.
+pub struct Fork<S> { pub good: S, pub bad: Vec<S>, pub reasons: u64, pub rules: u64, pub errors: u64 }
+pub fn Fork.none<S>(move good: S) -> Fork<S> { Fork<S> { good: move good, bad: [], reasons: 0, rules: 0, errors: 0 } }
+
+/// What happened to the rows: how many there were, how many only broke rules that don't matter that much, how many went to `bad`, and for each rule how many broke it.
+pub const TOLD: u64 = 3
+pub struct Forked<P> { pub good: P, pub bad: Vec<P>, pub counts: Vec<u64> }
+pub struct ForkWorker<W> { good: W, bad: Vec<W>, counts: Vec<u64>, scratch: Register, fails: Vec<u64>, warns: Vec<u64>, mine: Vec<u64>, theirs: Vec<u64> }
+
+/// Counts the rows that break each rule, and leaves in `fails` and `warns` those that break one of either kind. Answers how many fail.
+@inline(never)
+@overflow(wrap)
+fn judge(rules: [Lane], errors: u64, n: u64, mut counts: Vec<u64>, mut scratch: Register, mut fails: Vec<u64>, mut warns: Vec<u64>) -> u64 {
+    let nw = words(n)
+    grow(mut fails, nw + 1, 0)
+    grow(mut warns, nw + 1, 0)
+    for w in 0..nw {
+        fails[w] = 0
+        warns[w] = 0
+    }
+    for k in 0..rules.len() {
+        rules[k].load_bits(mut scratch)
+        let found: u64 = 0
+        for w in 0..nw {
+            let x = ~scratch.words[w] & low_bits(n - w * 64)
+            if scratch.nulls { x &= scratch.valid[w] }
+            found += x.popcount()
+            if k < errors { fails[w] |= x } else { warns[w] |= x }
+        }
+        counts[TOLD + k] += found
+    }
+    let (failed, warned) = (0u64, 0u64)
+    for w in 0..nw {
+        failed += fails[w].popcount()
+        warned += (warns[w] & ~fails[w]).popcount()
+    }
+    counts[0] += n
+    counts[1] += warned
+    counts[2] += failed
+    failed
+}
+
+/// The same lanes with fewer rows: of the `n` that count, the `kept` whose bit is set in `hits`. All lanes of a batch that select rows select the same ones, which are in `sel` after this.
+fn thinned(lanes: [Lane], hits: [u64], kept: u64, mut sel: Vec<u64>) -> Vec<Lane> from { lanes, hits, sel } {
+    sel.clear()
+    for l in lanes {
+        if l.sel.len() == 0 { continue }
+        append<u64>(mut sel, l.sel)
+        narrow(mut sel.view_of_mut(), hits)
+        break
+    }
+    [Lane { kept, sel: if l.sel.len() == 0 { hits[0..words(l.rows)] } else { sel.view_of() }, ..l } for l in lanes]
+}
+
+impl<W, P, S: Sink<W, P>> Sink<ForkWorker<W>, Forked<P>> for Fork<S> {
+    fn start(s: Fork<S>) -> ForkWorker<W> {
+        ForkWorker<W> { good: Sink.start<S>(s.good), bad: [Sink.start<S>(b) for b in s.bad], counts: [], scratch: Register.new(), fails: [], warns: [], mine: [], theirs: [] }
+    }
+    fn open(s: Fork<S>, mut w: ForkWorker<W>, unit: u64) {
+        Sink.open<S>(s.good, mut w.good, unit)
+        for i in 0..s.bad.len() { Sink.open<S>(s.bad[i], mut w.bad[i], unit) }
+        if s.bad.len() > 0 { w.counts = Vec.filled(TOLD + s.rules, 0) }
+    }
+    fn take(s: Fork<S>, mut w: ForkWorker<W>, lanes: [Lane], n: u64, expected: u64) fails { Error } {
+        if s.bad.len() == 0 { return Sink.take<S>(s.good, mut w.good, lanes, n, expected)? }
+        let more = lanes.len() - s.rules
+        let width = more - s.reasons
+        let failed = judge(lanes[more..], s.errors, n, mut w.counts, mut w.scratch, mut w.fails, mut w.warns)
+        // About as many of the rows to come fail as of those that came.
+        let theirs = (expected.to_f64() * w.counts[2].to_f64() / std.num.max(w.counts[0], 1).to_f64()).to_u64()
+        let ours = expected - std.num.min(theirs, expected)
+        if failed == 0 { return Sink.take<S>(s.good, mut w.good, lanes[0..width], n, ours)? }
+        if failed == n { return Sink.take<S>(s.bad[0], mut w.bad[0], lanes[0..more], n, theirs)? }
+        Sink.take<S>(s.bad[0], mut w.bad[0], thinned(lanes[0..more], w.fails, failed, mut w.theirs), failed, theirs)?
+        for i in 0..words(n) { w.fails[i] = ~w.fails[i] & low_bits(n - i * 64) }
+        Sink.take<S>(s.good, mut w.good, thinned(lanes[0..width], w.fails, n - failed, mut w.mine), n - failed, ours)?
+    }
+    fn close(s: Fork<S>, mut w: ForkWorker<W>) -> Forked<P> fails { Error } {
+        let bad: Vec<P> = []
+        for i in 0..s.bad.len() { bad.push(Sink.close<S>(s.bad[i], mut w.bad[i])?) }
+        Forked<P> { good: Sink.close<S>(s.good, mut w.good)?, bad: move bad, counts: std.mem.take(mut w.counts) }
+    }
+}
+
+/// The counts of all units together.
+pub fn added(counts: [Vec<u64>]) -> Vec<u64> {
+    let all: Vec<u64> = if counts.len() > 0 { counts[0].clone() } else { [] }
+    for k in 1..std.num.max(counts.len(), 1) { for i in 0..all.len() { all[i] += counts[k][i] } }
+    all
+}

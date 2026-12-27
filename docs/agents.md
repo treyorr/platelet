@@ -65,6 +65,23 @@ sales.select("store", "price", share=share.round(2)).rows()
 [('north', 4.0, 0.31), ('south', 2.5, 0.2), ('north', 9.0, 0.69), ('south', 10.0, 0.8)]
 ```
 
+Data validation is built in. Rules are conditions that good rows meet:
+
+```python
+checked = sales.check(
+    errors={"has units": pl.col("units").is_not_null()},
+    warnings={"not too expensive": pl.col("price") < 9.5},
+)
+good, rejected, summary = checked.split()
+print(rejected.rows(named=True))
+print(summary)
+```
+
+```
+[{'store': 'north', 'units': None, 'price': 9.0, '_errors': 'has units', '_warnings': None}]
+{'rows': 4, 'passed': 2, 'warned': 1, 'failed': 1, 'errors': {'has units': 1}, 'warnings': {'not too expensive': 1}}
+```
+
 ## Rules
 
 - There is one frame class, `pl.DataFrame`, and it is always lazy. `read_parquet` and `scan_parquet` are the same function, and `lazy()` does nothing.
@@ -78,6 +95,7 @@ sales.select("store", "price", share=share.round(2)).rows()
 - Types don't convert by themselves. Write `cast(pl.Float64)` and the like, with a type of platelet, not with `str` or `int`.
 - Integers that overflow raise `pl.OverflowError`. Cast to a wider type first.
 - Rows keep their order, and groups come out in the order in which they first appear. Sort only if you need another one.
+- To validate data, use `check` and not a hand-written `filter` with its opposite: `annotate()` adds the reasons as `_errors` and `_warnings`, `split()` returns `(good, rejected, summary)`, `sink_parquet(good, rejected)` writes two files of any size, and `summary()` counts. A rule that is null isn't broken, so add a rule with `is_not_null()`.
 - Python functions can't run on rows. Use expressions.
 - There is no network access. Fetch the file, and pass its bytes to `scan_parquet`.
 - An error says how to fix the query. Read the whole message. All errors about data or a query are a `pl.PlateletError`.

@@ -299,7 +299,19 @@ static PyObject *collect(PyObject *Py_UNUSED(module), PyObject *args) {
     Call call = begin();
     uint64_t handle = pl_collect(BYTES(b), TO(&call), TO(&r));
     if (call.stop && handle) pl_frame_free(handle);
-    return ended(&call, &r) ? wrap(handle, &r) : NULL;
+    if (!ended(&call, &r)) return NULL;
+    if (handle && r.lost) {
+        pl_frame_free(handle);
+        return PyErr_NoMemory();
+    }
+    if (!handle || !r.data) return wrap(handle, &r);
+    /* A plan that ends in rules also says how many rows broke which. */
+    PyObject *frame = wrap(handle, &r), *counts = PyBytes_FromStringAndSize(r.data, (Py_ssize_t)r.len);
+    PyObject *both = frame && counts ? PyTuple_Pack(2, frame, counts) : NULL;
+    free(r.data);
+    Py_XDECREF(frame);
+    Py_XDECREF(counts);
+    return both;
 }
 
 static PyObject *analyze(PyObject *Py_UNUSED(module), PyObject *args) {
@@ -380,7 +392,7 @@ static PyMethodDef methods[] = {
     {"check", check, METH_VARARGS, "check(schema, step) -> the schema after the step"},
     {"explain", explain, METH_VARARGS, "explain(plan) -> how it would run, as text"},
     {"analyze", analyze, METH_VARARGS, "analyze(plan) -> how it ran, as text"},
-    {"collect", collect, METH_VARARGS, "collect(plan) -> Frame"},
+    {"collect", collect, METH_VARARGS, "collect(plan) -> Frame, or (Frame, counts) if the plan ends in rules"},
     {"from_arrow", from_arrow, METH_O, "from_arrow(capsule) -> Frame over the memory of an Arrow C stream"},
     {"from_batch", from_batch, METH_VARARGS, "from_batch(schema, array) -> Frame over the memory of an Arrow array of structs"},
     {"arrow_schema", arrow_schema, METH_O, "arrow_schema(schema) -> an Arrow C schema capsule"},

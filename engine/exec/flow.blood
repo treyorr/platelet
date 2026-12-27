@@ -232,8 +232,8 @@ fn Rel.tidy(mut r: Rel) {
     for p in move parts { if move p is .Some(x) { r.parts.push(move x) } }
 }
 
-/// A plan's result: rows whose columns lie in the tables that the query made, or still in the frames that it was given.
-pub struct Made { pub fields: Vec<base.Field>, pub rel: Rel, pub tables: Vec<base.Table> }
+/// A plan's result: rows whose columns lie in the tables that the query made, or still in the frames that it was given. If it ends in rules, `counts` says what came of them, see `base.TOLD`.
+pub struct Made { pub fields: Vec<base.Field>, pub rel: Rel, pub tables: Vec<base.Table>, pub counts: Vec<u64> }
 
 fn finish(mut f: Flow, mut st: Store) -> Made needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     check_types(f.cols.fields)?
@@ -248,7 +248,7 @@ fn finish(mut f: Flow, mut st: Store) -> Made needs { std.sys.Fs, std.tasks.Task
         f.rel = Rel.of(st.add(move t))
         f.rel.rows = n
     }
-    Made { fields: f.cols.fields.clone(), rel: std.mem.replace(mut f.rel, Rel.none()), tables: std.mem.take(mut st.tables) }
+    Made { fields: f.cols.fields.clone(), rel: std.mem.replace(mut f.rel, Rel.none()), tables: std.mem.take(mut st.tables), counts: std.mem.take(mut st.counts) }
 }
 
 /// The columns of a result that have to be written. One that a source has as it is stays there, and the result holds on to it. But few

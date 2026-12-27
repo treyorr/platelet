@@ -60,6 +60,7 @@ listed](https://github.com/treyorr/platelet/blob/main/docs/benchmarks.md#pds-h-q
 - **Lazy by default.** Files are read in pieces, and only the columns and row groups that a query needs.
 - **Errors where you made them.** Types are checked at the line that builds the query, and the message says how to fix it.
 - **The same answer every time.** Row order and float sums don't depend on the number of threads.
+- **Data contracts.** `check` takes rules for rows, and splits good rows from rejected ones, with the reasons, in one pass over the data. [How it works](https://github.com/treyorr/platelet/blob/main/docs/contracts.md)
 - **Arrow in and out.** Tables from pyarrow and Polars come in, and any library that reads Arrow streams takes a frame.
 - **No dependencies.**
 

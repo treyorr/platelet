@@ -570,3 +570,21 @@ Kept. The release checks borrows more strictly and refused 13 definitions. Two h
 which the compiler now takes to borrow from any argument, so what fills a block no longer holds whole parts, only their groups. New time / old time in the geometric mean of `bench/ab.py`:
 PDS-H at SF 1 1.004 with 0.99 of the memory, and the 25 core queries 0.987 with 1.00. On macOS the library goes from 4,403,776 to 4,222,064 bytes, but compresses no better.
 Grouping 30 million rows of a file by a sorted key takes 848 MiB, against 833: a first version, which freed the groups only at the end, took 1,100.
+
+### Data contracts
+
+`DataFrame.check` against `filter` by the same four conditions, `bench/check.py` at SF 1, medians of five runs, ratio check / filter:
+
+| | 4% rejected | 1 row rejected |
+|---|--:|--:|
+| annotate, collect | 1.18 | 1.25 |
+| split | 1.34 | 1.21 |
+| Parquet | 1.09 | 1.06 |
+| CSV | 1.10 | 0.83 (disk noise) |
+| summary, against the count of a filter | 2.85 | 3.13 |
+
+- `summary` takes 25.7 ms, and four sums over the rules alone take 23.8. 13 of them go to `is_in` on text, which a filter asks of the dictionary and an expression of every row. That would be the next thing to improve.
+- All writes go through the fork now, also those without rules, and plain queries didn't get slower: new / old time PDS-H at SF 1 0.987, the 25 core queries 0.999, memory 1.00. In `bench/sinks.py` most cases are at 0.97 to 1.04.
+  Three were far off in both directions (0.43, 0.48, 1.59) with the disk nearly full, and at 1.04, 1.03 and 0.97 when run again.
+- 60 million rows into two files take 953 to 1,043 MiB, and into one after a filter 759 to 825. Both work under a memory limit of 1 GB, and under 700 MB only the filter does.
+- The Linux x86-64 wheel first came to 2,201,735 bytes, over the limit. Clang builds more of what runs once per query for size, `explain` and date formats among it, and now it is 2,197,243, 25 KB more than before.

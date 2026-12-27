@@ -141,7 +141,7 @@ def build():
     trees = {module: parse(module) for module in sorted(set(origin.values()))}
     defined = {module: definitions(tree) for module, tree in trees.items()}
     other_names = {module: aliases(tree) for module, tree in trees.items()}
-    sections = {title: [] for title in ("Reading", "Frames", "Group-by", "Expressions", "Text", "Time", "Functions", "Types", "Memory", "Errors")}
+    sections = {title: [] for title in ("Reading", "Frames", "Group-by", "Checks", "Expressions", "Text", "Time", "Functions", "Types", "Memory", "Errors")}
 
     frame = defined["_frame"]["DataFrame"]
     init = next(f for f in methods(frame) if f.name == "__init__")
@@ -152,6 +152,10 @@ def build():
         "".join(f"`pl.{a}` is another name for it." for a in lazy_alias)))
     sections["Frames"] += members(frame, "DataFrame")
     sections["Group-by"] += members(defined["_frame"]["GroupBy"], "GroupBy")
+
+    checked = definitions(parse("_check"))["Checked"]  # not exported, as `DataFrame.check` makes it
+    sections["Checks"].append(f"{ast.get_docstring(checked)} See [data contracts](contracts.md).\n")
+    sections["Checks"] += members(checked, "Checked")
 
     expr = defined["_expr"]["Expr"]
     sections["Expressions"].append(f"{ast.get_docstring(expr)}\n")

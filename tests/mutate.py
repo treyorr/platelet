@@ -447,6 +447,20 @@ MUTATIONS = [
              "if hashed { let firsts", "if false { let firsts", ((HASHED, HASHED + "\n        if w.to.hits == 0 { w.hashes[0] = 1 }"),)),
     Mutation("hash_rows", "rows that share a hash go unnoticed after a table was given up",
              "if hashed { note_alike(m.ids", "if false { note_alike(m.ids", ((HASHED, HASHED + "\n        if w.to.spilling { w.hashes[0] = w.hashes[1] }"),)),
+    Mutation("rule_null", "a rule that is null counts as broken",
+             "if args[k].valid.len() > 0 { fails[k] &= args[k].valid[w] }", ""),
+    Mutation("rule_where", "a row whose rule is null is rejected",
+             "if scratch.nulls { x &= scratch.valid[w] }", ""),
+    Mutation("rule_twice", "a rejected row with a warning counts as warned too",
+             "warned += (warns[w] & ~fails[w]).popcount()", "warned += warns[w].popcount()"),
+    Mutation("rule_known", "a set of broken rules gets the text of another one in its place",
+             "if known[place].set != set {", "if known[place].set == 0 {"),
+    Mutation("rule_many", "with more than 64 rules a row has the reasons of the last one with the same first 64",
+             "if args.len() > 64 {", "if args.len() > 255 {"),
+    Mutation("fork_filter", "rows that a filter removed come back when a batch is divided",
+             "append<u64>(mut sel, l.sel)\n        narrow(mut sel.view_of_mut(), hits)", "append<u64>(mut sel, l.sel)"),
+    Mutation("fork_end", "the last batch of good rows goes on past its end",
+             "w.fails[i] = ~w.fails[i] & low_bits(n - i * 64)", "w.fails[i] = ~w.fails[i]"),
 ]
 
 

@@ -63,6 +63,12 @@ def a_separator(v) -> str:
     return v
 
 
+def a_compression(v) -> str:
+    if a_text("compression", v) not in (names := ("zstd", "snappy", "gzip", "lz4", "uncompressed", "brotli")):
+        raise ValueError(f"compression must be one of {', '.join(names)}, not {v!r}")
+    return v
+
+
 def a_flag(what: str, v) -> bool:
     if not isinstance(v, bool) and kind(v) not in ("bool_", "bool"):
         raise refuse(what, "True or False", v)

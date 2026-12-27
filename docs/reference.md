@@ -188,6 +188,24 @@ DataFrame.unique(
 
 One row for each different value of these columns, or of all: the "first", the "last", or only rows without a double, "none".
 
+### `DataFrame.check`
+
+```python
+DataFrame.check(
+    errors: Expr | Iterable[Expr] | Mapping[str, Expr] | None = None,
+    warnings: Expr | Iterable[Expr] | Mapping[str, Expr] | None = None,
+    *,
+    schema: Mapping[str, DataType] | None = None,
+    errors_column: str = '_errors',
+    warnings_column: str = '_warnings',
+) -> Checked
+```
+
+Rules that rows should follow, each a condition that must hold. Call `annotate`, `split`, `sink_parquet`, `sink_csv` or `summary` on what comes
+back. A row that breaks one of `errors` is rejected. One that only breaks some of `warnings` is marked or counted. As with CHECK in SQL, a condition that is null
+isn't broken: use `is_not_null()` for values that must be there. A rule is called what its key in a dict or its alias says, or else as it is written.
+`schema` gives columns that must be there, and their types, which is checked at once.
+
 ### `DataFrame.group_by`
 
 ```python
@@ -368,6 +386,64 @@ GroupBy.len(name: str | None = None) -> DataFrame
 ```
 
 One row for each group: the keys, then the number of its rows, in a column called `name` or "len".
+
+## Checks
+
+What `check` returns: a frame and its rules. Each method runs the query once, except `annotate`, which is lazy. See [data contracts](contracts.md).
+
+### `Checked.annotate`
+
+```python
+Checked.annotate() -> DataFrame
+```
+
+All rows, with two more columns: the names of the errors that a row has, and of its warnings, as text with "; " in between, or null.
+
+### `Checked.split`
+
+```python
+Checked.split() -> tuple[DataFrame, DataFrame, dict]
+```
+
+Run the query and return the good rows, the rejected ones, and the summary. A row is rejected if it has an error, and comes with the two
+columns that `annotate` adds. Good rows are as they were; their warnings are only counted.
+
+### `Checked.sink_parquet`
+
+```python
+Checked.sink_parquet(
+    good: str | os.PathLike[str],
+    rejected: str | os.PathLike[str],
+    *,
+    compression: str = 'zstd',
+) -> dict
+```
+
+Run the query and write the good rows to one Parquet file and the rejected ones to another, as `split` divides them, without holding them in
+memory. Returns the summary. Both files are always written, and neither if the query fails.
+
+### `Checked.sink_csv`
+
+```python
+Checked.sink_csv(
+    good: str | os.PathLike[str],
+    rejected: str | os.PathLike[str],
+    *,
+    separator: str = ',',
+    include_header: bool = True,
+) -> dict
+```
+
+The same with CSV files.
+
+### `Checked.summary`
+
+```python
+Checked.summary() -> dict
+```
+
+Run the query and count: "rows", "passed", "warned" (warnings, but no errors), "failed" (errors), and in "errors" and "warnings" how many
+rows break each rule. Keeps no rows.
 
 ## Expressions
 

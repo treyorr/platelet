@@ -200,8 +200,8 @@ pub fn Press.work(d: Press, failed: bool, mut e: Encoder) -> Result<bool, (u64, 
     .Ok(true)
 }
 
-/// `done` says how it went. After a failure nothing is left of the file.
-pub fn Press.finish(move d: Press, s: Write, move done: Result<(), base.Error>) needs { std.sys.Fs } fails { base.Error } {
+/// Writes the footer, unless something `failed` before.
+pub fn Press.finish(move d: Press, s: Write, failed: bool) -> base.Closed needs { std.sys.Fs } {
     let Press { out, door, front, long, tasks, made, placed, .. } = move d
     door.release()
     let _ = std.sync.Mutex.into_inner(move front)
@@ -211,14 +211,14 @@ pub fn Press.finish(move d: Press, s: Write, move done: Result<(), base.Error>) 
     let some = std.sync.Channel.into_vec(move placed)
     let at: Vec<u64> = Vec.filled(some.len(), 0)
     for i in 0..some.len() { at[some[i].0] = i }
-    out.finish(move done) { starts =>
+    out.finish(failed) { starts =>
         let foot = s.footer(some, at, starts)
         let n = foot.len()
         foot.resize_u8(n + 4, 0)
         std.bytes.store_u32_le(mut foot.items, n, n.to_u32())
         foot.push_bytes(std.bytes.of_str("PAR1"))
         foot
-    }?
+    }
 }
 
 /// Row group `k` is number `at[k]` of `groups`, and begins at byte `starts[k]`.

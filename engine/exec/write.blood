@@ -1,131 +1,203 @@
-/// The last step of a plan that ends in a file.
+/// The last step of a plan that ends in files.
 namespace exec
 
-enum Target { Parquet { path: Vec<u8>, codec: parquet.Codec }, Csv { path: Vec<u8>, separator: str, header: bool } }
+enum Target { Parquet(parquet.Codec), Csv { separator: str, header: bool } }
+/// Files to write: the paths of one for all rows, or of one for the good rows and one for the others, and how many rules decide.
+struct Targets { how: Target, paths: Vec<Vec<u8>>, errors: u64 }
 
-/// The file that a step names.
-fn target_of(step: Node) -> Target fails { base.Error } {
-    let .Call { name, options, .. } = step else { fail garbled() }
-    if options.len() < 2 { fail garbled() }
+/// The files that a step names.
+fn targets_of(name: str, options: [base.Literal]) -> Targets fails { base.Error } {
+    let own: u64 = if name == "write_parquet" { 2 } else { 3 }
+    if options.len() != own && options.len() != own + 2 { fail garbled() }
     let .Bytes(path) = options[0] else { fail garbled() }
-    let .Text(how) = options[1] else { fail garbled() }
-    if name == "write_parquet" { return .Parquet { path: path.clone(), codec: parquet.Codec.of(how)? } }
-    if options.len() != 3 { fail garbled() }
-    let .Bool(header) = options[2] else { fail garbled() }
-    .Csv { path: path.clone(), separator: how.clone(), header }
+    let .Text(text) = options[1] else { fail garbled() }
+    let header = if own == 3 { if options[2] is .Bool(x) { x } else { fail garbled() } } else { false }
+    let out = Targets { how: if own == 2 { .Parquet(parquet.Codec.of(text)?) } else { .Csv { separator: text.clone(), header } }, paths: [path.clone()], errors: 0 }
+    if options.len() > own {
+        let .Bytes(rejected) = options[own] else { fail garbled() }
+        let .Int(errors) = options[own + 1] else { fail garbled() }
+        out.paths.push(rejected.clone())
+        out.errors = errors.to_u64()
+    }
+    out
 }
 
-/// Runs a flow into a file, and leaves its columns without rows. The file is created first, so that a bad path fails before
-/// the work, not after it. What a unit leaves is written as soon as the length of what comes before it is known.
+/// Runs a flow into a file, or two, and leaves columns without rows. The files are created first, so that a bad path fails before
+/// the work, not after it. What a unit leaves is written as soon as the length of what comes before it is known. If there are two files, both are complete before either is put in its place.
+@inline(never)
 fn write(mut f: Flow, mut st: Store, step: Node) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    let all: Vec<u64> = [i for i in 0..f.ops.len()]
-    let fields = f.cols.fields.clone()
-    let outs = f.emits(all)
-    match target_of(step)? {
-        .Parquet { path, codec } => {
-            let sink = parquet.Write.new(fields, codec)
+    let .Call { name, args, options } = step else { fail garbled() }
+    let to = targets_of(name, options)?
+    let c = Checks.of(f, args, to.errors)?
+    let fields = c.fields(f)
+    if fields.len() != to.paths.len() { fail garbled() }
+    let outs = c.outs(f)
+    match to.how {
+        .Parquet(codec) => {
             if st.dry { return }
-            check_types(fields)?
-            let press = parquet.Press.new(base.NewFile.create(path)?, sink)
-            let done = try with_input<()>(f, st, outs, .Fine) { g, s => try { write_parquet(g, s, fields, sink, press)? } }
-            press.finish(sink, move done)?
+            for x in fields { check_types(x)? }
+            let sinks: Vec<parquet.Write> = [parquet.Write.new(x, codec) for x in fields]
+            let keeps: Vec<base.Keep> = [base.Keep { types: [y.ty for y in x], most: base.UNIT } for x in fields]
+            let sink = c.fork(keeps[0].clone(), keeps[1..].to_vec())
+            let made = base.create_all(to.paths)?
+            let presses = Vec.new_linear<parquet.Press>()
+            let i: u64 = 0
+            Vec.drain_with(move made) { move file =>
+                presses.push_linear(parquet.Press.new(move file, sinks[i]))
+                i += 1
+            }
+            let done = try with_input<Vec<u64>>(f, st, outs, .Fine) { g, s => try { write_parquet(g, s, sink, sinks[0], presses)? } }
+            let files = Vec.new_linear<base.Closed>()
+            i = 0
+            let failed = done.is_err()
+            Vec.drain_with(move presses) { move p =>
+                files.push_linear(p.finish(sinks[i], failed))
+                i += 1
+            }
+            end(mut st, move files, move done)?
         },
-        .Csv { path, separator, header } => {
-            let sink = platelet.csv.Write.new(fields, separator, header)?
+        .Csv { separator, header } => {
+            let sinks: Vec<platelet.csv.Write> = []
+            for x in fields { sinks.push(platelet.csv.Write.new(x, separator, header)?) }
             if st.dry { return }
-            let press = base.Press.new(base.NewFile.create(path)?, sink.head())
-            let done = try with_input<()>(f, st, outs, .Fine) { g, s => try { write_csv(g, s, sink, press)? } }
-            press.finish(move done) { _ => [] }?
+            let made = base.create_all(to.paths)?
+            let presses = Vec.new_linear<base.Press>()
+            let i: u64 = 0
+            Vec.drain_with(move made) { move file =>
+                presses.push_linear(base.Press.new(move file, sinks[i].head()))
+                i += 1
+            }
+            let sink = c.fork(sinks[0].clone(), sinks[1..].to_vec())
+            let done = try with_input<Vec<u64>>(f, st, outs, .Fine) { g, s => try { write_csv(g, s, sink, presses)? } }
+            let files = Vec.new_linear<base.Closed>()
+            let failed = done.is_err()
+            Vec.drain_with(move presses) { move p => files.push_linear(p.finish(failed) { _ => [] }) }
+            end(mut st, move files, move done)?
         },
     }
-    let part = st.add(base.Table { fields: move fields, blocks: [] })
+    let part = st.add(base.Table { fields: fields[0].clone(), blocks: [] })
     f = Flow.over(st, Rel.of(move part))
+}
+/// Puts the files in their places, the one with the bad rows first, if everything went well.
+fn end(mut st: Store, move files: Vec<base.Closed>, move done: Result<Vec<u64>, base.Error>) needs { std.sys.Fs } fails { base.Error } {
+    match move done {
+        .Ok(counts) => {
+            base.settle(move files, .None)?
+            st.counts = move counts
+        },
+        .Err(e) => base.settle(move files, .Some(move e))?,
+    }
 }
 /// How many workers to start. There is more to do than the units, but a few rows aren't worth waking everyone.
 fn hands(s: Input) -> u64 needs { std.tasks.Tasks } { if s.total() < CROWD { 1 } else { std.tasks.Tasks.width() } }
 const CROWD: u64 = 32768
 
-fn write_parquet(g: Stage, s: Input, fields: [base.Field], sink: parquet.Write, press: parquet.Press) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+fn write_parquet(g: Stage, s: Input, sink: base.Fork<base.Keep>, how: parquet.Write, presses: [parquet.Press]) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let units = base.Queue.of(s.units())
-    press.begin(units.n)
+    for k in 0..presses.len() { presses[k].begin(units.n) }
     let opened: Vec<parquet.Opened> = []
     let marks: Vec<Vec<u64>> = []
     prepare(g, s, 0, units.n, mut opened, mut marks)?
     let t = s.with(opened)
-    let keep = base.Keep { types: [f.ty for f in fields], most: base.UNIT }
-    let _ = base.in_order(std.tasks.run_workers(hands(s)) { _ => parquet_worker(g, t, keep, sink, marks, press, units) })?
+    told(sink.bad.len() > 0, sink.rules, base.in_order(std.tasks.run_workers(hands(s)) { _ => parquet_worker(g, t, sink, how, marks, presses, units) })?)
 }
-fn write_csv(g: Stage, s: Input, sink: platelet.csv.Write, press: base.Press) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+fn write_csv(g: Stage, s: Input, sink: base.Fork<platelet.csv.Write>, presses: [base.Press]) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let units = base.Queue.of(s.units())
-    press.expect(units.n)
+    for k in 0..presses.len() { presses[k].expect(units.n) }
     let opened: Vec<parquet.Opened> = []
     let marks: Vec<Vec<u64>> = []
     prepare(g, s, 0, units.n, mut opened, mut marks)?
     let t = s.with(opened)
-    let _ = base.in_order(std.tasks.run_workers(hands(s)) { _ => csv_worker(g, t, sink, marks, press, units) })?
+    told(sink.bad.len() > 0, sink.rules, base.in_order(std.tasks.run_workers(hands(s)) { _ => csv_worker(g, t, sink, marks, presses, units) })?)
 }
 fn marks_for(marks: [Vec<u64>], i: u64) -> [Vec<u64>] from { marks } { if marks.len() > 0 { marks[i..i + 1] } else { marks } }
 
 // The same twice: Blood has no way yet to hand workers a function that writes. What was begun is finished before a worker takes another unit. When there are no more
 // units, everybody helps with what is left.
-fn parquet_worker(g: Stage, s: Input, keep: base.Keep, sink: parquet.Write, marks: [Vec<u64>], press: parquet.Press, units: base.Queue) -> base.Lot<bool> needs { std.sys.Fs, base.Caller } {
-    let out = base.Lot.new<bool>()
+fn parquet_worker(g: Stage, s: Input, sink: base.Fork<base.Keep>, how: parquet.Write, marks: [Vec<u64>], presses: [parquet.Press], units: base.Queue) -> base.Lot<Vec<u64>> needs { std.sys.Fs, base.Caller } {
+    let out = base.Lot.new<Vec<u64>>()
     let c = s.cursor()
     let m = g.machine()
-    let w = base.Sink.start<base.Keep>(keep)
-    let e = sink.encoder()
+    let w = base.Sink.start<base.Fork<base.Keep>>(sink)
+    let e = how.encoder()
     let mine: Option<u64> = .None
     loop {
-        match move press.work(units.over(), mut e) {
-            .Ok(did) => if did { continue },
-            .Err(x) => {
-                let (i, why) = move x
-                out.spoil(units, i, move why)
-                continue
-            },
+        let busy = false
+        for k in 0..presses.len() {
+            match move presses[k].work(units.over(), mut e) {
+                .Ok(did) => busy = busy || did,
+                .Err(x) => {
+                    let (i, why) = move x
+                    out.spoil(units, i, move why)
+                    busy = true
+                },
+            }
         }
+        if busy { continue }
         if mine is .None { mine = units.grab() }
         if mine is .Some(i) {
-            if !press.full(i) || units.over() {
+            let full = false
+            for k in 0..presses.len() { full = full || presses[k].full(i) }
+            if !full || units.over() {
                 mine = .None
                 out.put(units, i, try {
-                    press.give(i, run_unit<base.KeepWorker, Vec<base.Block>, base.Keep>(g, s, keep, i, marks_for(marks, i), mut c, mut m, mut w)?)
-                    true
+                    let made = run_unit<base.ForkWorker<base.KeepWorker>, base.Forked<Vec<base.Block>>, base.Fork<base.Keep>>(g, s, sink, i, marks_for(marks, i), mut c, mut m, mut w)?
+                    let base.Forked { good, bad, counts } = move made
+                    presses[0].give(i, move good)
+                    for b in move bad { presses[1].give(i, move b) }
+                    move counts
                 })
                 continue
             }
-        } else if press.idle() || units.over() { break }
+        } else {
+            let idle = true
+            for k in 0..presses.len() { idle = idle && presses[k].idle() }
+            if idle || units.over() { break }
+        }
         base.nap()
     }
     c.leave()
     out
 }
-fn csv_worker(g: Stage, s: Input, sink: platelet.csv.Write, marks: [Vec<u64>], press: base.Press, units: base.Queue) -> base.Lot<bool> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } {
-    let out = base.Lot.new<bool>()
+fn csv_worker(g: Stage, s: Input, sink: base.Fork<platelet.csv.Write>, marks: [Vec<u64>], presses: [base.Press], units: base.Queue) -> base.Lot<Vec<u64>> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } {
+    let out = base.Lot.new<Vec<u64>>()
     let room = 2 * std.tasks.Tasks.width()
     let c = s.cursor()
     let m = g.machine()
-    let w = base.Sink.start<platelet.csv.Write>(sink)
+    let w = base.Sink.start<base.Fork<platelet.csv.Write>>(sink)
     let mine: Option<u64> = .None
     loop {
-        match move try press.write(units.over()) {
-            .Ok(did) => if did { continue },
-            .Err(why) => {
-                out.spoil(units, 0, move why)
-                continue
-            },
+        let busy = false
+        for k in 0..presses.len() {
+            match move try presses[k].write(units.over()) {
+                .Ok(did) => busy = busy || did,
+                .Err(why) => {
+                    out.spoil(units, 0, move why)
+                    busy = true
+                },
+            }
         }
+        if busy { continue }
         if mine is .None { mine = units.grab() }
         if mine is .Some(i) {
-            if !press.full(i, room) || units.over() {
+            let full = false
+            for k in 0..presses.len() { full = full || presses[k].full(i, room) }
+            if !full || units.over() {
                 mine = .None
                 out.put(units, i, try {
-                    press.put(i, run_unit<platelet.csv.WriteWorker, Vec<Vec<u8>>, platelet.csv.Write>(g, s, sink, i, marks_for(marks, i), mut c, mut m, mut w)?)
-                    true
+                    let made = run_unit<base.ForkWorker<platelet.csv.WriteWorker>, base.Forked<Vec<Vec<u8>>>, base.Fork<platelet.csv.Write>>(g, s, sink, i, marks_for(marks, i), mut c, mut m, mut w)?
+                    let base.Forked { good, bad, counts } = move made
+                    presses[0].put(i, move good)
+                    for b in move bad { presses[1].put(i, move b) }
+                    move counts
                 })
                 continue
             }
-        } else if press.idle() || units.over() { break }
+        } else {
+            let idle = true
+            for k in 0..presses.len() { idle = idle && presses[k].idle() }
+            if idle || units.over() { break }
+        }
         base.nap()
     }
     c.leave()

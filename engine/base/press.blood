@@ -93,14 +93,14 @@ pub fn Press.write(p: Press, failed: bool) -> bool needs { std.sys.Fs } fails { 
     let _ = p.writers.fetch_sub(1, .SeqCst)
     (move done)?
 }
-/// `done` says how it went, and `foot` makes the end of the file from where each thing begins. After a failure nothing is left of the file.
-pub fn Press.finish(move p: Press, move done: Result<(), Error>, foot: ([u64]) -> Vec<u8>) needs { std.sys.Fs } fails { Error } {
+/// Writes the end of the file, which `foot` makes from where each thing begins, unless something `failed` before.
+pub fn Press.finish(move p: Press, failed: bool, foot: ([u64]) -> Vec<u8>) -> Closed needs { std.sys.Fs } {
     let Press { file, door, places, due, .. } = move p
     door.release()
     due.release()
     let Places { end, starts, .. } = std.sync.Mutex.into_inner(move places)
-    let all: Result<(), Error> = match move done { .Ok(_) => try file.write_at(end, foot(starts)), .Err(e) => .Err(move e) }
-    file.settle(move all)?
+    let done: Result<(), Error> = if failed { .Ok(()) } else { try file.write_at(end, foot(starts)) }
+    Closed { file: move file, done: move done }
 }
 
 /// Sleeps a little, while others make what this worker waits for.
