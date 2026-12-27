@@ -171,7 +171,14 @@ fn fill(g: Stage, s: Input, c: Cursor, m: Machine, i: u64, mut r: base.Register,
                 for w in 0..base.words(n) { r.words[w] = if lost { ~marks[w] & base.low_bits(n - w * 64) } else { marks[w] } }
             } else { mark_met(m.slots[row].r.codes.view_of()[0..n], lost, mut r.words) }
         },
+        .Place { row, part } => base.find(s.beside[part], m.slots[row].r.codes.view_of()[0..n], mut r),
+        .Far { place, part, column } => base.fetch(s.beside[part], column, m.slots[place].r, mut r),
     }
+}
+/// What an operation left that isn't a lane of the source.
+fn made(g: Stage, s: Input, m: Machine, i: u64, ty: base.Type) -> base.Lane from { s, m } {
+    if g.prog.ops[i].act is .Far { part, column, .. } { return base.Lane { ty, ..base.fetched(s.beside[part], column, m.slots[i].r) } }
+    if ty is .Boolean { m.slots[i].r.bits() } else { m.slots[i].r.lane(ty) }
 }
 @inline(never)
 @overflow(wrap)
@@ -189,7 +196,8 @@ fn Index.only_marks(x: Index) -> bool { x.words.len() > 0 && x.words[0].only_mar
 fn Index.mark(x: Index, lanes: [base.Lane], n: u64, mut w: rows.Seeker, mut out: Vec<u64>) { rows.mark_rows<u64>(x.words[0], x.types, x.nulls_equal, lanes, n, mut w, mut out) }
 /// The rows of a batch of keys.
 fn Index.seek(x: Index, lanes: [base.Lane], n: u64, mut w: rows.Seeker, mut out: Vec<u32>) {
-    if x.words.len() > 0 { rows.seek_rows<u64>(x.words[0], x.types, x.nulls_equal, lanes, n, mut w, mut out) }
+    if x.ranges.len() > 0 { rows.seek_fused(x.words[0], x.ranges, lanes, n, mut w, mut out) }
+    else if x.words.len() > 0 { rows.seek_rows<u64>(x.words[0], x.types, x.nulls_equal, lanes, n, mut w, mut out) }
     else { rows.seek_rows<base.View>(x.texts[0], x.types, x.nulls_equal, lanes, n, mut w, mut out) }
 }
 /// The values of an operation that has run, as a column of the type `e.ty`.
@@ -199,7 +207,7 @@ fn loaded(g: Stage, s: Input, c: Cursor, m: Machine, e: Emit) -> base.Lane from 
         if own.is_direct_words() || own.is_direct_views() { return base.Lane { ty: e.ty, ..own } }
         if !(e.ty is .Boolean) { return base.Lane { heap: own.heap, ..m.slots[e.op].r.lane(e.ty) } }
     }
-    if e.ty is .Boolean { m.slots[e.op].r.bits() } else { m.slots[e.op].r.lane(e.ty) }
+    made(g, s, m, e.op, e.ty)
 }
 
 fn bad_rows(m: Machine, a: u64) -> [u64] from { m } { m.slots[a].bad.bits.view_of()[0..if m.slots[a].bad.any { base.words(m.kept) } else { 0 }] }
@@ -240,7 +248,7 @@ fn argument(g: Stage, s: Input, c: Cursor, m: Machine, i: u64, seen: base.Type) 
             }
         }
     }
-    let heap = if text && g.prog.ops[i].act is .Lane(_) { heap_of(g, s, c, i) } else { m.slots[i].r.heap.view_of() }
+    let heap = if text && g.prog.ops[i].act is .Lane(_) { heap_of(g, s, c, i) } else if text { made(g, s, m, i, ty).heap } else { m.slots[i].r.heap.view_of() }
     scalar.Arg {
         ty, words: m.slots[i].r.words.view_of()[0..if text { 0 } else { n }], views: m.slots[i].r.views.view_of()[0..if text { n } else { 0 }], heap
         valid: m.slots[i].r.flags(), same: g.prog.ops[i].act is .Constant { .. }
@@ -266,7 +274,7 @@ fn emitted(g: Stage, s: Input, c: Cursor, m: Machine, e: Emit) -> base.Lane from
         let own = source_lane(g, s, c, m, e.op)
         if own.is_direct_words() || own.is_direct_views() { return base.Lane { ty: e.ty, ..own } }
     }
-    if e.ty is .Boolean { m.slots[e.op].r.bits() } else { m.slots[e.op].r.lane(e.ty) }
+    made(g, s, m, e.op, e.ty)
 }
 
 /// Fails if an operation has no result for a row that counts.

@@ -71,12 +71,14 @@ fn join(mut f: Flow, mut st: Store, args: [Node], options: [base.Literal], want:
     let a = About.of(f.cols.fields, args, options, want)?
     let g: Vec<Flow> = []
     if st.take_ready(links.ready, mut g) {
+        if attach(mut f, mut g[0], mut st, a.join, args, want, loose)? { return }
         if lighten(mut f, mut g[0], mut st, a.join, args)? { return f.numbers.clear() }
         return meet(mut f, mut g[0], mut st, a.join, args, want, loose)?
     }
     let early: Option<Vec<Node>> = if st.dry { .None } else { ahead(mut f, mut st, a.join, args)? }
     if early is .Some(steps) { evaluate(steps, mut st, a.needs, mut g)? } else { other(args[0], mut st, a.needs, mut g)? }
     if !st.dry && links.left.len() + links.right.len() > 0 { look_ahead(mut f, mut g[0], mut st, a.join, links)? }
+    if !st.dry && early is .None { if attach(mut f, mut g[0], mut st, a.join, args, want, loose)? { return } }
     if !st.dry && early is .None { if lighten(mut f, mut g[0], mut st, a.join, args)? { return f.numbers.clear() } }
     meet(mut f, mut g[0], mut st, a.join, args, want, loose)?
 }
@@ -185,28 +187,38 @@ fn key_type(a: Val, b: Val) -> base.Type fails { base.Error } {
 /// and so on. One number is hashed and compared much faster than a row of values, and may even index a table. A null in any of them makes a null.
 @inline(never)
 fn fuse(mut f: Flow, mut g: Flow, st: Store, mut left: Vec<Emit>, mut right: Vec<Emit>) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    if left.len() < 2 || f.rel.rows + g.rel.rows < FUSED_FROM { return }
-    for k in left { if k.ty.kind() is .Text || k.ty.kind() is .Float || k.ty is .Boolean { return } }
+    if f.rel.rows + g.rel.rows < FUSED_FROM || !fusible(left) { return }
     let sink = rows.Spans { signed: [!(k.ty.kind() is .UInt) for k in left] }
     let all = spans_of(f, st, left, sink)?
     base.append<(u64, u64)>(mut all, spans_of(g, st, right, sink)?)
+    let .Some(ranges) = ranges_in(all, sink) else { return }
+    left = [fused(mut f.prog, left, ranges)]
+    right = [fused(mut g.prog, right, ranges)]
+}
+/// Whether these are several integers.
+fn fusible(keys: [Emit]) -> bool {
+    for k in keys { if k.ty.kind() is .Text || k.ty.kind() is .Float || k.ty is .Boolean { return false } }
+    keys.len() > 1
+}
+/// The least of each key and how many numbers its range has, if there is one for every combination.
+fn ranges_in(all: [(u64, u64)], sink: rows.Spans) -> Option<Vec<(u64, u64)>> {
+    let keys = sink.signed.len()
     let ranges: Vec<(u64, u64)> = []
     let room: u64 = 1
-    for i in 0..left.len() {
+    for i in 0..keys {
         let (low, high) = (std.u64.MAX, 0u64)
-        for k in 0..all.len() / left.len() {
-            low = std.num.min(low, all[k * left.len() + i].0)
-            high = std.num.max(high, all[k * left.len() + i].1)
+        for k in 0..all.len() / keys {
+            low = std.num.min(low, all[k * keys + i].0)
+            high = std.num.max(high, all[k * keys + i].1)
         }
         // What is computed is an Int64.
-        if low > high || (!sink.signed[i] && high >= rows.TOP) || high - low >= rows.TOP { return }
+        if low > high || (!sink.signed[i] && high >= rows.TOP) || high - low >= rows.TOP { return .None }
         let span = high - low + 1
-        if room.mul_hi(span) != 0 || room * span >= rows.TOP { return }
+        if room.mul_hi(span) != 0 || room * span >= rows.TOP { return .None }
         room *= span
         ranges.push((if sink.signed[i] { low ^ rows.TOP } else { low }, span))
     }
-    left = [fused(mut f.prog, left, ranges)]
-    right = [fused(mut g.prog, right, ranges)]
+    .Some(move ranges)
 }
 /// Below this many rows on both sides the ranges take longer to find than they save.
 const FUSED_FROM: u64 = 16384

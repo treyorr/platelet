@@ -229,6 +229,16 @@ pub fn locate(s: Shelf, picks: [u32], mut r: Register) {
     }
 }
 
+/// The same for rows of what the shelf shows, so through its picks if it has any.
+pub fn find(s: Shelf, rows: [u32], mut r: Register) {
+    if !s.picked { return locate(s, rows, mut r) }
+    let through = std.mem.take(mut r.codes)
+    grow(mut through, rows.len(), 0)
+    for i in 0..rows.len() { through[i] = if rows[i] == NOWHERE { NOWHERE } else { s.picks[rows[i].to_u64()] } }
+    locate(s, through.view_of()[0..rows.len()], mut r)
+    r.codes = move through
+}
+
 /// Values of one width in several blocks, read at the places of `locate`.
 @derive(Copy) priv struct Far8 { cols: [ColumnView], width: u64, column: u64 }
 @derive(Copy) priv struct FarS4 { cols: [ColumnView], width: u64, column: u64 }

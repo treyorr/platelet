@@ -1,0 +1,85 @@
+/// Joins that hold only their smaller side. If that has no key twice, each row of the larger one meets one row at most, so the join is nothing but some
+/// more columns and maybe a test: the larger side is never held, and later steps go on with its rows as they are read.
+namespace exec
+
+/// Looks the rows of one side up in the other, if that is possible. Then `f` is what comes out of the join.
+@inline(never)
+fn attach(mut f: Flow, mut g: Flow, mut st: Store, j: Joined, args: [Node], want: Wanted, loose: bool) -> bool needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let .Some(how) = j.how else { return false }
+    if !(how is .Inner || how is .Left) || j.once_left || any_wide(args[1..])? { return false }
+    let (ours, theirs) = (f.guess(st)?, g.guess(st)?)
+    if ours.rows >= theirs.rows {
+        if f.settled() { return false }
+        let .Some(row) = looked_up(mut f, mut g, mut st, j, args, false)? else { return false }
+        let far = far_columns(mut f, g, row)
+        let ops = f.ops.clone()
+        for i in j.right { ops.push(far[i]) }
+        return joined(mut f, move ops, j, want)
+    }
+    // Rows come in the order of the larger side.
+    if !loose || !(how is .Inner) || g.settled() || j.once_right { return false }
+    let .Some(row) = looked_up(mut g, mut f, mut st, j, args, true)? else { return false }
+    let ops = far_columns(mut g, f, row)
+    for i in j.right { ops.push(g.ops[i]) }
+    std.mem.swap(mut f, mut g)
+    joined(mut f, move ops, j, want)
+}
+fn joined(mut f: Flow, move ops: Vec<u64>, j: Joined, want: Wanted) -> bool needs { base.Caller } {
+    f.cols = Columns.of(j.fields.clone())
+    f.ops = move ops
+    f.numbers = []
+    prune(mut f, want)
+    true
+}
+/// The operation of `f` that finds the row of `g` for each of its own. Nothing if `g` has a key twice.
+@inline(never)
+fn looked_up(mut f: Flow, mut g: Flow, mut st: Store, j: Joined, args: [Node], swapped: bool) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    settle(mut g, mut st, ALL)?
+    let (left, right) = if swapped { keys_for(mut g, mut f, j, args)? } else { keys_for(mut f, mut g, j, args)? }
+    let (mine, others) = if swapped { (move right, move left) } else { (move left, move right) }
+    let x = Index { types: [k.ty for k in others], nulls_equal: j.nulls_equal, ranges: [], words: [], texts: [], share: g.share }
+    let one = others.clone()
+    if !j.nulls_equal && fusible(others) {
+        let sink = rows.Spans { signed: [!(k.ty.kind() is .UInt) for k in others] }
+        if ranges_in(spans_of(g, st, others, sink)?, sink) is .Some(ranges) {
+            one = [fused(mut g.prog, others, ranges)]
+            x.ranges = ranges.clone()
+        }
+    }
+    let asks = f.guess(st)?.rows.to_u64()
+    if one.len() == 1 && !(one[0].ty.kind() is .Text) {
+        x.words = [hold<u64>(g, st, one, j.nulls_equal, .Once, asks)?]
+        if !x.words[0].once() { return .None }
+    } else {
+        x.texts = [hold<base.View>(g, st, one, j.nulls_equal, .Once, asks)?]
+        if !x.texts[0].once() { return .None }
+    }
+    st.indexes.push(move x)
+    let index = st.indexes.len() - 1
+    if j.how is .Some(.Inner) {
+        let sure = false
+        if g.share <= MOST {
+            for k in alone(g, mut st, others, j.nulls_equal, asks.to_f64())? {
+                f.tests.push(f.prog.met(k.index, mine[k.from..k.to].to_vec(), false))
+                sure = others.len() == 1
+            }
+        }
+        if !sure { f.tests.push(f.prog.met(index, mine.clone(), false)) }
+    }
+    .Some(f.prog.seek(index, mine))
+}
+/// The columns of `g`, whose rows are in memory, as operations of `f`.
+fn far_columns(mut f: Flow, g: Flow, row: u64) -> Vec<u64> {
+    let first = f.beside.len()
+    let ops: Vec<u64> = []
+    for i in 0..g.ops.len() {
+        if g.ops[i] == DEAD {
+            ops.push(DEAD)
+            continue
+        }
+        let at = g.rel.cols[g.lane_at(g.ops[i])]
+        ops.push(f.prog.far(row, first + at.shelf, at.column, g.cols.fields[i]))
+    }
+    for p in g.rel.parts { f.beside.push(p.clone()) }
+    ops
+}

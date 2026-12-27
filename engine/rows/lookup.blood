@@ -580,6 +580,38 @@ pub fn seek_rows<K: Key + std.Copy>(ix: Lookup<K>, types: [base.Type], nulls_equ
     base.grow(mut out, n, 0)
     for i in 0..n { out[i] = (w.hits[i] & 0xffffffff).to_u32() }
 }
+/// The same for several integers that the index has as one: the first times the span of the second, plus that, and so on, each counted from its least. `ranges` are the least
+/// and the span of each. A key outside of them has no row, and neither has a null.
+pub fn seek_fused(ix: Lookup<u64>, ranges: [(u64, u64)], lanes: [base.Lane], n: u64, mut w: Seeker, mut out: Vec<u32>) {
+    while w.loaded.len() < 2 { w.loaded.push(base.Register.new()) }
+    base.grow(mut w.hits, base.BATCH, 0)
+    let one = std.mem.replace(mut w.loaded[0], base.Register.new())
+    let all = std.mem.replace(mut w.loaded[1], base.Register.new())
+    base.grow(mut all.words, n, 0)
+    for i in 0..n { all.words[i] = 0 }
+    for k in 0..ranges.len() {
+        let direct = key_direct(lanes[k])
+        if !direct { lanes[k].load(mut one) }
+        fuse_in(if direct { lanes[k].words[0..n] } else { one.words.view_of()[0..n] }, ranges[k].0, ranges[k].1, mut all.words.slice_mut(0, n))
+        let flags = if direct { lanes[k].valid } else { one.flags() }
+        if flags.len() > 0 { for i in 0..n { if !set(flags, i) { all.words[i] = OUTSIDE } } }
+    }
+    // No index of numbers that stay below `TOP` has this one.
+    seek<u64>(ix, all.words.view_of()[0..n], [], [], mut w.hits.slice_mut(0, n))
+    w.loaded[0] = move one
+    w.loaded[1] = move all
+    base.grow(mut out, n, 0)
+    for i in 0..n { out[i] = (w.hits[i] & 0xffffffff).to_u32() }
+}
+const OUTSIDE: u64 = 18446744073709551615
+@inline(never)
+@overflow(wrap)
+fn fuse_in(keys: [u64], low: u64, span: u64, mut out: [u64]) requires keys.len == out.len {
+    for i in 0..out.len() {
+        let d = keys[i] - low
+        out[i] = if d < span && out[i] != OUTSIDE { out[i] * span + d } else { OUTSIDE }
+    }
+}
 
 pub fn Lookup.only_marks<K>(ix: Lookup<K>) -> bool { ix.bits.len() > 0 }
 /// Which keys of a batch there are, for an index that is only good for that.
