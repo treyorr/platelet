@@ -147,7 +147,7 @@ def test_explain_shows_what_a_join_reads(pl):
     g = f.join(f.rename({"x": "y"}).with_columns((pl.col("y") + 1).alias("z")), on=["k", "s"], how="left", validate="m:1").select("x", "z")
     assert g.explain().splitlines() == [
         "frame: all 3 columns",
-        'join left on "k" = "k", "s" = "s", validate m:1  [holds all rows]',
+        'join left on "k" = "k", "s" = "s", validate m:1  [holds the right side, or both if its keys repeat]',
         "    frame: all 3 columns",
         '    rename "x", "y"',
         '    with_columns ("y" + 1) as z',
@@ -196,7 +196,7 @@ def test_filters_move_below_joins(pl):
     assert g.explain().splitlines() == [
         "frame: all 3 columns",
         'filter ("a" > 1)',
-        'join inner on "k" = "k"  [holds all rows]',
+        'join inner on "k" = "k"  [holds the smaller side, or both if its keys repeat]',
         "    frame: all 3 columns",
         '    rename "a", "c", "b", "d"',
         '    filter ("d" < 2)',
@@ -217,7 +217,7 @@ def test_what_a_plan_has_in_common_runs_once(pl, tmp_path):
         'with_columns ("b" + 1) as d',
         "share 1  [holds all rows]",
         'group_by "k", -> "a".max()  [holds one row per group]',
-        'join inner on "k" = "k"  [holds all rows]',
+        'join inner on "k" = "k"  [holds the smaller side, or both if its keys repeat]',
         "    shared 1: 2 of 5 columns (k, d)",
         '    filter ("d" > 0)',
         '    select "k", "d"']

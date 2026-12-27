@@ -70,8 +70,10 @@ fn Store.end_step(mut st: Store, was: u64, mut f: Flow, step: Node) needs { base
     let l = st.log.at
     st.turn(was)
     st.log.depth -= 1
-    st.passed(mut f, l, if step is .Call { name, .. } { name == "filter" } else { false })
+    st.passed(mut f, l, if step is .Call { name, options, .. } { name == "filter" || (name == "join" && drops_rows(options)) } else { false })
 }
+/// Whether a join is a test of the rows that come by, if it holds only its other side.
+fn drops_rows(options: [base.Literal]) -> bool { if options[0] is .Text(how) { how == "inner" || how == "semi" || how == "anti" } else { false } }
 /// Tells line `l` how many rows a flow has after it, or has it told when they are known.
 fn Store.passed(mut st: Store, mut f: Flow, l: u64, tests: bool) {
     if f.settled() {

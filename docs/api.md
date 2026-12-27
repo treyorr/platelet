@@ -110,7 +110,7 @@ Data contracts (`Contract`, `check`, `split` and `nullable`) are platelet's own.
 ## Not there yet
 
 - Windows, Intel Macs and Linux with musl.
-- Spilling to disk. Joins, sorts, `unique`, `tail`, windows, medians and group-bys with very many groups hold their rows in memory, and so does `concat` when another step follows it. `explain()` says which steps do. Polars
+- Spilling to disk. Sorts, `unique`, `tail`, windows, medians and group-bys with very many groups hold their rows in memory. A join holds its smaller side, and both if the keys of that one repeat, and `concat` holds its rows when another step follows. `explain()` says what each step holds. Polars
   spills, so use it for those when the data is larger than memory.
 - Lists, structs, `Decimal` and `Categorical`. A Parquet file may have such columns as long as the query doesn't touch them.
 - `filter` of an expression outside an aggregate, and `first()` or `last()` of one.

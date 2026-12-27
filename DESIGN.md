@@ -488,7 +488,7 @@ Sums of integers are 128 bits wide, so only a result can overflow. As long as a 
 unit, and it adds with those.
 
 **Keys from a joined table** repeat with its rows. A group-by over a join finds the same customer's name, address and nation again for each of their orders.
-If several keys come from one side of a join, or one that is a text, the rows that the join named are grouped first, each once. That gives every row of
+If several keys come from one side of a join, or one that is a text, the rows that the join named are grouped first, each once. If the larger side streams, nobody knows yet which rows those will be, so all of the smaller side are. That gives every row of
 the side a number, which takes the place of those keys. The result picks the keys from the side by a row of each number, so no text is copied either. It is done
 from 65,536 rows on, if the join named each row twice on the mean, or eight times below 1,048,576 rows. Floats are left out because zeros of both signs are one
 key and the group shows the first of its rows. So are left joins with rows that found nothing.
@@ -522,6 +522,8 @@ piece, it goes down a tree instead.
 If only the first rows are asked for, up to 16,384 and a sixty-fourth of all, only rows that may be among them are sorted (`engine/rows/front.blood`). So many rows of a sample
 taken over the whole input give a bound to begin with, and each worker lowers its own as it finds better rows. Only the first key is looked at; ties stay in, unless there is
 no other key and enough rows come before. The bound changes how many rows are sorted, and never which come out.
+If the rows are still to be read, a few runs of units from the beginning, the end and in between give the bound, which becomes a test of the scan. So `sort(..).head(10)` of a file reads
+the key twice in a few places, and holds next to nothing.
 
 **Windows.** `over` moves inwards to the aggregates and windows it is around. The rows are numbered by group, in the order in which
 groups first appear; windows with the same keys share the numbers. An aggregate over groups is a group-by whose result is not copied to
@@ -576,7 +578,18 @@ frame that it is from. If that frame is still to be read and has at least eight 
 first. If it has lost a fifth of its rows, its keys become a test of the frame. The later join still runs. The rows left out are those that
 it would have dropped, so nothing in the result changes. A window, a slice, `validate` or a full join in between ends the search.
 
-What comes out is a list of row numbers for each side, and no column is touched until a step reads it. A left join in which every row finds
+**Only the smaller side is held** (`engine/exec/attach.blood`). If the side that seems smaller has no key twice, each row of the other one meets one row at most. The join is then
+two more operations of the scan: one finds the row of the index, which is a test if the join is an inner one, and the other reads a column there. The larger side is never held, and
+several joins, the filters behind them and a group-by run in one pass. A join of 60 million rows with 100,000 takes 94 MiB instead of 2,918. The order is that of the larger side,
+so a left frame that is the smaller one takes part only if nobody sees the order. If the keys turn out to repeat, or the join is a full one or asks for unique keys on the left, both
+sides are held as described above. Several integer keys are one number here too, by the ranges of the held side alone: a key outside of them has no row.
+
+If a later step has to hold the rows, columns of the smaller side stay where they are, and a list of row numbers is kept for them, unless there is just one of fixed width.
+
+**Tables are freed when no later step reads them.** After each step, what the plan has made since it began is looked through: tables, row lists and indexes that neither the rows of
+that step nor those kept for a later one point to are empty from then on, and their numbers stay.
+
+What a join of two held sides leaves is a list of row numbers for each, and no column is touched until a step reads it. A left join in which every row finds
 at most one has no list for the left. The lists' length is counted before they are allocated, so a join with more rows
 than a `u32` can number fails with `UnsupportedError` at once. When joins follow each other, the lists of the earlier ones are
 rewritten through the new ones, in parallel pieces of 65,536 rows.

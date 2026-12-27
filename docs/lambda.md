@@ -106,8 +106,8 @@ def daily(event, context):
 
 The files must have the same columns. If no object matches the prefix, the scan raises `FileNotFoundError`.
 
-`/tmp` holds 512 MB by default, and can be set up to 10,240 MB. Joins, sorts and group-bys with very many groups hold their rows in memory, and
-platelet doesn't spill to disk. `explain()` says which steps hold rows.
+`/tmp` holds 512 MB by default, and can be set up to 10,240 MB. Sorts and group-bys with very many groups hold their rows in memory, joins hold their smaller side, and
+platelet doesn't spill to disk. `explain()` says what each step holds.
 
 ## Memory and CPU
 

@@ -36,8 +36,19 @@ fn write_source(nodes: [Node], fields: [base.Field], want: Wanted, files: str, i
 @inline(never)
 fn write_join(fields: [base.Field], args: [Node], options: [base.Literal], want: Wanted, indent: str, mut out: Vec<str>) -> Wanted needs { base.Caller } fails { base.Error } {
     let a = About.of(fields, args, options, want)?
-    out.push("$indent${a.join.shown(args, options)}  [holds all rows]")
+    out.push("$indent${a.join.shown(args, options)}  [holds ${a.join.holds(args)?}]")
     a.needs
+}
+/// What a join has in memory, see `attach` and `lighten`.
+fn Joined.holds(j: Joined, args: [Node]) -> str fails { base.Error } {
+    let .Some(how) = j.how else { return "all rows" }
+    if j.once_left || any_wide(args[1..])? { return "all rows" }
+    match how {
+        .Inner => "the smaller side, or both if its keys repeat",
+        .Left => "the right side, or both if its keys repeat",
+        .Full => "all rows",
+        .Semi | .Anti => "the smaller side",
+    }
 }
 /// The line of any other step.
 @inline(never)
