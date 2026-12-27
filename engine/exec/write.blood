@@ -3,21 +3,23 @@ namespace exec
 
 enum Target { Parquet(parquet.Codec), Csv { separator: str, header: bool } }
 /// Files to write: the paths of one for all rows, or of one for the good rows and one for the others, and how many rules decide.
-struct Targets { how: Target, paths: Vec<Vec<u8>>, errors: u64 }
+struct Targets { how: Target, paths: Vec<Vec<u8>>, errors: u64, judged: u64 }
 
 /// The files that a step names.
 fn targets_of(name: str, options: [base.Literal]) -> Targets fails { base.Error } {
     let own: u64 = if name == "write_parquet" { 2 } else { 3 }
-    if options.len() != own && options.len() != own + 2 { fail garbled() }
+    if options.len() != own && options.len() != own + 3 { fail garbled() }
     let .Bytes(path) = options[0] else { fail garbled() }
     let .Text(text) = options[1] else { fail garbled() }
     let header = if own == 3 { if options[2] is .Bool(x) { x } else { fail garbled() } } else { false }
-    let out = Targets { how: if own == 2 { .Parquet(parquet.Codec.of(text)?) } else { .Csv { separator: text.clone(), header } }, paths: [path.clone()], errors: 0 }
+    let out = Targets { how: if own == 2 { .Parquet(parquet.Codec.of(text)?) } else { .Csv { separator: text.clone(), header } }, paths: [path.clone()], errors: 0, judged: 0 }
     if options.len() > own {
         let .Bytes(rejected) = options[own] else { fail garbled() }
         let .Int(errors) = options[own + 1] else { fail garbled() }
         out.paths.push(rejected.clone())
         out.errors = errors.to_u64()
+        let .Int(judged) = options[own + 2] else { fail garbled() }
+        out.judged = judged.to_u64()
     }
     out
 }
@@ -28,7 +30,7 @@ fn targets_of(name: str, options: [base.Literal]) -> Targets fails { base.Error 
 fn write(mut f: Flow, mut st: Store, step: Node) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let .Call { name, args, options } = step else { fail garbled() }
     let to = targets_of(name, options)?
-    let c = Checks.of(f, args, to.errors)?
+    let c = Checks.of(f, args, to.errors, to.judged)?
     let fields = c.fields(f)
     if fields.len() != to.paths.len() { fail garbled() }
     let outs = c.outs(f)

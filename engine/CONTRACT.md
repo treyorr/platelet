@@ -171,7 +171,7 @@ Write.finish(s, move file: NewFile, move parts: Vec<Vec<Part>>) needs F, T, C !
 ```
 Scan   Cursor                                           the source, but for two functions:
 Scan.open(path: [u8], o: Options) -> Scan needs F, C !  infers the types from samples
-Scan.project(mut s, columns: [u64])                     nothing to skip rows by
+Scan.project(mut s, columns: [u64], valued: [bool])     nothing to skip rows by
 declare(mut files: [Scan], types: [Field]) needs C !    the types of these columns, in place of inferred ones
 struct Options { separator: str, has_header: bool, nulls: Vec<str> }             separator: one byte, no quote or newline
 Write.new(fields: [Field], separator: str, header: bool) -> Write !              implements Sink<WriteWorker, Vec<u8>>

@@ -19,9 +19,8 @@ if TYPE_CHECKING:
     Source = Union[str, PathLike[str], bytes, bytearray, memoryview, IO[bytes], IO[str]]
 
 
-def _scan(name, source, options=(), hive=False, hive_schema=None):
-    """The schema goes along, so that `collect` notices when the files aren't the same any more. `hive` is None if folders count only below a
-    single one that is the whole source."""
+def _files(name, source, hive=False, hive_schema=None):
+    """The nodes of the files that a source names, their paths, the frames that hold those in memory, and whether folders count."""
     files, paths, holds = [], [], []
     sources = source if isinstance(source, (list, tuple)) else (source,)
     for one in sources:
@@ -36,6 +35,13 @@ def _scan(name, source, options=(), hive=False, hive_schema=None):
             paths.append((None, 0))
     if not files:
         raise ValueError(f"{name} got an empty list of files")
+    return files, paths, holds, hive
+
+
+def _scan(name, source, options=(), hive=False, hive_schema=None):
+    """The schema goes along, so that `collect` notices when the files aren't the same any more. `hive` is None if folders count only below a
+    single one that is the whole source."""
+    files, paths, holds, hive = _files(name, source, hive, hive_schema)
     if hive and (hive_schema is not None or any(path and b"=" in path[start:] for path, start in paths)):
         from . import _hive
 
@@ -46,6 +52,14 @@ def _scan(name, source, options=(), hive=False, hive_schema=None):
             return DataFrame._make((_plan.call(name, files, [*options, schema, told.handle]),), schema, None, (*holds, told))
     schema = _engine.scan(_plan.call(name, files, options))
     return DataFrame._make((_plan.call(name, files, [*options, schema]),), schema, None, tuple(holds))
+
+
+def _csv(files, holds, separator, has_header, nulls, overrides, judged={}, mark=""):
+    """A frame over CSV files that are found. `judged` and `mark` are for contracts: a value of one of these columns that isn't of its type in
+    `overrides` is null, and column `{mark}t{k}` has the text of the k-th of them."""
+    options = [separator, has_header, encode_schema(overrides), encode_schema(judged), mark, *nulls]
+    schema = _engine.scan(_plan.call("scan_csv", files, options))
+    return DataFrame._make((_plan.call("scan_csv", files, [*options, schema]),), schema, None, holds, (files, separator, has_header, nulls, overrides))
 
 
 def _paths(name, source):
@@ -110,8 +124,9 @@ def scan_csv(source: Source | Sequence[Source], *, separator: str = ",", has_hea
     read, dates and times as `write_csv` writes them: `2024-01-02` and `2024-01-02 03:04:05.000000`. A value that isn't of its column's type is a `ParseError`.
     """
     nulls = [] if null_values is None else [a_text("null_values", v) for v in flat([null_values])]
-    types = _overrides(schema_overrides)
-    return _scan("scan_csv", source, [a_separator(separator), a_flag("has_header", has_header), encode_schema(types), *nulls])
+    separator, has_header, types = a_separator(separator), a_flag("has_header", has_header), _overrides(schema_overrides)
+    files, _, holds, _ = _files("scan_csv", source)
+    return _csv(files, tuple(holds), separator, has_header, nulls, types)
 
 
 def _overrides(given):

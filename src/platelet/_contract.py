@@ -9,7 +9,7 @@ from struct import unpack
 from . import _engine, _plan
 from ._args import a_text, is_expr, refuse
 from ._errors import ColumnNotFoundError, DuplicateColumnError, PlateletError, TypeMismatchError
-from ._types import Boolean, DataType, Nullable, encode_schema
+from ._types import Boolean, DataType, Nullable, String, encode_schema
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -86,7 +86,7 @@ class Contract:
                     raise refuse(f'the rule "{name}"', 'a condition such as pl.col("price") > 0', rule)
                 if not a_text(what, name, "names that are text") or "; " in name:
                     raise ValueError(f'a rule can\'t be called "{name}": names are what tells rules apart, and "; " stands between them')
-                if name in rules:
+                if name in rules or any(name == _must_be(n, ty) for n, ty in types.items() if ty != String):
                     raise ValueError(f'two rules are called "{name}"')
                 rules[name] = _judged(rule._node, types, schema, name)
             if what == "errors":
@@ -119,24 +119,55 @@ class Contract:
             elif have[name] != ty:
                 wrong.append(f'column "{name}" is {have[name]}, not {ty}')
         if gone or wrong:
+            if wrong and frame._steps[0].startswith(_plan.call("scan_csv")[:13]):
+                wrong.append("a CSV file's types are a guess from samples: call check or split right on scan_csv, or give scan_csv schema_overrides")
             raise (ColumnNotFoundError if gone else TypeMismatchError)("the frame breaks the contract\n  " + "\n  ".join(gone + wrong))
         for name in self.reasons:
             if name in have:
                 raise DuplicateColumnError(f'the frame has a column "{name}" already, where the reasons would go\n  drop it, or give the contract other names in reasons=')
 
-    def _mark(self, frame):
+    def _read(self, frame):
+        """The frame to judge and the rules for it, how many of them are errors, and for each column that is read from CSV its name and that of its text.
+
+        The types of a frame that is a `scan_csv` and nothing else are a guess from samples, and the declared types are the truth: it is read again,
+        with these. A value that isn't of its column's type is null, and breaks the rule that says so."""
+        if frame._csv is None:
+            self._fits(frame)
+            return frame, self._rules, self._split, {}
+        from ._io import _csv
+
+        files, separator, has_header, nulls, overrides = frame._csv
+        declared = {n: t.dtype if isinstance(t, Nullable) else t for n, t in self.columns.items() if n in frame.schema}
+        judged = {n: t for n, t in declared.items() if t != String}
+        mark = "_"
+        while any(n.startswith(mark) for n in (*frame.columns, *self.reasons)):
+            mark += "_"
+        frame = _csv(files, frame._holds, separator, has_header, nulls, {**overrides, **declared}, judged, mark)
         self._fits(frame)
-        return frame._then("with_columns", [_reasons(r, c) for r, c in zip((self._rules[: self._split], self._rules[self._split :]), self.reasons)])
+        texts = {n: f"{mark}t{k}" for k, n in enumerate(judged)}
+        typed, absent = [], {}
+        for name, text in texts.items():
+            null = _plan.call("is_null", [_plan.column(text)])
+            typed.append((_must_be(name, judged[name]), _plan.call("or", [null, _plan.call("is_not_null", [_plan.column(name)])])))
+            if not isinstance(self.columns[name], Nullable):
+                absent[f"{name} must not be null"] = _plan.call("is_not_null", [_plan.column(text)])
+        rules = (*typed, *((name, absent.get(name, node)) for name, node in self._rules))
+        return frame, rules, self._split + len(typed), texts
+
+    def _mark(self, frame):
+        frame, rules, errors, texts = self._read(frame)
+        marked = frame._then("with_columns", [_reasons(r, c) for r, c in zip((rules[:errors], rules[errors:]), self.reasons)])
+        return marked._then("drop", [_plan.column(t) for t in texts.values()]) if texts else marked
 
     def _divide(self, frame, good, rejected):
         from ._frame import DataFrame, path_of
         from ._io import scan_csv, scan_parquet
 
-        self._fits(frame)
+        frame, rules, errors, texts = self._read(frame)
         mark = "_"
         while any(n.startswith(mark) for n in (*frame.columns, *self.reasons)):
             mark += "_"
-        made = [(n, _plan.column(f"{mark}{i}")) for i, (n, _) in enumerate(self._rules)]
+        made = [(n, _plan.column(f"{mark}{i}")) for i, (n, _) in enumerate(rules)]
         ends = [_plan.column(c) for c in self.reasons]
         if good is None and rejected is None:
             step, options, scan = "split", [], None
@@ -151,16 +182,29 @@ class Contract:
             if real[0] == real[1] or sys.platform == "darwin" and os.fsdecode(real[0]).casefold() == os.fsdecode(real[1]).casefold():
                 raise ValueError(f"split needs two files, not {os.fsdecode(good)!r} twice")
             step, options, scan = ("write_parquet", [paths[0], "zstd", paths[1]], scan_parquet) if kinds[0] == b".parquet" else ("write_csv", [paths[0], ",", True, paths[1]], scan_csv)
-        ruled = frame._then("with_columns", [_plan.call("alias", [node], [f"{mark}{i}"]) for i, (_, node) in enumerate(self._rules)]) if made else frame
-        ruled = ruled._then("with_columns", [_reasons(r, c) for r, c in zip((made[: self._split], made[self._split :]), self.reasons)])
-        data, told = _engine.collect(_plan.many(ruled._then(step, [*(r[1] for r in made), *ends], [*options, self._split])._steps))
+        ruled = frame._then("with_columns", [_plan.call("alias", [node], [f"{mark}{i}"]) for i, (_, node) in enumerate(rules)]) if made else frame
+        ruled = ruled._then("with_columns", [_reasons(r, c) for r, c in zip((made[:errors], made[errors:]), self.reasons)])
+        pairs = [_plan.column(n) for pair in texts.items() for n in pair]
+        data, told = _engine.collect(_plan.many(ruled._then(step, [*(r[1] for r in made), *ends, *pairs], [*options, errors, len(texts)])._steps))
         rows, bad, *each = unpack(f"<{len(told) // 8}Q", told)
-        names = [n for n, _ in self._rules]
-        counts = {"rows": rows, "good": rows - bad, "rejected": bad, "errors": dict(zip(names[: self._split], each)), "warnings": dict(zip(names[self._split :], each[self._split :]))}
+        names = [n for n, _ in rules]
+        counts = {"rows": rows, "good": rows - bad, "rejected": bad, "errors": dict(zip(names[:errors], each)), "warnings": dict(zip(names[errors:], each[errors:]))}
         if scan:
-            return Split((scan(good), scan(rejected), counts))
+            if scan is scan_parquet:
+                return Split((scan(good), scan(rejected), counts))
+            # A CSV file doesn't hold types, so these are given: what was written, and in the rejected rows, the text where a value was judged.
+            types = {n: t for n, t in frame.schema.items() if n not in texts.values()}
+            failed = {**types, **dict.fromkeys((*texts, *self.reasons), String)}
+            return Split((scan(good, schema_overrides=types), scan(rejected, schema_overrides=failed), counts))
         both = DataFrame._of(data)
-        return Split((both.drop(*self.reasons).head(rows - bad).collect(), both.slice(rows - bad).collect(), counts))
+        rest = both.slice(rows - bad)
+        if texts:
+            rest = rest._then("select", [_plan.call("alias", [_plan.column(texts.get(n, n))], [n]) for n in both.columns if n not in texts.values()])
+        return Split((both.drop(*self.reasons, *texts.values()).head(rows - bad).collect(), rest.collect(), counts))
+
+
+def _must_be(name, ty):
+    return f"{name} must be {ty!r}"
 
 
 def _reasons(rules, column):

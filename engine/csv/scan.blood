@@ -26,9 +26,13 @@ pub struct Scan {
     fields: Vec<base.Field>
     kinds: Vec<u64>              // what the values of each looked like
     given: Vec<bool>             // the type of each comes from the caller, not from samples
+    width: u64                   // how many columns the file has; `fields` behind them are copies of some
+    copies: Vec<u64>             // of which column each of those is the text
+    lenient: Vec<bool>           // a value of this column that isn't of its type is null, and its text copy tells
     from: u64                    // where the first row begins
     mean: f64                    // bytes of a row, in the sample
     columns: Vec<u64>
+    valued: Vec<bool>            // by lane: whether anyone looks at its values, and not only at which rows are null
     quotes: Vec<Atomic<u64>>     // for each unit whether it has an odd number of them: 0 not known yet, 1 no, 2 yes
 }
 
@@ -39,7 +43,7 @@ pub fn Scan.open(src: base.Source, path: [u8], o: Options) -> Scan needs { std.s
     if o.separator.len() != 1 || o.separator == "\"" || o.separator == "\n" { fail base.broken("a CSV file can't be separated by that") }
     let size = base.file_size(src) catch { base.Refused { errno } => fail base.os_error(errno, path) }
     let how = Format { sep: o.separator.byte(0), nulls: [std.bytes.of_str(n) for n in o.nulls] }
-    let s = Scan { path: path.to_vec(), size, how, fields: [], kinds: [], given: [], from: 0, mean: 1.0, columns: [], quotes: [] }
+    let s = Scan { path: path.to_vec(), size, how, fields: [], kinds: [], given: [], width: 0, copies: [], lenient: [], from: 0, mean: 1.0, columns: [], valued: [], quotes: [] }
     s.infer(src, o.has_header)?
     s
 }
@@ -51,6 +55,21 @@ pub fn agree(mut files: Vec<Scan>, to: [Vec<u64>]) {
         for k in 0..files.len() { kinds |= files[k].kinds[to[k][i]] }
         let ty = type_for(kinds)
         for k in 0..files.len() { files[k].fields[to[k][i]].ty = ty }
+    }
+}
+
+/// Appends to each file the text of the columns that `judged` names, in their order, as columns `{mark}t0`, `{mark}t1` and so on. A value of such a
+/// column that isn't of its type is then null and not an error, and null in the text is what was null in the file. Every file has all of them.
+pub fn copy_texts(mut files: Vec<Scan>, judged: [base.Field], mark: str) needs { base.Caller } {
+    for k in 0..files.len() {
+        let at: std.SecureMap<str, u64> = std.SecureMap.with_key(base.Caller.seed().key())
+        for i in 0..files[k].width { at.insert(files[k].fields[i].name.clone(), i) }
+        for j in 0..judged.len() {
+            let .Some(i) = at.get_cloned_str(judged[j].name) else { continue }
+            files[k].copies.push(i)
+            files[k].lenient[i] = true
+            files[k].fields.push(base.Field.of("${mark}t$j", .String))
+        }
     }
 }
 
@@ -135,6 +154,8 @@ fn Scan.infer(mut s: Scan, src: base.Source, header: bool) needs { std.sys.Fs, b
                 s.fields = [base.Field.of(names[k], type_for(kinds[k])) for k in 0..kinds.len()]
                 s.kinds = move kinds
                 s.given = Vec.filled(s.kinds.len(), false)
+                s.width = s.kinds.len()
+                s.lenient = Vec.filled(s.width, false)
                 return
             }
         }
@@ -185,9 +206,11 @@ fn distinct(names: [str]) -> Vec<str> needs { base.Caller } {
     out
 }
 
-/// Chooses the columns to read, which lanes are then numbered by, and cuts units. There is nothing to skip rows by.
-pub fn Scan.project(mut s: Scan, columns: [u64]) {
+/// Chooses the columns to read, which lanes are then numbered by, and cuts units. There is nothing to skip rows by. `valued` says for which lanes the
+/// values matter; a text copy that isn't only says which rows are null, which costs next to nothing.
+pub fn Scan.project(mut s: Scan, columns: [u64], valued: [bool]) {
     s.columns = columns.to_vec()
+    s.valued = valued.to_vec()
     s.quotes = Vec.zeroed_atomic_u64((s.size - s.from + UNIT - 1) / UNIT)
 }
 pub fn Scan.units(s: Scan) -> u64 { s.quotes.len() }
@@ -300,7 +323,7 @@ fn Cursor.end(c: Cursor) -> u64 { c.base + c.bytes.len() }
 
 pub fn Cursor.next(mut c: Cursor, s: Scan, src: base.Source) -> u64 needs { std.sys.Fs } fails { base.Error } {
     if c.fresh { c.start(s, src)? }
-    let width = s.fields.len()
+    let width = s.width
     let most = std.num.max(std.num.min(MOST, FIELDS / width), 1)
     base.grow(mut c.at, most * width + SPARE, 0)
     loop {
@@ -334,37 +357,43 @@ pub fn Cursor.next(mut c: Cursor, s: Scan, src: base.Source) -> u64 needs { std.
 
 pub fn Cursor.load(mut c: Cursor, s: Scan, src: base.Source, i: u64) needs { std.sys.Fs } fails { base.Error } {
     let field = s.fields[s.columns[i]]
-    let f = Fields { at: c.at, rows: c.rows, width: s.fields.len(), column: s.columns[i], crs: c.crs }
+    let copy = s.columns[i] >= s.width
+    let column = if copy { s.copies[s.columns[i] - s.width] } else { s.columns[i] }
+    let lenient = s.lenient[column]
+    let f = Fields { at: c.at, rows: c.rows, width: s.width, column, crs: c.crs }
     c.parts[i].rows = c.rows
     base.grow(mut c.parts[i].valid, base.words(base.BATCH), 0)
     let bad: Option<u64> = .None
     let nulls: u64 = 0
-    if field.ty is .String {
+    if copy && !s.valued[i] {
+        base.grow(mut c.parts[i].views, base.ROOM, base.NO_VIEW)
+        null_texts(c.bytes, f, s.how, mut c.parts[i].valid.view_of_mut(), mut nulls)
+    } else if field.ty is .String {
         if c.utf8 is .Unknown { c.utf8 = if c.bytes.view_of()[c.from..c.next].is_valid_utf8() { .Valid } else { .Invalid } }
         base.grow(mut c.parts[i].views, base.ROOM, base.NO_VIEW)
         // `view_at` may look at bytes after the last text.
         let to = c.bytes.len()
         c.bytes.resize(to + base.SLACK, 0)
-        bad = read_texts(mut c.bytes.slice_mut(0, to + base.SLACK), f, s.how, c.utf8 is .Valid, mut c.parts[i].views.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls)
+        bad = read_texts(mut c.bytes.slice_mut(0, to + base.SLACK), f, s.how, c.utf8 is .Valid, copy, mut c.parts[i].views.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls)
         c.bytes.truncate(to)
     } else {
         base.grow(mut c.parts[i].words, base.ROOM, 0)
         bad = match field.ty {
-            .Int64 => read_values<Ints>(Ints {}, c.bytes, f, s.how, mut c.parts[i].words.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls),
-            .UInt64 => read_values<UInts>(UInts {}, c.bytes, f, s.how, mut c.parts[i].words.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls),
-            .Float64 => read_values<Floats>(Floats {}, c.bytes, f, s.how, mut c.parts[i].words.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls),
-            .Boolean => read_values<Bools>(Bools {}, c.bytes, f, s.how, mut c.parts[i].words.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls),
-            _ => read_values<Others>(Others { ty: field.ty, utc: field.note == "UTC" }, c.bytes, f, s.how, mut c.parts[i].words.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls),
+            .Int64 => read_values<Ints>(Ints {}, c.bytes, f, s.how, lenient, mut c.parts[i].words.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls),
+            .UInt64 => read_values<UInts>(UInts {}, c.bytes, f, s.how, lenient, mut c.parts[i].words.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls),
+            .Float64 => read_values<Floats>(Floats {}, c.bytes, f, s.how, lenient, mut c.parts[i].words.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls),
+            .Boolean => read_values<Bools>(Bools {}, c.bytes, f, s.how, lenient, mut c.parts[i].words.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls),
+            _ => read_values<Others>(Others { ty: field.ty, utc: field.note == "UTC" }, c.bytes, f, s.how, lenient, mut c.parts[i].words.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls),
         }
         if field.ty is .Boolean { pack(mut c.parts[i].words, c.rows) }
     }
     c.parts[i].nulls = nulls > 0
     if bad is .Some(row) {
         let v = f.value(c.bytes, row, s.how)
-        let place = ", row ${s.row_of(src, c.base + v.from)?}, column \"${field.name}\": "
+        let place = ", row ${s.row_of(src, c.base + v.from)?}, column \"${s.fields[column].name}\": "
         if field.ty is .String { fail s.broken("${place}the text is not UTF-8") }
         let text = std.text.from_utf8_lossy(c.bytes.view_of()[v.from..std.num.min(v.to, v.from + 60)])
-        let why = if s.given[s.columns[i]] { "that schema_overrides gives the column" } else { "that samples of the file showed" }
+        let why = if s.given[column] { "that schema_overrides gives the column" } else { "that samples of the file showed" }
         let hint = if field.ty is .Datetime { if field.note == "UTC" { "\n  a time in UTC ends in Z or an offset such as +00:00" } else { "\n  a time without a zone has no offset" } } else { "" }
         fail s.broken("$place`$text` is not ${article(field.ty)}, the type $why$hint")
     }

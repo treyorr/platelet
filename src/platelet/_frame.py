@@ -46,7 +46,7 @@ def fields_of(schema: bytes) -> dict[str, DataType]:
 class DataFrame:
     """A table. Methods describe work and check it at once; `collect()` does it, and so does taking data out."""
 
-    __slots__ = ("_steps", "_schema", "_data", "_holds")
+    __slots__ = ("_steps", "_schema", "_data", "_holds", "_csv")
 
     def __init__(self, data: Mapping[str, Iterable[Any]] | Any = None, schema: Mapping[str, DataType] | None = None) -> None:
         """A frame of `{"name": values}`, or of anything that speaks Arrow. `schema` gives types that aren't to be inferred."""
@@ -60,13 +60,14 @@ class DataFrame:
             from ._values import frame
 
             made = frame(dict.fromkeys(schema or (), ()) if data is None else dict(data), schema and dict(schema))
-        self._steps, self._schema, self._data, self._holds = (_plan.call("frame", options=[made.handle]),), made.schema(), made, (made,)
+        self._steps, self._schema, self._data, self._holds, self._csv = (_plan.call("frame", options=[made.handle]),), made.schema(), made, (made,), None
 
     @classmethod
-    def _make(cls, steps, schema, data=None, holds=()):
-        """`steps` are nodes, the source first. `holds` keeps the engine's frames alive that they name."""
+    def _make(cls, steps, schema, data=None, holds=(), csv=None):
+        """`steps` are nodes, the source first. `holds` keeps the engine's frames alive that they name. `csv` says how a frame that is a `scan_csv`
+        and nothing else was made, so that a contract can read it again with its types."""
         self = object.__new__(cls)
-        self._steps, self._schema, self._data, self._holds = steps, schema, data, holds
+        self._steps, self._schema, self._data, self._holds, self._csv = steps, schema, data, holds, csv
         return self
 
     @classmethod
