@@ -358,6 +358,11 @@ case("out/len", lambda pl, f: len(f.t.filter(pl.col("a") > 1).collect()), tables
 case("out/columns", lambda pl, f: f.t.collect().columns, tables=SMALL)
 case("out/schema", lambda pl, f: [(n, str(t)) for n, t in f.t.select("a", "b", "s", "d").collect().schema.items()], tables=SMALL)
 case("out/to_numpy", lambda pl, f: f.t.select("b").collect().to_numpy(), tables=SMALL)
+case("out/to_numpy of integers", lambda pl, f: f.t.filter(pl.col("a").is_not_null()).select("a").collect().to_numpy(), tables=SMALL)
+case("out/to_numpy of integers and null", lambda pl, f: f.t.select("a").collect().to_numpy(), tables=SMALL)
+case("out/to_numpy of two types", lambda pl, f: f.t.select("a", "b").collect().to_numpy(), tables=SMALL)
+case("out/to_numpy of a slice", lambda pl, f: f.t.select("b").collect().slice(1, 2).to_numpy(), tables=SMALL)
+case("out/to_numpy without rows", lambda pl, f: f.t.select("b").collect().head(0).to_numpy(), tables=SMALL)
 case("out/to_dict", lambda pl, f: f.t.collect().to_dict(), tables=SMALL,
      diverges="to-dict-gives-lists", expect=lambda d: {k: v.to_list() for k, v in d.items()})
 MOMENTS = [0, -1, 1_700_000_000_123, None]

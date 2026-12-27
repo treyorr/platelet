@@ -44,8 +44,10 @@ LIBRARIES = {"polars": ["polars", "polars-runtime-32"], "platelet": ["platelet"]
 
 
 def peak_rss() -> int:
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return peak if sys.platform == "darwin" else peak * 1024
+    if sys.platform == "darwin":
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    # On Linux ru_maxrss begins with what the process that started this one had.
+    return next(int(line.split()[1]) for line in Path("/proc/self/status").read_text().splitlines() if line.startswith("VmHWM:")) * 1024
 
 
 def worker(library, case_name, rows, threads):

@@ -218,6 +218,12 @@ static PyObject *frame_values(PyObject *self, PyObject *args) {
     return plc_values(((Frame *)self)->handle, column, from, n);
 }
 
+static PyObject *frame_packed(PyObject *self, PyObject *args) {
+    unsigned long long column;
+    if (!PyArg_ParseTuple(args, "K", &column)) return NULL;
+    return plc_packed(((Frame *)self)->handle, column);
+}
+
 /* As the signed number that the option of a `frame` node is. */
 static PyObject *frame_handle(PyObject *self, void *Py_UNUSED(closure)) { return PyLong_FromLongLong((long long)((Frame *)self)->handle); }
 
@@ -225,6 +231,7 @@ static PyMethodDef frame_methods[] = {
     {"stream", frame_stream, METH_NOARGS, "An Arrow C stream capsule over the frame's memory."},
     {"schema", frame_schema, METH_NOARGS, "The frame's schema."},
     {"values", frame_values, METH_VARARGS, "values(column, from, n) -> a list, with dates, times and durations as whole numbers"},
+    {"packed", frame_packed, METH_VARARGS, "packed(column) -> the values of a column that isn't text as bytes, and None or a byte for each row that is 1 where it is null"},
     {0}};
 static PyGetSetDef frame_getset[] = {{"handle", frame_handle, NULL, "Names the frame in a plan while this object is alive.", NULL}, {0}};
 static PyType_Slot frame_slots[] = {

@@ -70,5 +70,6 @@ int plc_width(int type);
 /* In values.c, for files that include Python.h. */
 #ifdef Py_PYTHON_H
 PyObject *plc_values(uint64_t frame, uint64_t column, uint64_t from, uint64_t n);
+PyObject *plc_packed(uint64_t frame, uint64_t column);
 int plc_lists(PyObject *schema, PyObject *columns, Py_ssize_t rows, struct ArrowArrayStream *out);
 #endif

@@ -9,7 +9,7 @@ from . import _engine, _plan
 from ._args import a_compression, a_flag, a_separator, a_length, a_text, an_int, flat, named, refuse, selected
 from ._errors import UnsupportedError
 from ._expr import make
-from ._types import NAMES, DataType, Datetime, type_at
+from ._types import NAMES, DataType, Date, Float32, String, type_at
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -284,13 +284,21 @@ class DataFrame:
 
         f = self.collect()
         columns = []
-        for ty, values in zip(f.schema.values(), f._values(0, 2**62)):
-            number = ty.name.lower() if ty.name.startswith(("Int", "UInt", "Float")) else None
-            if None not in values:
-                columns.append(numpy.array(values, dtype=number or {"Boolean": "bool", "Date": "M8[D]", "Duration": "m8[us]"}.get(
-                    ty.name, "M8[us]" if ty == Datetime else object)))
-            else:
-                columns.append(numpy.array(values, dtype=(number if number == "float32" else "float64") if number else object))
+        for i, (name, ty) in enumerate(f.schema.items()):
+            plain = {"Boolean": "bool", "Date": "i4", "Datetime": "M8[us]", "Duration": "m8[us]"}.get(ty.name, ty.name.lower())
+            number = ty.name.startswith(("Int", "UInt", "Float"))
+            if ty.name in NAMES and ty != String and not ty.note:
+                values, nulls = f._data.packed(i)
+                if nulls is None or number:
+                    column = numpy.frombuffer(values, plain)
+                    if ty == Date:
+                        column = column.astype("M8[D]")
+                    elif nulls is not None:
+                        column = column.astype("float32" if ty == Float32 else "float64")
+                        column[numpy.frombuffer(nulls, "bool")] = numpy.nan
+                    columns.append(column)
+                    continue
+            columns.append(numpy.array(f._values(0, 2**62, [name])[0], dtype=object))
         return numpy.stack(columns, axis=1) if columns else numpy.empty((len(f), 0))
 
     def write_parquet(self, path: str | os.PathLike[str], *, compression: str = "zstd") -> None:

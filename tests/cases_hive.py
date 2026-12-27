@@ -43,6 +43,7 @@ for name, texts in {
     "dates": "2024-01-02 1969-12-31 2024-02-29", "a date that isn't": "2024-02-30 2024-01-01", "dates and null": f"2024-01-02 {NULL}", "a date and an integer": "2024-01-02 5",
     "times": "2024-01-02%2003%3A04%3A05 1969-12-31%2023%3A59%3A59", "times with T": "2024-01-02T03%3A04 2024-01-02T03%3A04%3A05",
     "milliseconds": "2024-01-02%2003%3A04%3A05.678 2024-01-02%2003%3A04%3A06.001", "microseconds": "2024-01-02%2003%3A04%3A05.000001 1960-01-02%2003%3A04%3A05.999999",
+    "fractions of any length": " ".join(f"2024-01-02%2003%3A04%3A05.{'123456789'[:n]}" for n in range(1, 10)),
     "dates and times": "2024-01-02 2024-01-03%2000%3A00%3A00", "texts": "de fr", "texts and integers": "1 b", "a sign in front": "+1 +2", "all null": NULL,
     "the word null": "null 1", "texts and null": f"a {NULL} b", "spaces": "%201 a%20b", "a slash": "a%2Fb %2F", "a percent": "100%25 5%", "plus is no space": "a+b c%2Bd",
     "UTF-8": "日本 %C3%A9 é", "long texts": f"{'x' * 100} {'x' * 99}y", "13 bytes": "abcdefghijklm abcdefghijkln", "an equals sign in code": "a%3Db c",
