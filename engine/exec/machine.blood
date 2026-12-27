@@ -59,6 +59,7 @@ fn mark_read(prog: Program, i: u64, place: [u64], mut valued: Vec<bool>) {
     match prog.ops[i].act {
         .Apply { f, args } => if !(f is .IsNull) { for a in args { mark_lane(prog, a, place, mut valued) } },
         .Seek { keys, .. } => for k in keys { mark_lane(prog, k.op, place, mut valued) },
+        .Ahead { key, .. } => mark_lane(prog, key.op, place, mut valued),
         _ => (),
     }
 }
@@ -170,6 +171,12 @@ fn fill(g: Stage, s: Input, c: Cursor, m: Machine, i: u64, mut r: base.Register,
                 let marks = m.slots[row].r.words.view_of()
                 for w in 0..base.words(n) { r.words[w] = if lost { ~marks[w] & base.low_bits(n - w * 64) } else { marks[w] } }
             } else { mark_met(m.slots[row].r.codes.view_of()[0..n], lost, mut r.words) }
+        },
+        .Ahead { key, by, bound } => {
+            no_bad(g, s, c, m, key.op)?
+            rows.mark_ahead(loaded(g, s, c, m, key), by, bound, n, mut seeker, mut r.words)
+            r.rows = n
+            r.nulls = false
         },
         .Row { row } => {
             base.grow(mut r.words, n, 0)

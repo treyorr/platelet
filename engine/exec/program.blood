@@ -7,6 +7,7 @@ enum Act {
     Apply { f: scalar.Function, args: Vec<u64> }
     Seek { index: u64, keys: Vec<Emit> }            // the row that an index of the store has for keys, in `codes`
     Met { row: u64, lost: bool }                    // whether that is one, or none
+    Ahead { key: Emit, by: rows.By, bound: u64 }    // whether a row comes no later than `bound` in the order of a sort, see `rows.mark_ahead`
     Row { row: u64 }                                // its number, or `NOWHERE`
     Place { row: u64, part: u64, every: bool }      // where it is in a part of `Flow.beside`, and whether there always is one
     Far { place: u64, part: u64, column: u64 }      // a column of that part there
@@ -61,6 +62,7 @@ fn Program.reach(p: Program, from: [u64]) -> Vec<bool> {
             .Seek { keys, .. } => for k in keys { used[k.op] = true },
             .Met { row, .. } | .Row { row } | .Place { row, .. } => used[row] = true,
             .Far { place, .. } => used[place] = true,
+            .Ahead { key, .. } => used[key.op] = true,
             _ => (),
         }
     }

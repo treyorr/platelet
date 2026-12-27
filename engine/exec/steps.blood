@@ -256,6 +256,7 @@ fn sort(mut f: Flow, mut st: Store, args: [Node], options: [base.Literal], found
     for a in args { nodes.push(spread(unfiltered(a)?, [], [])?) }
     resolve(mut f, mut st, nodes, false)?
     if !st.dry && !f.settled() {
+        if found.first <= MOST_FRONT && nodes.len() > 0 { skim(mut f, st, nodes[0], options, args.len(), found.first)? }
         settle(mut f, mut st, ALL)?
         resolve(mut f, mut st, nodes, false)?
     }
@@ -322,6 +323,38 @@ fn front(mut f: Flow, mut st: Store, by: [rows.By], keys: [Emit], most: u64) nee
     f.rel.pick(mut st, move left)
     f.numbers = []
 }
+/// Tests rows that are still to be read for the first key of a sort, if only the first `most` rows are asked for. A few units from everywhere tell what
+/// `most` rows have at least, and the others don't have to be held.
+@inline(never)
+fn skim(mut f: Flow, st: Store, key: Node, options: [base.Literal], keys: u64, most: u64) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let v = lower(mut f, key)?
+    if !has_rows(key)? || v.ty is .Boolean || v.ty is .Other { return }
+    let .Bool(down) = options[0] else { fail garbled() }
+    let .Bool(last) = options[keys] else { fail garbled() }
+    let sink = rows.Front { by: rows.By { ty: v.ty, down, last }, only: false, most: std.num.max(most, 1), bound: std.u64.MAX }
+    let e = Emit { op: v.op, ty: v.ty, nulls: false }
+    let some = with_input<Vec<rows.Ahead>>(f, st, [e], .Fine) { g, s => try {
+        let out: Vec<rows.Ahead> = []
+        let n = s.units()
+        // The first and the last ones too, as files are often in some order.
+        if n >= SKIMMED * 4 {
+            let step = std.num.max(n / (SKIMMED * 32), 1)
+            for k in 0..SKIMMED {
+                let from = (n - step) * k / (SKIMMED - 1)
+                for p in move run<rows.FrontWorker, rows.Ahead, rows.Front>(g, s, sink, from, from + step)? { out.push(move p) }
+            }
+        }
+        out
+    } }?
+    let best: Vec<u64> = []
+    for p in some { base.append<u64>(mut best, p.best) }
+    if best.len() < sink.most { return }
+    best.sort()
+    if best[sink.most - 1] == std.u64.MAX { return }
+    f.tests.push(f.prog.add("ahead ${v.op}", silent(.Ahead { key: e, by: sink.by, bound: best[sink.most - 1] }, .Boolean)))
+}
+/// Runs of units that `skim` looks at.
+const SKIMMED: u64 = 8
 fn front_rows(f: Flow, st: Store, sink: rows.Front, keys: [Emit]) -> Vec<rows.Ahead> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     with_input<Vec<rows.Ahead>>(f, st, keys[0..1], .Coarse) { g, s => try {
         let out = run<rows.FrontWorker, rows.Ahead, rows.Front>(g, s, sink, 0, s.units())?
