@@ -205,8 +205,8 @@ static size_t hash(uintptr_t at) { return (at >> 12) * 0x9E3779B97F4A7C15u >> 48
 
 static Slot *find(uintptr_t at) {
     for (size_t i = hash(at);; i = (i + 1) % SLOTS) {
+        if (!slots[i].at) return NULL;  /* first, so that nobody finds a slot at NULL */
         if (slots[i].at == at) return &slots[i];
-        if (!slots[i].at) return NULL;
     }
 }
 
@@ -505,12 +505,23 @@ static void guard(Slot *s, int on) {
     (void)s, (void)on;
 #endif
 }
+/* A strict build also checks the list of blocks that rest, whenever it changes. */
+static void check(void) {
+#ifdef PLATELET_STRICT_REST
+    int32_t prev = 0;
+    for (int32_t i = eldest; i; prev = i, i = slots[i - 1].next) {
+        if (slots[i - 1].at <= GONE || slots[i - 1].state != RESTS || slots[i - 1].prev != prev) abort();
+    }
+    if (prev != youngest) abort();
+#endif
+}
 static void part(Slot *s) {
     if (s->prev) slots[s->prev - 1].next = s->next;
     else eldest = s->next;
     if (s->next) slots[s->next - 1].prev = s->prev;
     else youngest = s->prev;
     s->state = BUSY;
+    check();
     guard(s, 0);
 }
 static int write_all(int f, const char *p, size_t n, off_t at) {
@@ -600,6 +611,7 @@ void plc_rest(const void *p, size_t n) {
         s->prev = youngest;
         *(youngest ? &slots[youngest - 1].next : &eldest) = (int32_t)(s - slots) + 1;
         youngest = (int32_t)(s - slots) + 1;
+        check();
     }
     unlock_pool();
 }
