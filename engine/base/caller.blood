@@ -42,6 +42,8 @@ pub shareable service Caller {
     fn clock() -> u64
     /// The most bytes that the engine had in use since this was last asked.
     fn peak() -> u64
+    /// How many bytes queries should have in use at most.
+    fn budget() -> u64
     /// How many bytes went to the spill file since this was last asked.
     fn spilled() -> u64
     /// Nobody will write to the buffer any more. It may go to the spill file, and is read as before.
@@ -58,6 +60,7 @@ pub layer Alone(raw: u64): Caller {
     fn clock() -> u64 { 0 }
     fn peak() -> u64 { 0 }
     fn spilled() -> u64 { 0 }
+    fn budget() -> u64 { std.u64.MAX }
     fn rest(b: Buffer) {}
     fn wake(xs: [u64]) {}
 }

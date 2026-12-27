@@ -279,6 +279,7 @@ layer Listening: Caller {
     fn clock() -> u64 { 0 }
     fn peak() -> u64 { 0 }
     fn spilled() -> u64 { 0 }
+    fn budget() -> u64 { std.u64.MAX }
     fn rest(b: Buffer) {}
     fn wake(xs: [u64]) {}
 }

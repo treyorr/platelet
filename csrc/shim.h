@@ -68,6 +68,7 @@ int plc_set_folder(const char *path);
 int plc_full(void);
 /* For tests: how much may be in use before anything goes to the file. 0: as much as usual. */
 void plc_set_budget(size_t bytes);
+uint64_t plc_budget(void);
 
 /* Streams a frame, one batch per block, without copying. Answers 0, or an errno code. */
 int plc_stream(uint64_t frame, struct ArrowArrayStream *out);

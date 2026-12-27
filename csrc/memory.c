@@ -360,9 +360,11 @@ static void count(int c) {
     fit(c);
 }
 
+static size_t allowed(void);
 size_t plc_in_use(void) { return atomic_load_explicit(&live, memory_order_relaxed); }
 int plc_full(void) { return refused; }
 void plc_set_budget(size_t bytes) { budget = bytes; }
+uint64_t plc_budget(void) { return allowed(); }
 size_t plc_limit(void) { return atomic_load_explicit(&limit, memory_order_relaxed); }
 uint64_t plc_peak(void) {
     lock_pool();
@@ -813,4 +815,5 @@ uint64_t plc_spilled(void) { return 0; }
 int plc_set_folder(const char *path) { return (void)path, 1; }
 int plc_full(void) { return 0; }
 void plc_set_budget(size_t bytes) { (void)bytes; }
+uint64_t plc_budget(void) { return UINT64_MAX; }
 #endif
