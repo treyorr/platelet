@@ -46,6 +46,15 @@ def rows(path, layout):
         pq.write_table(table, path, **LAYOUTS[layout])
 
 
+def folders(path):
+    """800,000 rows in 40 files, below folders that name two of their columns."""
+    rng = np.random.default_rng(802)
+    for i in range(40):
+        folder = path / f"y={2020 + i // 12}" / f"m={i % 12 + 1:02}"
+        folder.mkdir(parents=True)
+        pq.write_table(pa.table({"x": rng.random(20_000), "few": rng.integers(0, 50, 20_000)}), folder / "a.parquet")
+
+
 def matches(path):
     """A table to join: half its keys occur in `many`, some twice, some null."""
     rng = np.random.default_rng(801)

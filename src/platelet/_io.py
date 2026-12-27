@@ -14,38 +14,61 @@ from ._types import UInt8, encode_schema
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
-    from typing import IO, Any, Iterable, Sequence, Union
+    from typing import IO, Any, Iterable, Mapping, Sequence, Union
+
+    from ._types import DataType
 
     Source = Union[str, PathLike[str], bytes, bytearray, memoryview, IO[bytes], IO[str]]
 
 
-def _scan(name, source, options=()):
-    """The schema goes along, so that `collect` notices when the files aren't the same any more."""
-    files, holds = [], []
-    for one in source if isinstance(source, (list, tuple)) else (source,):
+def _scan(name, source, options=(), hive=False, hive_schema=None):
+    """The schema goes along, so that `collect` notices when the files aren't the same any more. `hive` is None if folders count only below a
+    single one that is the whole source."""
+    files, paths, holds = [], [], []
+    sources = source if isinstance(source, (list, tuple)) else (source,)
+    for one in sources:
         if isinstance(one, (str, PathLike)):
-            files += map(_plan.constant, _paths(name, one))
+            found, start = _paths(name, one)
+            hive = hive or hive is None and (hive_schema is not None or start > 0 and len(sources) == 1)
+            files += map(_plan.constant, found)
+            paths += [(path, start) for path in found]
         else:
             holds.append(_in_memory(name, one))
             files.append(_plan.constant(holds[-1].handle))
+            paths.append((None, 0))
     if not files:
         raise ValueError(f"{name} got an empty list of files")
+    if hive and (hive_schema is not None or any(path and b"=" in path[start:] for path, start in paths)):
+        from . import _hive
+
+        columns, types = _hive.partitions(paths, hive_schema)
+        if columns:
+            # The other files are only looked at when they are read, and those that a filter leaves out never.
+            schema, told = _hive.frame(paths, columns, types, _engine.scan(_plan.call(name, files[:1], options)))
+            return DataFrame._make((_plan.call(name, files, [*options, schema, told.handle]),), schema, None, (*holds, told))
     schema = _engine.scan(_plan.call(name, files, options))
     return DataFrame._make((_plan.call(name, files, [*options, schema]),), schema, None, tuple(holds))
 
 
 def _paths(name, source):
+    """The files that a path names, and if that is a folder, where in their paths what is below it begins."""
     path = path_of(name, source)
     if b"://" in path:
         raise UnsupportedError(f"{name} reads files of this machine, not {fsdecode(path)!r}\n  fetch the file first, and pass its bytes")
+    if name == "scan_parquet" and isdir(path):
+        from ._hive import files_in
+
+        if not (found := files_in(path)):
+            raise FileNotFoundError(ENOENT, "No files in the folder", fsdecode(path))
+        return found, len(path)
     if not any(c in path for c in b"*?[") or exists(path):
-        return [path]
+        return [path], 0
     from glob import glob
 
     found = sorted(p for p in glob(path, recursive=True) if not isdir(p))
     if not found:
         raise FileNotFoundError(ENOENT, "No file matches", fsdecode(path))
-    return found
+    return found, 0
 
 
 def _in_memory(name, source):
@@ -63,14 +86,22 @@ def _in_memory(name, source):
     return _engine.from_lists(encode_schema({"": UInt8}), [source], len(source))
 
 
-def scan_parquet(source: Source | Sequence[Source]) -> DataFrame:
+def scan_parquet(source: Source | Sequence[Source], *, hive_partitioning: bool | None = None,
+                 hive_schema: Mapping[str, DataType] | None = None) -> DataFrame:
     """A frame over Parquet files. Only their footers are read until the query runs.
 
-    `source` is a path, which may have the wildcards `*`, `?`, `[..]` and `**`, the bytes of a file, an open file, or a list of these.
-    Many files are read as if they were one, in the order of the list, or of their names for a path with wildcards. They must have the
-    same columns.
+    `source` is a path, which may have the wildcards `*`, `?`, `[..]` and `**`, a folder, the bytes of a file, an open file, or a list of these.
+    Many files are read as if they were one, in the order of the list, or of their names for a folder or a path with wildcards. They must have
+    the same columns.
+
+    `hive_partitioning` makes columns of folders such as `year=2026`, and a filter on them leaves out files without opening them. By default that is done if
+    the source is a folder. Then only the footer of the first file is read until the query runs. `hive_schema` gives types that aren't to be inferred:
+    `{"zip": pl.String}`.
     """
-    return _scan("scan_parquet", source)
+    hive = None if hive_partitioning is None else a_flag("hive_partitioning", hive_partitioning)
+    if hive is False and hive_schema is not None:
+        raise ValueError("hive_schema means nothing with hive_partitioning=False")
+    return _scan("scan_parquet", source, (), hive, hive_schema)
 
 
 def scan_csv(source: Source | Sequence[Source], *, separator: str = ",", has_header: bool = True,

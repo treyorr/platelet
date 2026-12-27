@@ -1,0 +1,192 @@
+/// Columns that the folders of a file tell, as in `year=2026/month=1/a.parquet`. Each file has one value of them for all of its rows.
+///
+/// Python reads the paths, and hands over a frame with a row for each file. Conditions on these columns alone run on that frame, by the code that tests rows
+/// anywhere, before a file is opened. Those whose row doesn't pass are left out. In the scan of the others, such a column is a lane of codes for a
+/// dictionary with one entry.
+namespace exec
+
+/// `rel` has the columns of that frame under the numbers that they have in the scan, `told` says which numbers those are, and `rows` which file each of
+/// `File.names` is, once some are `chosen` among `all`. `first` is the one that gave the schema,
+/// and `values` are by column what the chosen files have.
+struct Paths { rel: Rel, told: Vec<bool>, rows: Vec<u32>, chosen: bool, all: u64, first: Vec<u8>, values: Vec<Value> }
+
+@inline(never)
+fn paths_of(file: File, handle: u64, fields: [base.Field], mut st: Store) -> Paths needs { base.Caller } fails { base.Error } {
+    let f = from_handle(handle, mut st)?
+    if f.rel.rows != file.names.len() { fail garbled() }
+    let at: Vec<Option<u64>> = [f.cols.at.get_cloned_str(x.name) for x in fields]
+    let rel = f.rel.clone()
+    rel.cols = [base.Spot { shelf: 0, column: a ?? 0 } for a in at]
+    Paths { rel: move rel, told: [a.is_some() for a in at], rows: [], chosen: false, all: file.names.len(), first: file.names[0].path.clone(), values: [] }
+}
+
+/// Whether paths tell something about the rows that this reads.
+fn Flow.by_path(f: Flow) -> bool { f.kind is .Parquet && f.file.paths.len() > 0 }
+
+/// The same flow with only the files that may have rows which pass, and without the tests that this has answered.
+@inline(never)
+fn Flow.choose(f: Flow, st: Store) -> Flow needs { std.sys.Fs, std.tasks.Tasks, base.Caller } {
+    let out = f.clone()
+    out.file.paths[0].chosen = true
+    out.file.paths[0].rows = [i.to_u32() for i in 0..f.file.names.len()]
+    let ours: Vec<u64> = []
+    let left: Vec<u64> = []
+    for t in f.tests { if f.is_told(t) { ours.push(t) } else { left.push(t) } }
+    if ours.len() == 0 { return out }
+    // A test that fails for a file may not fail in the scan, where other tests and empty files have a say. So the scan decides.
+    let found = try f.passing(st, move ours)
+    if move found is .Ok(picks) {
+        out.file.names = [f.file.names[i.to_u64()].clone() for i in picks]
+        out.file.paths[0].rows = move picks
+        out.tests = move left
+    }
+    out
+}
+/// The flow that runs in place of this one, if paths tell something.
+@inline(never)
+fn Flow.with_paths(f: Flow, st: Store) -> Vec<Flow> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if !f.by_path() { return [] }
+    let out = if f.file.paths[0].chosen { f.clone() } else { f.choose(st) }
+    out.read_paths(st)?
+    out.tell_files(st)
+    [move out]
+}
+/// Whether an operation reads nothing that only the files know.
+fn Flow.is_told(f: Flow, op: u64) -> bool {
+    let used: Vec<bool> = f.prog.reach([op])
+    let told = f.file.paths[0].told.view_of()
+    for i in 0..used.len() { if used[i] { if f.prog.ops[i].act is .Lane(x) { if x >= told.len() || !told[x] { return false } } } }
+    true
+}
+/// The files for which these tests hold.
+fn Flow.passing(f: Flow, st: Store, move tests: Vec<u64>) -> Vec<u32> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let t = Flow.new(.Table, Columns.of([]), f.file.paths[0].rel.clone())
+    t.prog = f.prog.clone()
+    t.tests = move tests
+    with_input<Vec<u32>>(t, st, [], .Full) { g, s => try {
+        let c = s.cursor()
+        let m = g.machine()
+        let out: Vec<u32> = []
+        let from: u64 = 0
+        for u in 0..s.units() {
+            let marks = mark_unit(g, s, u, mut c, mut m)?
+            for i in 0..s.rows(u) { if base.has(marks, i) { out.push((from + i).to_u32()) } }
+            from += s.rows(u)
+        }
+        out
+    } }?
+}
+
+/// About how many rows all files have, by the footers of a few of those that are left.
+@inline(never)
+fn Flow.guess_files(f: Flow, st: Store) -> u64 needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let some = f.choose(st)
+    let step = (some.file.names.len() + LOOKED - 1) / LOOKED
+    if step == 0 { return 0 }
+    let whole = Flow.new(f.kind, Columns.of([]), Rel.none())
+    whole.file = some.file.clone()
+    whole.file.names = [some.file.names[i].clone() for i in 0..some.file.names.len() if i % step == 0]
+    whole.file.paths[0].rows = [some.file.paths[0].rows[i] for i in 0..some.file.names.len() if i % step == 0]
+    let n = with_input<u64>(whole, st, [], .Coarse) { _, s => .Ok(s.total()) }?
+    (n.to_f64() / whole.file.names.len().to_f64() * some.file.paths[0].all.to_f64()).to_u64()
+}
+/// The most footers that are read for a guess.
+const LOOKED: u64 = 16
+
+/// What a condition on both kinds of columns says about those that paths tell, as in `(year == 1) & (x > 2) | (year == 2)`, becomes a test of its own.
+@inline(never)
+fn add_told(mut f: Flow, nodes: [Node]) fails { base.Error } {
+    let names = Names { now: [], old: [] }
+    for i in 0..f.ops.len() {
+        if f.ops[i] == DEAD { continue }
+        let x = f.lane_at(f.ops[i])
+        if x < f.file.paths[0].told.len() && f.file.paths[0].told[x] {
+            names.now.push(f.cols.fields[i].name.clone())
+            names.old.push(f.cols.fields[i].name.clone())
+        }
+    }
+    for n in nodes {
+        if only_reads(n, names) { continue }
+        let .Some(x) = implied(n, names) else { continue }
+        if !is_calm(x) { continue }
+        let v = lower(mut f, x)?
+        let c = typed(mut f.prog, v)?
+        add_tests(mut f, c.op)
+    }
+}
+
+/// What the paths of the files in a scan tell, by lane: one value for each file, in flight. `place` is the number that a lane has among those of the
+/// files, or `DEAD` for one that paths tell. `zeros` and `nulls` are the codes and the null flags of any batch.
+struct Told { lanes: Vec<Value>, place: Vec<u64>, zeros: Vec<u32>, nulls: Vec<u64> }
+struct Value { ty: base.Type, values: base.Register, heap: Vec<u8> }
+
+fn Told.none() -> Told { Told { lanes: [], place: [], zeros: [], nulls: [] } }
+@inline(never)
+fn Told.of(p: Paths, columns: [u64]) -> Told {
+    let t = Told { lanes: [], place: [], zeros: Vec.filled(base.BATCH, 0), nulls: Vec.filled(base.words(base.BATCH), 0) }
+    let own: u64 = 0
+    for c in columns {
+        t.lanes.push(p.values[c].clone())
+        t.place.push(if p.told[c] { DEAD } else { own })
+        if !p.told[c] { own += 1 }
+    }
+    t
+}
+/// Finds the values that the chosen files have.
+@inline(never)
+fn Flow.read_paths(mut f: Flow, st: Store) needs { base.Caller } fails { base.Error } {
+    let p = f.file.paths[0].clone()
+    let t = Flow.new(.Table, Columns.of([]), p.rel.clone())
+    let layouts = layouts_of(t)
+    let views = views_of(t, st)
+    let shelves = shelves_of(t, st.picks, layouts, views)
+    let at = base.Register.new()
+    base.locate(shelves[0], p.rows, mut at)
+    let Schema { fields, .. } = Schema.decode(f.file.schema)?
+    let values: Vec<Value> = []
+    for c in 0..fields.len() {
+        let v = Value { ty: fields[c].ty, values: base.Register.new(), heap: [] }
+        if p.told[c] {
+            let r = base.Register.new()
+            base.fetch(shelves[0], p.rel.cols[c].column, at, mut r)
+            let l = base.fetched(shelves[0], p.rel.cols[c].column, r)
+            l.load(mut v.values)
+            v.heap = l.heap.to_vec()
+        }
+        values.push(move v)
+    }
+    f.file.paths[0].values = move values
+}
+/// The number that a lane has among those of the files.
+@inline(always)
+fn Told.own(t: Told, lane: u64) -> u64 { if t.place.len() == 0 { lane } else { t.place[lane] } }
+/// So many rows of a file's value.
+fn Told.lane(t: Told, lane: u64, file: u64, rows: u64) -> base.Lane from { t } {
+    let v = t.lanes[lane]
+    let text = v.ty.kind() is .Text
+    let null = v.values.nulls && !base.has(v.values.valid, file)
+    base.Lane {
+        ty: v.ty, rows, kept: rows, held: .Codes, sel: t.nulls.view_of()[0..0], valid: t.nulls.view_of()[0..if null { base.words(rows) } else { 0 }], width: 0, bytes: []
+        words: if text { t.nulls.view_of()[0..0] } else { v.values.words.view_of()[file..file + 1] }, views: if text { v.values.views.view_of()[file..file + 1] } else { v.values.views.view_of()[0..0] }
+        heap: v.heap, codes: t.zeros.view_of()[0..rows], dict: file + 1
+    }
+}
+
+/// How many of a scan's files its filters leave, as far as that is known before it runs.
+@inline(never)
+fn files_left(nodes: [Node], given: [Given], cols: [base.ColumnView]) -> str needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let st = Store.new(true, given, cols)
+    let f = start(nodes[0], mut st)?
+    if f.file.paths.len() == 0 { return "" }
+    let left = f.file.names.len()
+    for i in 1..nodes.len() {
+        let .Call { name, .. } = nodes[i] else { break }
+        if !(name == "filter" || name == "select" || name == "with_columns" || name == "drop" || name == "rename") { break }
+        let _ = apply(mut f, mut st, nodes[i], Wanted.new(true), Found.none())?
+        if st.held || f.file.paths.len() == 0 { break }
+        if name == "filter" { left = f.choose(st).file.names.len() }
+    }
+    shown_files(left, nodes_files(nodes[0])?)
+}
+fn nodes_files(n: Node) -> u64 fails { base.Error } { if n is .Call { args, .. } { args.len() } else { fail garbled() } }
+fn shown_files(left: u64, all: u64) -> str { ", $left of $all files" }

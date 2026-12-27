@@ -14,7 +14,7 @@ import pyarrow as pa
 import pytest
 
 from compare import to_table
-from cases_large import matches, rows
+from cases_large import folders, matches, rows
 from files import kept
 from harness import CASES, Library, import_platelet, judge, reference
 
@@ -197,6 +197,7 @@ ORDER_SENSITIVE = {
     "rolling and running float sums": lambda pl, t, big: t.select(a=pl.col("x").cum_sum(), b=pl.col("x").rolling_sum(1000), c=pl.col("x").rolling_mean(300_000, min_samples=1)),
     "windows in order": lambda pl, t, big: t.select(a=pl.col("x").cum_sum().over("few", order_by="f"), b=pl.col("x").rolling_mean(9).over("many", order_by="f")),
     "unique": lambda pl, t, big: t.select("text_few", "f").unique(),
+    "folders with partitions": lambda pl, t, big: pl.scan_parquet(kept(folders)).filter(pl.col("m") > 3).group_by("few", "y").agg(pl.col("x").sum()),
     "unique, first row kept": lambda pl, t, big: t.select("id", "many").unique("many"),
 }
 

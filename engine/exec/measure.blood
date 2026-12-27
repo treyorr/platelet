@@ -3,7 +3,8 @@ namespace exec
 
 /// A step. `ns` is without the steps of frames within it, which have lines of their own. `peak` is the most memory in use while it ran, of all that
 /// the engine holds. A `lazy` one left its work to the next step that needs the rows.
-struct Line { text: str, ns: u64, peak: u64, lazy: bool, rows: Atomic<u64> }
+/// `files` is how many files a scan left, of `all`, if it could leave any out.
+struct Line { text: str, ns: u64, peak: u64, lazy: bool, rows: Atomic<u64>, files: Atomic<u64>, all: u64 }
 /// The lines so far, if they are wanted. Line `at` is the one that runs, since `since`, and what runs outside of all goes to `rest`.
 struct Log { on: bool, lines: Vec<Line>, at: u64, since: u64, rest: u64, depth: u64 }
 fn Log.new(on: bool) -> Log { Log { on, lines: [], at: DEAD, since: 0, rest: 0, depth: 0 } }
@@ -25,7 +26,10 @@ fn tell_lines(meters: [Meter], f: Flow, st: Store) {
         for l in f.filtered { st.log.lines[l].at_least(meters[i].hits.load(.Relaxed)) }
     }
 }
-fn Line.at_least(l: Line, rows: u64) { if l.rows.load(.Relaxed) == DEAD || l.rows.load(.Relaxed) < rows { l.rows.store(rows, .Relaxed) } }
+fn Line.at_least(l: Line, rows: u64) { raise(l.rows, rows) }
+fn raise(x: Atomic<u64>, to: u64) { if x.load(.Relaxed) == DEAD || x.load(.Relaxed) < to { x.store(to, .Relaxed) } }
+/// Tells the line of a scan how many files it reads.
+fn Flow.tell_files(f: Flow, st: Store) { if st.log.on && f.unfiltered.len() > 0 { raise(st.log.lines[f.unfiltered[0]].files, f.file.names.len()) } }
 
 /// Goes on with another line, and gives the time since the last change to the one that ran.
 @inline(never)
@@ -43,7 +47,7 @@ fn Store.turn(mut st: Store, to: u64) needs { base.Caller } {
 @inline(never)
 fn Store.add_line(mut st: Store, text: str) -> u64 needs { base.Caller } {
     let was = st.log.at
-    st.log.lines.push(Line { text: text.clone(), ns: 0, peak: 0, lazy: false, rows: Atomic.new(DEAD) })
+    st.log.lines.push(Line { text: text.clone(), ns: 0, peak: 0, lazy: false, rows: Atomic.new(DEAD), files: Atomic.new(DEAD), all: 0 })
     st.turn(st.log.lines.len() - 1)
     was
 }
@@ -84,17 +88,19 @@ fn Store.passed(mut st: Store, mut f: Flow, l: u64, tests: bool) {
 fn Store.source_line(mut st: Store, nodes: [Node], r: Run, mut f: Flow) needs { base.Caller } fails { base.Error } {
     if !st.log.on { return }
     let text: Vec<str> = []
-    write_source(nodes, r.found[0].fields, r.wants[0], st.log.indent(), mut text)?
+    write_source(nodes, r.found[0].fields, r.wants[0], "", st.log.indent(), mut text)?
     let was = st.add_line(text[0])
     let l = st.log.at
+    if f.file.paths.len() > 0 { st.log.lines[l].all = f.file.names.len() }
     st.turn(was)
     st.passed(mut f, l, false)
 }
 
 @inline(never)
 fn Line.shown(l: Line) -> str {
+    let files = l.files.load(.Relaxed)
     let rows = l.rows.load(.Relaxed)
-    "${l.ns} ${if rows == DEAD { "-" } else { "$rows" }} ${l.peak} ${if l.lazy { "1" } else { "0" }} ${l.text.replace("\n", "\\n")}"
+    "${l.ns} ${if rows == DEAD { "-" } else { "$rows" }} ${l.peak} ${if l.lazy { "1" } else { "0" }} ${l.text.replace("\n", "\\n")}${if l.all > 0 && files != DEAD { shown_files(files, l.all) } else { "" }}"
 }
 
 /// Runs a plan like `collect`, and answers a line for each step instead of the rows: its nanoseconds, how many rows it left or `-`, the bytes in use,

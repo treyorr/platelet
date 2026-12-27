@@ -112,7 +112,8 @@ struct Size { rows: f64, share: f64 }
 fn Flow.guess(mut f: Flow, st: Store) -> Size needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     if f.settled() { return Size { rows: f.rel.rows.to_f64(), share: f.share } }
     if f.kind is .Table { f.had = f.rel.rows }
-    if f.had == 0 {
+    if f.had == 0 && f.by_path() { f.had = f.guess_files(st)? }
+    else if f.had == 0 {
         let whole = Flow.new(f.kind, Columns.of([]), Rel.none())
         whole.file = f.file.clone()
         f.had = with_input<u64>(whole, st, [], .Coarse) { _, s => .Ok(s.total()) }?
@@ -122,10 +123,16 @@ fn Flow.guess(mut f: Flow, st: Store) -> Size needs { std.sys.Fs, std.tasks.Task
 }
 
 /// A guess at how many rows pass all tests.
-fn Flow.chances(f: Flow, st: Store) -> f64 {
+fn Flow.chances(f: Flow, st: Store) -> f64 needs { std.sys.Fs, std.tasks.Tasks, base.Caller } {
     let share: f64 = 1.0
     // A plan that is only checked has no indexes.
     if st.dry { return share }
+    if f.by_path() {
+        let some = f.choose(st)
+        share = some.file.names.len().to_f64() / some.file.paths[0].all.to_f64()
+        for t in some.tests { share *= chance(f.prog, st, t) }
+        return share
+    }
     for t in f.tests { share *= chance(f.prog, st, t) }
     share
 }

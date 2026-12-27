@@ -89,6 +89,8 @@ print(counts["rejected"], counts["errors"], counts["warnings"])
 - Names and types are checked when a method is called. The work happens in `collect()`, `rows()`, `to_dict()`, `item()`, `height` and the `write_` methods.
 - Call `collect()` once and keep the result if you use it more than once. A frame that isn't collected runs its query each time.
 - For files, start with `scan_parquet` or `scan_csv` and filter early. Only the columns and row groups that are needed get read.
+- For folders such as `sales/year=2026/month=1`, scan the outermost one: `pl.scan_parquet("sales")`. `year` and `month` are columns, and a filter on them leaves files out unopened. `explain()` shows how many are read. With wildcards or a list of files, add `hive_partitioning=True`.
+- `write_parquet` has no `partition_by`. For each key, filter, drop the key's column, and write `sales/year=2026/part.parquet` yourself, after `os.makedirs`.
 - For a result larger than memory, end with `write_parquet` or `write_csv`, without `collect()`.
 - Combine conditions with `&`, `|` and `~`, and put each comparison in parentheses. Or pass several conditions to `filter`.
 - Test for nulls with `is_null()` and `is_not_null()`, not with `== None`.

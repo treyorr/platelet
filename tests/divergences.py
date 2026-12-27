@@ -176,6 +176,31 @@ DIVERGENCES = {
         "the classes of DESIGN.md section 4, with a message that names the column",
         "a class says what kind of mistake it was",
     ),
+    "partitions-beyond-int64": Divergence(
+        "a partition such as id=9223372036854775808 makes an Int128",
+        "it makes a UInt64, or a String if that is too small too",
+        "platelet has no Int128",
+    ),
+    "partition-dates-are-iso": Divergence(
+        "day=2024-1-1, day=01-02-2024 and day=2024%2F01%2F02 are dates",
+        "only day=2024-01-02 is one, and the others are texts",
+        "01-02-2024 is a guess at which number is the month",
+    ),
+    "partitions-must-agree": Divergence(
+        "a file without the partitions of the others is an error, but if it is the first one, the partitions of all are dropped",
+        "it is a ParseError wherever it is",
+        "a column shouldn't vanish because of a file's name",
+    ),
+    "hive_schema-is-checked": Divergence(
+        "hive_schema must name all partitions, and may name others that don't exist",
+        "those that it doesn't name are inferred, and a name that is no partition is a ColumnNotFoundError",
+        "a type for one column is what one wants to give, and a typing error must not pass",
+    ),
+    "hidden-files-are-skipped": Divergence(
+        "a folder's files are read whatever their names",
+        "names that begin with _ or . are skipped",
+        "Spark, Delta and Hadoop leave files such as _SUCCESS, _delta_log and .part.crc there, as Hive and Arrow know",
+    ),
     "to-dict-gives-lists": Divergence(
         "to_dict() returns Series",
         "it returns lists",

@@ -12,7 +12,7 @@ import functools
 
 import pytest
 
-import cases_errors, cases_exprs, cases_frames, cases_io, cases_large  # noqa: E401, F401 (they fill CASES)
+import cases_errors, cases_exprs, cases_frames, cases_hive, cases_io, cases_large  # noqa: E401, F401 (they fill CASES)
 import fuzz
 from divergences import AMBIGUITIES, DIVERGENCES
 from harness import CASES, Library, check_divergence_is_real, import_platelet, judge, reference

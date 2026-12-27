@@ -2,35 +2,35 @@
 namespace exec
 
 /// The steps of a plan, one a line, with the columns that are read.
-pub fn explain(plan: [u8], given: [Given]) -> str needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+pub fn explain(plan: [u8], given: [Given], cols: [base.ColumnView]) -> str needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let out: Vec<str> = []
-    write_plan(arrange(take_plan(plan)?, given)?, given, Wanted.new(true), "", mut out)?
+    write_plan(arrange(take_plan(plan)?, given)?, given, cols, Wanted.new(true), "", mut out)?
     std.text.join(out, "\n")
 }
 
 // `write_plan` calls itself for each frame within a frame, so it keeps its own locals few, and the lines are made by
 // functions that it doesn't inline. Nesting at its deepest has to fit a small stack, which tests/test_engine.py checks.
-fn write_plan(nodes: [Node], given: [Given], want: Wanted, indent: str, mut out: Vec<str>) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+fn write_plan(nodes: [Node], given: [Given], cols: [base.ColumnView], want: Wanted, indent: str, mut out: Vec<str>) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let found = dry_run(nodes, given)?
     let wants = needs_of(nodes[1..], found, want)?
-    write_source(nodes, found[0].fields, wants[0], indent, mut out)?
+    write_source(nodes, found[0].fields, wants[0], files_left(nodes, given, cols)?, indent, mut out)?
     for k in 1..nodes.len() {
         let .Call { name, args, options } = nodes[k] else { continue }
         if name == "join" {
             let needs = write_join(found[k - 1].fields, args, options, wants[k], indent, mut out)?
-            if args[0] is .Plan { nodes: inner, .. } { write_plan(inner, given, needs, "$indent    ", mut out)? }
+            if args[0] is .Plan { nodes: inner, .. } { write_plan(inner, given, cols, needs, "$indent    ", mut out)? }
             continue
         }
         write_step(name, args, options, found[k].held, is_dear(nodes[0..k]), indent, mut out)
-        for a in args { if a is .Plan { nodes: inner, .. } { write_plan(inner, given, wants[k], "$indent    ", mut out)? } }
+        for a in args { if a is .Plan { nodes: inner, .. } { write_plan(inner, given, cols, wants[k], "$indent    ", mut out)? } }
     }
 }
-/// The line of the source: how many of its columns are read.
+/// The line of the source: how many of its columns are read, and `files` for how many of its files.
 @inline(never)
-fn write_source(nodes: [Node], fields: [base.Field], want: Wanted, indent: str, mut out: Vec<str>) fails { base.Error } {
+fn write_source(nodes: [Node], fields: [base.Field], want: Wanted, files: str, indent: str, mut out: Vec<str>) fails { base.Error } {
     let read: Vec<str> = [f.name.clone() for f in fields if want.has(f.name)]
     let source = if nodes[0] is .Call { name, .. } { if name == "frame" { "frame" } else if name == "shared" { "shared ${shown_place(nodes[0])}" } else { "$name ${file_of(nodes[0])?.shown()}" } } else { "" }
-    out.push("$indent$source: ${if read.len() == fields.len() { "all" } else { "${read.len()} of" }} ${fields.len()} columns${if read.len() < fields.len() && read.len() > 0 { " (${std.text.join(read, ", ")})" } else { "" }}")
+    out.push("$indent$source: ${if read.len() == fields.len() { "all" } else { "${read.len()} of" }} ${fields.len()} columns${if read.len() < fields.len() && read.len() > 0 { " (${std.text.join(read, ", ")})" } else { "" }}$files")
 }
 /// The line of a join, and what it needs of its right side.
 @inline(never)

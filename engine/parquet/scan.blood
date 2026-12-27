@@ -113,7 +113,7 @@ pub struct Cursor {
     readers: Vec<Reader>
     group: u64
     at: u64      // the batch's first row in the row group
-    n: u64       // rows of the batch
+    pub n: u64   // rows of the batch
     left: u64    // rows of the unit after the batch
     fresh: bool  // the unit's first row group isn't open yet
 }

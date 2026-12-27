@@ -71,10 +71,17 @@ because expressions say the same. The decisions:
 projections, filters and limits into the scan. `scan_parquet` and `scan_csv` are the same functions
 under their Polars names, so Polars lazy code runs unchanged. `lazy()` returns the frame itself.
 
-A source is a path, a path with wildcards, the bytes of a file, an open file, or a list of these. Many files are one table: they must have
+A source is a path, a path with wildcards, a folder of Parquet files, the bytes of a file, an open file, or a list of these. Many files are one table: they must have
 the same columns, though not in the same order, and a column of CSV files gets the type that holds what any of them shows. Files that
 don't fit are a `ParseError` that names both. Paths with wildcards are sorted as text. There is no network: `boto3` and the like fetch
 bytes, and we read them where they are.
+
+**Folders that name columns**, as in `sales/year=2026/month=1/a.parquet`, which Hive began and most tools write. `scan_parquet("sales")` has the columns `year`
+and `month`, and a filter on them leaves files out before they are opened. The two parameters are those of Polars, `hive_partitioning` and `hive_schema`, and so is
+the default: the folders count if the source is one folder, and only those below it. For a pattern, a file or a list one asks for them, and then all folders of
+a path count. `try_parse_hive_dates` isn't there, since `hive_schema={"day": pl.String}` says the same about one column. Nor is writing into such folders. It
+would need a sink that keeps a file open for each key and bounds what all of them hold, which is more code than the wheel has room for, and a loop over the keys with
+`filter(..).drop(..).write_parquet(..)` does it in four lines.
 
 **Expressions.** `col lit when len concat coalesce`, `sum mean min max` of a column's name, operators `+ - * / // % == != < <= > >= & | ~`
 (`not_` is `~`), and:
@@ -139,6 +146,14 @@ is a column name, keyword arguments included: `select(total="revenue")` renames.
 - `str.contains` and `str.replace` take a regular expression, or plain text with `literal=True`.
 - The mean and median of a Date, Datetime or Duration are exact, rounded down to a microsecond.
 
+**Folders that name columns.**
+- Such a column comes after those of the files. If the files have it too, or some of them, it stays in its place and has the file's type, and the folder's value counts.
+- Its type is the first that has all its values: Int64 (`month=01` is 1), UInt64, Float64, Boolean, Date, Datetime, else String. It comes from all paths, whatever a
+  filter leaves of them. `hive_schema` gives other types, for all of these columns or some.
+- `__HIVE_DEFAULT_PARTITION__` is null, and so is an empty value unless the column is text. `%2F` and the like in a value are decoded.
+- All files need the same names, in any order. A file that lacks one is a `ParseError` that names it, and so is a value that isn't of the type given.
+- Files whose names begin with `_` or `.` are left out of a folder, and such folders too, unless they have a `=`. Paths are sorted as text, so `day=10` comes before `day=2`.
+
 **Order is part of the result.** Filters and projections keep row order. A join keeps the left frame's order,
 then the right's within a match; `how="full"` ends with the right rows that matched nothing. `group_by` and `unique` keep first-seen order. `sort` is stable. The
 planner may drop an order that a later step hides.
@@ -167,7 +182,7 @@ last one means a bug in platelet and says so. A file that can't be opened or rea
 number and file name. An argument of a wrong Python type is a `TypeError`, unless Polars takes it, and then an
 `UnsupportedError`. Text with half a surrogate pair is a `ValueError`.
 
-`collect()` compares the files' columns with those `scan_parquet` saw, and raises `ParseError` if they changed.
+`collect()` compares the columns of the files it reads with those `scan_parquet` saw, and raises `ParseError` if they changed.
 
 ## 5. Layers
 
@@ -621,6 +636,19 @@ but points into the bytes read.
 read before the query runs, side by side. Up to 64 files stay open; if there are more, each worker opens the one it reads and closes it when it goes
 on, since a process may have only 256 files open on macOS. A worker that goes on keeps its buffers, and numbers dictionaries on, because
 a filter remembers what it found in one. A file in memory is a frame with one `UInt8` column, which holds on to Python's object; the plan has its handle.
+
+**Files that aren't opened** (`src/platelet/_hive.py`, `engine/exec/paths.blood`). Python lists the paths, finds what the folders say and infers the types, because that is work on a few
+texts, once per scan. The engine gets it as a frame with one row per file. Before a scan runs, those of its tests that read only these columns run on that frame, by the code that tests any
+rows. So whatever a filter can compute can leave files out: `is_in`, arithmetic, text functions, a renamed column. Nobody had to write a second evaluator, and its answers can't differ from
+the first one's. A file whose row fails is dropped from the list, and the tests are done. If one raises, as an overflow does, no file is dropped and the scan decides, since the file may have no rows.
+
+Of a condition that reads the files too, such as `(year == 1) & (x > 2) | (year == 2)`, what it says about the folders becomes a test of its own, as joins do it for their sides (section 7).
+Polars reads all files for that one. The keys that one side of a join has are such a test as well, so a join with a few filtered dates reads only their files.
+
+In the scan, a column of the folders is a batch of dictionary codes that are all zero, for a dictionary with one entry, so filters, keys and copies do their work once per file. Footers
+are read after the choice. Only that of the first file is read before, by `scan_parquet`, for the schema. So the others may be damaged, or have other columns, and it shows only when they are read. There is
+one exception: to know which side of a join is the smaller one, up to 16 footers of the files that filters have left are read, and the rest is guessed from these.
+`explain()` says how many files are left, `4 of 84 files`, without opening any. With `analyze=True` the number is what the scan did, joins included.
 
 **Writing.** A unit leaves text, or a block of columns that is encoded afterwards. Row groups are put together in input order, and each of their
 columns is a task of its own, which moves to whoever has time, so one row group keeps many cores busy and a column's memory is freed as soon as it is encoded.
