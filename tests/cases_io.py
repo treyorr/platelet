@@ -226,6 +226,39 @@ for name, content in {"only newlines": "\n\n", "only a byte order mark": b"\xef\
 error("csv/empty file", lambda pl, f: pl.scan_csv(text("")), "ParseError", ".csv", polars="NoDataError")
 
 
+def typed(name, content, types, **case_options):
+    """A case for `schema_overrides`. `types` are the names of types, since each library has its own."""
+    case(f"csv/overrides, {name}", lambda pl, f: pl.scan_csv(text(content), schema_overrides={
+        c: pl.Datetime("us", "UTC") if t == "UTC" else getattr(pl, t) for c, t in types.items()}), tables={}, **case_options)
+
+
+typed("integers", "a,b,c,d,e,f,g,h\n127,32767,2147483647,9223372036854775807,255,65535,4294967295,18446744073709551615\n-128,-32768,-2147483648,+5, 7,0,+1,\"3\"\n,,,,\"\",,,\n",
+      dict(zip("abcdefgh", ["Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64"])))
+typed("floats", "a,b\n1,0.1\n-inf,1e39\nNaN,16777217\n 1.5,+2\n.5,1.\n,\n", {"a": "Float64", "b": "Float32"})
+typed("Booleans", "a\ntrue\nFALSE\n\"True\"\n\"\"\n", {"a": "Boolean"})
+typed("text stays as it is", "a,b\n007,1.50\n1e5,TRUE\n", {"a": "String", "b": "String"})
+typed("dates and times", "d,t,u\n2024-01-02,2024-01-02 03:04:05,2024-01-02 03:04:05+00:00\n1969-12-31,2024-01-02T03:04,2024-01-02T03:04:05Z\n"
+      "2000-02-29,2024-01-02,2024-01-02 03:04:05.123456789+02:00\n,2024-01-02 03:04:05.5,\n", {"d": "Date", "t": "Datetime", "u": "UTC"})
+typed("only some columns", "a,b,c\n1,2,x\n", {"b": "Float64"})
+for name, ty, value in [("leading zeros", "Int64", "007"), ("leading zeros of a float", "Float64", "007")]:
+    error(f"csv/overrides, {name}", lambda pl, f, t=ty, v=value: pl.scan_csv(text(f"a\n{v}\n"), schema_overrides={"a": getattr(pl, t)}),
+          "ParseError", ".csv", "row 2", value, at="collect", diverges="csv-leading-zeros")
+for name, ty, value in [("a short date", "Date", "2024-1-2"), ("a date by the day", "Date", "02-01-2024"), ("a date with slashes", "Date", "2024/01/02"),
+                        ("a space before a date", "Date", " 2024-01-02"), ("a leap second", "Datetime", "2024-01-02 03:04:60"),
+                        ("an offset without a zone", "Datetime", "2024-01-02 03:04:05+02:00")]:
+    error(f"csv/overrides, {name}", lambda pl, f, t=ty, v=value: pl.scan_csv(text(f"a\n{v}\n"), schema_overrides={"a": getattr(pl, t)}),
+          "ParseError", ".csv", "row 2", value, at="collect", diverges="csv-dates-are-iso")
+error("csv/overrides, no offset in UTC", lambda pl, f: pl.scan_csv(text("a\n2024-01-02 03:04:05\n"), schema_overrides={"a": pl.Datetime("us", "UTC")}),
+      "ParseError", ".csv", "row 2", "offset", at="collect", diverges="csv-dates-are-iso")
+for name, ty, value in [("an integer too wide", "Int8", "128"), ("a negative unsigned", "UInt8", "-1"), ("a word for a number", "Float64", "N/A")]:
+    error(f"csv/overrides, {name}", lambda pl, f, t=ty, v=value: pl.scan_csv(text(f"a\n{v}\n"), schema_overrides={"a": getattr(pl, t)}),
+          "ParseError", ".csv", "row 2", value, at="collect", polars="ComputeError")
+error("csv/overrides, a Duration", lambda pl, f: pl.scan_csv(text("a\n1\n"), schema_overrides={"a": pl.Duration}), "UnsupportedError", '"a"', "Duration",
+      polars="ComputeError")
+error("csv/overrides, no such column", lambda pl, f: pl.scan_csv(text("a\n1\n"), schema_overrides={"zz": pl.Int64}), "ColumnNotFoundError", '"zz"',
+      diverges="overrides-name-columns")
+
+
 def write_csv(pl, f):
     f.t.select("id", "k", "s", "b", "d", "f", "y", "f32", "u8").collect().write_csv(f.tmp / "out.csv")
     return (f.tmp / "out.csv").read_text()

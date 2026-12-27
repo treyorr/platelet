@@ -8,23 +8,6 @@ pub enum Part { Year, Month, Day, Hour, Weekday }
 @derive(Copy)
 pub struct Every { months: i64, us: i64, base: i64 }
 
-@inline(always)
-@overflow(wrap)
-fn day_of(year: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { year - 1 } else { year }
-    let era = y.div_floor(400)
-    let yoe = y - era * 400
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
-    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
-}
-fn month_days(y: i64, m: i64) -> i64 {
-    match m {
-        2 => if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) { 29 } else { 28 },
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    }
-}
-
 fn of_time(g: Function, a: Arg, n: u64, mut out: base.Register) {
     base.grow(mut out.words, n + 1, 0)
     let dates = a.ty is .Date
@@ -51,7 +34,7 @@ fn floor_time(e: Every, us: i64) -> i64 {
     let (y, m, _) = base.civil(us.div_floor(DAY))
     let k = y * 12 + m.to_i64() - 1
     let to = k - k.rem_floor(e.months)
-    day_of(to.div_floor(12), to.rem_floor(12) + 1, 1) * DAY
+    base.day_of(to.div_floor(12), to.rem_floor(12) + 1, 1) * DAY
 }
 
 /// Reads a period such as `15m`, `1h30m` or `1mo`.
@@ -215,11 +198,11 @@ fn read_date(items: Vec<u8>, t: [u8]) -> Option<i64> {
             _ => if x > 60 { return .None },
         }
     }
-    if i != t.len() || month < 1 || month > 12 || day < 1 || day > month_days(year, month) { return .None }
-    let out = day_of(year, month, day)
+    if i != t.len() || month < 1 || month > 12 || day < 1 || day > base.month_days(year, month) { return .None }
+    let out = base.day_of(year, month, day)
     if in_year > 0 {
-        if in_year > 365 + (month_days(year, 2) - 28) { return .None }
-        out = day_of(year, 1, 1) + in_year - 1
+        if in_year > 365 + (base.month_days(year, 2) - 28) { return .None }
+        out = base.day_of(year, 1, 1) + in_year - 1
     }
     if weekday > 0 && (out + 3).rem_floor(7) + 1 != weekday { return .None }
     .Some(out)
@@ -241,6 +224,6 @@ fn guess_date(t: [u8]) -> Option<i64> {
     let last = i - start <= 2 && end - k - 1 == 4
     if end != t.len() || !(first || last) { return .None }
     let (y, d) = if first { (a, b) } else { (b, a) }
-    if m < 1 || m > 12 || d < 1 || d > month_days(y, m) { return .None }
-    .Some(day_of(y, m, d))
+    if m < 1 || m > 12 || d < 1 || d > base.month_days(y, m) { return .None }
+    .Some(base.day_of(y, m, d))
 }

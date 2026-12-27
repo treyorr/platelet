@@ -63,6 +63,10 @@ struct Closed { file: NewFile, done: Result<(), Error> }                        
 settle(move files: Vec<Closed>, move bad: Option<Error>) needs F !               places all, the last one first, or drops all if anything failed
 push_float(mut to: Bytes, x, small: bool, mut raw: str)                          as Polars writes numbers; small: a Float32
 push_date(mut to, day: i64)   push_time(mut to, us: i64, between: u8)            2024-01-02, and with 03:04:05.000000 after `between`
+day_of(y, m, d) -> i64   month_days(y, m) -> i64        the calendar
+iso_date(t: [u8]) -> Option<i64>                        a date as `push_date` writes it
+iso_time(t: [u8]) -> Option<Moment>                     ISO 8601. Moment { us, zoned, offset }: as shown, and how far ahead of UTC it says it is
+fraction(t: [u8], at) -> Option<(i64, u64)>             up to nine digits of a second, as microseconds, and where they end
 
 words(n) -> u64   low_bits(n) -> u64   count_bits(bits) -> u64   set_bits(mut bits, from, n)
 has(bits: [u64], i) -> bool                             true for an empty bitmap
@@ -168,6 +172,7 @@ Write.finish(s, move file: NewFile, move parts: Vec<Vec<Part>>) needs F, T, C !
 Scan   Cursor                                           the source, but for two functions:
 Scan.open(path: [u8], o: Options) -> Scan needs F, C !  infers the types from samples
 Scan.project(mut s, columns: [u64])                     nothing to skip rows by
+declare(mut files: [Scan], types: [Field]) needs C !    the types of these columns, in place of inferred ones
 struct Options { separator: str, has_header: bool, nulls: Vec<str> }             separator: one byte, no quote or newline
 Write.new(fields: [Field], separator: str, header: bool) -> Write !              implements Sink<WriteWorker, Vec<u8>>
 Write.finish(s, move file: NewFile, move parts: Vec<Vec<u8>>) needs F, C !
@@ -277,8 +282,9 @@ What Python writes and `exec/functions.blood` answers. Arguments are nodes; what
 `x..` repeats. A name that isn't built yet fails with `UnsupportedError`.
 
 ```
-sources   scan_parquet(files.. )   frame(; handle)   scan_csv(files.. ; separator, has_header, null_values.. )      a file is a path as Bytes, or
-          the handle of a frame of one UInt8 column that has its bytes. Then the schema, and for
+sources   scan_parquet(files.. )   frame(; handle)   scan_csv(files.. ; separator, has_header, types, null_values.. )      a file is a path as Bytes, or
+          the handle of a frame of one UInt8 column that has its bytes. `types`: a schema as bytes,
+          of the columns whose types aren't to be inferred. Then the schema, and for
           scan_parquet the handle of a frame with a row for each file, whose columns the scan has too
 
 steps     filter(predicate..)                 select(expr..)                 with_columns(expr..)

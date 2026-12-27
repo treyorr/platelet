@@ -618,7 +618,11 @@ A query may ask of a column only which rows are null, as `is_not_null()` does an
 pages aren't read. A program knows for each lane whether anyone looks at its values (`Stage.valued`), and `Scan.whole` holds the chunks that can be left out. If only the sink does (`Stage.read` is
 false), an operation takes the nulls alone and the sink gets the lane as it came: decoding every declared column for its nulls took as much time as the rules themselves.
 
-**CSV.** Types are inferred from 100 rows at the beginning and at eight more places. Values with leading zeros, such as
+**CSV.** Types are inferred from 100 rows at the beginning and at eight more places. `schema_overrides`, as in Polars, gives some columns their types instead; a
+value that isn't of the type is an error, as below. It reads every type but `Duration`, which has no form in CSV. Dates and times are read only as `write_csv` writes them
+and ISO 8601 has them (`base/iso.blood`): a date is `2024-01-02`, and a time may stop after the minutes, have up to nine digits of a second, of which microseconds
+are kept, or be the date alone. A time in UTC has to say its offset and one without a zone must not, since either guess reads one moment as another. Every reader of
+a type, whoever asked for it, is the same one (`csv/values.blood`), so `007` is no number. Values with leading zeros, such as
 `01234`, stay String, and one that turns up in a column of numbers after all is an error, as is any other value that isn't of
 the column's type. If the first rows hold text of several lines, only they are looked at, since a sample from within such a
 text could pass for rows.

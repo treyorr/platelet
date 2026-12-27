@@ -22,10 +22,14 @@ pl.scan_csv(
     separator: str = ',',
     has_header: bool = True,
     null_values: str | Iterable[str] | None = None,
+    schema_overrides: Mapping[str, DataType] | None = None,
 ) -> DataFrame
 ```
 
 A frame over CSV files. Only samples are read, to infer the types, until the query runs. `source` is as for `scan_parquet`.
+
+`schema_overrides` gives columns types that aren't to be inferred: `{"zip": pl.String, "price": pl.Float64}`. All types but `Duration` can be
+read, dates and times as `write_csv` writes them: `2024-01-02` and `2024-01-02 03:04:05.000000`. A value that isn't of its column's type is a `ParseError`.
 
 `pl.read_csv` is the same function.
 

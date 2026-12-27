@@ -25,6 +25,7 @@ pub struct Scan {
     how: Format
     fields: Vec<base.Field>
     kinds: Vec<u64>              // what the values of each looked like
+    given: Vec<bool>             // the type of each comes from the caller, not from samples
     from: u64                    // where the first row begins
     mean: f64                    // bytes of a row, in the sample
     columns: Vec<u64>
@@ -38,7 +39,7 @@ pub fn Scan.open(src: base.Source, path: [u8], o: Options) -> Scan needs { std.s
     if o.separator.len() != 1 || o.separator == "\"" || o.separator == "\n" { fail base.broken("a CSV file can't be separated by that") }
     let size = base.file_size(src) catch { base.Refused { errno } => fail base.os_error(errno, path) }
     let how = Format { sep: o.separator.byte(0), nulls: [std.bytes.of_str(n) for n in o.nulls] }
-    let s = Scan { path: path.to_vec(), size, how, fields: [], kinds: [], from: 0, mean: 1.0, columns: [], quotes: [] }
+    let s = Scan { path: path.to_vec(), size, how, fields: [], kinds: [], given: [], from: 0, mean: 1.0, columns: [], quotes: [] }
     s.infer(src, o.has_header)?
     s
 }
@@ -50,6 +51,37 @@ pub fn agree(mut files: Vec<Scan>, to: [Vec<u64>]) {
         for k in 0..files.len() { kinds |= files[k].kinds[to[k][i]] }
         let ty = type_for(kinds)
         for k in 0..files.len() { files[k].fields[to[k][i]].ty = ty }
+    }
+}
+
+/// Gives these columns of all files their types instead of the inferred ones. The first file, whose names the scan has, needs all of them.
+pub fn declare(mut files: Vec<Scan>, types: [base.Field]) needs { base.Caller } fails { base.Error } {
+    if types.len() == 0 { return }
+    let named: std.SecureMap<str, u64> = std.SecureMap.with_key(base.Caller.seed().key())
+    for i in 0..types.len() {
+        let x = types[i]
+        let zone = x.ty is .Datetime && x.note != "" && x.note != "UTC"
+        if zone || x.ty is .Duration || x.ty is .Other { fail base.unsupported("column \"${x.name}\" can't be read from CSV as ${x.shown()}\n  read it as pl.String${if x.ty is .Duration { "" } else if zone { ", or as pl.Datetime in UTC" } else { "" }}") }
+        named.insert(x.name.clone(), i)
+    }
+    for k in 0..files.len() {
+        let found: u64 = 0
+        for i in 0..files[k].fields.len() {
+            let .Some(t) = named.get_cloned_str(files[k].fields[i].name) else { continue }
+            files[k].fields[i].ty = types[t].ty
+            files[k].fields[i].note = types[t].note.clone()
+            files[k].given[i] = true
+            found += 1
+        }
+        if k == 0 && found < types.len() {
+            let have: std.SecureMap<str, bool> = std.SecureMap.with_key(base.Caller.seed().key())
+            for f in files[0].fields { have.insert(f.name.clone(), true) }
+            for x in types {
+                if have.contains_str(x.name) { continue }
+                let columns: Vec<str> = [f.name.clone() for f in files[0].fields]
+                fail base.Error { class: "ColumnNotFoundError", text: "no column \"${x.name}\", which schema_overrides names\n  columns: ${std.text.join(columns, ", ")}" }
+            }
+        }
     }
 }
 
@@ -102,6 +134,7 @@ fn Scan.infer(mut s: Scan, src: base.Source, header: bool) needs { std.sys.Fs, b
                 names = distinct(names)
                 s.fields = [base.Field.of(names[k], type_for(kinds[k])) for k in 0..kinds.len()]
                 s.kinds = move kinds
+                s.given = Vec.filled(s.kinds.len(), false)
                 return
             }
         }
@@ -320,7 +353,8 @@ pub fn Cursor.load(mut c: Cursor, s: Scan, src: base.Source, i: u64) needs { std
             .Int64 => read_values<Ints>(Ints {}, c.bytes, f, s.how, mut c.parts[i].words.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls),
             .UInt64 => read_values<UInts>(UInts {}, c.bytes, f, s.how, mut c.parts[i].words.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls),
             .Float64 => read_values<Floats>(Floats {}, c.bytes, f, s.how, mut c.parts[i].words.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls),
-            _ => read_values<Bools>(Bools {}, c.bytes, f, s.how, mut c.parts[i].words.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls),
+            .Boolean => read_values<Bools>(Bools {}, c.bytes, f, s.how, mut c.parts[i].words.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls),
+            _ => read_values<Others>(Others { ty: field.ty, utc: field.note == "UTC" }, c.bytes, f, s.how, mut c.parts[i].words.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls),
         }
         if field.ty is .Boolean { pack(mut c.parts[i].words, c.rows) }
     }
@@ -330,10 +364,12 @@ pub fn Cursor.load(mut c: Cursor, s: Scan, src: base.Source, i: u64) needs { std
         let place = ", row ${s.row_of(src, c.base + v.from)?}, column \"${field.name}\": "
         if field.ty is .String { fail s.broken("${place}the text is not UTF-8") }
         let text = std.text.from_utf8_lossy(c.bytes.view_of()[v.from..std.num.min(v.to, v.from + 60)])
-        fail s.broken("$place`$text` is not ${article(field.ty)}, the type that samples of the file showed")
+        let why = if s.given[s.columns[i]] { "that schema_overrides gives the column" } else { "that samples of the file showed" }
+        let hint = if field.ty is .Datetime { if field.note == "UTC" { "\n  a time in UTC ends in Z or an offset such as +00:00" } else { "\n  a time without a zone has no offset" } } else { "" }
+        fail s.broken("$place`$text` is not ${article(field.ty)}, the type $why$hint")
     }
 }
-fn article(ty: base.Type) -> str { if ty is .Int64 { "an Int64" } else { "a ${ty.name()}" } }
+fn article(ty: base.Type) -> str { if ty is .Int8 || ty is .Int16 || ty is .Int32 || ty is .Int64 { "an ${ty.name()}" } else { "a ${ty.name()}" } }
 
 pub fn Cursor.lane(c: Cursor, s: Scan, i: u64) -> base.Lane from { c } {
     let ty = s.fields[s.columns[i]].ty

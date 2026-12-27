@@ -70,11 +70,11 @@ fn Cursor.file_lane(c: Cursor, s: Files, opened: [parquet.Opened], i: u64) -> ba
 }
 
 /// Files that a plan names, which are read one after another as if they were one, and the schema that they must have. `csv` says how to read
-/// those. If folders tell columns, `frame` is the handle of the frame that has them, and a flow has them in `paths`, which is one.
-struct File { kind: Kind, names: Vec<Named>, schema: Vec<u8>, csv: platelet.csv.Options, frame: Option<u64>, paths: Vec<Paths> }
+/// those, and `overrides` the types of columns that aren't to be inferred. If folders tell columns, `frame` is the handle of the frame that has them, and a flow has them in `paths`, which is one.
+struct File { kind: Kind, names: Vec<Named>, schema: Vec<u8>, csv: platelet.csv.Options, overrides: Vec<base.Field>, frame: Option<u64>, paths: Vec<Paths> }
 /// A file by its path, or by the handle of a frame whose only column has its bytes. Then `path` is what errors call it.
 struct Named { path: Vec<u8>, held: Option<u64> }
-fn File.none() -> File { File { kind: .Nothing, names: [], schema: [], csv: platelet.csv.Options { separator: ",", has_header: true, nulls: [] }, frame: .None, paths: [] } }
+fn File.none() -> File { File { kind: .Nothing, names: [], schema: [], csv: platelet.csv.Options { separator: ",", has_header: true, nulls: [] }, overrides: [], frame: .None, paths: [] } }
 fn File.shown(f: File) -> str {
     let first = base.show_path(f.names[0].path)
     if f.names.len() == 1 { first } else { "$first and ${f.names.len() - 1} more" }
@@ -94,12 +94,15 @@ fn file_of(n: Node) -> File fails { base.Error } {
     match name {
         "scan_parquet" => f.kind = .Parquet,
         "scan_csv" => {
-            if options.len() < 2 { fail garbled() }
+            if options.len() < 3 { fail garbled() }
             let .Text(separator) = options[0] else { fail garbled() }
             let .Bool(has_header) = options[1] else { fail garbled() }
+            let .Bytes(types) = options[2] else { fail garbled() }
+            let Schema { fields, .. } = Schema.decode(types)?
+            f.overrides = move fields
             f.kind = .Csv
             f.csv = platelet.csv.Options { separator: separator.clone(), has_header, nulls: [] }
-            rest = 2
+            rest = 3
         },
         _ => fail base.unsupported("platelet has no source \"$name\" yet"),
     }
@@ -166,6 +169,7 @@ fn Files.read(f: File, sources: [base.Source]) -> Files from { sources } needs {
     let first = out.fields(0)
     for k in 0..out.names.len() { out.to.push(if k == 0 { [i for i in 0..first.len()] } else { same_columns(first, [], out.names[0], out.fields(k), out.names[k], f.kind is .Parquet)? }) }
     if out.csv.len() > 1 { platelet.csv.agree(mut out.csv, out.to) }
+    platelet.csv.declare(mut out.csv, f.overrides)?
     out
 }
 /// Finds the columns of the scan in each file. The file that they are from may be among those that were left out.
