@@ -47,6 +47,8 @@ MUTATIONS = [
     Mutation("paths_bounds", "row groups are skipped by a column of the file that the folders replace",
              "[base.Bound { column: files.told.own(b.column), ..b.clone() } for b in g.filter.bounds if files.told.own(b.column) != DEAD]",
              "[b.clone() for b in g.filter.bounds if files.told.own(b.column) != DEAD]"),
+    Mutation("paths_valued", "a column that only counts for its nulls is mistaken for its neighbour, for the folders have one too",
+             "[g.valued[i] for i in 0..g.columns.len() if !p.told[g.columns[i]]]", "g.valued.clone()"),
     Mutation("paths_asked", "the pages of a single file are opened ahead for the columns of its folders too",
              "[g.asked[i] for i in 0..g.asked.len() if s.files[0].told.own(i) != DEAD]", "g.asked.clone()"),
     Mutation("paths_shown", "explain counts all files as read",

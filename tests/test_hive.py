@@ -185,6 +185,60 @@ def test_one_file_whose_pages_are_opened_ahead(tmp_path):
     compare(to_table(theirs.select("k", "b").collect()), to_table(ours.select("k", "b")))
 
 
+# --- With contracts, and columns of which only the nulls count --------------------------------------
+
+
+@pytest.fixture
+def orders(tmp_path):
+    """The files have a column `k` of their own in front, which the folders replace. Those of k=2 have nulls in x."""
+    for k in ("1", "2", NULL):
+        (tmp_path / "orders" / f"k={k}").mkdir(parents=True)
+        x = [None if k == "2" and i % 3 == 0 else i for i in range(1000)]
+        table = {"k": [9] * 1000, "x": x, "s": [f"text {i % 40}" for i in range(1000)], "y": [i / 8 for i in range(1000)]}
+        polars.DataFrame(table).write_parquet(tmp_path / "orders" / f"k={k}" / "a.parquet", row_group_size=300)
+    return tmp_path / "orders"
+
+
+@pytest.mark.parametrize("query", [
+    lambda lib, f: f.select("k", lib.col("x").is_null().alias("n"), "s"),
+    lambda lib, f: f.select(lib.col("k").is_null().alias("n"), "x", "s"),
+    lambda lib, f: f.select("k", "s", "y").filter(lib.col("s") != "text 3"),
+    lambda lib, f: f.filter(lib.col("x").is_null()).select("k", "y"),
+    lambda lib, f: f.filter(lib.col("x").is_not_null(), lib.col("k").is_null()).select("s"),
+    lambda lib, f: f.group_by("k").agg(lib.col("x").count().cast(lib.Int64), lib.col("s").max()).sort("k"),
+    lambda lib, f: f.select(lib.col("k").count().cast(lib.Int64), lib.col("x").null_count().cast(lib.Int64) if lib is polars else lib.col("x").is_null().sum(), lib.col("y").sum()),
+])
+def test_columns_that_are_only_asked_for_nulls(orders, query):
+    compare(to_table(query(polars, polars.scan_parquet(orders)).collect()), to_table(query(pl, pl.scan_parquet(orders))))
+
+
+def test_a_contract_over_folders(orders, tmp_path):
+    contract = pl.Contract({"k": pl.Int64, "x": pl.Int64, "s": pl.String, "y": pl.Float64}, errors={"k below 2": pl.col("k") < 2, "s known": pl.col("s") != "text 3"}, warnings={"y small": pl.col("y") < 100})
+    f, held = pl.scan_parquet(orders), pl.DataFrame(polars.read_parquet(orders))
+    assert f.check(contract).rows() == held.check(contract).rows()
+    want = held.split(contract)
+    assert want.counts["errors"]["k must not be null"] == 1000 and want.counts["errors"]["k below 2"] == 1000
+    for got in (f.split(contract), f.split(contract, good=tmp_path / "good.parquet", rejected=tmp_path / "bad.parquet"), f.split(contract, good=tmp_path / "good.csv", rejected=tmp_path / "bad.csv")):
+        assert got.counts == want.counts
+        assert (got.good.rows(), got.rejected.rows()) == (want.good.rows(), want.rejected.rows())
+
+
+def test_a_contract_after_a_filter_opens_no_more_files(orders):
+    f = pl.scan_parquet(orders).filter(pl.col("k") == 1)
+    block(orders, ["k=1"])
+    contract = pl.Contract({"k": pl.Int64, "x": pl.Int64}, errors={"x small": pl.col("x") < 990})
+    good, rejected, counts = f.split(contract)
+    assert counts["rows"] == 1000 and rejected.height == 10 and good.select("k").unique().rows() == [(1,)]
+    marked = f.check(contract)
+    assert files(marked) == files(marked, False) == [(1, 3)] and files(marked.filter(pl.col("_errors").is_null())) == [(1, 3)]
+
+
+def test_a_contract_that_the_folders_break(sales):
+    with pytest.raises(pl.TypeMismatchError, match='column "month" is Int64, not String'):
+        pl.scan_parquet(sales).check(pl.Contract({"month": pl.String}))
+    assert pl.scan_parquet(sales, hive_schema={"month": pl.String}).split(pl.Contract({"month": pl.String})).counts["good"] == 36
+
+
 # --- Sources -------------------------------------------------------------------------------------
 
 
