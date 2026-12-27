@@ -64,7 +64,7 @@ QUERIES = {
     "join by text": lambda pl, f, g: f.select("text", "row").join(g.unique("name"), left_on="text", right_on="name"),
     "join and sort": lambda pl, f, g: f.join(g, on="id").sort("y", "row").select("row", "name", "y"),
     "windows": lambda pl, f, g: f.select("row", a=pl.col("x").sum().over("id"), b=pl.col("x").cum_sum().over("few"), c=pl.col("key").rank("min").over("few"), d=pl.col("text").shift(1).over("few")),
-    "unique": lambda pl, f, g: f.unique("id", "few", maintain_order=True),
+    "unique": lambda pl, f, g: f.unique("id", "few"),
     "tail of a filter": lambda pl, f, g: f.filter(pl.col("few") > 3).tail(900_000),
     "twice": lambda pl, f, g: pl.concat([f.sort("key"), f.sort("day")]),
 }

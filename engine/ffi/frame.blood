@@ -264,7 +264,9 @@ fn gather_worker(texts: [Text], heaps: [[u8]], q: base.Queue) -> base.Lot<base.C
     while q.take() is .Some(i) {
         let t = texts[i]
         let mine = heaps[t.heap..t.heap + t.heaps]
-        out.put(q, i, try { if t.size == 16 { gather_views(t, mine)? } else { gather_text(t, mine[0])? } })
+        let made = try { if t.size == 16 { gather_views(t, mine)? } else { gather_text(t, mine[0])? } }
+        if made is .Ok(c) { c.rest() }
+        out.put(q, i, move made)
     }
     out
 }

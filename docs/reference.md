@@ -1108,19 +1108,28 @@ The type with a time zone. `time_unit` can only be "us".
 ### `set_memory_limit`
 
 ```python
-pl.set_memory_limit(bytes: int | None) -> None
+pl.set_memory_limit(
+    bytes: int | None,
+    *,
+    spill: bool | str | PathLike[str] = True,
+) -> None
 ```
 
-Stop queries that need more memory than this, with a `MemoryLimitError`. `None` lifts the limit.
+Keep queries and frames within this much memory. What doesn't fit goes to a file on disk, and the results are the same.
 
-An error can be caught, and the process goes on. Without a limit, a system that is short of memory may kill it.
+Queries begin to write to disk at three quarters of the limit. `None`, the default, is no limit, and then they do at 70% of the memory that the
+machine or its container has. `spill` is the folder for the file, `True` for where temporary files are, or `False` to never write any. The file has no name, and
+is gone when the process ends in any way. It isn't encrypted.
+
+A query that still needs more than the limit stops with a `MemoryLimitError`: if the disk is full, if it may not write there, or if what it is
+working on right now is too large. The error can be caught, and the process goes on. Without a limit, a system that is short of memory may kill it.
 
 The limit is for the process. It counts the data that queries work on and all frames that are alive. It doesn't count small buffers, data
 that a frame shares with NumPy or Arrow, or what Python and other libraries use. Leave room for those: 80% of what the process may use
 is a good start. Queries check the limit between batches, so they can be over it for a moment. When several run at once, one of them
 stops and the others go on. Making a frame from Python data never fails because of the limit.
 
-The environment variable `PLATELET_MEMORY_LIMIT` sets a limit in bytes when platelet is imported.
+When platelet is imported, the environment variable `PLATELET_MEMORY_LIMIT` sets a limit in bytes, and `PLATELET_SPILL` the folder, or `off`.
 
 ## Errors
 
