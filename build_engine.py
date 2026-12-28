@@ -86,8 +86,8 @@ def build():
         cwd=ROOT / "engine", env=env, check=True)
     _drop_hashes(work / "libplatelet.a")
     c_sources = [str(ROOT / "csrc" / name) for name in ("_engine.c", "values.c", "shim.c", "memory.c")]
-    # Glue and the allocator: the kernels are Blood at -O3. -Os and one section per function let the linker drop what Python never calls.
-    c_opt = ["-Os", "-ffunction-sections", "-fdata-sections"]
+    # Glue and the allocator: the kernels are Blood at -O3. -Oz and one section per function let the linker drop what Python never calls.
+    c_opt = ["-Oz", "-ffunction-sections", "-fdata-sections"]
     if sys.platform == "darwin":
         # -x drops local symbols while linking. Running strip afterwards would break the signature.
         cmd = [cc, *c_opt, "-Wall", "-Wextra", "-bundle", "-undefined", "dynamic_lookup", "-fvisibility=hidden",
