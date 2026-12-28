@@ -226,6 +226,14 @@ class DataFrame:
         """The frame itself, which is lazy already."""
         return self
 
+    def __narwhals_lazyframe__(self):
+        """The Narwhals wrapper. Loaded only when Narwhals asks for it."""
+        from narwhals._utils import Version
+
+        from ._narwhals._dataframe import PlateletLazyFrame
+
+        return PlateletLazyFrame(self, version=Version.MAIN)
+
     def collect(self) -> DataFrame:
         """Run the query. The result holds its data, in memory."""
         return self if self._data is not None else DataFrame._of(_engine.collect(_plan.many(self._steps)))

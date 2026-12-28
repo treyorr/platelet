@@ -49,6 +49,7 @@ def test_examples(page, tmp_path, monkeypatch, capsys):
 
 def test_database_examples(tmp_path, monkeypatch, capsys):
     pytest.importorskip("duckdb")
+    pytest.importorskip("narwhals")
     import_platelet()
     monkeypatch.chdir(tmp_path)
     run("docs/databases.md", capsys)

@@ -37,6 +37,8 @@ at once. Work happens on `collect()`, and when data leaves the library: `to_dict
 data. `repr` never runs a query: it shows data for a collected frame, and the schema and plan otherwise. So does a notebook,
 as a table. `schema` and `columns` read no data. `shape` reads the column count from the schema and the row count as `len()` does.
 
+**Narwhals.** A plugin in `platelet._narwhals` lets Narwhals wrap a frame. Narwhals is not a dependency, and `import platelet` does not import it: the plugin loads when Narwhals calls `__narwhals_lazyframe__` or the `narwhals.plugins` entry point. Every Platelet frame is a lazy Narwhals frame, because there is one class and it is a plan until `collect()`. `collect()` through Narwhals hands the result over as Arrow.
+
 **Arrow.** Frames speak the PyCapsule interface, so any library that does too can read them, and nobody needs pyarrow for it.
 `__arrow_c_schema__` answers without running the query. `__arrow_c_stream__` hands over the frame's memory in the types it has: a
 `requested_schema` is a wish, which consumers must be able to live without, and only one of another width is an error.

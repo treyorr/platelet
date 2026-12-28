@@ -32,6 +32,7 @@ same for a path with wildcards, a file or a list. There is no function that writ
 There is one kind of frame. It is a plan until its data is needed: by `collect()`, by `rows()`, `to_dict()` or `to_dicts()`, by `height`, `shape` or `len()`, by writing a file, or by any library that
 reads Arrow streams, such as `pyarrow.table(frame)`, `polars.from_arrow(frame)` and `duckdb.sql("select * from frame")`. They share the memory of the frame, and
 none of them needs pyarrow for it. Files are read in pieces, and only the columns and row groups that a query needs. `schema` and `columns` read no data.
+Narwhals can wrap a frame if it is installed; see [Narwhals](databases.md#narwhals). Importing Platelet does not import Narwhals.
 
 ```python
 import platelet as pl
