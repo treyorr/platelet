@@ -7,8 +7,8 @@
  * Freed blocks that don't fit what is asked for next must not add up, or a query would need more memory than it uses. So a block may be
  * one size larger than it has to be, and all blocks together stay within what was ever in use at once, and an eighth.
  *
- * What doesn't fit goes to a file. The engine says of a block that it has finished it (`plc_use`): it will only be read from then on. Once more is
- * in use than the budget, the oldest of these are written to the file, which then takes the place of their pages, at the same address. Nobody
+ * What doesn't fit goes to files. The engine says of a block that it has finished it (`plc_use`): it will only be read from then on. Once more is
+ * in use than the budget, the oldest of these are written to one, which then takes the place of their pages, at the same address. Nobody
  * who reads them has to know: the kernel reads pages back when they are touched, and drops them when it needs the memory. If that isn't enough, new
  * blocks are pages of files from the start. So every operator works on more than the memory holds, and does what it always does.
  *
@@ -48,7 +48,8 @@ enum {
     LARGE = 1 << 17,   /* bytes; the C library has the rest */
     HUGE = 1 << 20,    /* from here on a new block may be pages of a file */
     CLASSES = 80,      /* four sizes for every power of two, up to 128 GiB */
-    SLOTS = 1 << 16
+    SLOTS = 1 << 16,
+    FILES = 8          /* whoever writes to a file locks it, so there are several */
 };
 static const size_t MOST = (size_t)1 << 36;
 static const off_t FILE_MOST = (off_t)1 << 43;
@@ -62,9 +63,10 @@ typedef struct {
     int32_t class;
     int32_t next;      /* 1 + the slot of the next one in the list, if the block was freed or rests */
     int32_t prev;      /* the same for the one before, if it rests */
-    int16_t state;
-    int16_t apart;     /* it will be read in pieces */
-    uint32_t file;     /* which file has it, if FILED: a child of fork has another one than its parent. 0: one for itself */
+    int8_t state;
+    int8_t apart;      /* it will be read in pieces */
+    int8_t nth;        /* which of the files has it, if FILED */
+    uint32_t set;      /* and of which set of files: a child of fork has others than its parent. 0: one for itself */
     off_t place;       /* and where */
     size_t span;       /* and how many bytes of it */
     uint32_t forks;    /* how often the process had forked when the pages were new */
@@ -86,10 +88,11 @@ static uint32_t forks;
 static _Atomic size_t budget;         /* what may be in use before blocks go to the file; 0: not known yet */
 static int32_t eldest, youngest;      /* 1 + the slots of the first and the last block that rests */
 static char *folder;                  /* where the file is; NULL: where temporary files are; empty: nowhere */
-static int file = -1;                 /* it has no name any more */
-static uint32_t files = 1;
-static off_t file_end;                /* places are never used twice: what is freed becomes a hole */
-static _Atomic size_t filed;         /* bytes in the file now */
+static int file[FILES] = {-1, -1, -1, -1, -1, -1, -1, -1};  /* they have no names any more */
+static off_t file_end[FILES];         /* places are never used twice: what is freed becomes a hole */
+static int turn;                      /* the file whose turn it is */
+static uint32_t set = 1;
+static _Atomic size_t filed;          /* bytes in the files now */
 static size_t written;                       /* bytes that went to files since `plc_spilled` was called */
 static int moving;                    /* blocks that a thread is writing */
 static int refused;                   /* the file takes no more, until something in it is freed */
@@ -309,6 +312,17 @@ static void schedule_cool(void) {
 }
 #endif
 
+/* The next block starts new files. */
+static void forget_files(int shut) {
+    for (int i = 0; i < FILES; i++) {
+        if (shut && file[i] >= 0) close(file[i]);
+        file[i] = -1;
+        file_end[i] = 0;
+    }
+    set++;
+    filed = 0;
+}
+
 /* In a child of fork the lock has to be free, and nothing can run later. */
 static void before_fork(void) { lock_pool(); }
 static void after_fork(void) {
@@ -323,11 +337,7 @@ static void in_child(void) {
     /* The parent goes on with the file. */
     for (size_t i = 0; moving && i < SLOTS; i++) if (slots[i].at > GONE && slots[i].state == MOVES) slots[i].state = FILED;
     moving = 0;
-    if (file >= 0) close(file);
-    file = -1;
-    files++;
-    file_end = 0;
-    filed = 0;
+    forget_files(1);
 }
 __attribute__((constructor)) static void on_fork(void) { pthread_atfork(before_fork, after_fork, in_child); }
 
@@ -467,26 +477,37 @@ static int new_file(off_t size, int solid) {
 }
 static size_t pages(size_t n) { return (n + page_size() - 1) & ~(page_size() - 1); }
 
-/* A place in the file for `n` bytes, or -1. It is called with the lock. */
-static off_t reserve(size_t n) {
+/* If what we have is all that there is, pages of a file that wait to be written are in the way, and in a container the kernel may end the process because of
+ * them. So then they never wait. Otherwise they can stay in memory that nobody else needs. */
+static void write_through(int f) {
+#ifdef __linux__
+    if (limit == SIZE_MAX || limit > all_memory() / 2) fcntl(f, F_SETFL, O_RDWR | O_DIRECT);
+#else
+    (void)f;
+#endif
+}
+/* A place for `n` bytes in file `nth`, or -1. It is called with the lock. */
+static off_t reserve(size_t n, int *nth) {
     struct statvfs fs;
+    int i = *nth = turn;
+    turn = (turn + 1) % FILES;
     /* The file is as long as it will ever get. To make it longer later has to wait for everybody who writes. */
-    if (file < 0) file = new_file(FILE_MOST, 0);
-    if (refused || file < 0 || file_end + (off_t)n > FILE_MOST) return -1;
-    if (fstatvfs(file, &fs) || (uint64_t)fs.f_bavail * fs.f_frsize < (uint64_t)n + SPARE) {
+    if (file[i] < 0 && (file[i] = new_file(FILE_MOST, 0)) >= 0) write_through(file[i]);
+    if (refused || file[i] < 0 || file_end[i] + (off_t)n > FILE_MOST) return -1;
+    if (fstatvfs(file[i], &fs) || (uint64_t)fs.f_bavail * fs.f_frsize < (uint64_t)n + SPARE) {
         refused = 1;
         return -1;
     }
-    off_t at = file_end;
-    file_end += (off_t)n;
+    off_t at = file_end[i];
+    file_end[i] += (off_t)n;
     filed += n;
     written += n;
     return at;
 }
 /* Gives a place back. It is called without the lock. */
-static void leave(uint32_t of, off_t at, size_t n) {
+static void leave(uint32_t of, int nth, off_t at, size_t n) {
     lock_pool();
-    int ours = of == files, f = file;
+    int ours = of == set, f = file[nth];
     unlock_pool();
     if (!ours) return;
 #ifdef __APPLE__
@@ -498,8 +519,10 @@ static void leave(uint32_t of, off_t at, size_t n) {
     lock_pool();
     filed -= n;
     refused = 0;
-    if (!filed) file_end = 0;
-    if (!filed && solid && (ftruncate(file, 0) || ftruncate(file, FILE_MOST))) refused = 1;
+    for (int i = 0; !filed && i < FILES; i++) {
+        file_end[i] = 0;
+        if (solid && file[i] >= 0 && (ftruncate(file[i], 0) || ftruncate(file[i], FILE_MOST))) refused = 1;
+    }
     unlock_pool();
 }
 
@@ -539,6 +562,10 @@ static int write_all(int f, const char *p, size_t n, off_t at) {
     while (n) {
         ssize_t k = pwrite(f, p, n < 1 << 30 ? n : 1 << 30, at);
         if (k < 0 && errno == EINTR) continue;
+#ifdef __linux__
+        /* Not every file system can write so. */
+        if (k < 0 && errno == EINVAL && fcntl(f, F_GETFL) & O_DIRECT && !fcntl(f, F_SETFL, O_RDWR)) continue;
+#endif
         if (k <= 0) return 0;
         p += k;
         at += k;
@@ -555,25 +582,27 @@ static void spill(size_t more) {
         Slot *s = &slots[eldest - 1];
         size_t n = pages(s->used), all = bytes_of(s->class);
         void *p = (void *)s->at;
-        off_t at = reserve(n);
+        int nth;
+        off_t at = reserve(n, &nth);
         if (at < 0) break;
         part(s);
         s->state = MOVES;
         guard(s, 1);
         moving++;
         live -= all;
-        int f = file;
-        uint32_t of = files;
+        int f = file[nth];
+        uint32_t of = set;
         unlock_pool();
         int done = write_all(f, p, n, at) && mmap(p, n, FILED_PAGES, MAP_PRIVATE | MAP_FIXED, f, at) != MAP_FAILED;
         if (done && s->apart) madvise(p, n, MADV_RANDOM);
         if (done && all > n) munmap((char *)p + n, all - n);
-        if (!done) leave(of, at, n);
+        if (!done) leave(of, nth, at, n);
         lock_pool();
         moving--;
         if (!done) guard(s, 0);
         s->state = done ? FILED : BUSY;
-        s->file = of;
+        s->set = of;
+        s->nth = (int8_t)nth;
         s->place = at;
         s->span = n;
         if (!done) {
@@ -667,12 +696,8 @@ int plc_set_folder(const char *path) {
     char *old = folder;
     folder = mine;
     refused = 0;
-    /* The old file stays open if there is something in it, since a thread may be writing. */
-    if (file >= 0 && !filed) close(file);
-    file = -1;
-    files++;
-    file_end = 0;
-    filed = 0;
+    /* The old files stay open if there is something in them, since a thread may be writing. */
+    forget_files(!filed);
     unlock_pool();
     free(old);
     return 1;
@@ -735,12 +760,13 @@ static int give(void *p) {
     if (s->state == RESTS) part(s);
     if (s->state == FILED) {
         size_t all = s->span;
-        uint32_t of = s->file;
+        uint32_t of = s->set;
+        int nth = s->nth;
         off_t at = s->place;
         s->at = GONE;
         unlock_pool();
         munmap(p, all);  /* what was behind it may be somebody else's by now */
-        leave(of, at, all);
+        leave(of, nth, at, all);
         return 1;
     }
     live -= n;
