@@ -62,7 +62,7 @@ listed](https://github.com/treyorr/platelet/blob/main/docs/benchmarks.md#22-anal
 - **Lazy by default.** Files are read in pieces, and only the columns and row groups that a query needs.
 - **Errors where you made them.** Types are checked at the line that builds the query, and the message says how to fix it.
 - **The same answer every time.** Row order and float sums don't depend on the number of threads.
-- **Data contracts.** Say what a table should be, and `split` sends the rows that aren't to a file of their own, with the reasons, in one pass over the data. That includes CSV values that don't parse: `N/A` in a price column rejects its row, not the job. [How it works](https://github.com/treyorr/platelet/blob/main/docs/contracts.md)
+- **Data contracts.** Say what a table should be, and `split` sends the rows that aren't to a file of their own, with the reasons, in one pass over the data. Call it right on `scan_csv`: `N/A` in a declared price column rejects its row, not the job, and columns the contract doesn't name are read as text. Stop CI with `counts["rejected"]`. [How it works](https://github.com/treyorr/platelet/blob/main/docs/contracts.md)
 - **Arrow in and out.** Tables from pyarrow and Polars come in, and any library that reads Arrow streams takes a frame.
 - **Larger than memory.** Queries use the memory that is free. Joins read the larger table in pieces, and sorts, joins, group-bys and windows that don't fit go to disk, with the same result, bit for bit. There is nothing to set up. [More](https://github.com/treyorr/platelet/blob/main/docs/start.md#larger-than-memory)
 - **NumPy out.** `to_numpy()` turns 10 million rows of four floats into one Fortran-order array in 7 ms.

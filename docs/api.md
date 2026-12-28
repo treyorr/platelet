@@ -119,7 +119,7 @@ Where Platelet gives another answer than Polars 2.2.0, it is on purpose:
 
 [tests/divergences.py](../tests/divergences.py) has the whole list with the reasons.
 
-Data contracts (`Contract`, `check`, `split` and `nullable`) are Platelet's own. Polars has nothing like them. Called right on `scan_csv`, they read the declared columns by their types, and a value that doesn't fit [rejects its row](contracts.md#csv-files).
+Data contracts (`Contract`, `check`, `split` and `nullable`) are Platelet's own. Polars has nothing like them. Called right on `scan_csv`, they read the declared columns by their types, a value that doesn't fit [rejects its row](contracts.md#csv-files), and columns that the contract doesn't name are read as text.
 
 ## Not there yet
 
