@@ -160,6 +160,11 @@ pl.set_memory_limit(220_000_000)
     'lines.join(small, on="k").sort("a").head(10)',
     'lines.sort("c", descending=True).head(1000)',
 ])
-def test_the_larger_side_is_not_held(long_file, query):
+def test_the_larger_side_is_not_held(pl, long_file, query):
     """The rows have 320 MB in memory, and the limit is below that."""
+    try:
+        pl.set_memory_limit(1 << 60)
+    except pl.UnsupportedError:
+        pytest.skip("a build for a sanitizer has no limit")
+    pl.set_memory_limit(None)
     run(HELD.replace("PATH", repr(str(long_file))) + f"{query}.collect()\n")
