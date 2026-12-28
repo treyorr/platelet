@@ -148,7 +148,7 @@ A value that isn't of its column's type rejects its row, under a rule of its own
 - A column declared as `pl.String` is read as text: `007` stays `007`.
 - Columns that the contract doesn't name are read as text, so a later value that the sample didn't show cannot stop the job. Declare a column to give it a type. A torn row, a broken quote or text that isn't UTF-8 still stops the file.
 
-The types are read as by [`schema_overrides`](api.md). This works only if nothing stands between `scan_csv` and the contract. Transform the good rows after `split`. After a `filter` or `with_columns`, the frame has the types that `scan_csv` guessed, so `check` and `split` judge those types, and a value that doesn't fit is a `ParseError`. `schema_overrides` is for a scan that is not judged by a contract.
+The types are read as by [`schema_overrides`](api.md). This works only if nothing stands between `scan_csv` and the contract. Transform the good rows after `split`. After a `filter` or `with_columns`, `check` and `split` judge the types the frame already has: wrong types raise at once, and a later CSV value that doesn't fit those types is a `ParseError`. `schema_overrides` is for a scan that will be transformed before a contract, or that has no contract.
 
 ## Recipes
 

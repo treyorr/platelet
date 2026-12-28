@@ -163,20 +163,25 @@ The other way round, `pyarrow.table(frame)` and `polars.from_arrow(frame)` read 
 
 ## Narwhals
 
-Narwhals can wrap a Platelet frame. Platelet does not depend on Narwhals, and importing Platelet does not import it. Install Narwhals beside Platelet, then:
+Narwhals can wrap a Platelet frame. Platelet does not depend on Narwhals, and importing Platelet does not import it. Install Narwhals beside Platelet (`uv add narwhals pyarrow`, or `pip install narwhals pyarrow`). Default `collect()` returns Arrow and needs PyArrow. `collect(backend="pandas")` and `collect(backend="polars")` need those libraries. Then:
 
 ```python
 import narwhals as nw
 import platelet as pl
 
 sales = pl.DataFrame({"store": ["north", "south", "north"], "units": [3, 5, 4]})
-(
+print(
     nw.from_native(sales)
     .group_by("store")
     .agg(nw.col("units").sum())
     .sort("store")
     .collect()
+    .to_dict(as_series=False)
 )
 ```
 
-The wrapper is lazy, as a Platelet frame is. `collect()` runs the query and returns a Narwhals DataFrame of Arrow. `nw.to_native` of the lazy wrapper is the Platelet frame again.
+```
+{'store': ['north', 'south'], 'units': [7, 5]}
+```
+
+The wrapper is lazy, as a Platelet frame is. `collect()` runs the query and returns a Narwhals DataFrame of Arrow. `nw.to_native` of the lazy wrapper is the Platelet frame again. `nw.scan_parquet(path, backend="narwhals-platelet")` uses the plugin by name.

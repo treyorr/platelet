@@ -66,7 +66,7 @@ export default {
     siteTitle: "Platelet",
     logoLink: { link: "/", target: "_self" },
     nav: [
-      { text: "Guide", link: "/", activeMatch: "^/(agents/|databases/|lambda/)?$" },
+      { text: "Guide", link: "/", activeMatch: "^/(agents/|contracts/|databases/|interop/|lambda/|overview/)?$" },
       { text: "API", link: "/api/" },
       { text: "Benchmarks", link: "/benchmarks/" },
     ],

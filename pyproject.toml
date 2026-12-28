@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "platelet"
-version = "0.5.1"
+version = "0.6.0"
 description = "A fast, lightweight, streaming-first DataFrame library for Python powered by Blood."
 readme = "README.md"
 license = { text = "MIT" }
@@ -30,7 +30,7 @@ Homepage = "https://github.com/treyorr/platelet"
 Repository = "https://github.com/treyorr/platelet"
 
 [project.optional-dependencies]
-narwhals = ["narwhals>=2.10"]
+narwhals = ["narwhals>=2.12"]
 
 [project.entry-points."narwhals.plugins"]
 narwhals-platelet = "platelet._narwhals"

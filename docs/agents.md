@@ -106,6 +106,7 @@ print(counts["rejected"], counts["errors"], counts["warnings"])
 - Python functions can't run on rows. Use expressions.
 - There is no network access. Fetch the file, and pass its bytes to `scan_parquet`.
 - An error says how to fix the query. Read the whole message. All errors about data or a query are a `pl.PlateletError`.
+- Narwhals can wrap a frame if it is installed; see [Databases](databases.md#narwhals). pandas 3 and scikit-learn are on [pandas and scikit-learn](interop.md).
 
 ## What to write instead
 

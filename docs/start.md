@@ -207,10 +207,12 @@ with open("orders.csv", "w") as f:
     f.write("id,item,price\n1,lamp,9.5\n2,kite,N/A\n")
 good, rejected, counts = pl.scan_csv("orders.csv").split(pl.Contract({"id": pl.Int64, "price": pl.Float64}))
 print(counts["rejected"], rejected.select("id", "price", "_errors").rows())
+print(good.rows())
 ```
 
 ```
 1 [('2', 'N/A', 'price must be Float64')]
+[(1, 'lamp', 9.5)]
 ```
 
 <!-- not run: a CI job stops here when any row is rejected -->
