@@ -46,11 +46,17 @@ pub shareable service Caller {
     fn budget() -> u64
     /// How many bytes went to the spill file since this was last asked.
     fn spilled() -> u64
-    /// Nobody will write to the buffer any more. It may go to the spill file, and is read as before.
-    fn rest(b: Buffer)
-    /// Somebody will write to a buffer that rests, a little.
-    fn wake(xs: [u64])
+    fn use(b: Buffer, how: Use)
 }
+/// What becomes of a buffer. Nothing depends on being told, except that a buffer that rests can be in the spill file, and moving there loses what is written to it.
+@derive(Copy)
+pub enum Use {
+    Rests   // nobody will write to it any more, and it is read as before
+    Wakes   // somebody will write to it after all, a little
+    Apart   // it will be read a piece here and a piece there
+    Soon    // this part of one will be read next
+}
+pub fn rest(b: Buffer) needs { Caller } { Caller.use(b, .Rests) }
 
 /// A caller that never stops anything, for tests and for calls that are short.
 pub layer Alone(raw: u64): Caller {
@@ -61,6 +67,5 @@ pub layer Alone(raw: u64): Caller {
     fn peak() -> u64 { 0 }
     fn spilled() -> u64 { 0 }
     fn budget() -> u64 { std.u64.MAX }
-    fn rest(b: Buffer) {}
-    fn wake(xs: [u64]) {}
+    fn use(b: Buffer, how: Use) {}
 }

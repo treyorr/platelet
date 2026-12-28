@@ -188,7 +188,7 @@ fn csv_worker(g: Stage, s: Input, sink: base.Fork<platelet.csv.Write>, marks: [V
                 out.put(units, i, try {
                     let made = run_unit<base.ForkWorker<platelet.csv.WriteWorker>, base.Forked<Vec<Vec<u8>>>, base.Fork<platelet.csv.Write>>(g, s, sink, i, marks_for(marks, i), mut c, mut m, mut w)?
                     let base.Forked { good, bad, counts } = move made
-                    for b in good { base.Caller.rest(.Bytes(b)) }
+                    for b in good { base.rest(.Bytes(b)) }
                     presses[0].put(i, move good)
                     for b in move bad { presses[1].put(i, move b) }
                     move counts

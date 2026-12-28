@@ -7,7 +7,7 @@
  * Freed blocks that don't fit what is asked for next must not add up, or a query would need more memory than it uses. So a block may be
  * one size larger than it has to be, and all blocks together stay within what was ever in use at once, and an eighth.
  *
- * What doesn't fit goes to a file. The engine says of a block that it has finished it (`plc_rest`): it will only be read from then on. Once more is
+ * What doesn't fit goes to a file. The engine says of a block that it has finished it (`plc_use`): it will only be read from then on. Once more is
  * in use than the budget, the oldest of these are written to the file, which then takes the place of their pages, at the same address. Nobody
  * who reads them has to know: the kernel reads pages back when they are touched, and drops them when it needs the memory. If that isn't enough, new
  * blocks are pages of files from the start. So every operator works on more than the memory holds, and does what it always does.
@@ -62,7 +62,8 @@ typedef struct {
     int32_t class;
     int32_t next;      /* 1 + the slot of the next one in the list, if the block was freed or rests */
     int32_t prev;      /* the same for the one before, if it rests */
-    int32_t state;
+    int16_t state;
+    int16_t apart;     /* it will be read in pieces */
     uint32_t file;     /* which file has it, if FILED: a child of fork has another one than its parent. 0: one for itself */
     off_t place;       /* and where */
     size_t span;       /* and how many bytes of it */
@@ -88,7 +89,8 @@ static char *folder;                  /* where the file is; NULL: where temporar
 static int file = -1;                 /* it has no name any more */
 static uint32_t files = 1;
 static off_t file_end;                /* places are never used twice: what is freed becomes a hole */
-static size_t filed, written;         /* bytes in the file now, and that ever went there since `plc_spilled` was called */
+static _Atomic size_t filed;         /* bytes in the file now */
+static size_t written;                       /* bytes that went to files since `plc_spilled` was called */
 static int moving;                    /* blocks that a thread is writing */
 static int refused;                   /* the file takes no more, until something in it is freed */
 static uint64_t last;                 /* when a large block was last taken or freed */
@@ -564,6 +566,7 @@ static void spill(size_t more) {
         uint32_t of = files;
         unlock_pool();
         int done = write_all(f, p, n, at) && mmap(p, n, FILED_PAGES, MAP_PRIVATE | MAP_FIXED, f, at) != MAP_FAILED;
+        if (done && s->apart) madvise(p, n, MADV_RANDOM);
         if (done && all > n) munmap((char *)p + n, all - n);
         if (!done) leave(of, at, n);
         lock_pool();
@@ -600,12 +603,9 @@ static void *map_file(size_t n, int c) {
     return NULL;
 }
 
-/* Says that nobody will write to a block any more. */
-void plc_rest(const void *p, size_t n) {
-    (void)n;
-    if ((uintptr_t)p % page_size()) return;
+static void rest(uintptr_t at) {
     lock_pool();
-    Slot *s = find((uintptr_t)p);
+    Slot *s = find(at);
     if (s && s->state == BUSY) {
         s->state = RESTS;
         guard(s, 1);
@@ -617,13 +617,11 @@ void plc_rest(const void *p, size_t n) {
     }
     unlock_pool();
 }
-/* Somebody will write to it after all. If it is in the file already, a page that is written to becomes memory again, which nobody counts. */
-void plc_wake(const void *p, size_t n) {
-    (void)n;
-    if ((uintptr_t)p % page_size()) return;
+/* If the block is in the file already, a page that is written to becomes memory again, which nobody counts. */
+static void wake(uintptr_t at) {
     lock_pool();
     Slot *s;
-    while ((s = find((uintptr_t)p)) && s->state == MOVES) {
+    while ((s = find(at)) && s->state == MOVES) {
         unlock_pool();
         sched_yield();
         lock_pool();
@@ -633,6 +631,20 @@ void plc_wake(const void *p, size_t n) {
     if (s && s->state == FILED) mprotect((void *)s->at, s->span, PROT_READ | PROT_WRITE);
 #endif
     unlock_pool();
+}
+/* The kernel reads 128 KB for every page that somebody touches, unless it knows better. */
+static void read_apart(uintptr_t at) {
+    lock_pool();
+    Slot *s = find(at);
+    if (s) s->apart = 1;
+    if (s && s->state == FILED) madvise((void *)s->at, s->span, MADV_RANDOM);
+    unlock_pool();
+}
+void plc_use(const void *p, size_t n, uint64_t width, uint64_t how) {
+    uintptr_t at = (uintptr_t)p, page = at & ~(page_size() - 1);
+    if (how == 3) {
+        if (n && filed) madvise((void *)page, at + n * width - page, MADV_WILLNEED);
+    } else if (page == at) (how == 0 ? rest : how == 1 ? wake : read_apart)(at);
 }
 void plc_relieve(void) { if (plc_in_use() > allowed()) spill(0); }
 uint64_t plc_spilled(void) {
@@ -683,6 +695,7 @@ static void *take(size_t n, int zeroed) {
     if (s) {
         c = s->class;
         s->used = n;
+        s->apart = 0;
     }
     void *p = s ? (void *)s->at : NULL;
     if (was_hot) {
@@ -822,8 +835,7 @@ size_t plc_in_use(void) { return 0; }
 size_t plc_limit(void) { return SIZE_MAX; }
 uint64_t plc_peak(void) { return 0; }
 int plc_set_limit(size_t bytes) { return bytes == SIZE_MAX; }
-void plc_rest(const void *p, size_t n) { (void)p, (void)n; }
-void plc_wake(const void *p, size_t n) { (void)p, (void)n; }
+void plc_use(const void *p, size_t n, uint64_t width, uint64_t how) { (void)p, (void)n, (void)width, (void)how; }
 void plc_relieve(void) {}
 uint64_t plc_spilled(void) { return 0; }
 int plc_set_folder(const char *path) { return (void)path, 1; }

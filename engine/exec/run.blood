@@ -72,7 +72,7 @@ fn run_unit<W, P, S: base.Sink<W, P>>(g: Stage, s: Input, sink: S, unit: u64, ma
     }
     if s.meter.len() > 0 { s.meter[0].add(seen, hits) }
     let out = base.Sink.close<S>(sink, mut w)?
-    base.Sink.finished<S>(sink, out) { b => base.Caller.rest(b) }
+    base.Sink.finished<S>(sink, out) { b => base.rest(b) }
     out
 }
 

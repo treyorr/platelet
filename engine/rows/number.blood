@@ -165,7 +165,7 @@ fn name_worker<K: Key + std.Copy>(parts: [Numbered<K>], matched: [Matched], fres
             let from = matched[p].from[u].to_u64()
             for i in a..b { if matched[p].to[from + i - a] >= old { names.push(bases[u] + fresh[u].rank(parts[u].order[i].to_u64())) } }
         }
-        base.Caller.rest(.Rows(names))
+        base.rest(.Rows(names))
         out.put(q, p, .Ok(move names))
     }
     out
@@ -199,7 +199,7 @@ fn number_worker<K: Key + std.Copy>(parts: [Numbered<K>], matched: [Matched], fr
                 next = next.wrapping_add(1)
             }
         }
-        base.Caller.rest(.Rows(ids))
+        base.rest(.Rows(ids))
         out.put(q, u, .Ok(Unit { ids: move ids, firsts: move firsts, counts: move counts }))
     }
     out
@@ -252,7 +252,7 @@ fn distinct_worker<K: Key + std.Copy>(parts: [Numbered<K>], matched: [Matched], 
                 left &= left - 1
             }
         }
-        base.Caller.rest(.Rows(list))
+        base.rest(.Rows(list))
         out.put(q, u, .Ok(move list))
     }
     out

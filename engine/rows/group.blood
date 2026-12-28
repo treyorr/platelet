@@ -29,8 +29,9 @@ pub struct Out { pub name: str, pub ty: base.Type, pub made: Made }
 
 /// Groups by the first lanes, as many as there are `types`. The lanes behind them hold what the cells aggregate. Keys are `u64`
 /// for one key that isn't text, and otherwise views. Without keys there is one group, which exists even without rows. If the only key is an
-/// integer and has a `range`, no key lies outside of it, and no cell is for text. If there is a `catalog`, the range is that of its slots.
-pub struct Group<K> { seed: base.Seed, types: Vec<base.Type>, blank: K, cells: Vec<Cell>, outs: Vec<Out>, values: Vec<bool>, texts: bool, exact: bool, part_bits: u64, range: Option<Slots>, catalog: [Catalog<K>], hashed: bool }
+/// integer and has a `range`, no key lies outside of it, and no cell is for text. If there is a `catalog`, the range is that of its slots. It is `tight` if the memory may not hold
+/// all rows.
+pub struct Group<K> { seed: base.Seed, types: Vec<base.Type>, blank: K, cells: Vec<Cell>, outs: Vec<Out>, values: Vec<bool>, texts: bool, exact: bool, part_bits: u64, range: Option<Slots>, catalog: [Catalog<K>], hashed: bool, tight: bool }
 
 /// `lanes` counts those behind the keys. `input` is about how many rows there are before any filter.
 pub fn Group.new<K: Key + std.Copy>(move types: Vec<base.Type>, lanes: u64, cells: [Cell], move outs: Vec<Out>, input: u64, range: Option<Slots>, catalog: [Catalog<K>]) -> Group<K> from { catalog } needs { base.Caller } {
@@ -42,8 +43,11 @@ pub fn Group.new<K: Key + std.Copy>(move types: Vec<base.Type>, lanes: u64, cell
         texts = texts || c.fold.texts()
         exact = exact && c.fold.exact()
     }
-    let bits = if types.len() == 0 { 0 } else { part_bits(input, if types.len() > 1 { MULTI_PART_ROWS } else { PART_ROWS }) }
-    Group<K> { seed: base.Caller.seed(), types: move types, blank: Key.blank<K>(), cells: cells.to_vec(), outs: move outs, values: move values, texts, exact, part_bits: bits, range, catalog, hashed: false }
+    // A partition's part of a run comes from a file as whole pages, so then there are fewer.
+    let tight = input * ROW_BYTES > base.Caller.budget() / 2
+    let least = if types.len() > 1 { MULTI_PART_ROWS } else { PART_ROWS }
+    let bits = if types.len() == 0 { 0 } else { part_bits(input, if tight { std.num.max(least, base.Caller.budget() / (ROW_BYTES * TIGHT_PARTS)) } else { least }) }
+    Group<K> { seed: base.Caller.seed(), types: move types, blank: Key.blank<K>(), cells: cells.to_vec(), outs: move outs, values: move values, texts, exact, part_bits: bits, range, catalog, hashed: false, tight }
 }
 /// The same for `keys` lanes that are grouped by a hash of theirs. It tells of rows that share one.
 pub fn Group.hashed(keys: u64, lanes: u64, cells: [Cell], move outs: Vec<Out>, input: u64, none: [Catalog<u64>]) -> Hashing from { none } needs { base.Caller } {
@@ -51,6 +55,10 @@ pub fn Group.hashed(keys: u64, lanes: u64, cells: [Cell], move outs: Vec<Out>, i
     g.hashed = true
     Hashing { to: move g, keys }
 }
+/// About what a row takes until it is in a group, and how many partitions should fit the memory at once.
+const ROW_BYTES: u64 = 48
+const TIGHT_PARTS: u64 = 96
+
 /// How many partitions there are for that many rows, as a power of two.
 fn part_bits(input: u64, target: u64) -> u64 {
     let bits: u64 = 0
@@ -240,15 +248,23 @@ fn Part.buffers<K: Key + std.Copy>(p: Part<K>, tell: (base.Buffer) -> ()) {
     p.groups.buffers(tell)
     for g in p.more { g.buffers(tell) }
     tell(.Rows(p.order))
-    for r in p.runs {
-        tell(Key.buffer<K>(r.rows.keys))
-        tell(.Words(r.rows.hashes))
-        tell(.Bytes(r.rows.heap))
-        tell(.Bytes(r.rows.key_valid))
-        tell(.Rows(r.rows.rows))
-        for x in r.rows.values { tell(.Words(x)) }
-        for x in r.rows.valid { tell(.Bytes(x)) }
-    }
+    for r in p.runs { r.rows.buffers(tell) }
+}
+fn Rest.buffers<K: Key + std.Copy>(r: Rest<K>, tell: (base.Buffer) -> ()) {
+    tell(Key.buffer<K>(r.keys))
+    tell(.Words(r.hashes))
+    tell(.Bytes(r.heap))
+    tell(.Bytes(r.key_valid))
+    tell(.Rows(r.rows))
+    for x in r.values { tell(.Words(x)) }
+    for x in r.valid { tell(.Bytes(x)) }
+}
+/// Says that rows `a..b` will be read next.
+fn Rest.soon<K: Key + std.Copy>(r: Rest<K>, a: u64, b: u64) needs { base.Caller } {
+    if a == b { return }
+    base.Caller.use(Key.buffer<K>(r.keys.view_of()[a..b]), .Soon)
+    base.Caller.use(.Rows(r.rows.view_of()[a..b]), .Soon)
+    for x in r.values { if x.len() > 0 { base.Caller.use(.Words(x.view_of()[a..b]), .Soon) } }
 }
 
 /// Whether to give up on a unit's table after `n` rows made `groups` groups. Drawing n keys from d equally likely ones repeats about
@@ -407,7 +423,7 @@ fn end_run<K: Key + std.Copy + std.Storable>(s: Group<K>, mut w: GroupWorker<K>)
     if w.rest.rows.len() == 0 { return }
     let rest = std.mem.replace(mut w.rest, Rest.new<K>(s.values.len()))
     if rest.heap.len() > 0 { rest.heap.resize_u8(rest.heap.len() + base.SLACK, 0) }
-    let (rows, ends) = scatter(move rest, s.part_bits, s.seed)
+    let (rows, ends) = scatter(move rest, s.part_bits, s.seed, s.tight)
     w.runs.push(Run<K> { heap_id: 0, rows: move rows, ends: move ends })
 }
 
@@ -447,6 +463,7 @@ pub fn finish<K: Key + std.Copy>(s: Group<K>, move parts: Vec<Part<K>>, mut alik
         }
         u += 1
     }
+    if s.tight { for p in parts { for r in p.runs { r.rows.buffers() { x => base.Caller.use(x, .Apart) } } } }
     let heaps: Vec<Vec<u8>> = []
     for p in mut parts {
         p.heap_id = heaps.len().to_u32()
@@ -470,8 +487,12 @@ fn merge_worker<K: Key + std.Copy>(s: Group<K>, parts: [Part<K>], heaps: [Vec<u8
     let out = base.Lot.new<Table<K>>()
     let m = Merger { index: Index.new(), ids: Vec.filled(STEP, 0) }
     while q.take() is .Some(p) {
+        if s.tight { for x in parts { for r in x.runs {
+            let (a, b) = range(r.ends, p)
+            r.rows.soon(a, b)
+        } } }
         let t = merge_partition<K>(parts, heaps, p, s.cells, s.seed, s.hashed, mut m)
-        t.groups.buffers() { x => base.Caller.rest(x) }
+        t.groups.buffers() { x => base.rest(x) }
         out.put(q, p, .Ok(move t))
     }
     out

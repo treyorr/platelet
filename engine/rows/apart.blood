@@ -58,7 +58,7 @@ fn borders<K: std.Copy>(parts: [Part<K>]) -> Option<Vec<Link>> {
 
 /// Gives the first unit of a link all that the others know of the group, in the order of the units.
 fn join_border<K: std.Copy>(mut parts: Vec<Part<K>>, l: Link, cells: [Cell]) needs { base.Caller } {
-    for c in parts[l.units[0]].groups.cells { base.Caller.wake(c) }
+    for c in parts[l.units[0]].groups.cells { base.Caller.use(.Words(c), .Wakes) }
     for i in 1..l.units.len() {
         for c in 0..cells.len() {
             let w = cells[c].fold.width()

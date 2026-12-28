@@ -351,10 +351,10 @@ fn split_worker(p: Plan, stacks: [Stack], ids: [u32], starts_at: [u64], cuts: [u
         }
         if !numbers { scatter_by(to.view_of()[0..n], words.view_of()[0..n], counts, mut s.words.view_of_mut()) }
         else { place_rows(to.view_of()[0..n], words.view_of()[0..n], starts_at[u].to_u32(), mut counts.view_of_mut(), mut s.rows.view_of_mut(), mut s.words.view_of_mut()) }
-        base.Caller.rest(.Rows(s.rows))
-        base.Caller.rest(.Words(s.words))
-        for x in s.cols { base.Caller.rest(.Words(x)) }
-        for x in s.valid { base.Caller.rest(.Bytes(x)) }
+        base.rest(.Rows(s.rows))
+        base.rest(.Words(s.words))
+        for x in s.cols { base.rest(.Words(x)) }
+        for x in s.valid { base.rest(.Bytes(x)) }
         out.put(q, u, .Ok(move s))
     }
     out
@@ -498,7 +498,7 @@ fn range_worker(p: Plan, stacks: [Stack], parts: [Split], starts: [u64], carried
             if flags.len() > 0 { for i in 0..n { if flags[s.rows[i].to_u64()] == 0 { col.set_null(i) } } }
             done.block.cols.push(move col)
         }
-        base.Caller.rest(.Rows(done.rows))
+        base.rest(.Rows(done.rows))
         done.block.rest()
         out.put(q, r, .Ok(move done))
     }

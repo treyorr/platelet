@@ -280,8 +280,7 @@ layer Listening: Caller {
     fn peak() -> u64 { 0 }
     fn spilled() -> u64 { 0 }
     fn budget() -> u64 { std.u64.MAX }
-    fn rest(b: Buffer) {}
-    fn wake(xs: [u64]) {}
+    fn use(b: Buffer, how: Use) {}
 }
 test "nobody waits for what a trapped worker had taken" {
     provide { std.tasks.PoolTasks, Listening } {

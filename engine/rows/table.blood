@@ -17,7 +17,7 @@ pub trait Key {
     fn tag(k: Self, heap_id: u32) -> Self from {};
     fn keep(k: Self, from: [u8], mut to: Vec<u8>) -> Self from {};
     fn blank() -> Self from {};
-    /// A list of keys, for `base.Caller.rest`.
+    /// A list of keys, for `base.rest`.
     fn buffer(ks: [Self]) -> base.Buffer from { ks };
     /// The dictionary of a lane that holds codes.
     fn dict(l: base.Lane) -> [Self] from { l };

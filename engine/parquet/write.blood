@@ -165,7 +165,7 @@ fn Press.place(d: Press, move groups: Vec<Making>) needs { base.Caller } {
             }
         }
         let _ = d.placed.send((k, Placed { rows, len, columns: move columns }))
-        for b in parts { base.Caller.rest(.Bytes(b)) }
+        for b in parts { base.rest(.Bytes(b)) }
         d.out.expect(1)
         d.out.put(k, move parts)
     }

@@ -58,7 +58,7 @@ fn Store.size(st: Store, i: u64) -> u64 {
 
 /// Keeps a list of rows, and answers its number.
 fn Store.list(mut st: Store, move list: Vec<u32>) -> u64 needs { base.Caller } {
-    base.Caller.rest(.Rows(list))
+    base.rest(.Rows(list))
     st.picks.push(move list)
     st.picks.len() - 1
 }

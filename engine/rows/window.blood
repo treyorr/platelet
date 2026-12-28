@@ -37,9 +37,9 @@ fn loose(rows: [u32], words: [u64], valid: [u8], units: u64) -> Loose needs { ba
         out.words[k] = words[i]
         if valid.len() > 0 { out.valid[k] = valid[i] }
     }
-    base.Caller.rest(.Rows(out.rows))
-    base.Caller.rest(.Words(out.words))
-    base.Caller.rest(.Bytes(out.valid))
+    base.rest(.Rows(out.rows))
+    base.rest(.Words(out.words))
+    base.rest(.Bytes(out.valid))
     out
 }
 fn units_of(rows: u64) -> u64 { (rows + base.UNIT - 1) / base.UNIT }

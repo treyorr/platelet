@@ -16,8 +16,8 @@ pub struct Column {
 }
 pub struct Block { pub rows: u64, pub cols: Vec<Column> }
 pub struct Table { pub fields: Vec<Field>, pub blocks: Vec<Block> }
-/// See `Caller.rest`.
-pub fn Column.rest(c: Column) needs { Caller } { c.buffers() { x => Caller.rest(x) } }
+/// See `rest`.
+pub fn Column.rest(c: Column) needs { Caller } { c.buffers() { x => rest(x) } }
 pub fn Block.rest(b: Block) needs { Caller } { for c in b.cols { c.rest() } }
 pub fn Block.buffers(b: Block, tell: (Buffer) -> ()) { for c in b.cols { c.buffers() { x => tell(x) } } }
 fn Column.buffers(c: Column, tell: (Buffer) -> ()) {

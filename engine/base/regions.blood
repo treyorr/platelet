@@ -162,9 +162,9 @@ priv fn take_worker<T: Cell + std.Copy + std.Storable>(s: Shelf, column: u64, d:
                 if texts { fits = fits && take_texts(s, column, rows, d.tiles[u].to.view_of()[from..from + rows.len()], u * TILE, b, at[u].to_u64(), mut t) }
             }
         }
-        Caller.rest(.Bytes(t.cells))
-        Caller.rest(.Bytes(t.heap))
-        Caller.rest(.Bytes(t.flags))
+        rest(.Bytes(t.cells))
+        rest(.Bytes(t.heap))
+        rest(.Bytes(t.flags))
         out.put(q, r, .Ok(if fits { .Some(move t) } else { .None }))
     }
     out

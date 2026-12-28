@@ -106,8 +106,8 @@ fn pair_lists(g: Grouping, d: PairPlan, stacks: [Stack], numbers: [u32], from: [
             x.ids[k] = ids[i]
             x.words[k] = words[i]
         }
-        base.Caller.rest(.Rows(x.ids))
-        base.Caller.rest(.Words(x.words))
+        base.rest(.Rows(x.ids))
+        base.rest(.Words(x.words))
         out.put(q, u, .Ok(move x))
     }
     out

@@ -505,7 +505,7 @@ fn gap_worker(how: Pick, stacks: [Stack], starts: [u64], near: [u64], q: base.Qu
             if stacks[u].keys[0].words[r] != 0 { last = row }
             if last != std.u64.MAX && (if down { row - last } else { last - row }) <= most { list[r] = last.to_u32() }
         }
-        base.Caller.rest(.Rows(list))
+        base.rest(.Rows(list))
         out.put(q, u, .Ok(move list))
     }
     out
@@ -552,7 +552,7 @@ fn pick_worker(parts: [Loose], rows: u64, q: base.Queue) -> base.Lot<Vec<u32>> n
             let (a, b) = range(p.ends, u)
             for i in a..b { list[p.rows[i].to_u64()] = p.words[i].to_u32() }
         }
-        base.Caller.rest(.Rows(list))
+        base.rest(.Rows(list))
         out.put(q, u, .Ok(move list))
     }
     out

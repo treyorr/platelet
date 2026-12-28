@@ -17,11 +17,10 @@ priv shareable extern service C {
     fn peak() -> u64 = "plc_peak"
     fn spilled() -> u64 = "plc_spilled"
     fn budget() -> u64 = "plc_budget"
-    fn wake(xs: [u64]) = "plc_wake"
-    fn rest_bytes(xs: [u8]) = "plc_rest"
-    fn rest_rows(xs: [u32]) = "plc_rest"
-    fn rest_words(xs: [u64]) = "plc_rest"
-    fn rest_views(xs: [base.View]) = "plc_rest"
+    fn use_bytes(xs: [u8], width: u64, how: u64) = "plc_use"
+    fn use_rows(xs: [u32], width: u64, how: u64) = "plc_use"
+    fn use_words(xs: [u64], width: u64, how: u64) = "plc_use"
+    fn use_views(xs: [base.View], width: u64, how: u64) = "plc_use"
 }
 
 /// Whoever made a call, a `Call` in `csrc/shim.h`. It is zero for one that is too short to be stopped.
@@ -33,13 +32,13 @@ layer Calling(call: u64): base.Caller needs { C } {
     fn peak() -> u64 { C.peak() }
     fn spilled() -> u64 { C.spilled() }
     fn budget() -> u64 { C.budget() }
-    fn wake(xs: [u64]) { C.wake(xs) }
-    fn rest(b: base.Buffer) {
+    fn use(b: base.Buffer, how: base.Use) {
+        let h: u64 = match how { .Rests => 0, .Wakes => 1, .Apart => 2, .Soon => 3 }
         match b {
-            .Bytes(xs) => C.rest_bytes(xs),
-            .Rows(xs) => C.rest_rows(xs),
-            .Words(xs) => C.rest_words(xs),
-            .Views(xs) => C.rest_views(xs),
+            .Bytes(xs) => C.use_bytes(xs, 1, h),
+            .Rows(xs) => C.use_rows(xs, 4, h),
+            .Words(xs) => C.use_words(xs, 8, h),
+            .Views(xs) => C.use_views(xs, 16, h),
         }
     }
 }

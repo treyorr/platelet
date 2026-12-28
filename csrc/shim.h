@@ -57,10 +57,10 @@ size_t plc_limit(void);
 int plc_set_limit(size_t bytes);
 /* The most that was in use since the last call. */
 uint64_t plc_peak(void);
-/* A block that nobody will write to any more may go to a file. `plc_relieve` sends some there if more is in use than the budget, and `plc_spilled` answers how
- * many bytes went since the last call. `plc_wake` takes back what `plc_rest` said. `plc_set_folder` says where the file is, with NULL for where temporary files are and "" for no file at all. */
-void plc_rest(const void *p, size_t n);
-void plc_wake(const void *p, size_t n);
+/* `plc_relieve` sends blocks that rest to a file if more is in use than the budget, and `plc_spilled` answers how
+ * many bytes went since the last call. `plc_set_folder` says where the file is, with NULL for where temporary files are and "" for no file at all. */
+/* What becomes of `n` things of `width` bytes at `p`: `Use` in engine/base/caller.blood. */
+void plc_use(const void *p, size_t n, uint64_t width, uint64_t how);
 void plc_relieve(void);
 uint64_t plc_spilled(void);
 int plc_set_folder(const char *path);
