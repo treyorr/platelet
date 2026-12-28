@@ -235,7 +235,7 @@ of a few thousand rows spend most of their time in it.
 The script also gives all checks of a function one record of where they are. Blood makes one for each of 20,000, with file and line. So the message of a trap names the function and the values, but no line, and a wheel is 72 KB
 smaller. A build with `PLATELET_SYMBOLS=1` has the lines.
 
-`tests/guard.py` holds what a release must keep: a wheel of at most 2.2 MB, an import that adds little to starting Python (2 to 3 ms on a
+`tests/guard.py` holds what a release must keep: a wheel of at most 2.25 MB, an import that adds little to starting Python (2 to 3 ms on a
 laptop; the limit is 10 ms on Linux and 25 ms on macOS, whose CI runners vary), and no library but the system's C library. Nothing is measured for speed on Linux yet.
 
 **Old processors.** Blood compiles for x86-64-v3, and on Linux arm64 for ARMv8.2 with dot product. An older processor would end Python with
