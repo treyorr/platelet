@@ -528,8 +528,9 @@ A word finds its range in a list of 16,384 pieces of the span between the first 
 piece, it goes down a tree instead.
 
 If only the first rows are asked for, up to 16,384 and a sixty-fourth of all, only rows that may be among them are sorted (`engine/rows/front.blood`). So many rows of a sample
-taken over the whole input give a bound to begin with, and each worker lowers its own as it finds better rows. Only the first key is looked at; ties stay in, unless there is
-no other key and enough rows come before. The bound changes how many rows are sorted, and never which come out.
+taken over the whole input give a bound to begin with, and each worker lowers its own as it finds better rows. Numeric keys are packed into one word from the sample's range, as a
+sort packs them; a row whose word comes too late is left out. Ties on that word stay in, unless the word is the whole order and enough rows come before. A value outside the sample
+is clamped, so too many rows may be kept and never too few. The bound changes how many rows are sorted, and never which come out.
 If the rows are still to be read, a few runs of units from the beginning, the end and in between give the bound, which becomes a test of the scan. So `sort(..).head(10)` of a file reads
 the key twice in a few places, and holds next to nothing.
 
