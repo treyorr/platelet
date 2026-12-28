@@ -57,7 +57,7 @@ h1 { position: absolute; left: 0; top: calc(1.6 * var(--u)); font-size: calc(9.4
 .lede { font-size: calc(2.67 * var(--u)); white-space: nowrap; }
 .cells { position: absolute; inset: auto 0 calc(2 * var(--u) + 21px); display: flex; align-items: flex-end; }
 .cells > div { position: relative; display: flex; flex-direction: column; align-items: center; text-align: center; }
-.cells .polars { margin-left: calc(3 * var(--u)); }
+.cells .duckdb, .cells .polars { margin-left: calc(3 * var(--u)); }
 .cells .platelet { margin-left: auto; }
 .cells .red { width: calc(var(--w) * var(--d)); height: calc(var(--w) * var(--d)); }
 .cells .who { display: block; font-size: calc(2.9 * var(--u)); margin-top: calc(0.8 * var(--u)); }
@@ -87,8 +87,10 @@ h1 { position: absolute; left: 0; top: calc(1.6 * var(--u)); font-size: calc(9.4
 .lane .who { position: relative; font-size: var(--name); } .lane b { position: relative; font-size: 14px; }
 .ours.in { color: var(--obsidian); }
 .ours.in::before { content: none; }
+.ours.half b { color: var(--bone); }
 .theirs i { background-color: var(--crimson); background-image: var(--rods); }
 .theirs.plain i { background-image: none; }
+.none i { width: 100%; background: none; border: 1px solid var(--crimson); }  /* it couldn't run */
 .ours i { background-color: var(--bone); background-image: $GRAIN; }
 .ours::before, .out::before { content: ""; flex: none; width: calc(var(--v) * 100%); margin-right: calc(-1 * var(--in)); }
 .half .who { flex: none; width: calc(var(--v) * (100% + var(--in)) - var(--in)); }  /* its number stands behind the bar */
@@ -97,7 +99,7 @@ h1 { position: absolute; left: 0; top: calc(1.6 * var(--u)); font-size: calc(9.4
 .times svg { height: 0.508em; margin-left: 0.005em; fill: currentColor; }
 .words { font-size: calc(6.4 * var(--r)); line-height: 1.08; white-space: nowrap; }
 .proof { margin-top: var(--gap); }
-.say { margin-top: calc(1.2 * var(--c)); color: var(--ash); }
+.say { margin-top: calc(1.2 * var(--c)); color: var(--ash); text-wrap: balance; }
 .more { margin-top: var(--c); }
 
 /* The code, and beside it what it does. */
@@ -137,7 +139,7 @@ footer { --k: max(0.4px, var(--c) / 28, (50vw - 560px) / 1000); --left: max(0px,
 @media (max-width: 900px), (max-aspect-ratio: 11/10) {
   :root { --c: 1vw; --gap: calc(16 * var(--c)); --big: calc(8.4 * var(--c)); --mono: clamp(15px, 2.2vw, 18px); }
 
-  .hero { --u: var(--c); --d: calc(34 * var(--u)); display: flex; flex-direction: column; height: auto; padding-top: 56px; }
+  .hero { --u: var(--c); --d: calc(29 * var(--u)); display: flex; flex-direction: column; height: auto; padding-top: 56px; }
   h1, .intro, .start, .cells, .small { position: static; }
   .intro { width: auto; max-width: none; margin-top: calc(3 * var(--u)); }
   .intro p + p { margin-top: calc(2.4 * var(--u)); }
@@ -145,10 +147,10 @@ footer { --k: max(0.4px, var(--c) / 28, (50vw - 560px) / 1000); --left: max(0px,
   .start { width: auto; margin-top: calc(3 * var(--u)); }
   .lede { font-size: calc(6.4 * var(--u)); }
   .cells { margin-top: calc(3 * var(--u)); justify-content: space-between; }
-  .cells .polars, .cells .platelet { margin-left: 0; }
+  .cells .duckdb, .cells .polars, .cells .platelet { margin-left: 0; }
   .poked { right: 0; width: min(7ch, 18 * var(--c)); white-space: normal; text-align: right; line-height: 1.3; }
-  .cells .who { font-size: calc(5.6 * var(--u)); margin-top: calc(1.6 * var(--u)); }
-  .cells b { font-size: calc(3.6 * var(--u)); margin-top: 0; }
+  .cells .who { font-size: calc(5 * var(--u)); margin-top: calc(1.6 * var(--u)); }
+  .cells b { font-size: calc(3.4 * var(--u)); margin-top: 0; }
   .small { margin-top: calc(6 * var(--u)); font-size: inherit; }
 
   .races { --r: var(--c); --h: calc(10.5 * var(--c)); --name: calc(7.4 * var(--c)); --digits: calc(17 * var(--c)); grid-template-columns: 1fr; row-gap: calc(11 * var(--c)); }

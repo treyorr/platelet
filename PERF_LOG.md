@@ -9,6 +9,8 @@ Measured on the branch `next`, on the machine below, with `bench/ab.py`, `bench/
 
 - **Against 0.4.0** nothing got slower: 1.000 in the geometric mean of the 22 queries at SF 1 (memory 1.02), and 1.001 in that of the 25 core queries (memory 1.00).
 - **Against Polars** 0.60 at SF 10 and 0.67 at SF 1, with 0.29 and 0.46 times the memory, faster in 22 of 22 at both. The closest are q15 (0.74) at SF 10 and q5 (0.83) at SF 1.
+- **Against DuckDB 2.0.1 and pandas 3.1.2** (`bench/others.py`) at SF 10: 3.2 s for all 22 queries, 6.5 on DuckDB, and typical peaks of 260 and 464 MiB. Faster in 22 of 22 at both sizes.
+  DuckDB needs less memory in q10 (625 MiB, 763 here). pandas ran out of 8 GB in 9 of 22.
 - **Without a limit, queries wrote to disk too early.** The budget was a fixed part of the RAM, and each step planned for half of it. A group-by of 100 million rows took 8.2 s
   instead of 4.8 without a budget, and a sort of three columns 5.8 instead of 4.1 (one run each, busy machine). The budget is now what the system has free, and it is asked again before anything is written.
 - **A sort of 60 million rows in a container of 1 GB** took 53 and 40 s, and 34 and 29 s before the out-of-core sort told the kernel which pieces it reads next. It did so for every

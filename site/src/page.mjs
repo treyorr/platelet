@@ -1,5 +1,5 @@
 import { FAR, settle } from "./crowd.mjs";
-import { LIBRARIES, NAMES, claims, download, large as joined, mb } from "./data.mjs";
+import { LIBRARIES, NAMES, claims, download, failed, large as joined, limit, mb } from "./data.mjs";
 import { UNIT, engrave, grain, rod } from "./engrave.mjs";
 import { escape, highlight } from "./highlight.mjs";
 import { holding, holdingBack, picture, seated, sitting, tiny } from "./poses.mjs";
@@ -45,6 +45,7 @@ const redCell = (library, options) => {
 };
 const DRAWN = {
   pandas: redCell("pandas", { seed: 11, lines: 36, steps: 44, tilt: 0.5 }),
+  duckdb: redCell("duckdb", { seed: 7, lines: 34, steps: 44, tilt: -0.2 }),
   polars: redCell("polars", { seed: 3, lines: 58, steps: 56 }),
   // Its box is the box of this pose, so that it sits on the floor.
   platelet: `<span class="stand" id="poke" style="--w:${round((right - left) * scale)};--h:${round((bottom - top) * scale)};--x:${round(-(left + 100) * scale)};--y:${round(-(top + 100) * scale)};--k:${round(200 * scale)}">${platelet(hero)}</span>`,
@@ -80,10 +81,11 @@ const X = "M-5 0V-10Q8 -12 24 -28Q44 -52 73 -93L181 -242Q176 -250 161 -276Q146 -
 const times = (n) => `<span class="times">${n}<svg viewBox="-5 -508 513 508" aria-hidden="true"><path d="${X}"/></svg><span class="hidden">x</span></span>`;
 
 // What fits into a bar, in ninetieths of its longest one, on the smallest screen. A name that doesn't fit stands behind its bar, and so may the number alone. The cuts keep away from a text that comes close.
-const PAD = 3, NAME = 10, DIGIT = 2.85, CUTS = 10, EMS = { pandas: 3.15, polars: 2.67 };
+const PAD = 3, NAME = 10, DIGIT = 2.85, CUTS = 10, EMS = { pandas: 3.15, duckdb: 3.3, polars: 2.67, platelet: 3.2 };
 const fit = ({ library, text, share: part }) => {
-  if (library === "platelet") return part > 0.5 ? "ours in" : "ours";
+  if (part === undefined) return "theirs none";
   const long = 90 * part, name = PAD + EMS[library] * NAME, all = name + PAD + text.length * DIGIT;
+  if (library === "platelet") return long < name + PAD ? "ours" : long < all + PAD ? "ours in half" : "ours in";
   if (long < name) return "theirs out";
   const half = long < all + PAD;  // only its name fits
   return ["theirs", half && "half", long - CUTS < (half ? name : all) && "plain"].filter(Boolean).join(" ");
@@ -93,7 +95,7 @@ const race = ({ id, title, task, words, unit, times: n, bars }) => `
   <section class="race" aria-labelledby="${id}" data-unit="${unit}">
     <div class="task"><h3 id="${id}">${title}</h3> <p>${task && `<span>${task}</span>`}</p></div>
     <div class="lanes">${bars.map((bar) => `
-      <p class="lane ${fit(bar)}" style="--v:${round(bar.share)}" data-x="${bar.x.toFixed(3)}"><i></i><span class="who">${NAMES[bar.library]}</span> <b>${bar.text}</b></p>`).join("")}
+      <p class="lane ${fit(bar)}"${bar.share === undefined ? "" : ` style="--v:${round(bar.share)}" data-x="${bar.x.toFixed(3)}"`}><i></i><span class="who">${NAMES[bar.library]}</span> <b>${bar.text}</b></p>`).join("")}
     </div>
     <p class="less">${times(n)} <span class="words">${words} <br>than Polars</span></p>
   </section>`;
@@ -168,7 +170,7 @@ export const page = ({ css, js, code, output, contract, rows, large }) => `<!doc
 
   <section class="proof" aria-labelledby="proof">
     <h2 id="proof">Faster, in less memory.</h2>
-    <p class="say">22 analytics queries on 60 million sales rows, read from Parquet files.</p>
+    <p class="say">22 analytics queries on 60 million sales rows, with ${limit} of memory for each library. pandas ran out in ${failed} of them.</p>
   <div class="races">${claims.map(race).join("\n")}
   </div>
     <p class="more"><a href="/docs/benchmarks/">All benchmarks</a></p>

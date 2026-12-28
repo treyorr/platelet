@@ -53,7 +53,7 @@ that is in memory already, Platelet takes about as much as Polars, and often mor
 
 The 25 queries are scans, filters, group-bys, single joins and sorts on generated data, one or two tables at a time. On 22 analytics queries that join up to
 eight tables, with 60 million sales rows in 2.6 GB of Parquet, Platelet takes 0.60 times as long as Polars in the geometric mean, and 0.29 times the memory.
-With 6 million rows it takes 0.67 times as long. These are the queries of PDS-H, the benchmark that Polars publishes. Taken one at a time on data in memory,
+With 6 million rows it takes 0.67 times as long. DuckDB takes 6.5 s for all 22, Polars 5.3 and Platelet 3.2, and pandas runs out of memory in 9 of them with 8 GB. These are the queries of PDS-H, the benchmark that Polars publishes. Taken one at a time on data in memory,
 Polars is still faster in 38 of 84 operators, in 17 of them by 10% at most. [Every result is
 listed](https://github.com/treyorr/platelet/blob/main/docs/benchmarks.md#22-analytics-queries-on-60-million-sales-rows), losses included.
 

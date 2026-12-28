@@ -34,7 +34,7 @@ sound.addEventListener("click", () => {
 // ---- The hero's platelet. It reaches for the pointer. Each poke throws one more download of platelet at Polars' cell, until that is full.
 
 const stand = press($("#poke"), "Poke the platelet"), hero = new Living($("svg", stand), sitting, { alive: true, stirs: wave });
-const [, polars, platelet] = $(".cells").dataset.bytes.split(",").map(Number);
+const [, , polars, platelet] = $(".cells").dataset.bytes.split(",").map(Number);
 const FULL = Math.floor(polars / platelet), AREA = picture(sitting).area, SIDE = 100 / stand.style.getPropertyValue("--k");  // the radius of Polars' cell, in the units of the platelet
 const clot = draw("svg", { class: "clot", viewBox: `${-SIDE} ${-SIDE} ${2 * SIDE} ${2 * SIDE}`, "aria-hidden": "true" }, $(".cells .polars"));
 const tally = document.createElement("span");
@@ -260,7 +260,7 @@ let running;
 function run(section, button) {
   running?.();
   const { unit } = section.dataset, memory = unit === "MiB", digits = memory ? 0 : 1, per = unit === "s" ? 1000 : 1;
-  const lanes = $$(".lane", section).map((lane) => ({ lane, x: +lane.dataset.x, text: $("b", lane), final: $("b", lane).textContent }));
+  const lanes = $$(".lane[data-x]", section).map((lane) => ({ lane, x: +lane.dataset.x, text: $("b", lane), final: $("b", lane).textContent }));
   const most = Math.max(...lanes.map(({ x }) => x));
   const slow = memory ? 1000 / FILL : SLOW.find((n) => most * n <= RACE) ?? 1;
   const count = (x) => `${(x / per).toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits })} ${unit}`;
@@ -305,7 +305,7 @@ for (const section of $$(".race")) {
   $(".task", section).append(button);
   button.addEventListener("click", () => run(section, button));
   $(".lanes", section).addEventListener("click", () => { if (!String(getSelection())) run(section, button); });  // not when somebody selects a number
-  for (const lane of $$(".lane", section)) lane.addEventListener("pointerenter", (event) => {
+  for (const lane of $$(".lane[data-x]", section)) lane.addEventListener("pointerenter", (event) => {
     if (event.pointerType !== "touch") play("tick", { pitch: pitchOf(+lane.dataset.x), hover: true });
   });
 }

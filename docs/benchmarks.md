@@ -98,6 +98,48 @@ A ratio is Platelet divided by Polars, so **more than 1 means that Platelet is s
 - Measured with version 0.5.0, on the same machine as above. Medians of 15 warm runs, five in each of three fresh processes. The time includes the scan, and the files are in the page cache.
 - These aren't TPC-H results, and can't be compared with any: the data and the rules differ.
 
+### With DuckDB and pandas
+
+The same queries at the large size, as the same repository has them for DuckDB 2.0.1 and pandas 3.1.2. DuckDB and pandas were stopped where they needed more than 8 GB, which Polars and Platelet stayed far below.
+**pandas ran out of memory in 9 of the 22.** Platelet is the fastest in all 22, and needs the least memory in all but q10, where DuckDB takes 625 MiB and Platelet 763.
+
+| 60 million sales rows | pandas | DuckDB | Polars | Platelet |
+|---|--:|--:|--:|--:|
+| Time of all 22 | failed 9 | 6.5 s | 5.3 s | 3.2 s |
+| Typical peak | failed 9 | 464 MiB | 902 MiB | 260 MiB |
+| Join, peak memory | 4,831 MiB | 167 MiB | 844 MiB | 78 MiB |
+
+| | pandas | DuckDB | Polars | Platelet |
+|---|--:|--:|--:|--:|
+| q1 | out of memory | 393 ms | 398 ms | 212 ms |
+| q2 | 887 ms | 74 ms | 38 ms | 23 ms |
+| q3 | 3,330 ms | 343 ms | 253 ms | 174 ms |
+| q4 | 1,564 ms | 143 ms | 118 ms | 78 ms |
+| q5 | out of memory | 318 ms | 293 ms | 202 ms |
+| q6 | 372 ms | 172 ms | 155 ms | 93 ms |
+| q7 | 5,506 ms | 345 ms | 312 ms | 201 ms |
+| q8 | out of memory | 399 ms | 388 ms | 263 ms |
+| q9 | out of memory | 696 ms | 488 ms | 339 ms |
+| q10 | out of memory | 367 ms | 353 ms | 246 ms |
+| q11 | 300 ms | 58 ms | 49 ms | 21 ms |
+| q12 | out of memory | 167 ms | 114 ms | 76 ms |
+| q13 | 3,196 ms | 452 ms | 304 ms | 140 ms |
+| q14 | out of memory | 282 ms | 223 ms | 142 ms |
+| q15 | 376 ms | 290 ms | 209 ms | 155 ms |
+| q16 | 527 ms | 82 ms | 46 ms | 30 ms |
+| q17 | 1,286 ms | 323 ms | 158 ms | 100 ms |
+| q18 | 2,168 ms | 421 ms | 367 ms | 148 ms |
+| q19 | out of memory | 310 ms | 223 ms | 148 ms |
+| q20 | 2,438 ms | 259 ms | 289 ms | 132 ms |
+| q21 | out of memory | 562 ms | 480 ms | 240 ms |
+| q22 | 217 ms | 74 ms | 55 ms | 41 ms |
+
+- The typical peak is the geometric mean of the 22. The join is the one of [New in 0.5.0](#new-in-050): 60 million sales rows with 100,000 suppliers.
+- With more memory pandas would finish more of them. It holds whole columns, though it is given only those that a query names, which the benchmark itself doesn't do.
+- At the small size all four finish all queries: pandas in 6.7 s, DuckDB in 0.71, Polars in 0.56 and Platelet in 0.38, with typical peaks of 1,083, 263, 331 and 153 MiB.
+- DuckDB has its default settings and returns an Arrow table. Its times are medians of 15 warm runs like the others, and those of pandas of two warm runs in one process.
+- In five queries pandas gets a `date` in place of a `Timestamp`, which pandas 3 refuses to compare with the dates of these files. At the small size all results were compared with the published answers.
+
 ## New in 0.5.0
 
 Three tasks that 0.5.0 does better than 0.4.0, or that 0.4.0 couldn't do. The results of all three were compared.
@@ -235,11 +277,11 @@ start of its threads.
 
 ## Size and import
 
-| | pandas | Polars | Platelet |
-|---|--:|--:|--:|
-| Download | 17.1 MB | 46.6 MB | 2.1 MB |
-| Installed | 65.1 MB | 155.1 MB | 4.5 MB |
-| `import`, on top of starting Python | 209 ms | 77 ms | 3 ms |
+| | pandas | DuckDB | Polars | Platelet |
+|---|--:|--:|--:|--:|
+| Download | 17.1 MB | 18.0 MB | 46.6 MB | 2.1 MB |
+| Installed | 65.1 MB | 52.1 MB | 155.1 MB | 4.5 MB |
+| `import`, on top of starting Python | 216 ms | 51 ms | 78 ms | 3 ms |
 
 pandas is counted with NumPy and its other requirements, but without pyarrow, which it needs for Parquet: another 38.8 MB to download.
 Its import time includes pyarrow, which pandas loads where it is installed.
@@ -259,6 +301,14 @@ python bench/pdsh.py --sf 10
 
 This one runs the 22 analytics queries at the large size. It downloads them and generates the data the first time, which needs `tpchgen-cli`. Its numbers above are from
 [bench/pdsh-sf1.json](../bench/pdsh-sf1.json) and [bench/pdsh-sf10.json](../bench/pdsh-sf10.json).
+
+```
+python bench/others.py --sf 10 --libraries duckdb --runs 6
+python bench/others.py --sf 10 --libraries pandas --rounds 1 --runs 3
+```
+
+These run the same queries on DuckDB and pandas, and stop a process at 8 GB. The numbers above are from [bench/others-sf1.json](../bench/others-sf1.json) and
+[bench/others-sf10.json](../bench/others-sf10.json).
 
 ```
 python bench/tasks.py

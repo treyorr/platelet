@@ -1,8 +1,8 @@
 """Three tasks from start to end: a join of a large file with a small one, a table as a NumPy array, and a CSV file with values that don't parse.
 
-    lockf -k .cache/bench.lock .venv/bin/python bench/tasks.py [polars now v040 ...]
+    lockf -k .cache/bench.lock .venv/bin/python bench/tasks.py [polars now duckdb pandas v040 ...]
 
-`now` is the engine in src/, and any other name but `polars` a build that bench/ab.py keeps. The join reads the tables that `bench/pdsh.py --sf 10`
+`now` is the engine in src/, and any other name that isn't a library's a build that bench/ab.py keeps. DuckDB and pandas do only the join. The join reads the tables that `bench/pdsh.py --sf 10`
 has made. Each library gets a process of its own for each task, one at a time, with all threads. The first of six runs isn't counted, and the time is
 the median of the others. Peak memory is that of the process, so for the array it includes making the table. No time is printed unless all results agree.
 """
@@ -77,16 +77,36 @@ def csv(pl, collect, folder):
     return run, result
 
 
+def join_duckdb():
+    import duckdb
+
+    lines, suppliers = (f"'{TABLES / name}.parquet'" for name in ("lineitem", "supplier"))
+    query = f"select s_nationkey, sum(l_quantity) from {lines} join {suppliers} on l_suppkey = s_suppkey group by s_nationkey order by s_nationkey"
+    return lambda: duckdb.sql(query).fetchall(), lambda rows: [(key, round(float(total))) for key, total in rows]
+
+
+def join_pandas():
+    import pandas as pd
+
+    def run():
+        lines = pd.read_parquet(TABLES / "lineitem.parquet", columns=["l_suppkey", "l_quantity"])
+        suppliers = pd.read_parquet(TABLES / "supplier.parquet", columns=["s_suppkey", "s_nationkey"])
+        return lines.merge(suppliers, left_on="l_suppkey", right_on="s_suppkey").groupby("s_nationkey")["l_quantity"].sum()
+
+    return run, lambda sums: [(key, round(float(total))) for key, total in sums.items()]
+
+
+OTHERS = {"duckdb": join_duckdb, "pandas": join_pandas}
 TASKS = {"join": join, "to_numpy": to_numpy, "csv": csv}
 
 
 def worker(task, build, folder):
     if build == "polars":
         import polars as pl
-    else:
+    elif build not in OTHERS:
         sys.path.insert(0, str(ROOT / "src" if build == "now" else ROOT / ".cache" / "engines" / build))
         import platelet as pl
-    run, result = TASKS[task](pl, (lambda q: q.collect(engine="streaming")) if build == "polars" else (lambda q: q.collect()), Path(folder))
+    run, result = OTHERS[build]() if build in OTHERS else TASKS[task](pl, (lambda q: q.collect(engine="streaming")) if build == "polars" else (lambda q: q.collect()), Path(folder))
     times = []
     for _ in range(6):
         out = None  # so that no two results are held
@@ -103,6 +123,8 @@ def main(builds):
         for task in TASKS:
             found = {}
             for build in builds:
+                if build in OTHERS and task != "join":
+                    continue
                 done = subprocess.run([sys.executable, __file__, "--worker", task, build, folder], capture_output=True, text=True)
                 if done.returncode:  # such as an older build that lacks something
                     print(f"{task:9} {build:7} {done.stderr.strip().splitlines()[-1].strip()}")
@@ -116,4 +138,4 @@ def main(builds):
 
 
 if __name__ == "__main__":
-    worker(*sys.argv[2:]) if sys.argv[1:2] == ["--worker"] else main(sys.argv[1:] or ["polars", "now"])
+    worker(*sys.argv[2:]) if sys.argv[1:2] == ["--worker"] else main(sys.argv[1:] or ["polars", "now", "duckdb", "pandas"])

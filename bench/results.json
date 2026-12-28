@@ -775,20 +775,24 @@
   },
   "import_ms": {
     "python": {
-      "median": 14.18345799902454,
-      "min": 14.046124997548759
+      "median": 14.169166999636218,
+      "min": 13.560749997850507
     },
     "polars": {
-      "median": 90.85266699548811,
-      "min": 89.06912500970066
+      "median": 92.09091699449345,
+      "min": 89.3197080004029
     },
     "platelet": {
-      "median": 16.6966249817051,
-      "min": 16.144916997291148
+      "median": 16.837249997479375,
+      "min": 16.416541002399754
     },
     "pandas": {
-      "median": 223.6680830246769,
-      "min": 219.36795802321285
+      "median": 230.04512499755947,
+      "min": 219.94875000382308
+    },
+    "duckdb": {
+      "median": 65.4292089966475,
+      "min": 64.4197920046281
     }
   },
   "bytes": {
@@ -811,6 +815,11 @@
       "wheel": 38789891,
       "installed": 134698825,
       "note": " (not in pandas' number: optional there, but Parquet, engine=\"pyarrow\" and Arrow strings need it)"
+    },
+    "duckdb": {
+      "wheel": 18043168,
+      "installed": 52120351,
+      "note": ""
     }
   }
 }
