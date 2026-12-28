@@ -45,6 +45,7 @@ jobs:
             -v "$data:$data" \
             -e PYTHONPATH="$PWD/src" \
             -e HOME="$RUNNER_TEMP" \
+            -e LD_LIBRARY_PATH \
             -w "$PWD" \
             ubuntu:24.04 \
             "$py" .github/scripts/linux-sort.py --sort "$data"

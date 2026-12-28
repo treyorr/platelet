@@ -41,17 +41,26 @@ def prepare(folder: Path):
 
     folder.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(60)
-    ids = np.arange(ROWS, dtype=np.int64)
-    names = pc.utf8_replace_slice(
-        pc.utf8_lpad(pc.cast(pa.array(rng.permutation(ROWS)), pa.string()), 9, "0"), 0, 0, "Customer#"
-    )
-    table = pa.table({
-        "id": ids,
-        "k": rng.integers(0, 2**31, ROWS, dtype=np.int32),
-        "x": rng.random(ROWS),
-        "name": names,
-    })
-    pq.write_table(table, src(folder), compression="zstd", row_group_size=1_000_000)
+    # One Arrow string array of 60 million names is past the 32-bit offset limit.
+    perm, chunk, writer = rng.permutation(ROWS), 1_000_000, None
+    try:
+        for start in range(0, ROWS, chunk):
+            stop = min(start + chunk, ROWS)
+            names = pc.utf8_replace_slice(
+                pc.utf8_lpad(pc.cast(pa.array(perm[start:stop]), pa.string()), 9, "0"), 0, 0, "Customer#"
+            )
+            table = pa.table({
+                "id": np.arange(start, stop, dtype=np.int64),
+                "k": rng.integers(0, 2**31, stop - start, dtype=np.int32),
+                "x": rng.random(stop - start),
+                "name": names,
+            })
+            if writer is None:
+                writer = pq.ParquetWriter(src(folder), table.schema, compression="zstd")
+            writer.write_table(table)
+    finally:
+        if writer is not None:
+            writer.close()
     path = src(folder)
     print(f"wrote {path} ({path.stat().st_size / (1 << 20):.0f} MiB)", flush=True)
 
