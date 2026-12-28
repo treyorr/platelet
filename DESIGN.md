@@ -63,13 +63,14 @@ because expressions say the same. The decisions:
   any data is read, with everything that is wrong. More columns than declared are fine, and nothing is cast.
 - The exception is a frame that is a `scan_csv` and nothing else. A CSV file holds text, so the types that the frame has are a guess from samples, and one `N/A` in a price would stop the job or make the
   column text. There the contract is the truth: its columns are read by its types, and a value that doesn't fit rejects its row, under a rule `<column> must be <Type>`. That row breaks no other rule on
-  account of the value. The rejected rows keep these columns as text, as in the file, so their types are the same every day. A frame with other steps is judged by the types that it has, since an earlier
-  step may already have used the guessed ones.
+  account of the value. The rejected rows keep these columns as text, as in the file, so their types are the same every day. Columns that the contract doesn't name are read as text as well: a later value
+  that the sample didn't show must not stop the job, and turning it into a silent null would hide it. Declare a column to give it a type. A frame with other steps is judged by the types that it has, since
+  an earlier step may already have used the guessed ones. The ingest order is `scan_csv`, then `check` or `split`, then transform the good rows.
 - `counts` lists the type rules only where a value can break them, on CSV: a rule in there means that rows were judged by it. Their names are taken in every contract, so that it is the same contract on both.
 - Every row is on one side. DQX gives rows with warnings to both, so nobody can add the parts up again. Good rows are exactly the input's columns, ready for the next table, and warnings are counted.
 - The reasons are one text with the names of the rules, or null. We have no lists, and text can be searched and written to CSV.
 - `split` returns both halves and the counts from one run. Two lazy frames would read the data twice, since each is a plan of its own. Paths take the place of memory in the same method, and their ending says the format.
-- Nothing raises because of bad rows. When to stop a job is a comparison of two counts, and it differs from job to job.
+- Nothing raises because of bad rows. When to stop a job is a comparison of two counts, and it differs from job to job. A torn CSV, a ragged row or text that isn't UTF-8 still stops the file.
 
 **Input.** `read_parquet`, `read_csv`, `from_arrow` (any object with an Arrow PyCapsule method) and
 `DataFrame(dict)`. `read_*` is lazy: it reads the footer or a CSV sample for the schema, and pushes

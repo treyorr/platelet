@@ -208,7 +208,8 @@ DataFrame.check(contract: Contract) -> DataFrame
 ```
 
 All rows, with two more columns that say what is wrong with them: the names of the rules that a row breaks, as text with "; " in between, or null. Errors are
-in `_errors` and warnings in `_warnings`. The frame is as lazy as before. Only a missing column or a wrong type raises, and at once.
+in `_errors` and warnings in `_warnings`. The frame is as lazy as before. Only a missing column or a wrong type raises, and at once. Right on `scan_csv`, a
+value that doesn't fit a declared type rejects its row, and columns that the contract doesn't name are read as text.
 
 ### `DataFrame.split`
 
@@ -223,7 +224,7 @@ DataFrame.split(
 
 Run the query, once, and return the rows without errors, the rejected ones with their reasons as in `check`, and a dict of counts: "rows", "good", "rejected", and in
 "errors" and "warnings" how many rows break each rule. Given two paths that end in .parquet or .csv, it writes the rows there without holding them in memory, and the two
-frames read the files.
+frames read the files. Right on `scan_csv`, a value that doesn't fit a declared type rejects its row, and columns that the contract doesn't name are read as text.
 
 ### `DataFrame.group_by`
 
@@ -425,7 +426,7 @@ What a table should be: its columns with their types, and rules that every row s
 A column holds no nulls unless its type says `.nullable()`. The rules are conditions that good rows meet, as for `filter`, each under its name. One in `errors` rejects
 the rows that break it, and one in `warnings` only marks them. A rule passes where one of its own columns is null. `reasons` names the two columns that `check` adds.
 
-Used right on `scan_csv`, the declared columns are read by their types, and a value that doesn't fit breaks the rule `<column> must be <Type>`.
+Used right on `scan_csv`, the declared columns are read by their types, a value that doesn't fit breaks the rule `<column> must be <Type>`, and columns that the contract doesn't name are read as text.
 
 Use it with `DataFrame.check` and `DataFrame.split`. [Data contracts](contracts.md) shows how.
 

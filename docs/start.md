@@ -200,7 +200,23 @@ String  Float64  String
 Rome       null  km must not be null
 ```
 
-On a CSV file, a value that doesn't parse, such as `N/A` in a column of prices, rejects its row too. The job goes on, and the rejected file has the original text.
+On a CSV file, call `split` right on `scan_csv`. A value that doesn't parse, such as `N/A` in a declared price column, rejects its row. Columns that the contract doesn't name are read as text, so they cannot stop the job. Transform the good rows after `split`.
+
+```python
+with open("orders.csv", "w") as f:
+    f.write("id,item,price\n1,lamp,9.5\n2,kite,N/A\n")
+good, rejected, counts = pl.scan_csv("orders.csv").split(pl.Contract({"id": pl.Int64, "price": pl.Float64}))
+print(counts["rejected"], rejected.select("id", "price", "_errors").rows())
+```
+
+```
+1 [('2', 'N/A', 'price must be Float64')]
+```
+
+<!-- not run: a CI job stops here when any row is rejected -->
+```python
+if counts["rejected"] > 0: raise SystemExit(f"{counts['rejected']} of {counts['rows']} rejected")
+```
 
 [Data contracts](contracts.md) has the rest: warnings, nulls, types, CSV files and counts.
 
