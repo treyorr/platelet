@@ -21,7 +21,7 @@ const html = page({ css, js, code: read("src/example.py"), output: read("src/exa
 // The fonts keep the characters that the page shows, all digits, and the strings that the script and the style sheet show.
 const texts = (from, pattern) => [...from.matchAll(pattern)].map((match) => match.slice(1).join("").replace(/<[^>]+>/g, "")).join("");
 const TEXT = {
-  gloock: texts(html, /<(?:h1|h2)\b[^>]*>(.*?)<\/(?:h1|h2)>|<p class="(?:lede|line|less)">(.*?)<\/p>|class="who">(.*?)</g),
+  gloock: texts(html, /<h[123]\b[^>]*>(.*?)<\/h[123]>|<p class="(?:lede|line|less)">(.*?)<\/p>|class="who">(.*?)</g),
   "commit-mono": texts(html.replace(/<(style|script|svg)\b.*?<\/\1>/gs, ""), />([^<]+)/g)
     + texts(read("src/main.js").split("\n").filter((line) => line.includes("textContent = ")).join() + css.match(/content: "[^"]*"/g).join(), /"([^"]*)"|`([^`]*)`/g) + "0123456789",
 };

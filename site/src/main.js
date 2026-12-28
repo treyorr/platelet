@@ -301,7 +301,7 @@ for (const section of $$(".race")) {
   button.type = "button";
   button.className = "run";
   button.textContent = "Run it";
-  button.setAttribute("aria-describedby", $("h2", section).id);
+  button.setAttribute("aria-describedby", $("h3", section).id);
   $(".task", section).append(button);
   button.addEventListener("click", () => run(section, button));
   $(".lanes", section).addEventListener("click", () => { if (!String(getSelection())) run(section, button); });  // not when somebody selects a number

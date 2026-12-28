@@ -16,7 +16,7 @@ npm run preview    # serves it at http://127.0.0.1:4173
 
 **Numbers** come from `../bench/results.json`, and for the 22 analytics queries (PDS-H at scale factor 10) from `../bench/pdsh-sf10.json`, and `src/data.mjs` formats them. The build stops if a number on the page differs from the tables in `../docs/benchmarks.md`. The multiples are against Polars, rounded down, and to a tenth if they are below 3. PDS-H has no pandas version. Import times are shown to a tenth of a millisecond, and the docs round them to whole ones.
 
-**The examples** are `src/example.py`, `src/contract.py` and `src/large.py`, which shows no output. After changing one of the first two, or the engine, run `npm run example`: it runs them on the built engine, as the Python prompt does, and saves the output. `src/highlight.mjs` colours the code at build time.
+**The examples** are `src/example.py`, `src/contract.py` and `src/large.py`, which shows no output. The memory beside the last one comes from the table under "New in 0.5.0" in the docs. After changing one of the first two, or the engine, run `npm run example`: it runs them on the built engine, as the Python prompt does, and saves the output. `src/highlight.mjs` colours the code at build time.
 
 **The drawings** are code.
 

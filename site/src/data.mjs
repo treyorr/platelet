@@ -46,14 +46,14 @@ check("`import`, on top of starting Python", 1, LIBRARIES.map((library) => `${nu
 export const download = each((library) => results.bytes[library].wheel);
 check("Download", 1, LIBRARIES.map((library) => mb(download[library])));
 
-/** What was measured, for a reader who has never heard of PDS-H. */
-const TASK = "22 analytics queries on 60 million sales rows";
 export const claims = [
-  // The memory of a typical query, and the time of all of them.
-  row("memory", "Memory", `${TASK}, typical peak`, "less memory", "MiB", peak, mib),
-  row("speed", "Speed", `${TASK}, total time`, "faster", "s", total, each((library) => `${number(total[library] / 1000, 1)} s`, BOTH)),
+  // The page says above them what was measured.
+  row("memory", "Memory", "Typical peak of a query", "less memory", "MiB", peak, mib),
+  row("speed", "Speed", "All 22 queries", "faster", "s", total, each((library) => `${number(total[library] / 1000, 1)} s`, BOTH)),
   row("import", "Import", "Time to load the library", "faster", "ms", imports, each((library) => `${number(imports[library], 1)} ms`)),
 ];
 
-/** The memory of the large join under "New in 0.5.0", which bench/tasks.py measures. */
-export const joined = lines.find((line) => line.startsWith("| Join 60 million sales rows with 100,000 suppliers")).split("|").at(-2).trim();
+/** The memory of the large join under "New in 0.5.0", which bench/tasks.py measures. Its first and last peaks are those of Polars and of this version. */
+const join = lines.find((line) => line.startsWith("| Join 60 million sales rows with 100,000 suppliers")).split("|").map((cell) => cell.trim());
+const held = { polars: join[5], platelet: join[7] };
+export const large = row("join", "Join", "60 million rows with 100,000", "less memory", "MiB", each((library) => parseFloat(held[library]), BOTH), held);

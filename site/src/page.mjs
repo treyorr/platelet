@@ -1,5 +1,5 @@
 import { FAR, settle } from "./crowd.mjs";
-import { LIBRARIES, NAMES, claims, download, joined, mb } from "./data.mjs";
+import { LIBRARIES, NAMES, claims, download, large as joined, mb } from "./data.mjs";
 import { UNIT, engrave, grain, rod } from "./engrave.mjs";
 import { escape, highlight } from "./highlight.mjs";
 import { holding, holdingBack, picture, seated, sitting, tiny } from "./poses.mjs";
@@ -15,7 +15,8 @@ const PROMPT = `Use Platelet for DataFrames in this project. It is a small, fast
 3. Import it with: import platelet as pl
 
 Use only functions that the docs list.`;
-const DESCRIPTION = `DataFrames for Python. Reads like Polars. A ${mb(download.platelet)} download, and no dependencies.`;
+const WHAT = `Filter, join and summarize CSV and Parquet files. The code reads like Polars, the download is ${mb(download.platelet)}, and there is nothing else to install.`;
+const DESCRIPTION = `DataFrames for Python. ${WHAT}`;
 
 // ---- Cells
 
@@ -90,7 +91,7 @@ const fit = ({ library, text, share: part }) => {
 
 const race = ({ id, title, task, words, unit, times: n, bars }) => `
   <section class="race" aria-labelledby="${id}" data-unit="${unit}">
-    <div class="task"><h2 id="${id}">${title}</h2> <p>${task && `<span>${task}</span>`}</p></div>
+    <div class="task"><h3 id="${id}">${title}</h3> <p>${task && `<span>${task}</span>`}</p></div>
     <div class="lanes">${bars.map((bar) => `
       <p class="lane ${fit(bar)}" style="--v:${round(bar.share)}" data-x="${bar.x.toFixed(3)}"><i></i><span class="who">${NAMES[bar.library]}</span> <b>${bar.text}</b></p>`).join("")}
     </div>
@@ -136,26 +137,26 @@ export const page = ({ css, js, code, output, contract, rows, large }) => `<!doc
 </head>
 <body>
 <header>
-  <nav aria-label="Project"><a href="/docs/">Docs</a> <a href="${GITHUB}">GitHub</a> <a href="${PYPI}">PyPI</a></nav>
   <button type="button" id="sound" aria-pressed="false">Sound</button>
+  <nav aria-label="Project"><a href="/docs/">Docs</a> <a href="${GITHUB}">GitHub</a> <a href="${PYPI}">PyPI</a></nav>
 </header>
 <main>
   <section class="hero">
     <h1>Platelet</h1>
-    <div class="start">
+    <div class="intro">
       <p class="lede">DataFrames for Python.</p>
+      <p>${WHAT}</p>
+    </div>
+    <div class="start">
       ${command}
     </div>
-    <p class="small">Download size</p>
+    <p class="small">Download size, to scale</p>
     ${cells}
   </section>
-  <div class="races">${claims.map(race).join("\n")}
-  </div>
-  <p class="results"><a href="/docs/benchmarks/">Benchmarks</a> <a href="/docs/">Docs</a></p>
-
   <section class="pair" aria-labelledby="code">
     <div>
       <h2 id="code">Reads like Polars.</h2>
+      <p class="say">Total distance per city, for trips over 3 km.</p>
       <pre class="source"><code>${highlight(code.trimEnd())}</code></pre>
     </div>
     <div class="slip">
@@ -165,25 +166,39 @@ export const page = ({ css, js, code, output, contract, rows, large }) => `<!doc
     </div>
   </section>
 
+  <section class="proof" aria-labelledby="proof">
+    <h2 id="proof">Faster, in less memory.</h2>
+    <p class="say">22 analytics queries on 60 million sales rows, read from Parquet files.</p>
+  <div class="races">${claims.map(race).join("\n")}
+  </div>
+    <p class="more"><a href="/docs/benchmarks/">All benchmarks</a></p>
+  </section>
+
   <section class="pair contract" aria-labelledby="contract">
     <div>
       <h2 id="contract">Stops bad rows.</h2>
+      <p class="say">Say what a table should look like. Rows that don’t fit are set aside, with the reason.</p>
       <pre class="source"><code>${highlight(contract.replace(/^import .*\n+/, "").trimEnd())}</code></pre>
     </div>
     <div>
     <ol class="rows">
       ${rows.map(row).join("\n      ")}
     </ol>
-    <p class="after">A value that doesn’t parse rejects its row, not the whole job. Good and rejected rows go to separate files in one pass. <a href="/docs/contracts/">Data contracts</a></p>
+    <p class="more"><a href="/docs/contracts/">How data contracts work</a></p>
     </div>
   </section>
 
   <section class="pair" aria-labelledby="large">
     <div>
       <h2 id="large">Larger than memory.</h2>
+      <p class="say">What doesn’t fit in memory goes to disk. There is nothing to set up.</p>
       <pre class="source"><code>${highlight(large.replace(/^import .*\n+/, "").trimEnd())}</code></pre>
     </div>
-    <p class="after">Files are read in pieces. What doesn’t fit in memory goes to disk, and the result is the same. There is nothing to set up. Joining 60 million rows with 100,000 takes ${joined}. <a href="/docs/#larger-than-memory">How it works</a></p>
+    <div>
+      <div class="races">${race(joined)}
+      </div>
+      <p class="more"><a href="/docs/#larger-than-memory">How it works</a></p>
+    </div>
   </section>
 </main>
 ${ending}

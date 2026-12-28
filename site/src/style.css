@@ -11,7 +11,7 @@
 * { box-sizing: border-box; margin: 0; }
 body { position: relative; }
 main { max-width: 1120px; margin: 0 auto; padding-inline: var(--edge); overflow-x: clip; }
-h1, h2, .who, .less, .lede, .line { font-family: Gloock, Georgia, serif; font-weight: 400; line-height: 1; letter-spacing: -0.025em; }
+h1, h2, h3, .who, .less, .lede, .line { font-family: Gloock, Georgia, serif; font-weight: 400; line-height: 1; letter-spacing: -0.025em; }
 h2 { font-size: var(--big); }
 b { font-weight: 400; white-space: nowrap; }
 a, .run { color: inherit; text-decoration: underline; text-decoration-color: var(--crimson); text-decoration-thickness: 2px; text-underline-offset: 0.3em; }
@@ -29,9 +29,10 @@ svg { display: block; overflow: visible; }
 .red, .cell, .clot, .crowd, .cuts, .dots, .edge, .lane i, .paper, .row { forced-color-adjust: none; }
 
 header { position: absolute; z-index: 3; top: 10px; right: calc(max(0px, 50% - 560px) + var(--edge)); display: flex; gap: 28px; font-size: 14px; }
-nav { display: flex; gap: 28px; }
-nav a, .results a { display: flex; align-items: center; min-height: 44px; min-width: 44px; width: max-content; }
-#sound { display: none; min-width: 76px; min-height: 44px; text-align: right; }
+nav { display: flex; gap: 14px; margin-inline: -7px; }
+nav a, .more a { display: flex; align-items: center; min-height: 44px; width: max-content; }
+nav a { padding-inline: 7px; }  /* so that all gaps are alike, and each is large enough to press */
+#sound { display: none; min-height: 44px; }
 .js #sound { display: block; }
 #sound::after { content: " off" / ""; color: var(--ash); }
 #sound[aria-pressed="true"]::after { content: " on" / ""; color: inherit; }
@@ -47,9 +48,11 @@ nav a, .results a { display: flex; align-items: center; min-height: 44px; min-wi
 .agent .dots { fill: var(--bone); }
 .arm { position: absolute; inset: 0; width: 100%; height: 100%; fill: var(--bone); pointer-events: none; }
 
-/* The hero is a poster of 100 by 46 units. The red stands together at the left, and platelet alone. */
-.hero { --u: var(--c); --d: calc(23 * var(--u)); position: relative; height: calc(46 * var(--u)); }
+/* The hero is a poster of 100 by 60 units. The red stands together at the left, and platelet alone. */
+.hero { --u: var(--c); --d: calc(23 * var(--u)); position: relative; height: calc(60 * var(--u)); }
 h1 { position: absolute; left: 0; top: calc(1.6 * var(--u)); font-size: calc(9.4 * var(--u)); letter-spacing: -0.035em; }
+.intro { position: absolute; left: 0; top: calc(12.6 * var(--u)); width: 58ch; max-width: calc(58 * var(--u)); }
+.intro p + p { margin-top: calc(1.2 * var(--u)); }
 .start { position: absolute; z-index: 1; right: 0; top: calc(6.4 * var(--u)); width: calc(28 * var(--u)); }
 .lede { font-size: calc(2.67 * var(--u)); white-space: nowrap; }
 .cells { position: absolute; inset: auto 0 calc(2 * var(--u) + 21px); display: flex; align-items: flex-end; }
@@ -68,10 +71,11 @@ h1 { position: absolute; left: 0; top: calc(1.6 * var(--u)); font-size: calc(9.4
 .small { position: absolute; left: 0; bottom: 0; font-size: max(14px, 1.25 * var(--u)); }
 
 /* A bar runs from zero, and the longest one has the whole width of its column, which is 90 --r. */
-.races { --r: calc(0.3 * var(--c)); --h: calc(14 * var(--r)); --name: calc(9 * var(--r)); --digits: calc(24 * var(--r)); display: grid; grid-template-columns: repeat(3, calc(27 * var(--c))); justify-content: space-between; margin-top: var(--gap); }
+.races { --r: calc(0.3 * var(--c)); --h: calc(14 * var(--r)); --name: calc(9 * var(--r)); --digits: calc(24 * var(--r)); display: grid; grid-template-columns: repeat(3, calc(27 * var(--c))); justify-content: space-between; margin-top: calc(3 * var(--c)); }
+.pair .races { grid-template-columns: calc(27 * var(--c)); margin-top: 0; }
 .race { --rods: $RODS; display: grid; grid-row: span 3; grid-template-rows: subgrid; }  /* the bars of all three begin at one height */
 .task { display: grid; grid-template-columns: 1fr auto; align-items: center; align-content: start; }
-.race h2 { font-size: calc(9 * var(--r)); }
+.race h3 { font-size: calc(9 * var(--r)); }
 .task p { grid-column: 1 / -1; margin-top: calc(2 * var(--r)); color: var(--ash); font-size: 14px; }
 .run { grid-area: 1 / 2; min-height: 44px; margin-block: -10px; font-size: 14px; color: var(--bone); white-space: nowrap; }
 .run[aria-busy="true"] { color: var(--ash); text-decoration: none; }
@@ -92,7 +96,9 @@ h1 { position: absolute; left: 0; top: calc(1.6 * var(--u)); font-size: calc(9.4
 .times { display: flex; align-items: baseline; font-size: var(--digits); letter-spacing: -0.035em; }
 .times svg { height: 0.508em; margin-left: 0.005em; fill: currentColor; }
 .words { font-size: calc(6.4 * var(--r)); line-height: 1.08; white-space: nowrap; }
-.results { display: flex; gap: 28px; margin-top: calc(2 * var(--c)); }
+.proof { margin-top: var(--gap); }
+.say { margin-top: calc(1.2 * var(--c)); color: var(--ash); }
+.more { margin-top: var(--c); }
 
 /* The code, and beside it what it does. */
 .pair { display: grid; grid-template-columns: 1fr 1fr; align-items: center; column-gap: calc(5 * var(--c)); margin-top: var(--gap); }
@@ -115,9 +121,6 @@ h1 { position: absolute; left: 0; top: calc(1.6 * var(--u)); font-size: calc(9.4
 .whole .bad { translate: 0 0; }
 .whole .bad .row { background: var(--bone); color: var(--obsidian); }
 .whole .why { opacity: 0; }
-.after { display: flex; flex-wrap: wrap; align-items: center; column-gap: 2ch; color: var(--ash); }
-.rows + .after { margin-top: calc(1.6 * var(--c)); }
-.after a { display: flex; align-items: center; min-height: 44px; color: var(--bone); }
 
 /* The ending has the places of the video's last scene, which is 1920 by 1080 units. The crowd comes from beyond the edge of the page, so it grows with a window that is wider than that. */
 footer { --k: max(0.4px, var(--c) / 28, (50vw - 560px) / 1000); --left: max(0px, 50% - 560px); position: relative; height: calc(1080 * var(--k)); margin-top: calc(8 * var(--c) + 100 * var(--k) - 40px); overflow-x: clip; }
@@ -135,7 +138,9 @@ footer { --k: max(0.4px, var(--c) / 28, (50vw - 560px) / 1000); --left: max(0px,
   :root { --c: 1vw; --gap: calc(16 * var(--c)); --big: calc(8.4 * var(--c)); --mono: clamp(15px, 2.2vw, 18px); }
 
   .hero { --u: var(--c); --d: calc(34 * var(--u)); display: flex; flex-direction: column; height: auto; padding-top: 56px; }
-  h1, .start, .cells, .small { position: static; }
+  h1, .intro, .start, .cells, .small { position: static; }
+  .intro { width: auto; max-width: none; margin-top: calc(3 * var(--u)); }
+  .intro p + p { margin-top: calc(2.4 * var(--u)); }
   h1 { font-size: calc(20 * var(--u)); }
   .start { width: auto; margin-top: calc(3 * var(--u)); }
   .lede { font-size: calc(6.4 * var(--u)); }
@@ -147,13 +152,16 @@ footer { --k: max(0.4px, var(--c) / 28, (50vw - 560px) / 1000); --left: max(0px,
   .small { margin-top: calc(6 * var(--u)); font-size: inherit; }
 
   .races { --r: var(--c); --h: calc(10.5 * var(--c)); --name: calc(7.4 * var(--c)); --digits: calc(17 * var(--c)); grid-template-columns: 1fr; row-gap: calc(11 * var(--c)); }
-  .race h2 { font-size: calc(7 * var(--c)); }
+  .race h3 { font-size: calc(7 * var(--c)); }
   .race { grid-row: auto; grid-template-rows: none; }
   .task p { font-size: inherit; }
   .lane b { font-size: max(14px, 2.6 * var(--c)); }
   .less { padding-top: calc(3 * var(--c)); }
   .words { font-size: calc(5 * var(--c)); }
-  .results { margin-top: calc(5 * var(--c)); }
+  .say { margin-top: calc(2.4 * var(--c)); }
+  .races { margin-top: calc(7 * var(--c)); }
+  .pair .races { grid-template-columns: 1fr; }
+  .more { margin-top: calc(3 * var(--c)); }
 
   .pair { grid-template-columns: 1fr; row-gap: calc(6 * var(--c)); }
   .source { margin-top: calc(5 * var(--c)); font-size: calc(3.6 * var(--c)); line-height: 1.65; }
@@ -166,7 +174,6 @@ footer { --k: max(0.4px, var(--c) / 28, (50vw - 560px) / 1000); --left: max(0px,
   .contract .source { font-size: calc(3.4 * var(--c)); }
   .rows { --wide: calc(58 * var(--c)); --aside: calc(32 * var(--c)); --h: calc(8.6 * var(--c)); font-size: calc(3.7 * var(--c)); }
   .rows li + li { margin-top: calc(1.2 * var(--c)); }
-  .rows + .after { margin-top: calc(4 * var(--c)); }
   .row { grid-template-columns: 3.5ch 1fr auto; padding-inline: calc(3 * var(--c)); }
   /* The reason stands under its row. */
   .rows .bad { display: grid; grid-template-rows: var(--h) auto; gap: calc(1.4 * var(--c)); width: var(--wide); height: auto; padding-bottom: calc(1.4 * var(--c)); }
