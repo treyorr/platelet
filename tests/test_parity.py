@@ -1,11 +1,11 @@
 """Every case runs on Polars first, to prove the reference sound, and then on platelet.
 
     python tests/run.py               all of it, in four processes; takes pytest's options
-    pytest tests --add-must-pass      add what platelet passes now to must_pass.txt, where a skip is a failure
-    pytest tests                      a feature platelet lacks is skipped, and listed at the end
-    pytest tests --strict-platelet    ... or fails
     python tests/mutate.py            does the suite notice bugs planted in the engine?
     pytest tests -k fuzz --fuzz 5000 --fuzz-seed 1000
+
+A test that stops at a missing feature fails unless its id is in tests/not_yet.txt, where it is skipped.
+That list only shrinks; an id that passes or no longer exists is an error.
 """
 
 import functools

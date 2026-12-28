@@ -33,7 +33,15 @@ pub fn Queue.take(q: Queue) -> Option<u64> needs { Caller } {
     .None
 }
 /// How many workers to start.
-pub fn Queue.width(q: Queue) -> u64 needs { std.tasks.Tasks } { std.num.max(std.num.min(std.tasks.Tasks.width(), q.n), 1) }
+pub fn Queue.width(q: Queue) -> u64 needs { std.tasks.Tasks, Caller } { q.width_for(0) }
+/// The same where each needs about so many bytes.
+pub fn Queue.width_for(q: Queue, bytes: u64) -> u64 needs { std.tasks.Tasks, Caller } { std.num.max(std.num.min(hands(bytes), q.n), 1) }
+/// How many workers there may be that need about so many bytes each. If there is little memory it is fewer than there are threads, so that all of what
+/// they are working on fits: that can't go to the spill file.
+pub fn hands(bytes: u64) -> u64 needs { std.tasks.Tasks, Caller } {
+    std.num.clamp(Caller.budget() / std.num.max(bytes, LOAD), 1, std.num.max(std.tasks.Tasks.width(), 1))
+}
+const LOAD: u64 = 16777216
 
 /// What one worker made, by number:
 /// `while q.take() is .Some(i) { lot.put(q, i, try work(i)) }`
@@ -112,6 +120,8 @@ pub trait Sink<W, P> {
     /// `expected` guesses from the input alone how many rows the whole unit will bring.
     fn take(s: Self, mut w: W, lanes: [Lane], n: u64, expected: u64) fails { Error };
     fn close(s: Self, mut w: W) -> P from {} fails { Error };
+    /// Names the large buffers of what `close` answered. Nobody writes to them any more.
+    fn finished(s: Self, p: P, tell: (Buffer) -> ()) {}
     /// What a worker has kept to itself, once it gets no more units.
     fn rest(s: Self, mut w: W) -> Option<P> from {} { .None }
 }
@@ -141,5 +151,8 @@ impl Sink<KeepWorker, Vec<Block>> for Keep {
     fn close(s: Keep, mut w: KeepWorker) -> Vec<Block> fails { Error } {
         w.finish()
         std.mem.take(mut w.full)
+    }
+    fn finished(s: Keep, p: Vec<Block>, tell: (Buffer) -> ()) {
+        for b in p { b.buffers(tell) }
     }
 }

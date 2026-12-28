@@ -10,7 +10,6 @@ counted. This compares times only: bench/pdsh.py --check-only and the test suite
 """
 
 import argparse
-import importlib.util
 import json
 import os
 import shutil
@@ -18,17 +17,8 @@ import statistics
 import subprocess
 import sys
 import time
-from pathlib import Path
 
-ROOT = Path(__file__).parent.parent
-KEPT = ROOT / ".cache" / "engines"
-
-
-def module(name):
-    spec = importlib.util.spec_from_file_location(f"bench_{name}", ROOT / "bench" / f"{name}.py")
-    found = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(found)
-    return found
+from common import KEPT, ROOT, module
 
 
 def serve(build, query, scale, runs):

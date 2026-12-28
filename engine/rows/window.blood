@@ -24,7 +24,7 @@ fn Grouping.group_at(g: Grouping, at: u64) -> u64 {
 
 /// Results for some rows, in the order of the units that these are in: `ends` says where each unit ends. `rows` count from its start.
 struct Loose { rows: Vec<u32>, words: Vec<u64>, valid: Vec<u8>, ends: Vec<u32> }
-fn loose(rows: [u32], words: [u64], valid: [u8], units: u64) -> Loose requires rows.len == words.len {
+fn loose(rows: [u32], words: [u64], valid: [u8], units: u64) -> Loose needs { base.Caller } requires rows.len == words.len {
     let next: Vec<u32> = Vec.filled(units, 0)
     for r in rows { next[r.to_u64() / base.UNIT] += 1 }
     let ends = starts(mut next)
@@ -37,6 +37,9 @@ fn loose(rows: [u32], words: [u64], valid: [u8], units: u64) -> Loose requires r
         out.words[k] = words[i]
         if valid.len() > 0 { out.valid[k] = valid[i] }
     }
+    base.rest(.Rows(out.rows))
+    base.rest(.Words(out.words))
+    base.rest(.Bytes(out.valid))
     out
 }
 fn units_of(rows: u64) -> u64 { (rows + base.UNIT - 1) / base.UNIT }
@@ -56,7 +59,9 @@ fn home_worker(parts: [Loose], ty: base.Type, rows: u64, q: base.Queue) -> base.
             c.put(p.words.view_of()[a..b], p.rows.view_of()[a..b])
             if p.valid.len() > 0 { for i in a..b { if p.valid[i] == 0 { c.set_null(p.rows[i].to_u64()) } } }
         }
-        out.put(q, u, .Ok(base.Block { rows: n, cols: [move c] }))
+        let b = base.Block { rows: n, cols: [move c] }
+        b.rest()
+        out.put(q, u, .Ok(move b))
     }
     out
 }
@@ -202,7 +207,9 @@ fn quantile_worker(q: f64, by: By, to: base.Type, g: Grouping, stacks: [Stack], 
         }
         c.put(words, at)
         for i in none { c.set_null(i) }
-        out.put(units, b, .Ok(base.Block { rows: n, cols: [move c] }))
+        let made = base.Block { rows: n, cols: [move c] }
+        made.rest()
+        out.put(units, b, .Ok(move made))
     }
     out
 }

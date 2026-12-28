@@ -239,6 +239,21 @@ column("str/to_date inferred, day first", lambda pl, c: c("a").str.to_date(), ta
 column("str/to_date inferred, mixed", lambda pl, c: c("a").str.to_date(), tables={"a": ["2024-02-29", "31.12.1969", None]},
        polars_raises=("InvalidOperationError",), diverges="date-inference", expect=exactly(z=[dt.date(2024, 2, 29), dt.date(1969, 12, 31), None]))
 
+STAMPS = ["2024-02-29 13:04:05", "1969-12-31T23:59:59.999999", "2024-01-02 03:04", "2024-01-02", "2024-01-02 03:04:05.123456789", None]
+column("str/to_datetime inferred", lambda pl, c: c("a").str.to_datetime(), tables={"a": STAMPS})
+for name, format, values in [
+    ("with a format", "%d/%m/%Y %H:%M", ["29/02/2024 13:04", "1/12/1969 3:4", None]),
+    ("with fractions", "%Y-%m-%d %H:%M:%S%.f", ["2024-01-02 03:04:05.5", "2024-01-02 03:04:05", "2024-01-02 03:04:05.123456789"]),
+    ("with %f", "%Y%m%d %H%M%S %f", ["20240102 030405 500000000", "20240102 030405 1"]),
+    ("date alone", "%d.%m.%Y", ["02.01.2024", None]),
+]:
+    column(f"str/to_datetime {name}", lambda pl, c, f=format: c("a").str.to_datetime(f), tables={"a": values})
+for name, method, values in [
+    ("to_date", "to_date", ["2024-02-29", "x", "2023-02-29", None]),
+    ("to_datetime", "to_datetime", ["2024-02-29 01:02:03", "x", "2023-02-29 00:00:00", None]),
+]:
+    column(f"str/{name} not strict", lambda pl, c, m=method: getattr(c("a").str, m)("%Y-%m-%d %H:%M:%S" if m == "to_datetime" else "%Y-%m-%d", strict=False), tables={"a": values})
+
 for part in ["year", "month", "day", "weekday"]:
     column(f"dt/{part} of date", lambda pl, c, p=part: getattr(c("d").dt, p)())
 for part in ["year", "month", "day", "weekday", "hour"]:

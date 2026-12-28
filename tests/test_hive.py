@@ -250,6 +250,12 @@ def test_links_are_followed(sales, tmp_path):
     assert pl.scan_parquet(tmp_path / "all").select("year").unique().rows() == [(7,)]
 
 
+def test_a_link_that_leads_back_up_is_an_error(sales):
+    os.symlink(sales, sales / "year=2024" / "month=09")
+    with pytest.raises(OSError, match="month=09"):
+        pl.scan_parquet(sales)
+
+
 def test_a_folder_holds_only_parquet(sales):
     (sales / "README.md").write_text("notes")
     with pytest.raises(pl.ParseError, match="README.md is not a Parquet file"):
@@ -312,8 +318,9 @@ def test_wrong_arguments(sales):
     for bad in ([("year", pl.Int64)], "year", 5):
         with pytest.raises(TypeError, match="hive_schema"):
             pl.scan_parquet(sales, hive_schema=bad)
-    with pytest.raises(TypeError, match="Int65"):
-        pl.scan_parquet(sales, hive_schema={"year": "Int65"})
+    for bad in ("Int65", None):
+        with pytest.raises(TypeError, match=str(bad)):
+            pl.scan_parquet(sales, hive_schema={"year": bad})
     with pytest.raises(pl.UnsupportedError, match="year"):
         pl.scan_parquet(sales, hive_schema={"year": pl.Duration})
     with pytest.raises(pl.ColumnNotFoundError, match="partitions: none"):

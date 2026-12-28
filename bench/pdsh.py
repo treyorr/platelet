@@ -40,7 +40,8 @@ import time
 from pathlib import Path
 from types import ModuleType
 
-ROOT = Path(__file__).parent.parent
+from common import ROOT, library
+
 _spec = importlib.util.spec_from_file_location("bench_run", ROOT / "bench" / "run.py")
 run = importlib.util.module_from_spec(_spec)  # by path: tests/ has a run.py too
 _spec.loader.exec_module(run)  # it puts tests/ and bench/ on the path
@@ -178,16 +179,6 @@ def modules(**replaced):
         for n in ours():
             del sys.modules[n]
         sys.modules.update(before)
-
-
-def library(name):
-    if name == "platelet":
-        from harness import import_platelet
-
-        return import_platelet()
-    import polars
-
-    return polars
 
 
 def queries(pl, sf):

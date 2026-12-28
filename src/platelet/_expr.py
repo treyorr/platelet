@@ -401,9 +401,15 @@ class Text:
         """The number of characters, that is, Unicode code points."""
         return self._of._then("str.len_chars")
 
-    def to_date(self, format: str | None = None) -> Expr:
-        """The text read as a date, such as `"%d/%m/%Y"`; without a format, as one of the usual ones."""
-        return self._of._then("str.to_date", options=[None if format is None else a_text("to_date", format)])
+    def to_date(self, format: str | None = None, *, strict: bool = True) -> Expr:
+        """The text read as a date, such as `"%d/%m/%Y"`; without a format, as one of the usual ones. One that isn't a date raises, or becomes null if
+        `strict` is False."""
+        return self._of._then("str.to_date", options=[None if format is None else a_text("to_date", format), a_flag("strict", strict)])
+
+    def to_datetime(self, format: str | None = None, *, strict: bool = True) -> Expr:
+        """The text read as a `Datetime` without a time zone, such as `"%d/%m/%Y %H:%M"`; without a format, as `2024-01-02 03:04:05`, with a space or a
+        `T`, up to nine digits of a second, without the seconds, or the date alone. One that isn't a time raises, or becomes null if `strict` is False."""
+        return self._of._then("str.to_datetime", options=[None if format is None else a_text("to_datetime", format), a_flag("strict", strict)])
 
 
 class Time:

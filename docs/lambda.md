@@ -1,17 +1,17 @@
-# platelet on AWS Lambda
+# Platelet on AWS Lambda
 
-platelet is small: about 2 MB to download, 4.5 MB installed, 2 to 3 ms to import, and no dependencies. These were
+Platelet is small: about 2 MB to download, 4.5 MB installed, 2 to 3 ms to import, and no dependencies. These were
 [measured on macOS arm64](benchmarks.md#size-and-import). It goes straight into a `.zip` deployment package. It needs no layer and no container image.
 
 ## Runtime and processor
 
-Use the `python3.12` runtime or a newer one. They run on Amazon Linux 2023, and platelet needs glibc 2.28 or later.
+Use the `python3.12` runtime or a newer one. They run on Amazon Linux 2023, and Platelet needs glibc 2.28 or later.
 
-**Python 3.10 and 3.11 don't work.** Those runtimes run on Amazon Linux 2, which has glibc 2.26. The platelet wheel doesn't install there.
+**Python 3.10 and 3.11 don't work.** Those runtimes run on Amazon Linux 2, which has glibc 2.26. The Platelet wheel doesn't install there.
 
 Both architectures work:
 
-- `arm64`: Graviton2 or later, which has the Armv8.2 dot product that platelet needs.
+- `arm64`: Graviton2 or later, which has the Armv8.2 dot product that Platelet needs.
 - `x86_64`: needs x86-64-v3, which means AVX2.
 
 ## Build the package
@@ -24,7 +24,7 @@ pip install \
   --implementation cp --python-version 3.13 \
   --only-binary=:all: \
   --target package \
-  "platelet>=0.4.0"
+  "platelet>=0.5.0"
 
 cp lambda_function.py package/
 cd package && zip -r ../function.zip .
@@ -38,7 +38,7 @@ Keep the `>=`: without it, pip can install the empty placeholder 0.0.1a0 where n
 
 ## An object in memory
 
-Most events touch a few megabytes. Read the object and pass its bytes to `scan_parquet`. platelet reads them in place, without a copy.
+Most events touch a few megabytes. Read the object and pass its bytes to `scan_parquet`. Platelet reads them in place, without a copy.
 
 This handler runs when an object arrives in S3. It totals sales for each store and writes the result back.
 
@@ -106,18 +106,18 @@ def daily(event, context):
 
 The files must have the same columns. If no object matches the prefix, the scan raises `FileNotFoundError`.
 
-`/tmp` holds 512 MB by default, and can be set up to 10,240 MB. Joins, sorts and group-bys with very many groups hold their rows in memory, and
-platelet doesn't spill to disk. `explain()` says which steps hold rows.
+`/tmp` holds 512 MB by default, and can be set up to 10,240 MB. The files that you download need room there, and so does what a query
+can't hold in memory: sorts, joins and group-bys with very many groups write that to `/tmp`. It may be several times the size of the Parquet files. `explain()` says what each step holds.
 
 ## Memory and CPU
 
-Lambda gives a function CPU power in proportion to its memory. At 1,769 MB it has the equivalent of one vCPU. platelet uses all the threads it is
+Lambda gives a function CPU power in proportion to its memory. At 1,769 MB it has the equivalent of one vCPU. Platelet uses all the threads it is
 given, so more memory can also make a query faster. Memory can be set from 128 MB to 10,240 MB. Bytes that you read from S3 count against it, along
 with what the query needs. Measure with your own data.
 
 When a function runs out of memory, Lambda stops it without a Python error. To get one, set a limit below the function's memory. For 2,048 MB, set the
-environment variable `PLATELET_MEMORY_LIMIT` to `1600000000`. A query that needs more then raises `pl.MemoryLimitError`, and the next event finds a
-process that still works.
+environment variable `PLATELET_MEMORY_LIMIT` to `1600000000`. Queries then write to `/tmp` what doesn't fit. One that still needs more raises
+`pl.MemoryLimitError`, and the next event finds a process that still works.
 
 ## Errors
 

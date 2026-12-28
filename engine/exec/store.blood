@@ -5,8 +5,8 @@ namespace exec
 /// checked stays empty, and `held` says whether an expression needed all rows in memory.
 struct Store { dry: bool, held: bool, frames: [Given], given: [base.ColumnView], tables: Vec<base.Table>, picks: Vec<Vec<u32>>, indexes: Vec<Index>, shared: Vec<Shared>, ready: Vec<Ready>, numbered: u64, log: Log, counts: Vec<u64> }
 /// Which keys a side of a join has, or the row of each: by words, or by texts. The other list is empty. `share` guesses how many of the keys
-/// that there may be it has.
-struct Index { types: Vec<base.Type>, nulls_equal: bool, words: Vec<rows.Lookup<u64>>, texts: Vec<rows.Lookup<base.View>>, share: f64 }
+/// that there may be it has. If there are `ranges`, several integers are one word, as `rows.seek_fused` makes them.
+struct Index { types: Vec<base.Type>, nulls_equal: bool, ranges: Vec<(u64, u64)>, words: Vec<rows.Lookup<u64>>, texts: Vec<rows.Lookup<base.View>>, share: f64 }
 
 fn Store.new(dry: bool, frames: [Given], given: [base.ColumnView]) -> Store from { frames, given } { Store { dry, held: false, frames, given, tables: [], picks: [[]], indexes: [], shared: [], ready: [], numbered: 0, log: Log.new(false), counts: [] } }
 
@@ -23,6 +23,15 @@ pub struct Rel { pub rows: u64, pub parts: Vec<Part>, pub cols: Vec<base.Spot> }
 
 fn Rel.none() -> Rel { Rel { rows: 0, parts: [], cols: [] } }
 
+/// How large a column of a part is.
+fn Store.bytes_of(st: Store, p: Part, column: u64) -> u64 {
+    let bytes: u64 = 0
+    for b in 0..p.rows.len() {
+        let c = piece_view(st, p.pieces[b * p.width + column], p.rows[b])
+        bytes += p.rows[b] * c.ty.width() + c.heap.len()
+    }
+    bytes
+}
 fn piece_view(st: Store, p: Piece, rows: u64) -> base.ColumnView from { st } {
     let v = if p.owner == GIVEN { st.given[p.at] } else { column_view(st.tables[p.owner], p.at) }
     let w = v.ty.width()
@@ -57,13 +66,15 @@ fn Store.size(st: Store, i: u64) -> u64 {
 }
 
 /// Keeps a list of rows, and answers its number.
-fn Store.list(mut st: Store, move list: Vec<u32>) -> u64 {
+fn Store.list(mut st: Store, move list: Vec<u32>) -> u64 needs { base.Caller } {
+    base.rest(.Rows(list))
     st.picks.push(move list)
     st.picks.len() - 1
 }
 
 /// Keeps a table, and answers all of it.
-fn Store.add(mut st: Store, move t: base.Table) -> Part {
+fn Store.add(mut st: Store, move t: base.Table) -> Part needs { base.Caller } {
+    for b in t.blocks { b.rest() }
     // Columns must have a type even where there are no rows.
     if t.blocks.len() == 0 { t.blocks.push(base.Block { rows: 0, cols: [base.Column.new(f.ty) for f in t.fields] }) }
     let width = t.fields.len()
@@ -71,6 +82,45 @@ fn Store.add(mut st: Store, move t: base.Table) -> Part {
     let p = Part { width, rows: [b.rows for b in t.blocks], pieces: [Piece { owner, at: i, from: 0 } for i in 0..width * t.blocks.len()], picked: .None }
     st.tables.push(move t)
     p
+}
+/// How many tables, lists of rows and indexes there are.
+@derive(Copy)
+struct Mark { tables: u64, picks: u64, indexes: u64 }
+fn Store.mark(st: Store) -> Mark { Mark { tables: st.tables.len(), picks: st.picks.len(), indexes: st.indexes.len() } }
+/// Frees what has been added since then, unless `f` or a flow that waits in the store still reads it. Numbers stay as they are. Between two steps of a plan nobody else
+/// has anything that is newer than the plan's begin.
+@inline(never)
+fn Store.release(mut st: Store, since: Mark, f: Flow) {
+    if st.dry { return }
+    let used = Used { since, tables: [false for _ in since.tables..st.tables.len()], picks: [false for _ in since.picks..st.picks.len()], indexes: [false for _ in since.indexes..st.indexes.len()] }
+    used.flow(f)
+    for x in st.ready { used.flow(x.flow) }
+    for x in st.shared { used.flow(x.flow) }
+    for i in 0..used.tables.len() { if !used.tables[i] { st.tables[since.tables + i].blocks = [] } }
+    for i in 0..used.picks.len() { if !used.picks[i] { st.picks[since.picks + i] = [] } }
+    for i in 0..used.indexes.len() {
+        if used.indexes[i] { continue }
+        st.indexes[since.indexes + i].words = []
+        st.indexes[since.indexes + i].texts = []
+    }
+}
+struct Used { since: Mark, tables: Vec<bool>, picks: Vec<bool>, indexes: Vec<bool> }
+fn Used.flow(mut u: Used, f: Flow) {
+    u.parts(f.rel.parts)
+    u.parts(f.beside)
+    for p in f.file.paths { u.parts(p.rel.parts) }
+    for n in f.numbers { if n.list >= u.since.picks { u.picks[n.list - u.since.picks] = true } }
+    // Operations that nothing asks for any more never run.
+    let roots: Vec<u64> = f.tests.clone()
+    for o in f.ops { if o != DEAD { roots.push(o) } }
+    let runs = f.prog.reach(roots)
+    for i in 0..runs.len() { if runs[i] { if f.prog.ops[i].act is .Seek { index, .. } { if index >= u.since.indexes { u.indexes[index - u.since.indexes] = true } } } }
+}
+fn Used.parts(mut u: Used, parts: [Part]) {
+    for p in parts {
+        for x in p.pieces { if x.owner != GIVEN && x.owner >= u.since.tables { u.tables[x.owner - u.since.tables] = true } }
+        if p.picked is .Some(i) { if i >= u.since.picks { u.picks[i - u.since.picks] = true } }
+    }
 }
 fn Part.count(p: Part) -> u64 {
     let n: u64 = 0
@@ -80,7 +130,7 @@ fn Part.count(p: Part) -> u64 {
 fn Rel.of(move p: Part) -> Rel { Rel { rows: p.count(), cols: [base.Spot { shelf: 0, column: i } for i in 0..p.width], parts: [move p] } }
 
 /// Rows `from..from + n`, which exist.
-fn Rel.slice(mut r: Rel, mut st: Store, from: u64, n: u64) {
+fn Rel.slice(mut r: Rel, mut st: Store, from: u64, n: u64) needs { base.Caller } {
     if n == r.rows { return }
     let known: Vec<(u64, u64)> = []      // lists that were cut already
     for p in mut r.parts {
@@ -89,9 +139,9 @@ fn Rel.slice(mut r: Rel, mut st: Store, from: u64, n: u64) {
             for k in known { if k.0 == i { done = .Some(k.1) } }
             if done is .None {
                 let list = st.picks[i].view_of()[from..from + n].to_vec()
-                st.picks.push(move list)
-                known.push((i, st.picks.len() - 1))
-                done = .Some(st.picks.len() - 1)
+                let k = st.list(move list)
+                known.push((i, k))
+                done = .Some(k)
             }
             p.picked = done
             continue
@@ -124,7 +174,7 @@ fn pick_through(picks: [u32], list: [u32], mut out: [u32]) requires list.len == 
 }
 
 /// The rows that a list names, in its order.
-fn Rel.pick(mut r: Rel, mut st: Store, move list: Vec<u32>) needs { std.tasks.Tasks } {
+fn Rel.pick(mut r: Rel, mut st: Store, move list: Vec<u32>) needs { std.tasks.Tasks, base.Caller } {
     r.rows = list.len()
     let known: Vec<(u64, u64)> = []
     let fresh = false
@@ -135,9 +185,9 @@ fn Rel.pick(mut r: Rel, mut st: Store, move list: Vec<u32>) needs { std.tasks.Ta
             if done is .None {
                 let through: Vec<u32> = Vec.filled(list.len(), 0)
                 std.tasks.par_for_chunks_mut(mut through.view_of_mut(), PICKS) { k, mut out => pick_through(st.picks[i], list.view_of()[k * PICKS..k * PICKS + out.len()], mut out) }
-                st.picks.push(move through)
-                known.push((i, st.picks.len() - 1))
-                done = .Some(st.picks.len() - 1)
+                let k = st.list(move through)
+                known.push((i, k))
+                done = .Some(k)
             }
             p.picked = done
         } else {
@@ -147,8 +197,8 @@ fn Rel.pick(mut r: Rel, mut st: Store, move list: Vec<u32>) needs { std.tasks.Ta
         }
     }
     if !fresh { return }
-    st.picks.push(move list)
-    for p in mut r.parts { if p.picked is .Some(i) { if i == DEAD { p.picked = .Some(st.picks.len() - 1) } } }
+    let k = st.list(move list)
+    for p in mut r.parts { if p.picked is .Some(i) { if i == DEAD { p.picked = .Some(k) } } }
 }
 
 /// A value of one row, for constants: a word, a text, and whether it is null.

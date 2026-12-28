@@ -1,16 +1,16 @@
 # Benchmarks
 
-platelet is faster than Polars in all 25 queries, and faster than pandas in all 18 that have a pandas version.
+Platelet is faster than Polars in all 25 queries, and faster than pandas in all 18 that have a pandas version.
 
 The 25 queries are scans, filters, group-bys, single joins and sorts on generated data, one or two tables at a time, on one Apple M4. Queries that
-join many tables have [a section of their own](#pds-h-queries-that-join-many-tables), where it is faster in all 22, and so does [writing files](#writing-files). Taken one
+join many tables have [a section of their own](#22-analytics-queries-on-60-million-sales-rows), where it is faster in all 22, and so does [writing files](#writing-files). Taken one
 at a time, some [operators in memory](#single-operators-in-memory) are still faster in Polars. Nothing here was measured on Linux.
 
 Against pandas 3.1.2 and Polars 2.2.0 with its streaming engine, on an Apple M4 with 10 cores and 16 GB, macOS 27, Python 3.13, 10 threads each. A time is the
 median of 25 warm runs, five in each of five fresh processes that took turns, one process at a time. Memory is the most that the process ever held, its input
 included. The pandas queries are the fastest spelling we found for each, and seven queries have none.
 
-| 10 million rows | pandas | Polars | platelet | vs. pandas | vs. Polars | pandas, peak | Polars, peak | platelet, peak |
+| 10 million rows | pandas | Polars | Platelet | vs. pandas | vs. Polars | pandas, peak | Polars, peak | Platelet, peak |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|
 | Parquet: filter, group by 1,000 integers | 47.0 ms | 13.6 ms | 6.6 ms | 7.2x | 2.08x | 686 MiB | 469 MiB | 136 MiB |
 | … by 100 strings | 38.0 ms | 15.2 ms | 6.0 ms | 6.3x | 2.53x | 556 MiB | 446 MiB | 132 MiB |
@@ -40,64 +40,130 @@ included. The pandas queries are the fastest spelling we found for each, and sev
 
 ## What to know about these numbers
 
-- platelet takes half as long as Polars in the geometric mean. Its lead is smallest when it filters a table in memory (1.18 times) and reads a file that Polars wrote (1.24).
+- Platelet takes half as long as Polars in the geometric mean. Its lead is smallest when it filters a table in memory (1.18 times) and reads a file that Polars wrote (1.24).
 - Polars is ahead in the first run of a new process in two queries, j1 and j2, by 1% and 3%.
-- Queries on files take platelet 12% to 63% of the memory that Polars takes, and 6% to 47% of what pandas takes.
-- Data that is in memory already is another matter. There platelet takes 66% to 101% of the memory of Polars, and up to 26% more than pandas.
-- q10 and j5 need more memory than this machine had free, so their times vary. Of 25 runs of q10 Polars took 255 ms in the fastest and 598 in the slowest, and platelet 88 and 195: by the
-  fastest, platelet leads by 2.9 times and not by 3.9. The slowest run of j5 took 515 ms on platelet and 428 ms on Polars.
+- Queries on files take Platelet 12% to 63% of the memory that Polars takes, and 6% to 47% of what pandas takes.
+- Data that is in memory already is another matter. There Platelet takes 66% to 101% of the memory of Polars, and up to 26% more than pandas.
+- q10 and j5 need more memory than this machine had free, so their times vary. Of 25 runs of q10 Polars took 255 ms in the fastest and 598 in the slowest, and Platelet 88 and 195: by the
+  fastest, Platelet leads by 2.9 times and not by 3.9. The slowest run of j5 took 515 ms on Platelet and 428 ms on Polars.
 - pandas runs most of these queries on one thread. It reads the CSV file with `engine="pyarrow"`, which is its fastest; its C engine takes about five times
   as long and less than half the memory.
 - The joins and q10 need several gigabytes. When another process held gigabytes too, and this machine began to swap, joins that write most of their
-  rows took platelet about twice as long as Polars.
+  rows took Platelet about twice as long as Polars.
 - Polars computes the median in q6 outside its streaming engine.
 - It is one machine and one kind of data. The queries q1 to q10 and the joins are modelled on [db-benchmark](https://github.com/duckdblabs/db-benchmark).
 
-## PDS-H: queries that join many tables
+## 22 analytics queries on 60 million sales rows
 
-The 22 queries of the [Polars Decision Support benchmark](https://github.com/pola-rs/polars-benchmark), which derives from TPC-H, run on platelet as Polars'
-repository has them, with `platelet` imported for `polars`. Every result is compared with that of Polars, and at scale factor 1 with the published answers.
+Business questions about a wholesaler's orders, customers, parts and suppliers, such as revenue by region and year. Most join several of the eight tables. They are measured at two sizes:
 
-A ratio is platelet divided by Polars, so **more than 1 means that platelet is slower or takes more memory**. Scale factor 1 is 0.25 GB of Parquet, 10 is 2.6 GB.
-Memory is for scale factor 10. The last line has the sums of the times, and the geometric means of the peaks and of the ratios.
+| | Largest table | All tables | Parquet files | In benchmark terms |
+|---|--:|--:|--:|---|
+| Small | 6 million rows | 8.7 million rows | 0.25 GB | scale factor 1 |
+| Large | 60 million rows | 86.6 million rows | 2.6 GB | scale factor 10 |
 
-| | Polars, SF 1 | platelet | ratio | Polars, SF 10 | platelet | ratio | Polars, peak | platelet, peak | ratio |
+These are the queries of [PDS-H](https://github.com/pola-rs/polars-benchmark), the benchmark that Polars publishes, which derives from TPC-H. They run on Platelet as Polars'
+repository has them, with `platelet` imported for `polars`. Every result is compared with that of Polars, and at the small size with the published answers.
+
+A ratio is Platelet divided by Polars, so **more than 1 means that Platelet is slower or takes more memory**. Memory is for the large size. The last line has the sums of the times, and the geometric means of the peaks and of the ratios.
+
+| | Polars, 6M rows | Platelet | ratio | Polars, 60M rows | Platelet | ratio | Polars, peak | Platelet, peak | ratio |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| q1 | 41.7 ms | 22.6 ms | 0.54 | 392 ms | 204 ms | 0.52 | 1,350 MiB | 171 MiB | 0.13 |
-| q2 | 6.0 ms | 4.7 ms | 0.79 | 38 ms | 23 ms | 0.61 | 426 MiB | 141 MiB | 0.33 |
-| q3 | 26.6 ms | 20.0 ms | 0.75 | 250 ms | 169 ms | 0.68 | 838 MiB | 247 MiB | 0.29 |
-| q4 | 12.8 ms | 9.2 ms | 0.72 | 115 ms | 75 ms | 0.65 | 834 MiB | 180 MiB | 0.22 |
-| q5 | 26.0 ms | 22.1 ms | 0.85 | 292 ms | 201 ms | 0.69 | 916 MiB | 318 MiB | 0.35 |
-| q6 | 16.9 ms | 10.3 ms | 0.61 | 155 ms | 92 ms | 0.59 | 802 MiB | 130 MiB | 0.16 |
-| q7 | 29.1 ms | 21.4 ms | 0.74 | 313 ms | 196 ms | 0.63 | 986 MiB | 337 MiB | 0.34 |
-| q8 | 33.8 ms | 24.1 ms | 0.71 | 345 ms | 218 ms | 0.63 | 1,106 MiB | 207 MiB | 0.19 |
-| q9 | 41.3 ms | 33.9 ms | 0.82 | 424 ms | 317 ms | 0.75 | 1,188 MiB | 730 MiB | 0.61 |
-| q10 | 40.8 ms | 30.1 ms | 0.74 | 344 ms | 235 ms | 0.68 | 1,258 MiB | 763 MiB | 0.61 |
-| q11 | 6.7 ms | 3.1 ms | 0.46 | 47 ms | 20 ms | 0.44 | 751 MiB | 158 MiB | 0.21 |
-| q12 | 13.3 ms | 9.4 ms | 0.70 | 108 ms | 71 ms | 0.65 | 718 MiB | 167 MiB | 0.23 |
-| q13 | 29.8 ms | 17.8 ms | 0.60 | 294 ms | 139 ms | 0.47 | 1,297 MiB | 779 MiB | 0.60 |
-| q14 | 23.5 ms | 15.5 ms | 0.66 | 222 ms | 136 ms | 0.61 | 889 MiB | 255 MiB | 0.29 |
-| q15 | 17.9 ms | 13.7 ms | 0.76 | 205 ms | 148 ms | 0.72 | 947 MiB | 284 MiB | 0.30 |
-| q16 | 7.6 ms | 6.0 ms | 0.79 | 45 ms | 31 ms | 0.68 | 416 MiB | 236 MiB | 0.57 |
-| q17 | 17.9 ms | 11.6 ms | 0.65 | 153 ms | 96 ms | 0.63 | 811 MiB | 141 MiB | 0.17 |
-| q18 | 31.8 ms | 18.1 ms | 0.57 | 379 ms | 146 ms | 0.39 | 1,695 MiB | 642 MiB | 0.38 |
-| q19 | 24.9 ms | 18.2 ms | 0.73 | 227 ms | 157 ms | 0.69 | 836 MiB | 165 MiB | 0.20 |
-| q20 | 24.3 ms | 13.6 ms | 0.56 | 310 ms | 127 ms | 0.41 | 1,346 MiB | 189 MiB | 0.14 |
-| q21 | 36.1 ms | 23.7 ms | 0.66 | 477 ms | 242 ms | 0.51 | 1,298 MiB | 588 MiB | 0.45 |
-| q22 | 9.5 ms | 5.4 ms | 0.56 | 51 ms | 41 ms | 0.81 | 424 MiB | 202 MiB | 0.48 |
-| all | 519 ms | 354 ms | 0.67 | 5,186 ms | 3,085 ms | 0.60 | 901 MiB | 265 MiB | 0.29 |
+| q1 | 46.4 ms | 26.6 ms | 0.57 | 398 ms | 212 ms | 0.53 | 1,364 MiB | 173 MiB | 0.13 |
+| q2 | 6.4 ms | 5.0 ms | 0.79 | 38 ms | 23 ms | 0.61 | 421 MiB | 141 MiB | 0.34 |
+| q3 | 28.6 ms | 21.9 ms | 0.77 | 253 ms | 174 ms | 0.69 | 858 MiB | 247 MiB | 0.29 |
+| q4 | 14.4 ms | 9.9 ms | 0.69 | 118 ms | 78 ms | 0.66 | 825 MiB | 182 MiB | 0.22 |
+| q5 | 31.9 ms | 26.5 ms | 0.83 | 293 ms | 202 ms | 0.69 | 954 MiB | 302 MiB | 0.32 |
+| q6 | 20.7 ms | 12.3 ms | 0.59 | 155 ms | 93 ms | 0.60 | 810 MiB | 132 MiB | 0.16 |
+| q7 | 32.0 ms | 23.9 ms | 0.75 | 312 ms | 201 ms | 0.64 | 973 MiB | 339 MiB | 0.35 |
+| q8 | 39.1 ms | 26.4 ms | 0.68 | 388 ms | 263 ms | 0.68 | 1,059 MiB | 205 MiB | 0.19 |
+| q9 | 46.7 ms | 35.1 ms | 0.75 | 488 ms | 339 ms | 0.69 | 1,200 MiB | 626 MiB | 0.52 |
+| q10 | 44.2 ms | 33.7 ms | 0.76 | 353 ms | 246 ms | 0.70 | 1,290 MiB | 756 MiB | 0.59 |
+| q11 | 7.0 ms | 3.1 ms | 0.45 | 49 ms | 21 ms | 0.43 | 730 MiB | 155 MiB | 0.21 |
+| q12 | 14.2 ms | 10.2 ms | 0.72 | 114 ms | 76 ms | 0.67 | 706 MiB | 166 MiB | 0.24 |
+| q13 | 30.1 ms | 18.6 ms | 0.62 | 304 ms | 140 ms | 0.46 | 1,285 MiB | 783 MiB | 0.61 |
+| q14 | 24.7 ms | 16.3 ms | 0.66 | 223 ms | 142 ms | 0.64 | 910 MiB | 220 MiB | 0.24 |
+| q15 | 18.3 ms | 13.8 ms | 0.75 | 209 ms | 155 ms | 0.74 | 944 MiB | 287 MiB | 0.30 |
+| q16 | 7.8 ms | 6.0 ms | 0.78 | 46 ms | 30 ms | 0.65 | 418 MiB | 222 MiB | 0.53 |
+| q17 | 18.4 ms | 11.9 ms | 0.65 | 158 ms | 100 ms | 0.63 | 846 MiB | 143 MiB | 0.17 |
+| q18 | 33.5 ms | 18.6 ms | 0.56 | 367 ms | 148 ms | 0.40 | 1,628 MiB | 635 MiB | 0.39 |
+| q19 | 26.0 ms | 18.1 ms | 0.70 | 223 ms | 148 ms | 0.66 | 834 MiB | 188 MiB | 0.23 |
+| q20 | 25.4 ms | 13.7 ms | 0.54 | 289 ms | 132 ms | 0.46 | 1,405 MiB | 190 MiB | 0.14 |
+| q21 | 38.3 ms | 24.3 ms | 0.64 | 480 ms | 240 ms | 0.50 | 1,299 MiB | 501 MiB | 0.39 |
+| q22 | 9.6 ms | 5.5 ms | 0.58 | 55 ms | 41 ms | 0.73 | 411 MiB | 201 MiB | 0.49 |
+| all | 563 ms | 382 ms | 0.67 | 5,312 ms | 3,203 ms | 0.60 | 902 MiB | 260 MiB | 0.29 |
 
-- platelet is faster in all 22 queries at both scale factors, and takes less memory in each: less than a third at scale factor 10, in the geometric mean.
-- The closest are q22 and q9 at scale factor 10, and q5 and q9 at 1.
-- Same machine and versions as above. Medians of 15 warm runs, five in each of three fresh processes. The time includes the scan, and the files are in the page cache.
+- Platelet is faster in all 22 queries at both sizes, and takes less memory in each: less than a third at the large size, in the geometric mean.
+- The closest are q15 and q22 at the large size, and q5 and q2 at the small one.
+- Measured with version 0.5.0, on the same machine as above. Medians of 15 warm runs, five in each of three fresh processes. The time includes the scan, and the files are in the page cache.
 - These aren't TPC-H results, and can't be compared with any: the data and the rules differ.
+
+### With DuckDB and pandas
+
+The same queries at the large size, as the same repository has them for DuckDB 2.0.1 and pandas 3.1.2. DuckDB and pandas were stopped where they needed more than 8 GB, which Polars and Platelet stayed far below.
+**pandas ran out of memory in 9 of the 22.** Platelet is the fastest in all 22, and needs the least memory in all but q10, where DuckDB takes 625 MiB and Platelet 763.
+
+| 60 million sales rows | pandas | DuckDB | Polars | Platelet |
+|---|--:|--:|--:|--:|
+| Time of all 22 | failed 9 | 6.5 s | 5.3 s | 3.2 s |
+| Typical peak | failed 9 | 464 MiB | 902 MiB | 260 MiB |
+| Join, peak memory | 4,831 MiB | 167 MiB | 844 MiB | 78 MiB |
+
+| | pandas | DuckDB | Polars | Platelet |
+|---|--:|--:|--:|--:|
+| q1 | out of memory | 393 ms | 398 ms | 212 ms |
+| q2 | 887 ms | 74 ms | 38 ms | 23 ms |
+| q3 | 3,330 ms | 343 ms | 253 ms | 174 ms |
+| q4 | 1,564 ms | 143 ms | 118 ms | 78 ms |
+| q5 | out of memory | 318 ms | 293 ms | 202 ms |
+| q6 | 372 ms | 172 ms | 155 ms | 93 ms |
+| q7 | 5,506 ms | 345 ms | 312 ms | 201 ms |
+| q8 | out of memory | 399 ms | 388 ms | 263 ms |
+| q9 | out of memory | 696 ms | 488 ms | 339 ms |
+| q10 | out of memory | 367 ms | 353 ms | 246 ms |
+| q11 | 300 ms | 58 ms | 49 ms | 21 ms |
+| q12 | out of memory | 167 ms | 114 ms | 76 ms |
+| q13 | 3,196 ms | 452 ms | 304 ms | 140 ms |
+| q14 | out of memory | 282 ms | 223 ms | 142 ms |
+| q15 | 376 ms | 290 ms | 209 ms | 155 ms |
+| q16 | 527 ms | 82 ms | 46 ms | 30 ms |
+| q17 | 1,286 ms | 323 ms | 158 ms | 100 ms |
+| q18 | 2,168 ms | 421 ms | 367 ms | 148 ms |
+| q19 | out of memory | 310 ms | 223 ms | 148 ms |
+| q20 | 2,438 ms | 259 ms | 289 ms | 132 ms |
+| q21 | out of memory | 562 ms | 480 ms | 240 ms |
+| q22 | 217 ms | 74 ms | 55 ms | 41 ms |
+
+- The typical peak is the geometric mean of the 22. The join is the one of [New in 0.5.0](#new-in-050): 60 million sales rows with 100,000 suppliers.
+- With more memory pandas would finish more of them. It holds whole columns, though it is given only those that a query names, which the benchmark itself doesn't do.
+- At the small size all four finish all queries: pandas in 6.7 s, DuckDB in 0.71, Polars in 0.56 and Platelet in 0.38, with typical peaks of 1,083, 263, 331 and 153 MiB.
+- DuckDB has its default settings and returns an Arrow table. Its times are medians of 15 warm runs like the others, and those of pandas of two warm runs in one process.
+- In five queries pandas gets a `date` in place of a `Timestamp`, which pandas 3 refuses to compare with the dates of these files. At the small size all results were compared with the published answers.
+
+## New in 0.5.0
+
+Three tasks that 0.5.0 does better than 0.4.0, or that 0.4.0 couldn't do. The results of all three were compared.
+
+| | Polars | 0.4.0 | 0.5.0 | Polars, peak | 0.4.0, peak | 0.5.0, peak |
+|---|--:|--:|--:|--:|--:|--:|
+| Join 60 million sales rows with 100,000 suppliers, then group by country | 196 ms | 117 ms | 99 ms | 844 MiB | 1,780 MiB | 78 MiB |
+| `to_numpy()`, 10 million rows of 4 floats | 8 ms | 1,254 ms | 39 ms | 901 MiB | 2,483 MiB | 952 MiB |
+| Split a CSV file of 5 million orders, 1% with `N/A` for a price, into good and rejected rows | 91 ms | stops | 56 ms | 751 MiB | | 352 MiB |
+
+- **Polars is still more than four times faster in `to_numpy()`.**
+- Polars has no contracts. There the third task is a query written by hand: it reads all values as text, casts them, and writes two files. Unlike a contract, it gives no reasons.
+- Medians of five warm runs in one process for each, with `bench/tasks.py`.
+- Everything else takes as long as in 0.4.0: the ratio is 1.00 in the geometric mean of the 25 queries at the top, and 1.00 in that of the 22 at the small size.
+  The other tables on this page were measured with 0.2.0.
+
+When memory runs out, a query goes on from disk, and then the disk sets the pace. No time is given for that, as it varied by a factor of two between runs on this machine.
 
 ## Writing files
 
-The table `lineitem` of PDS-H at scale factor 1, six million rows, read from Parquet and written by `sink_parquet` or `sink_csv` as it is, or after a filter, a join or a group-by. The
+Six million sales rows with 16 columns, the largest table of the small size above, read from Parquet and written by `sink_parquet` or `sink_csv` as it is, or after a filter, a join or a group-by. The
 files go to a RAM disk, as the SSD of this machine is slower than either library and slows down when it gets warm. Medians of 15 warm runs, as above.
 
-| | Polars | platelet | ratio | peak memory, ratio | file, Polars | file, platelet |
+| | Polars | Platelet | ratio | peak memory, ratio | file, Polars | file, Platelet |
 |---|--:|--:|--:|--:|--:|--:|
 | Parquet copy, zstd | 293 ms | 234 ms | 0.80 | 0.74 | 160 MiB | 143 MiB |
 | Parquet copy, snappy | 203 ms | 180 ms | 0.89 | 0.70 | 223 MiB | 196 MiB |
@@ -117,11 +183,11 @@ files go to a RAM disk, as the SSD of this machine is slower than either library
 ## Single operators in memory
 
 The time of a query is mostly that of a few operators, which hides the others. These are 84 of them alone, on 20 million rows that are in memory already, medians of 15 warm runs.
-platelet takes 0.75 times as long as Polars in the geometric mean, but **Polars is faster in 38**. In 17 of those it is by 10% at most. It is
-furthest ahead in rolling extremes (3.3 times), medians and standard deviations of all rows (up to 2.6 and 2.1 times) and rounding (1.6 times), and in `first` and `last`, which take platelet 0.2 ms: that is the
+Platelet takes 0.75 times as long as Polars in the geometric mean, but **Polars is faster in 38**. In 17 of those it is by 10% at most. It is
+furthest ahead in rolling extremes (3.3 times), medians and standard deviations of all rows (up to 2.6 and 2.1 times) and rounding (1.6 times), and in `first` and `last`, which take Platelet 0.2 ms: that is the
 start of its threads.
 
-| 20 million rows | Polars | platelet | ratio |
+| 20 million rows | Polars | Platelet | ratio |
 |---|--:|--:|--:|
 | sum of integers | 1.6 ms | 1.5 ms | 1.00 |
 | sum of integers with nulls | 3.0 ms | 1.5 ms | 0.52 |
@@ -211,11 +277,11 @@ start of its threads.
 
 ## Size and import
 
-| | pandas | Polars | platelet |
-|---|--:|--:|--:|
-| Download | 17.1 MB | 46.6 MB | 2.1 MB |
-| Installed | 65.1 MB | 155.1 MB | 4.5 MB |
-| `import`, on top of starting Python | 209 ms | 77 ms | 3 ms |
+| | pandas | DuckDB | Polars | Platelet |
+|---|--:|--:|--:|--:|
+| Download | 17.1 MB | 18.0 MB | 46.6 MB | 2.1 MB |
+| Installed | 65.1 MB | 52.1 MB | 155.1 MB | 4.5 MB |
+| `import`, on top of starting Python | 216 ms | 51 ms | 78 ms | 3 ms |
 
 pandas is counted with NumPy and its other requirements, but without pyarrow, which it needs for Parquet: another 38.8 MB to download.
 Its import time includes pyarrow, which pandas loads where it is installed.
@@ -233,8 +299,22 @@ It takes about ten minutes. No time is printed until the results have been compa
 python bench/pdsh.py --sf 10
 ```
 
-This one downloads the queries of PDS-H and generates the data the first time, which needs `tpchgen-cli`. Its numbers above are from
+This one runs the 22 analytics queries at the large size. It downloads them and generates the data the first time, which needs `tpchgen-cli`. Its numbers above are from
 [bench/pdsh-sf1.json](../bench/pdsh-sf1.json) and [bench/pdsh-sf10.json](../bench/pdsh-sf10.json).
+
+```
+python bench/others.py --sf 10 --libraries duckdb --runs 6
+python bench/others.py --sf 10 --libraries pandas --rounds 1 --runs 3
+```
+
+These run the same queries on DuckDB and pandas, and stop a process at 8 GB. The numbers above are from [bench/others-sf1.json](../bench/others-sf1.json) and
+[bench/others-sf10.json](../bench/others-sf10.json).
+
+```
+python bench/tasks.py
+```
+
+This one does the three tasks of [New in 0.5.0](#new-in-050), with the tables that the one before has made.
 
 ```
 python bench/sinks.py polars now --rounds 3 --dir DIR
@@ -247,5 +327,5 @@ python bench/operators.py
 python bench/ceiling.py --sf 10
 ```
 
-The first times single operators, and its numbers above are from [bench/operators.json](../bench/operators.json). The second says how far platelet is from what the machine can do at all: from the
+The first times single operators, and its numbers above are from [bench/operators.json](../bench/operators.json). The second says how far Platelet is from what the machine can do at all: from the
 bandwidth of its memory, and from the time that libzstd needs just to unpack a query's columns.

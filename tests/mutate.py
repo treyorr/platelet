@@ -1,9 +1,10 @@
 """Plant known bugs in copies of the engine, one at a time, and see whether the suite notices.
 
-    python tests/mutate.py [--only NAME,...] [-j N] [--tree DIR] [--check]
+    python tests/mutate.py [--only NAME,...] [--shard I/N] [-j N] [--tree DIR] [--check]
 
 Run it by hand before a milestone. It exits with 1 if a bug survives, or if a bug can't be planted: the
 code moved on, so its entry below must too. --check only looks whether every bug can still be planted.
+--shard I/N tries every Nth bug starting at I, so several machines can split the list.
 """
 
 import argparse
@@ -12,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -239,11 +241,29 @@ MUTATIONS = [
     Mutation("turn_lost", "a left join with an index of the left side forgets what found nothing",
              "sum += if ends[i] == 0 && keep { 1 } else { ends[i] }", "sum += ends[i]"),
     Mutation("turn_twice", "keys that repeat on the left find only their first row",
-             "ix.unique = ix.unique && once", "ix.unique = true"),
+             "let (shard, once) = move m\n        ix.unique = ix.unique && once", "let (shard, once) = move m\n        ix.unique = true"),
     Mutation("fuse_span", "two rows of keys become the same number",
              "let span = high - low + 1\n", "let span = std.num.max(high - low, 1)\n        "),
     Mutation("fuse_room", "keys become one number although there aren't enough of them",
-             "if room.mul_hi(span) != 0 || room * span >= rows.TOP { return }", ""),
+             "if room.mul_hi(span) != 0 || room * span >= rows.TOP { return .None }", ""),
+    Mutation("far_order", "a join changes the order of its rows although someone sees it",
+             "if !loose || !(how is .Inner) || g.settled() || j.once_right { return false }", "if !(how is .Inner) || g.settled() || j.once_right { return false }"),
+    Mutation("far_twice", "a row of the side that streams meets only one of several",
+             "if !x.words[0].once() { return .None }", ""),
+    Mutation("far_picks", "a joined side that was sorted or cut before is read as it was",
+             "through[i] = if rows[i] == NOWHERE { NOWHERE } else { s.picks[rows[i].to_u64()] }", "through[i] = rows[i]"),
+    Mutation("far_groups", "after a left join, rows that found nothing are in the group of number 0",
+             "if p != part || !every || keys[i].ty.kind() is .Float", "if p != part || keys[i].ty.kind() is .Float"),
+    Mutation("fuse_outside", "a key beyond those of the other side is taken for another one",
+             "out[i] = if d < span && out[i] != OUTSIDE { out[i] * span + d } else { OUTSIDE }", "out[i] = if out[i] != OUTSIDE { out[i] * span + d } else { OUTSIDE }"),
+    Mutation("release_numbers", "the groups of a window are gone when the next step asks for them",
+             "for n in f.numbers { if n.list >= u.since.picks { u.picks[n.list - u.since.picks] = true } }", ""),
+    Mutation("release_beside", "a joined side is freed while rows are still looked up in it",
+             "u.parts(f.beside)", ""),
+    Mutation("skim_bound", "the bound of a sample leaves out the last of the rows that were asked for",
+             "bound: best[sink.most - 1] }, .Boolean", "bound: best[sink.most - 1] - 1 }, .Boolean"),
+    Mutation("skim_nulls", "a sort that begins with nulls loses them if only its first rows are read",
+             "if !base.has(to.valid, i) { to.words[i] = if by.last { std.u64.MAX } else { 0 } }", "if !base.has(to.valid, i) { to.words[i] = std.u64.MAX }"),
     Mutation("join_unmet", "a full join forgets the rows of the other frame that nothing met",
              "let lone: Vec<u32> = if how is .Full { unmet(ix.rows, right) } else { [] }", "let lone: Vec<u32> = []"),
     Mutation("join_begin", "a unit of a join begins at the rows of the first",
@@ -255,7 +275,7 @@ MUTATIONS = [
     Mutation("never_stale", "memory that a busy process doesn't need stays for good",
              "t - slots[*from - 1].freed < STALE", "1"),
     Mutation("kept_over", "memory that is kept doesn't make way for the limit",
-             "if (allowed < most) most = allowed;", "(void)allowed;"),
+             "if (room < most) most = room;", "(void)room;"),
     Mutation("gives_up_once", "only the first query that is over the limit stops",
              "atomic_compare_exchange_strong(&gives_up, &self, 0);", "(void)self;"),
     Mutation("limit_unseen", "a query over the limit goes on",
@@ -390,7 +410,7 @@ MUTATIONS = [
     Mutation("divide_digits", "division by a constant is one digit short",
              "for _ in 0..63 + k {", "for _ in 0..62 + k {"),
     Mutation("zero_signs", "zeros of two signs are different values",
-             "{ rows.unify_floats(mut stacks) }", "{}"),
+             "rows.Pile { by: by.to_vec(), different }", "rows.Pile { by: by.to_vec(), different: false }"),
     Mutation("short_join", "short texts that together have more than eight bytes lose some",
              "high |= (high2 << (n * 8)) | (low2 >> (64 - n * 8))", "high |= high2 << (n * 8)"),
     Mutation("short_case", "the character after z has another case",
@@ -443,8 +463,8 @@ MUTATIONS = [
     Mutation("half_unsigned", "factors without a sign may be longer", "over |= (x | y) >> 32", "over |= (x & y) >> 32"),
     Mutation("region_two", "a region in two blocks is read as if it were in one", "if s.starts[b + 1] >= end { take_cells", "if s.starts[b + 1] >= end || s.starts[b + 2] >= end { take_cells"),
     Mutation("region_apart", "a region in three blocks is read as if it were in two", "else if s.starts[b + 2] >= end { take_two", "else if s.starts[b + 2] >= 0 { take_two"),
-    Mutation("region_text", "long texts of a table in several blocks come from its first", "if any_text(cols) && cols.len() > 1 { locate(s, picks, mut places) }", ""),
-    Mutation("region_none", "rows that are nowhere are the first row", "    find_missing(picks, mut places)\n    flag_more(mut c, 0, n, places)\n    c.rows = n", "    c.rows = n"),
+    Mutation("region_text", "long texts of a table in several blocks come from its first", "View.keep(v, s.column(k, column).heap, mut t.heap)", "View.keep(v, s.column(b, column).heap, mut t.heap)"),
+    Mutation("region_none", "rows that are nowhere are the first row", "flag_more(mut c, 0, n, places)\n    c.rows = n\n    c.heap = move heap", "c.rows = n\n    c.heap = move heap"),
     Mutation("sort_odd", "a zero that was negative comes back positive", "{ odd |= x ^ base.canonical(x) }", "{ odd |= x ^ x }"),
     Mutation("sort_late", "odd floats of a batch take the place of those before it", "if w.now.keys[i].raw.len() == 0 { w.now.keys[i].raw = floats_of(w.now.keys[i].words) }", ""),
     Mutation("cut_behind", "words behind the last cut go to the first ranges", "c.before.push(cuts.len().to_u16())", "c.before.push(0)"),
@@ -492,6 +512,22 @@ MUTATIONS = [
              "if !(f is .IsNull) { for a in args { mark_lane", "if f is .Add { for a in args { mark_lane"),
     Mutation("read_nulls", "the sink gets a column from an operation that only took its nulls",
              "== m.turn && g.prog.ops[e.op].act is .Lane(x) && g.read[g.place[x]]", "== m.turn"),
+    Mutation("parted_rows", "what a shard found goes to the first rows of the unit and not to those that asked",
+             "{ hits[at[i].to_u64()] = found(p, heads[i]) }", "{ hits[i] = found(p, heads[i]) }"),
+    Mutation("parted_nulls", "nulls that are equal don't meet if the index has no room",
+             "if s.nulls_equal && s.index[0].shards[last].heads.len() > 0 {", "if false {"),
+    Mutation("parted_twice", "a key that several rows have meets one of them if the sides are swapped",
+             "if once { return rows.Pairs { rows, left: move a, right: move b } }", "return rows.Pairs { rows, left: move a, right: move b }"),
+    Mutation("parted_checks", "validate= doesn't look at keys that have no room",
+             "if j.once_right && !once { fail", "if false { fail"),
+    Mutation("parted_reduced", "a semi join that can't test the rows as they are read keeps all of them",
+             "j.nulls_equal, ours.rows, how is .Anti)? && only", "j.nulls_equal, ours.rows, how is .Anti)? || only"),
+    Mutation("region_nulls", "rows that are copied by region lose their nulls",
+             "out[i] = if v.valid.len() == 0 { 1 } else {", "out[i] = if v.valid.len() != 1 { 1 } else {"),
+    Mutation("region_moved", "texts that are copied by region are those of the first one",
+             "v.moved(v.at() - start + base)", "v.moved(v.at() - start)"),
+    Mutation("spill_place", "a block that went to a file comes back as another one",
+             "mmap(p, n, FILED_PAGES, MAP_PRIVATE | MAP_FIXED, f, at) != MAP_FAILED", "mmap(p, n, FILED_PAGES, MAP_PRIVATE | MAP_FIXED, f, 0) != MAP_FAILED"),
 ]
 
 
@@ -539,9 +575,20 @@ def whole_suite(copy: Path, parts: int) -> tuple[list[str], str]:
     return [f for failed, _ in done for f in failed], next((trouble for _, trouble in done if trouble), "")
 
 
+_PRUNE = threading.Lock()
+
+
+def prune_cache():
+    """Blood keeps about 170 MB per planted bug. Two gigabytes is enough for two builds at once."""
+    blood = os.environ.get("BLOOD") or str(Path.home() / ".blood/bin/blood")
+    with _PRUNE:
+        subprocess.run([blood, "cache", "prune", "--max-gb", "2"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def clean(copy: Path):
     for part in ("engine", "build", *(p.name for p in copy.glob("tmp*"))):  # over 500 MB, and pytest would keep the files of its last three runs
         shutil.rmtree(copy / part, ignore_errors=True)
+    prune_cache()
 
 
 def suite(copy: Path, *options, part="") -> tuple[list[str], str]:
@@ -574,6 +621,7 @@ def suite(copy: Path, *options, part="") -> tuple[list[str], str]:
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--only", metavar="NAME,...")
+    parser.add_argument("--shard", metavar="I/N", help="try every Nth bug starting at I (0/4 is the first of four)")
     parser.add_argument("-j", type=int, default=3, metavar="N", help="bugs to try side by side (default 3)")
     parser.add_argument("--tree", type=Path, default=ROOT, metavar="DIR", help="the engine to plant them in (default: this repository)")
     parser.add_argument("--check", action="store_true")
@@ -582,6 +630,14 @@ def main():
     if unknown := wanted - {m.name for m in MUTATIONS}:
         parser.error(f"no such mutation: {', '.join(sorted(unknown))}")
     mutations = [m for m in MUTATIONS if m.name in wanted]
+    if args.shard:
+        try:
+            index, parts = map(int, args.shard.split("/"))
+        except ValueError:
+            parser.error(f"--shard wants I/N, not {args.shard!r}")
+        if parts <= 0 or not 0 <= index < parts:
+            parser.error(f"--shard {args.shard} is out of range")
+        mutations = [m for i, m in enumerate(mutations) if i % parts == index]
 
     unplantable = {}
     for m in mutations:

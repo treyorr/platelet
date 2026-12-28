@@ -7,11 +7,11 @@ export const SITE = "https://platelet.dev", GITHUB = "https://github.com/treyorr
 const BLOB = `${GITHUB}/blob/main/`, ROOT = new URL("../../", import.meta.url);
 /** `path` is under /docs/. The order is that of the sidebar and of llms-full.txt. */
 export const PAGES = [
-  { file: "start.md", path: "", group: "Guide", label: "Getting started", description: "Install platelet, run a first query, read and write files." },
-  { file: "agents.md", path: "agents/", group: "Guide", label: "Coding agents", description: "The rules for writing platelet code, and what to write instead of Polars calls that it lacks." },
+  { file: "start.md", path: "", group: "Guide", label: "Getting started", description: "Install Platelet, run a first query, read and write files." },
+  { file: "agents.md", path: "agents/", group: "Guide", label: "Coding agents", description: "The rules for writing Platelet code, and what to write instead of Polars calls that it lacks." },
   { file: "contracts.md", path: "contracts/", group: "Guide", label: "Data contracts", description: "Say what a table should be, and split good rows from rejected ones in one pass." },
   { file: "databases.md", path: "databases/", group: "Guide", label: "Databases", description: "Move data to and from DuckDB, sqlite3, ADBC and other Arrow libraries." },
-  { file: "lambda.md", path: "lambda/", group: "Guide", label: "AWS Lambda", description: "Package platelet for Lambda and query objects in S3." },
+  { file: "lambda.md", path: "lambda/", group: "Guide", label: "AWS Lambda", description: "Package Platelet for Lambda and query objects in S3." },
   { file: "api.md", path: "overview/", group: "Reference", label: "API at a glance", description: "All names on one page, the differences from Polars, and what isn't there yet." },
   { file: "reference.md", path: "api/", group: "Reference", label: "API reference", description: "The signature and meaning of every public function, method, type and error." },
   { file: "benchmarks.md", path: "benchmarks/", group: "Reference", label: "Benchmarks", description: "Times and memory against Polars and pandas, with the method." },
@@ -54,7 +54,7 @@ export const markdown = (page) => outsideCode(read(page), (text) => text
 export function llms(summary) {
   const guide = PAGES.find((page) => page.file === "agents.md"), rules = markdown(guide), start = rules.indexOf("## Install");
   if (start < 0) throw new Error("docs/agents.md: no section Install");
-  const head = `# platelet\n\n> ${summary}\n\n${rules.slice(start)}`;
+  const head = `# Platelet\n\n> ${summary}\n\n${rules.slice(start)}`;
   const entry = (page) => `- [${page.label}](${SITE}${markdownOf(page)}): ${page.description}\n`;
   const extra = (page) => page.file === "benchmarks.md", rest = PAGES.filter((page) => page !== guide);
   return {

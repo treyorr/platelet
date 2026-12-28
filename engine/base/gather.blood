@@ -8,7 +8,8 @@ pub fn TableScan.save(s: TableScan, lanes: [u64], rows: u64) -> Option<Vec<Block
     // Columns that are copied by region, by lane.
     let done: Vec<Option<Vec<Column>>> = [.None for _ in lanes]
     let left: Vec<u64> = []
-    let far: Vec<bool> = [picks_far(x, n) for x in s.shelves]
+    let far: Vec<bool> = []
+    for x in 0..s.shelves.len() { far.push(picks_far(s.shelves[x], n, s.shelves[x].picked && outgrown(s.shelves[x], [s.spots[i].column for i in lanes if s.spots[i].shelf == x]))) }
     for x in 0..s.shelves.len() {
         if !far[x] { continue }
         let some: Vec<u64> = [i for i in 0..lanes.len() if s.spots[lanes[i]].shelf == x && by_region(s.shelves[x], s.spots[lanes[i]].column)]
@@ -74,7 +75,9 @@ priv fn copy_worker(s: TableScan, lanes: [u64], rows: u64, step: u64, tasks: u64
     let at: Vec<Register> = [Register.new() for _ in s.shelves]
     while q.take() is .Some(i) {
         let (u, l) = (i / tasks, i % tasks * step)
-        out.put(q, i, try copy_unit(s, lanes[l..std.num.min(l + step, lanes.len())], u * BLOCK, std.num.min(BLOCK, rows - u * BLOCK), mut at))
+        let b = try copy_unit(s, lanes[l..std.num.min(l + step, lanes.len())], u * BLOCK, std.num.min(BLOCK, rows - u * BLOCK), mut at)
+        if b is .Ok(.Some(x)) { x.rest() }
+        out.put(q, i, move b)
     }
     out
 }

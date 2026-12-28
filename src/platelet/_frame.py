@@ -6,10 +6,10 @@ import os
 from struct import unpack_from
 
 from . import _engine, _plan
-from ._args import a_compression, a_flag, a_separator, a_length, a_text, an_int, flat, named, refuse, selected
+from ._args import a_compression, a_flag, a_separator, a_length, a_text, an_int, flat, named, refuse, selected, value
 from ._errors import UnsupportedError
 from ._expr import make
-from ._types import NAMES, DataType, Datetime, type_at
+from ._types import NAMES, DataType, Date, Float32, String, type_at
 
 TYPE_CHECKING = False
 if TYPE_CHECKING:
@@ -46,7 +46,7 @@ def fields_of(schema: bytes) -> dict[str, DataType]:
 class DataFrame:
     """A table. Methods describe work and check it at once; `collect()` does it, and so does taking data out."""
 
-    __slots__ = ("_steps", "_schema", "_data", "_holds")
+    __slots__ = ("_steps", "_schema", "_data", "_holds", "_csv")
 
     def __init__(self, data: Mapping[str, Iterable[Any]] | Any = None, schema: Mapping[str, DataType] | None = None) -> None:
         """A frame of `{"name": values}`, or of anything that speaks Arrow. `schema` gives types that aren't to be inferred."""
@@ -60,13 +60,14 @@ class DataFrame:
             from ._values import frame
 
             made = frame(dict.fromkeys(schema or (), ()) if data is None else dict(data), schema and dict(schema))
-        self._steps, self._schema, self._data, self._holds = (_plan.call("frame", options=[made.handle]),), made.schema(), made, (made,)
+        self._steps, self._schema, self._data, self._holds, self._csv = (_plan.call("frame", options=[made.handle]),), made.schema(), made, (made,), None
 
     @classmethod
-    def _make(cls, steps, schema, data=None, holds=()):
-        """`steps` are nodes, the source first. `holds` keeps the engine's frames alive that they name."""
+    def _make(cls, steps, schema, data=None, holds=(), csv=None):
+        """`steps` are nodes, the source first. `holds` keeps the engine's frames alive that they name. `csv` says how a frame that is a `scan_csv`
+        and nothing else was made, so that a contract can read it again with its types."""
         self = object.__new__(cls)
-        self._steps, self._schema, self._data, self._holds = steps, schema, data, holds
+        self._steps, self._schema, self._data, self._holds, self._csv = steps, schema, data, holds, csv
         return self
 
     @classmethod
@@ -138,7 +139,7 @@ class DataFrame:
 
     def filter(self, *predicates: Expr | Iterable[Expr]) -> DataFrame:
         """The rows where every predicate is true. Null isn't true."""
-        return self._then("filter", map(_value, flat(predicates)))
+        return self._then("filter", map(value, flat(predicates)))
 
     def head(self, n: int = 5) -> DataFrame:
         """The first `n` rows."""
@@ -284,13 +285,21 @@ class DataFrame:
 
         f = self.collect()
         columns = []
-        for ty, values in zip(f.schema.values(), f._values(0, 2**62)):
-            number = ty.name.lower() if ty.name.startswith(("Int", "UInt", "Float")) else None
-            if None not in values:
-                columns.append(numpy.array(values, dtype=number or {"Boolean": "bool", "Date": "M8[D]", "Duration": "m8[us]"}.get(
-                    ty.name, "M8[us]" if ty == Datetime else object)))
-            else:
-                columns.append(numpy.array(values, dtype=(number if number == "float32" else "float64") if number else object))
+        for i, (name, ty) in enumerate(f.schema.items()):
+            plain = {"Boolean": "bool", "Date": "i4", "Datetime": "M8[us]", "Duration": "m8[us]"}.get(ty.name, ty.name.lower())
+            number = ty.name.startswith(("Int", "UInt", "Float"))
+            if ty.name in NAMES and ty != String and not ty.note:
+                values, nulls = f._data.packed(i)
+                if nulls is None or number:
+                    column = numpy.frombuffer(values, plain)
+                    if ty == Date:
+                        column = column.astype("M8[D]")
+                    elif nulls is not None:
+                        column = column.astype("float32" if ty == Float32 else "float64")
+                        column[numpy.frombuffer(nulls, "bool")] = numpy.nan
+                    columns.append(column)
+                    continue
+            columns.append(numpy.array(f._values(0, 2**62, [name])[0], dtype=object))
         return numpy.stack(columns, axis=1) if columns else numpy.empty((len(f), 0))
 
     def write_parquet(self, path: str | os.PathLike[str], *, compression: str = "zstd") -> None:
@@ -342,10 +351,6 @@ class GroupBy:
 
 DataFrame.__module__ = "platelet"
 LazyFrame = DataFrame  # for annotations in code written for Polars
-
-
-def _value(v):
-    return getattr(v, "_node", None) or _plan.constant(v)
 
 
 def _names(what, items):

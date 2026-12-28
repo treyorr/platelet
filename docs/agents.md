@@ -1,6 +1,6 @@
 # Coding agents
 
-platelet has the core of the Polars API, but not all of it, so an agent that writes Polars from memory gets some calls wrong. This page is what it needs to know.
+Platelet has the core of the Polars API, but not all of it, so an agent that writes Polars from memory gets some calls wrong. This page is what it needs to know.
 
 Point your agent at [llms.txt](https://platelet.dev/llms.txt), which holds the rules below and links to every page. [llms-full.txt](https://platelet.dev/llms-full.txt) has all the docs in one file. Each page of these docs is also there as Markdown, at its address with `.md`, such as [docs/api.md](https://platelet.dev/docs/api.md).
 
@@ -10,7 +10,7 @@ Point your agent at [llms.txt](https://platelet.dev/llms.txt), which holds the r
 uv add platelet        # or: pip install platelet
 ```
 
-It needs Python 3.10 or later, on macOS 15 or later with Apple silicon, or on Linux with glibc 2.28 or later (x86-64-v3 or arm64). There is no build for Windows, Intel Macs or Alpine. platelet has no dependencies, and needs neither pyarrow nor NumPy.
+It needs Python 3.10 or later, on macOS 15 or later with Apple silicon, or on Linux with glibc 2.28 or later (x86-64-v3 or arm64). There is no build for Windows, Intel Macs or Alpine. Platelet has no dependencies, and needs neither pyarrow nor NumPy.
 
 ## A typical query
 
@@ -91,15 +91,17 @@ print(counts["rejected"], counts["errors"], counts["warnings"])
 - For files, start with `scan_parquet` or `scan_csv` and filter early. Only the columns and row groups that are needed get read.
 - For folders such as `sales/year=2026/month=1`, scan the outermost one: `pl.scan_parquet("sales")`. `year` and `month` are columns, and a filter on them leaves files out unopened. `explain()` shows how many are read. With wildcards or a list of files, add `hive_partitioning=True`. A key that should stay text, such as `zip=01234`, needs `hive_schema={"zip": pl.String}`.
 - `write_parquet` has no `partition_by`. For each key, filter, drop the key's column, and write `sales/year=2026/part.parquet` yourself, after `os.makedirs`.
-- For a result larger than memory, end with `write_parquet` or `write_csv`, without `collect()`.
+- For a result larger than memory, end with `write_parquet` or `write_csv`, without `collect()`. Queries use the memory that is free, and sorts, joins, group-bys and windows that don't fit go to disk by themselves. Don't split a job into chunks by hand. No setting is needed; `pl.set_memory_limit(bytes)` keeps a process below a limit.
 - Combine conditions with `&`, `|` and `~`, and put each comparison in parentheses. Or pass several conditions to `filter`.
 - Test for nulls with `is_null()` and `is_not_null()`, not with `== None`.
 - Text in `select`, `group_by`, `sort` and `pl.coalesce` names a column. In `then`, `otherwise`, `fill_null` and comparisons it is a value.
-- Types don't convert by themselves. Write `cast(pl.Float64)` and the like, with a type of platelet, not with `str` or `int`.
+- Types don't convert by themselves. Write `cast(pl.Float64)` and the like, with a type of Platelet, not with `str` or `int`.
+- For NumPy, use `frame.to_numpy()`. It gives an array with a column for each column, so select the numeric ones first. Nulls in numbers become NaN.
 - Integers that overflow raise `pl.OverflowError`. Cast to a wider type first.
 - Rows keep their order, and groups come out in the order in which they first appear. Sort only if you need another one.
 - To validate data, make a `pl.Contract(columns, errors={...}, warnings={...})` once and use it with two methods. `frame.check(contract)` returns all rows, still lazy, with the reasons in `_errors` and `_warnings`. `frame.split(contract)` runs the query and returns `(good, rejected, counts)`. With `good="a.parquet", rejected="b.parquet"` it writes files of any size instead of holding the rows.
 - In a contract, columns hold no nulls unless declared so, as in `pl.Float64.nullable()`. Don't write `is_not_null()` rules. Rules are dicts from a name to a condition that good rows meet, and lists of rules don't work. All columns that rules use must be declared.
+- To validate a CSV file, call `split` or `check` right on `pl.scan_csv(path)`, with no step in between. The declared columns are then read by the declared types, and a value that doesn't fit rejects its row. The rejected rows have those columns as text. Don't cast with `strict=False` first.
 - `check` doesn't raise for bad rows. To stop a job, test `counts["rejected"]`. A missing column or a wrong type raises at once.
 - Python functions can't run on rows. Use expressions.
 - There is no network access. Fetch the file, and pass its bytes to `scan_parquet`.
@@ -107,9 +109,9 @@ print(counts["rejected"], counts["errors"], counts["warnings"])
 
 ## What to write instead
 
-These are in Polars but not in platelet:
+These are in Polars but not in Platelet:
 
-| Polars | platelet |
+| Polars | Platelet |
 |---|---|
 | `df["a"]`, `pl.Series` | `df.select("a").to_dict()["a"]` |
 | `df.to_dicts()`, `df.iter_rows()` | `df.rows(named=True)`, `df.rows()` |
@@ -118,6 +120,7 @@ These are in Polars but not in platelet:
 | `df.limit(n)` | `df.head(n)` |
 | `df.drop_nulls("a")` | `df.filter(pl.col("a").is_not_null())` |
 | `df.collect(engine="streaming")` | `df.collect()` |
+| `pl.lit("24.12.2026").str.strptime(pl.Date, "%d.%m.%Y")` | `pl.lit("24.12.2026").str.to_date("%d.%m.%Y")` |
 | `pl.col("a", "b")`, `pl.all()` | each column by its name |
 | `pl.count()` | `pl.len()` |
 | `pl.Utf8` | `pl.String` |
@@ -129,6 +132,6 @@ These are in Polars but not in platelet:
 | `df.to_pandas()`, `df.to_arrow()` | `pyarrow.table(df).to_pandas()`, `pyarrow.table(df)` |
 | `pl.from_dicts(rows)` | `pl.DataFrame({"a": [row["a"] for row in rows]})` |
 
-There are also no lists, structs, `Decimal` or `Categorical`, no `pivot` or `explode`, no SQL, and no JSON files. If a query needs one of these, use Polars or DuckDB for that step. Both read a platelet frame as Arrow, as [Databases](databases.md) shows.
+There are also no lists, structs, `Decimal` or `Categorical`, no `pivot` or `explode`, no SQL, and no JSON files. If a query needs one of these, use Polars or DuckDB for that step. Both read a Platelet frame as Arrow, as [Databases](databases.md) shows.
 
 If a name isn't in the [API reference](reference.md), it doesn't exist.

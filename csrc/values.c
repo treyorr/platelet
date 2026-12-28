@@ -9,7 +9,7 @@
 #include "platelet_ffi.h"
 #include "shim.h"
 
-enum { BOOLEAN, INT8, INT16, INT32, INT64, UINT8, UINT16, UINT32, UINT64, FLOAT32, FLOAT64, STRING, DATE };
+enum { BOOLEAN, INT8, INT16, INT32, INT64, UINT8, UINT16, UINT32, UINT64, FLOAT32, FLOAT64, STRING, DATE, DATETIME, DURATION };
 
 static int bit(const uint8_t *bits, uint64_t i) { return bits[i >> 3] >> (i & 7) & 1; }
 
@@ -72,6 +72,45 @@ PyObject *plc_values(uint64_t frame, uint64_t column, uint64_t from, uint64_t n)
         }
         from = 0;
     }
+    return out;
+}
+
+/* A whole column that isn't text: its values as bytes, side by side at their own width and with a byte for each Boolean, and None, or a byte for each row that is
+ * 1 where it is null. What lies under a null can be anything. */
+PyObject *plc_packed(uint64_t frame, uint64_t column) {
+    platelet_ffi_Shape shape = {0};
+    platelet_ffi_Place p = {0};
+    pl_frame_shape(frame, &shape);
+    size_t width = 0;
+    PyObject *values = NULL, *nulls = NULL, *out = NULL;
+    uint64_t at = 0;
+    for (uint64_t block = 0; block < shape.blocks; block++, at += p.rows) {
+        if (pl_frame_place(frame, block, column, &p) != 1 || p.ty > DURATION || p.ty == STRING) {
+            PyErr_SetString(PyExc_ValueError, "no such column of numbers");
+            goto end;
+        }
+        const char *from = (const char *)(uintptr_t)p.values;
+        const uint8_t *valid = (const uint8_t *)(uintptr_t)p.valid;
+        if (!values) {
+            width = p.ty == BOOLEAN ? 1 : (size_t)plc_width((int)p.ty);
+            if (!(values = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)(shape.rows * width)))) goto end;
+        }
+        char *to = PyBytes_AsString(values) + at * width;
+        if (p.ty == BOOLEAN) for (uint64_t i = 0; i < p.rows; i++) to[i] = (char)bit((const uint8_t *)from, i + p.shift);
+        else if (p.rows) memcpy(to, from, p.rows * width);
+        if (!valid) continue;
+        if (!nulls) {
+            if (!(nulls = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)shape.rows))) goto end;
+            memset(PyBytes_AsString(nulls), 0, shape.rows);
+        }
+        char *flags = PyBytes_AsString(nulls) + at;
+        for (uint64_t i = 0; i < p.rows; i++) flags[i] = (char)!bit(valid, i + p.shift);
+    }
+    if (!values && !(values = PyBytes_FromStringAndSize(NULL, 0))) goto end;
+    out = PyTuple_Pack(2, values, nulls ? nulls : Py_None);
+end:
+    Py_XDECREF(values);
+    Py_XDECREF(nulls);
     return out;
 }
 
@@ -210,6 +249,7 @@ static int fill(Kid *k, PyObject *values, int type, Py_ssize_t rows) {
                 nulls++;
             } else if (type == STRING ? put_text(k, data, i, v, &room) : put(data, i, v, type)) return -1;
         }
+        for (int i = 0; i < 3; i++) plc_use(k->buffers[i], 0, 1, 0);
     }
     k->buffers[3] = &k->heap_len;
     k->array = (struct ArrowArray){.length = rows, .null_count = nulls, .n_buffers = type == STRING ? 4 : 2, .buffers = k->buffers, .release = keep_quiet};

@@ -6,8 +6,8 @@ const results = JSON.parse(read("../../bench/results.json"));
 const published = read("../../docs/benchmarks.md");
 const pdsh = Object.values(JSON.parse(read("../../bench/pdsh-sf10.json")).queries);
 
-export const LIBRARIES = ["pandas", "polars", "platelet"];
-export const NAMES = { pandas: "pandas", polars: "Polars", platelet: "platelet" };
+export const LIBRARIES = ["pandas", "duckdb", "polars", "platelet"];
+export const NAMES = { pandas: "pandas", duckdb: "DuckDB", polars: "Polars", platelet: "Platelet" };
 
 // halfEven, as in Python.
 const number = (value, digits) =>
@@ -24,20 +24,25 @@ const check = (row, at, texts) => {
   if (String(said) !== String(texts)) throw new Error(`${row}: the results give "${texts}", docs/benchmarks.md says "${said}"`);
 };
 
-/** A row shows the libraries that it has values for. The multiple is against Polars and rounded down, to a tenth where it is small. `share` is a part of the longest bar. */
+/** A row shows the libraries that it has values for. The multiple is against Polars and rounded down, to a tenth where it is small. `share` is a part of the longest bar. A library that couldn't run has only a text. */
 const row = (id, title, task, words, unit, values, texts) => {
   const most = Math.max(...Object.values(values)), times = values.polars / values.platelet;
-  const bars = LIBRARIES.filter((library) => library in values).map((library) => ({ library, text: texts[library], x: values[library], share: values[library] / most }));
+  const bars = LIBRARIES.filter((library) => library in texts).map((library) => ({ library, text: texts[library], x: values[library], share: library in values ? values[library] / most : undefined }));
   return { id, title, task, words, unit, times: times < 3 ? (Math.floor(times * 10) / 10).toFixed(1) : String(Math.floor(times)), bars };
 };
 
-// PDS-H at scale factor 10, which has no pandas version: the time of all queries, and the geometric mean of their peaks.
-const BOTH = ["polars", "platelet"];
-const total = each((library) => sum(pdsh.map((query) => query[library].median)) * 1000, BOTH);
-const peak = each((library) => Math.exp(sum(pdsh.map((query) => Math.log(query[library].peak_rss))) / pdsh.length) / 2 ** 20, BOTH);
-const mib = each((library) => `${number(peak[library], 0)} MiB`, BOTH);
-check("all", 4, BOTH.map((library) => `${number(total[library], 0)} ms`));
-check("all", 7, BOTH.map((library) => mib[library]));
+// The 22 queries of PDS-H at scale factor 10, whose largest table has 59,986,052 rows: the time of all queries, and the geometric mean of their peaks.
+// DuckDB and pandas are in a file of their own, of the same shape. A query that needed more than the limit there has no time, so pandas has no sum.
+const others = JSON.parse(read("../../bench/others-sf10.json")), more = Object.values(others.queries);
+const runs = { pandas: more.map((query) => query.pandas), duckdb: more.map((query) => query.duckdb), polars: pdsh.map((query) => query.polars), platelet: pdsh.map((query) => query.platelet) };
+/** How many of the 22 queries pandas had no memory for, and how much each library had. */
+export const failed = runs.pandas.filter((run) => run.out_of_memory).length, limit = `${others.memory / 1e9} GB`;
+const RAN = ["duckdb", "polars", "platelet"], NONE = { pandas: `Failed ${failed} of ${more.length}` };
+const total = each((library) => sum(runs[library].map((run) => run.median)) * 1000, RAN);
+const peak = each((library) => Math.exp(sum(runs[library].map((run) => Math.log(run.peak_rss))) / pdsh.length) / 2 ** 20, RAN);
+const mib = each((library) => `${number(peak[library], 0)} MiB`, RAN);
+check("Time of all 22", 2, RAN.map((library) => `${number(total[library] / 1000, 1)} s`));
+check("Typical peak", 2, RAN.map((library) => mib[library]));
 
 /** Milliseconds on top of starting Python. docs/benchmarks.md rounds them to whole ones. */
 const imports = each((library) => results.import_ms[library].median - results.import_ms.python.median);
@@ -47,7 +52,12 @@ export const download = each((library) => results.bytes[library].wheel);
 check("Download", 1, LIBRARIES.map((library) => mb(download[library])));
 
 export const claims = [
-  row("memory", "Memory", "PDS-H at SF 10", "less memory", "MiB", peak, mib),
-  row("speed", "Speed", "PDS-H at SF 10", "faster", "s", total, each((library) => `${number(total[library] / 1000, 1)} s`, BOTH)),
-  row("import", "Import", "", "faster", "ms", imports, each((library) => `${number(imports[library], 1)} ms`)),
+  // The page says above them what was measured.
+  row("speed", "Speed", "Time for all 22 queries", "faster", "s", total, { ...NONE, ...each((library) => `${number(total[library] / 1000, 1)} s`, RAN) }),
+  row("memory", "Memory", "Typical peak memory", "less memory", "MiB", peak, { ...NONE, ...mib }),
 ];
+
+/** The memory of the large join, which bench/tasks.py measures. */
+const join = lines.find((line) => line.startsWith("| Join, peak memory |")).split("|").map((cell) => cell.trim()).slice(2);
+const held = each((library) => join[LIBRARIES.indexOf(library)]);
+export const large = row("join", "Join", "Peak memory, joining 60 million rows with 100,000", "less memory", "MiB", each((library) => parseFloat(held[library].replace(",", ""))), held);

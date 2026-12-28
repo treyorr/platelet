@@ -1,4 +1,4 @@
-# platelet
+# Platelet
 
 A small, fast DataFrame library for Python. It has the core of the Polars API, and its engine is written in [Blood](https://github.com/anomalyco/blood).
 
@@ -42,31 +42,35 @@ Oslo        2     11.6
 
 | | | | |
 |---|---|--:|--:|
-| **15x less memory** | group a 50M-row Parquet file | pandas 3,125 MiB | **platelet 197 MiB** |
-| **36x faster** | sort 10M rows | pandas 1,046.4 ms | **platelet 28.7 ms** |
-| **5x faster** | filter a sorted column in a 10M-row Parquet file | Polars 6.4 ms | **platelet 1.3 ms** |
-| **22x smaller** | download | Polars 46.6 MB | **platelet 2.1 MB** |
+| **15x less memory** | group a 50M-row Parquet file | pandas 3,125 MiB | **Platelet 197 MiB** |
+| **10x less memory** | join a 60M-row Parquet file with a small one | Polars 844 MiB | **Platelet 78 MiB** |
+| **36x faster** | sort 10M rows | pandas 1,046.4 ms | **Platelet 28.7 ms** |
+| **5x faster** | filter a sorted column in a 10M-row Parquet file | Polars 6.4 ms | **Platelet 1.3 ms** |
+| **22x smaller** | download | Polars 46.6 MB | **Platelet 2.1 MB** |
 
 It beats Polars' streaming engine in all 25 queries, and pandas in all 18 that have a pandas version. The large memory savings are for queries on files: on data
-that is in memory already, platelet takes about as much as Polars, and often more than pandas. Measured on an Apple M4. [All results, the method and the caveats](https://github.com/treyorr/platelet/blob/main/docs/benchmarks.md)
+that is in memory already, Platelet takes about as much as Polars, and often more than pandas. Measured on an Apple M4. [All results, the method and the caveats](https://github.com/treyorr/platelet/blob/main/docs/benchmarks.md)
 
-The 25 queries are scans, filters, group-bys, single joins and sorts on generated data, one or two tables at a time, on one Apple M4. In the 22 queries
-of PDS-H, which join up to eight tables, platelet takes 0.60 times as long as Polars on 2.6 GB of Parquet, in the geometric mean, and 0.29 times the memory. On
-0.25 GB it takes 0.67 times as long. Taken one at a time on data in memory, Polars is still faster in 38 of 84 operators, in 17 of them by 10% at most. [Every result is
-listed](https://github.com/treyorr/platelet/blob/main/docs/benchmarks.md#pds-h-queries-that-join-many-tables), losses included.
+The 25 queries are scans, filters, group-bys, single joins and sorts on generated data, one or two tables at a time. On 22 analytics queries that join up to
+eight tables, with 60 million sales rows in 2.6 GB of Parquet, Platelet takes 0.60 times as long as Polars in the geometric mean, and 0.29 times the memory.
+With 6 million rows it takes 0.67 times as long. DuckDB takes 6.5 s for all 22, Polars 5.3 and Platelet 3.2, and pandas runs out of memory in 9 of them with 8 GB. These are the queries of PDS-H, the benchmark that Polars publishes. Taken one at a time on data in memory,
+Polars is still faster in 38 of 84 operators, in 17 of them by 10% at most. [Every result is
+listed](https://github.com/treyorr/platelet/blob/main/docs/benchmarks.md#22-analytics-queries-on-60-million-sales-rows), losses included.
 
 ## What you get
 
 - **Lazy by default.** Files are read in pieces, and only the columns and row groups that a query needs.
 - **Errors where you made them.** Types are checked at the line that builds the query, and the message says how to fix it.
 - **The same answer every time.** Row order and float sums don't depend on the number of threads.
-- **Data contracts.** Say what a table should be, and `split` sends the rows that aren't to a file of their own, with the reasons, in one pass over the data. [How it works](https://github.com/treyorr/platelet/blob/main/docs/contracts.md)
+- **Data contracts.** Say what a table should be, and `split` sends the rows that aren't to a file of their own, with the reasons, in one pass over the data. That includes CSV values that don't parse: `N/A` in a price column rejects its row, not the job. [How it works](https://github.com/treyorr/platelet/blob/main/docs/contracts.md)
 - **Arrow in and out.** Tables from pyarrow and Polars come in, and any library that reads Arrow streams takes a frame.
+- **Larger than memory.** Queries use the memory that is free. Joins read the larger table in pieces, and sorts, joins, group-bys and windows that don't fit go to disk, with the same result, bit for bit. There is nothing to set up. [More](https://github.com/treyorr/platelet/blob/main/docs/start.md#larger-than-memory)
+- **NumPy out.** `to_numpy()` turns 10 million rows of four floats into one array in 39 ms.
 - **No dependencies.**
 
 ## Not yet
 
-Microsoft Windows, nested types, cloud storage and spilling to disk. Joins, sorts and large group-bys must fit in memory; use Polars when they don't.
+Microsoft Windows, nested types and cloud storage.
 
 ## More
 

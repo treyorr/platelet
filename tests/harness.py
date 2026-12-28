@@ -18,7 +18,7 @@ import pyarrow as pa
 
 from compare import Mismatch, compare, compare_values, normalise, to_table
 from divergences import AMBIGUITIES, DIVERGENCES
-from frames import SHAPES, shaped
+from frames import shaped
 
 SOURCE = Path(__file__).parent.parent / "src"
 

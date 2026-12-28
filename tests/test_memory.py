@@ -1,5 +1,6 @@
 """The memory limit, and what a process gives back."""
 
+import functools
 import gc
 import threading
 
@@ -24,7 +25,7 @@ def limit(pl):
         pl.set_memory_limit(1 << 60)
     except pl.UnsupportedError:
         pytest.skip("a build for a sanitizer has no limit")
-    yield pl.set_memory_limit
+    yield functools.partial(pl.set_memory_limit, spill=False)
     pl.set_memory_limit(None)
 
 
@@ -135,7 +136,7 @@ try:
 except MemoryError as e:
     print(type(e).__name__)
 """
-    assert run(code, PLATELET_MEMORY_LIMIT="1000000").strip() == "MemoryLimitError"
+    assert run(code, PLATELET_MEMORY_LIMIT="1000000", PLATELET_SPILL="off").strip() == "MemoryLimitError"
     assert run(code, PLATELET_MEMORY_LIMIT="1000000000").strip() == run(code, PLATELET_MEMORY_LIMIT="").strip() == "1000000"
     for wrong in ("2GB", "0", "-5"):
         with pytest.raises(AssertionError, match="PLATELET_MEMORY_LIMIT must be a number of bytes, not"):

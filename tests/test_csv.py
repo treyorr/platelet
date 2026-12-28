@@ -1,13 +1,13 @@
 """CSV files that are larger than what one worker reads, damaged, or can't be compared case by case with Polars."""
 
 import csv
+import datetime as dt
 import os
 import random
 import subprocess
 import sys
 
 import polars
-import pyarrow as pa
 import pytest
 
 from compare import compare, normalise, to_table
@@ -22,6 +22,44 @@ def read(path, **options):
 
 def same_as_polars(path, **options):
     compare(normalise(polars.read_csv(path, **options).to_arrow()), read(path, **options))
+
+
+def of_every_type():
+    """For each type that text can hold, values at its edges."""
+    utc = dt.timezone.utc
+    ints = {pl.Int8: 8, pl.Int16: 16, pl.Int32: 32, pl.Int64: 64}
+    return {**{ty: [-(2 ** (bits - 1)), 0, None, 2 ** (bits - 1) - 1] for ty, bits in ints.items()},
+            **{ty: [0, 1, None, 2**bits - 1] for ty, bits in ((pl.UInt8, 8), (pl.UInt16, 16), (pl.UInt32, 32), (pl.UInt64, 64))},
+            pl.Float32: [1.5, float("-inf"), None, 3.4028234663852886e38], pl.Float64: [0.1, float("inf"), None, 1.7976931348623157e308],
+            pl.Boolean: [True, False, None, True], pl.String: ["007", "", None, 'a,b "c"\nd'],
+            pl.Date: [dt.date(1, 1, 1), dt.date(1969, 12, 31), None, dt.date(9999, 12, 31)],
+            pl.Datetime: [dt.datetime(1, 1, 1), dt.datetime(1969, 12, 31, 23, 59, 59, 999999), None, dt.datetime(9999, 12, 31, 23, 59, 59, 999999)],
+            pl.Datetime("us", "UTC"): [dt.datetime(1, 1, 1, tzinfo=utc), dt.datetime(1970, 1, 1, tzinfo=utc), None, dt.datetime(2024, 2, 29, 12, tzinfo=utc)]}
+
+
+@pytest.mark.parametrize("ty", of_every_type(), ids=repr)
+def test_what_is_written_is_read_back_with_its_type(tmp_path, ty):
+    frame = pl.DataFrame({"x": of_every_type()[ty], "n": [1, 2, 3, 4]}, schema={"x": ty, "n": pl.Int64})
+    frame.write_csv(tmp_path / "x.csv")
+    got = pl.read_csv(tmp_path / "x.csv", schema_overrides={"x": ty})
+    assert got.schema == frame.schema and got.rows() == frame.rows()
+
+
+def test_overrides_of_several_files_and_of_bytes(tmp_path):
+    (tmp_path / "1.csv").write_text("zip,price\n01234,5\n")
+    (tmp_path / "2.csv").write_text("price,zip\n7,99\n")
+    types = {"zip": pl.String, "price": pl.Float64}
+    got = pl.read_csv(tmp_path / "*.csv", schema_overrides=types)
+    assert got.schema == types and got.rows() == [("01234", 5.0), ("99", 7.0)]
+    assert pl.read_csv(b"zip,price\n99,1\n", schema_overrides=types).rows() == [("99", 1.0)]
+    assert pl.read_csv(b"5\n", has_header=False, schema_overrides={"column_0": pl.Int8}).schema == {"column_0": pl.Int8}
+
+
+@pytest.mark.parametrize("given, error", [([("a", pl.Int64)], pl.UnsupportedError), ({"a": int}, pl.UnsupportedError), ({"a": "x"}, TypeError),
+                                          ({1: pl.Int64}, TypeError), ({"a": pl.Int64.nullable()}, TypeError)])
+def test_overrides_that_cannot_be(given, error):
+    with pytest.raises(error):
+        pl.scan_csv(b"a\n1\n", schema_overrides=given)
 
 
 @pytest.mark.parametrize("ends", ["\n", "\r\n"])

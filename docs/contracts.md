@@ -94,7 +94,7 @@ print(rejected.select("id", "_errors").rows())
 
 The data is read once. The paths end in `.parquet` or `.csv`, both the same, and the two frames that come back read the new files. Both files are always written, even if one has no rows. They replace older files with these names, which stay as they were if the query fails.
 
-A CSV file doesn't hold types, so one without rows reads back as columns of text. Write Parquet if the next step depends on the types.
+A CSV file doesn't hold types. The two frames that `split` returns have the types that were written all the same, but whoever reads the files later guesses them again, so write Parquet for the next job if you can.
 
 ## Columns, types and nulls
 
@@ -112,15 +112,43 @@ platelet.ColumnNotFoundError: the frame breaks the contract
   column "id" is String, not Int64
 ```
 
-Columns that the contract doesn't name go through. Nothing is converted: cast first, then check.
-
-This matters for CSV files, whose types come from their values. A price column that holds only whole numbers is `Int64` that day, and a contract that says `Float64` raises. If a column may do that, write `.with_columns(price=pl.col("price").cast(pl.Float64))` before `check` or `split`.
+Columns that the contract doesn't name go through. Nothing is converted: cast first, then check. CSV files are the exception, as their values are text to begin with.
 
 Mistakes in the contract itself, such as a rule about a column that isn't declared, raise on the line that makes it and not in tonight's job.
 
-**A null breaks one rule, not five.** The declaration has already said whether a column may be null. So a rule leaves a row alone where one of the rule's own columns is null, as `discount must be below price` does above for orders without a discount. If a rule is null for any other reason, such as a text that `cast(..., strict=False)` can't read, the row breaks it. This differs from `filter`, which drops all rows for which a condition is null.
+**A null breaks one rule, not five.** The declaration has already said whether a column may be null. So a rule leaves a row alone where one of the rule's own columns is null, as `discount must be below price` does above for orders without a discount. If a rule is null for any other reason, such as a text that `str.to_date(strict=False)` can't read, the row breaks it. This differs from `filter`, which drops all rows for which a condition is null.
 
 NaN isn't null. It is larger than any other number, so it passes `price > 0`. Add a rule with `~pl.col("price").is_nan()` if there may be any.
+
+## CSV files
+
+A CSV file holds text, and `scan_csv` guesses the types from samples of it. A contract knows better. Call `check` or `split` right on `scan_csv`, and the declared columns are read by their declared types:
+
+```python
+with open("prices.csv", "w") as f:
+    f.write("id,price\n1,9.5\n2,N/A\n3,-1\n")
+
+prices = pl.Contract(
+    {"id": pl.Int64, "price": pl.Float64},
+    errors={"price must be positive": pl.col("price") > 0},
+)
+kept, bad, found = pl.scan_csv("prices.csv").split(prices)
+bad.rows()
+```
+
+```
+[('2', 'N/A', 'price must be Float64', None), ('3', '-1', 'price must be positive', None)]
+```
+
+A value that isn't of its column's type rejects its row, under a rule of its own such as `price must be Float64`, which `counts` lists with the others. The row breaks no other rule on account of that value. An empty field and the `null_values` are nulls, as ever.
+
+- The good rows have the declared types, however the sample looked: a price column of whole numbers is still `Float64`.
+- The rejected rows have the declared columns as text, exactly as in the file, so the rejected file has the same types for them every day.
+- `check` returns all rows in one frame, so there the columns have the declared types, and are null where a value didn't fit.
+- A column declared as `pl.String` is read as text: `007` stays `007`.
+- Columns that the contract doesn't name keep their inferred types, and a bad value in one of those can still stop the job. Declare it, or give `scan_csv` its type in `schema_overrides`.
+
+The types are read as by [`schema_overrides`](api.md). This works only if nothing stands between `scan_csv` and the contract. After a `filter` or `with_columns`, the frame has the types that `scan_csv` gave it, so give it `schema_overrides` then, and a value that doesn't fit raises a `ParseError`.
 
 ## Recipes
 
@@ -168,26 +196,6 @@ payments.split(once).rejected.rows()
 
 Such rules hold all rows in memory. Rules about single rows don't.
 
-**CSV files with odd values.** `scan_csv` finds out the types from the file, and one `n/a` makes a whole column text. Cast such a column into one of its own and declare that. Rejected rows then still show what was in the file:
-
-```python
-with open("prices.csv", "w") as f:
-    f.write("id,price\n1,9.5\n2,n/a\n3,-1\n")
-
-prices = pl.Contract(
-    {"id": pl.Int64, "amount": pl.Float64},
-    errors={"amount must be positive": pl.col("amount") > 0},
-)
-read = pl.scan_csv("prices.csv").with_columns(amount=pl.col("price").cast(pl.Float64, strict=False))
-read.split(prices).rejected.select("id", "price", "_errors").rows()
-```
-
-```
-[(2, 'n/a', 'amount must not be null'), (3, '-1', 'amount must be positive')]
-```
-
-This also works on a day when every price is a number. There is no way yet to tell `scan_csv` the types.
-
 **Build on another contract.** `columns`, `errors` and `warnings` are dicts that can only be read:
 
 ```python
@@ -202,7 +210,7 @@ paid_orders = pl.Contract(
 
 ## What it costs
 
-A contract runs in the same pass over the data as the rest of the query. It is measured here against `filter` with the same four rules, which only keeps the good rows. The table is `lineitem` of PDS-H at scale factor 1: 6 million rows, of which 240,000 break a rule. The contract declares all 16 columns, and none of them may be null.
+A contract runs in the same pass over the data as the rest of the query. It is measured here against `filter` with the same four rules, which only keeps the good rows. The table has 6 million rows of generated sales data (`lineitem` of the PDS-H benchmark), of which 240,000 break a rule. The contract declares all 16 columns, and none of them may be null.
 
 | | `filter` | with the contract | ratio |
 |---|--:|--:|--:|

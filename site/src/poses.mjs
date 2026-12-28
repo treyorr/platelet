@@ -2,12 +2,8 @@
 import { draw, over, toward } from "./living.ts";
 
 const skin = (dot, close, wide) => ({ seed: 38, arms: 11, dot, gap: [close, wide] });
-const SMALL = skin(0.026, 0.066, 0.4), LARGE = skin(0.0165, 0.041, 0.26), HUGE = skin(0.0088, 0.0215, 0.14);  // its dots, for the size that it is shown at
+const SMALL = skin(0.026, 0.066, 0.4), LARGE = skin(0.0165, 0.041, 0.26);  // its dots, for the size that it is shown at
 
-/** On the floor, for the hero. */
-export const sitting = { skin: SMALL, pose: () => ({ activation: 0.92, droop: 0.3, floor: 0.9, turn: 0.2, trim: { 0: 0.6, 10: 0.45 } }) };
-/** The same without a floor, turned any way: it sticks to a cell. */
-export const stuck = (turn) => ({ skin: SMALL, pose: () => ({ activation: 0.92, turn }) });
 /** Three arms hold the edge at its right, and `pull` moves the edge to the left. */
 export const holding = {
   skin: LARGE,
@@ -30,16 +26,18 @@ export const holdingBack = {
     leads: WALL.arms.map(({ arm, points }) => ({ arm, weight: grip, points: points.map(([x, y]) => [(x - WALL.x) / WALL.r - pull, (y - WALL.y) / WALL.r]) })),
   }),
 };
-/** On its name, in the dip between the second l and the last t, with an arm over each of the two. The places are those of the video's first scene. */
-const SEAT = { x: 1573, y: 352, r: 304, turn: -0.32 };
-export const seated = {
-  ...SEAT, skin: HUGE,
-  pose: () => ({
-    activation: 0.92, turn: SEAT.turn, trim: { 0: 0.5, 1: 0.5, 6: 1.22, 7: 1.15, 8: 0.48, 9: 0.5, 10: 0.46 },
-    leads: [
-      [5, 0.1, [1372, 450], [1288, 458], [1218, 500], [1198, 598]], [2, 0.09, [1784, 530], [1834, 562], [1845, 610]],
-      [4, 0.1, [1480, 602], [1464, 634]], [3, 0.1, [1612, 612], [1636, 644]],
-    ].map(([arm, thick, ...places]) => ({ arm, thick, points: over(HUGE, arm, places.map(([x, y]) => [(x - SEAT.x) / SEAT.r, (y - SEAT.y) / SEAT.r]), SEAT.turn) })),
+/** It rides the wave of the hero: two arms stand on the board, and the others keep the balance. */
+export const surfing = {
+  skin: LARGE,
+  /** Its body leans by `leanX` and `leanY` radii, and its feet stay where they are. `stretch` is how far its arms go `toward` something, `tilt` turns the board, and it sways with `life`. */
+  rest: { leanX: 0, leanY: 0, tilt: 0, stretch: 0, life: 0 }, free: { toward: 0 },
+  pose: ({ leanX = 0, leanY = 0 }) => ({
+    activation: 0.98, turn: -0.1, trim: { 0: 0.9, 1: 0.5, 4: 0.45, 5: 0.75, 6: 1.12, 7: 0.9, 10: 1.05 },
+    leads: [[3, 0.15, [-0.5, 1.02], [-0.78, 1.36], [-0.72, 1.78]], [2, 0.15, [0.86, 0.72], [1.06, 1.02], [0.9, 1.28]]].map(([arm, thick, hip, knee, foot]) => {
+      const out = arm === 3 ? -1 : 1, bent = Math.max(0, leanY);
+      const places = [[hip[0] - 0.2 * leanX, hip[1] - 0.25 * leanY], [knee[0] - 0.55 * leanX + 0.75 * out * bent, knee[1] - 0.7 * leanY], [foot[0] - leanX, foot[1] - leanY]];
+      return { arm, thick, points: over(LARGE, arm, places, -0.1) };
+    }),
   }),
 };
 /** A few pixels wide: only its outline. */

@@ -7,8 +7,9 @@ namespace rows
 @derive(Copy)
 pub struct By { pub ty: base.Type, pub down: bool, pub last: bool }
 
-/// The sink that keeps the keys of all rows. The first lanes are the keys, and those behind them are kept as they are.
-pub struct Pile { pub by: Vec<By> }
+/// The sink that keeps the keys of all rows. The first lanes are the keys, and those behind them are kept as they are, but if they are for `different`, floats that are equal get
+/// the same bits.
+pub struct Pile { pub by: Vec<By>, pub different: bool }
 /// The keys of some rows that follow each other. `words` compare as unsigned numbers; for text they are the first bytes, and `views` and `heap`
 /// have it all. If some floats are equal to others with other bits, as zeros are, `raw` has them as they came. A unit makes several of these, so that no buffer gets larger than those of a block.
 pub struct Stack { rows: u64, keys: Vec<Heap> }
@@ -50,7 +51,7 @@ impl base.Sink<PileWorker, Vec<Stack>> for Pile {
                         base.append<u64>(mut w.now.keys[i].raw, w.loaded.words.view_of()[0..n])
                     }
                     rank_words(lanes[i].ty.kind(), mut w.loaded.words.slice_mut(0, n))
-                }
+                } else if s.different && lanes[i].ty.kind() is .Float { even(mut w.loaded.words.slice_mut(0, n)) }
                 base.append<u64>(mut w.now.keys[i].words, w.loaded.words.view_of()[0..n])
             }
         }
@@ -59,6 +60,15 @@ impl base.Sink<PileWorker, Vec<Stack>> for Pile {
     fn close(s: Pile, mut w: PileWorker) -> Vec<Stack> fails { base.Error } {
         s.finish(mut w)
         std.mem.take(mut w.full)
+    }
+    fn finished(s: Pile, p: Vec<Stack>, tell: (base.Buffer) -> ()) {
+        for x in p { for h in x.keys {
+            tell(.Words(h.words))
+            tell(.Bytes(h.valid))
+            tell(.Views(h.views))
+            tell(.Bytes(h.heap))
+            tell(.Words(h.raw))
+        } }
     }
 }
 fn Pile.finish(s: Pile, mut w: PileWorker) {
@@ -84,6 +94,8 @@ fn rank_words(kind: base.Kind, mut xs: [u64]) {
         _ => (),
     }
 }
+@inline(never)
+fn even(mut xs: [u64]) { for x in mut xs { x = base.canonical(x) } }
 /// Whether `rank_words` loses which float it was.
 @inline(never)
 fn any_odd(xs: [u64]) -> bool {
@@ -339,6 +351,10 @@ fn split_worker(p: Plan, stacks: [Stack], ids: [u32], starts_at: [u64], cuts: [u
         }
         if !numbers { scatter_by(to.view_of()[0..n], words.view_of()[0..n], counts, mut s.words.view_of_mut()) }
         else { place_rows(to.view_of()[0..n], words.view_of()[0..n], starts_at[u].to_u32(), mut counts.view_of_mut(), mut s.rows.view_of_mut(), mut s.words.view_of_mut()) }
+        base.rest(.Rows(s.rows))
+        base.rest(.Words(s.words))
+        for x in s.cols { base.rest(.Words(x)) }
+        for x in s.valid { base.rest(.Bytes(x)) }
         out.put(q, u, .Ok(move s))
     }
     out
@@ -482,6 +498,8 @@ fn range_worker(p: Plan, stacks: [Stack], parts: [Split], starts: [u64], carried
             if flags.len() > 0 { for i in 0..n { if flags[s.rows[i].to_u64()] == 0 { col.set_null(i) } } }
             done.block.cols.push(move col)
         }
+        base.rest(.Rows(done.rows))
+        done.block.rest()
         out.put(q, r, .Ok(move done))
     }
     out

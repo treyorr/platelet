@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import os
 import re
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
+from errno import ELOOP
 
 from . import _engine
 from ._args import refuse
 from ._errors import ColumnNotFoundError, ParseError, UnsupportedError
 from ._frame import fields_of
+from ._plan import _DAY, _EPOCH, _US
 from ._types import Boolean, Date, Datetime, Float64, Int64, String, UInt64, by_name, encode_schema
 
 NULL = "__HIVE_DEFAULT_PARTITION__"
 _INT, _FLOAT, _TIME = (re.compile(p, re.ASCII).fullmatch for p in (
-    r"-?\d+", r"-?\d+|[+-]?((\d+\.\d*|\.\d+)([eE][+-]?\d+)?|\d+[eE][+-]?\d+|inf)|NaN", r"\d{4}-\d\d-\d\d[ T]\d\d:\d\d(:\d\d(\.\d{3}|\.\d{6})?)?"))
+    r"-?\d+", r"-?\d+|[+-]?((\d+\.\d*|\.\d+)([eE][+-]?\d+)?|\d+[eE][+-]?\d+|inf)|NaN", r"\d{4}-\d\d-\d\d[ T]\d\d:\d\d(:\d\d(\.\d{1,9})?)?"))
 _DATE = re.compile(r"\d{4}-\d\d-\d\d", re.ASCII).fullmatch
 
 
@@ -26,6 +28,9 @@ def files_in(folder: bytes) -> list[bytes]:
     found = []
     for at, folders, names in os.walk(folder, onerror=stop, followlinks=True):
         folders[:] = [f for f in folders if not f.startswith((b"_", b".")) or b"=" in f]
+        for link in (path for f in folders if os.path.islink(path := os.path.join(at, f))):
+            if os.path.realpath(link) in _above(folder, at):
+                raise OSError(ELOOP, os.strerror(ELOOP), os.fsdecode(link))
         for n in names:
             if n.startswith((b"_", b".")):
                 continue
@@ -34,6 +39,15 @@ def files_in(folder: bytes) -> list[bytes]:
                 raise ParseError(f"{os.fsdecode(path)} is not a Parquet file\n  a folder that scan_parquet reads holds only .parquet files")
             found.append(path)
     return sorted(found)
+
+
+def _above(folder: bytes, at: bytes) -> set[bytes]:
+    """The real places of `at` and of the folders that lead from `folder` to it."""
+    places = {os.path.realpath(folder)}
+    while len(at) > len(folder):
+        places.add(os.path.realpath(at))
+        at = os.path.dirname(at)
+    return places
 
 
 def partitions(paths: list[tuple[bytes | None, int]], schema) -> tuple[dict[str, list[str | None]], dict]:
@@ -49,8 +63,11 @@ def partitions(paths: list[tuple[bytes | None, int]], schema) -> tuple[dict[str,
             name = next(iter((names.keys() - p.keys()) or (p.keys() - names.keys())))
             raise ParseError(f'{_shown(lacks)} is in no folder "{name}=...", and {_shown(has)} is\n  files that are read together need the same partitions; '
                              "hive_partitioning=False reads them without")
-    types = {name: by_name(ty) for name, ty in (schema or {}).items()}
-    for name in types:
+    types = {}
+    for name, ty in (schema or {}).items():
+        if ty is None:
+            raise refuse(f'the partition "{name}"', "a type such as pl.Int64", ty)
+        types[name] = by_name(ty)
         if name not in names:
             raise ColumnNotFoundError(f'no partition "{name}"\n  partitions: {", ".join(names) or "none"}')
     return {name: [p[name] for p in parts] for name in names}, types
@@ -148,8 +165,9 @@ def _whole(ty):
 
 
 def _time(text):
+    """Microseconds. What a time says beyond them is cut off, as in Polars."""
     whole, _, part = text.partition(".")
-    return (datetime.fromisoformat(whole) - datetime(1970, 1, 1)) // timedelta(microseconds=1) + int(part.ljust(6, "0"))
+    return (datetime.fromisoformat(whole) - _EPOCH) // _US + int(part[:6].ljust(6, "0"))
 
 
 _float = _checked(_FLOAT, float)
@@ -158,6 +176,6 @@ _READ = {
     "Float32": _float,
     "Float64": _float,
     "String": str,
-    "Date": _checked(_DATE, lambda text: date.fromisoformat(text).toordinal() - date(1970, 1, 1).toordinal()),
+    "Date": _checked(_DATE, lambda text: date.fromisoformat(text).toordinal() - _DAY),
     "Datetime": _checked(lambda text: _TIME(text) or _DATE(text), _time),
 }

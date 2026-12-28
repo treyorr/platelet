@@ -119,7 +119,7 @@ def test_what_agents_should_write_instead():
     pl = import_platelet()
     df = pl.DataFrame({"a": [1, 2, None], "b": [3, 4, 5], "k": [1, 1, 2]})
     scope = {"pl": pl, "df": df, "a": df, "b": df, "n": 1, "expr": pl.col("a"), "f": abs, "rows": [{"a": 1}], "pyarrow": pyarrow}
-    table = (ROOT / "docs/agents.md").read_text(encoding="utf-8").partition("| Polars | platelet |\n|---|---|\n")[2].partition("\n\n")[0]
+    table = (ROOT / "docs/agents.md").read_text(encoding="utf-8").partition("| Polars | Platelet |\n|---|---|\n")[2].partition("\n\n")[0]
     tried = 0
     for left, right in (line.strip("| ").split(" | ") for line in table.splitlines()):
         for code in re.findall("`(.+?)`", left):

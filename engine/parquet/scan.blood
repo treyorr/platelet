@@ -176,4 +176,4 @@ pub fn Cursor.next(mut c: Cursor, s: Scan, src: base.Source, opened: [Opened]) -
 pub fn Cursor.load(mut c: Cursor, s: Scan, src: base.Source, opened: [Opened], i: u64) needs { std.sys.Fs } fails { base.Error } {
     if c.readers[i].n == 0 { load(mut c.readers[i], src, opened, c.n) catch { b => fail s.fault(b, i, c.group) } }
 }
-pub fn Cursor.lane(c: Cursor, s: Scan, opened: [Opened], i: u64) -> base.Lane from { c, opened } { c.readers[i].lane(opened) }
+pub fn Cursor.lane(c: Cursor, opened: [Opened], i: u64) -> base.Lane from { c, opened } { c.readers[i].lane(opened) }

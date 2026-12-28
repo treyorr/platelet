@@ -8,23 +8,6 @@ pub enum Part { Year, Month, Day, Hour, Weekday }
 @derive(Copy)
 pub struct Every { months: i64, us: i64, base: i64 }
 
-@inline(always)
-@overflow(wrap)
-fn day_of(year: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { year - 1 } else { year }
-    let era = y.div_floor(400)
-    let yoe = y - era * 400
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
-    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
-}
-fn month_days(y: i64, m: i64) -> i64 {
-    match m {
-        2 => if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) { 29 } else { 28 },
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    }
-}
-
 fn of_time(g: Function, a: Arg, n: u64, mut out: base.Register) {
     base.grow(mut out.words, n + 1, 0)
     let dates = a.ty is .Date
@@ -51,7 +34,7 @@ fn floor_time(e: Every, us: i64) -> i64 {
     let (y, m, _) = base.civil(us.div_floor(DAY))
     let k = y * 12 + m.to_i64() - 1
     let to = k - k.rem_floor(e.months)
-    day_of(to.div_floor(12), to.rem_floor(12) + 1, 1) * DAY
+    base.day_of(to.div_floor(12), to.rem_floor(12) + 1, 1) * DAY
 }
 
 /// Reads a period such as `15m`, `1h30m` or `1mo`.
@@ -101,9 +84,9 @@ fn no_period(text: str) -> base.Error { base.Error { class: "ValueError", text: 
 const MONTHS: [str; 12] = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
 const WEEKDAYS: [str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 
-/// Turns a format into what `read_date` follows, or refuses it. Each byte is a letter after `%`, as chrono has it, or a
-/// zero and a byte that must be there.
-pub fn date_format(format: str) -> Vec<u8> fails { base.Error } {
+/// Turns a format into what `read_time` follows, or refuses it. Each byte is a letter after `%`, as chrono has it (`p` stands for `%.f`), or a
+/// zero and a byte that must be there. `times`: for a Datetime, which has fractions of a second too.
+pub fn date_format(format: str, times: bool) -> Vec<u8> fails { base.Error } {
     let b = std.bytes.of_str(format)
     let out: Vec<u8> = []
     let i: u64 = 0
@@ -118,6 +101,11 @@ pub fn date_format(format: str) -> Vec<u8> fails { base.Error } {
         if i < b.len() && (b[i] == '-' || b[i] == '_' || b[i] == '0') { i += 1 }
         let c = if i < b.len() { b[i] } else { 0 }
         i += 1
+        if times && c == '.' && i < b.len() && b[i] == 'f' {
+            out.push('p')
+            i += 1
+            continue
+        }
         match c {
             'Y' | 'm' | 'd' | 'y' | 'j' | 'H' | 'M' | 'S' | 'b' | 'a' => out.push(c),
             'B' | 'h' => out.push('b'),
@@ -128,11 +116,19 @@ pub fn date_format(format: str) -> Vec<u8> fails { base.Error } {
             'T' => out.push_bytes([72u8, 0, 58, 77, 0, 58, 83]),
             'R' => out.push_bytes([72u8, 0, 58, 77]),
             '%' => out.push_bytes([0u8, 37]),
-            _ => fail base.unsupported("to_date can't read the format \"$format\" yet\n  it knows %Y %y %m %b %B %d %e %j %a %A %H %M %S %F %D %T %R and %%"),
+            _ => {
+                if times && c == 'f' { out.push(c) }
+                else { fail base.unsupported("${if times { "to_datetime" } else { "to_date" }} can't read the format \"$format\" yet\n  it knows %Y %y %m %b %B %d %e %j %a %A %H %M %S %F %D %T %R${if times { " %f %.f" } else { "" }} and %%") }
+            },
         }
     }
     let year = out_has(out, 'Y') || out_has(out, 'y')
     if !year { fail base.Error { class: "ValueError", text: "the format \"$format\" has no year\n  it needs %Y or %y" } }
+    // A part of a time without the larger one says nothing.
+    let (hours, minutes, seconds) = (out_has(out, 'H'), out_has(out, 'M'), out_has(out, 'S'))
+    if times && (hours != minutes || (seconds && !hours) || (!seconds && (out_has(out, 'f') || out_has(out, 'p')))) {
+        fail base.Error { class: "ValueError", text: "the format \"$format\" has part of a time\n  %H needs %M, %S needs both, and %f needs %S" }
+    }
     out
 }
 fn out_has(items: Vec<u8>, c: u8) -> bool {
@@ -142,6 +138,25 @@ fn out_has(items: Vec<u8>, c: u8) -> bool {
         i += if items[i] == 0 { 2 } else { 1 }
     }
     false
+}
+
+/// What isn't a date or a time.
+const NO_TIME: i64 = std.i64.MIN
+
+/// A Datetime from its text, in microseconds, or `NO_TIME`. It has no zone, so the text mustn't say one.
+fn a_datetime(format: Option<Vec<u8>>, t: [u8]) -> i64 {
+    if format is .Some(p) {
+        let us: i64 = 0
+        let day = read_parts(p, t, true, mut us) ?? NO_TIME
+        if day == NO_TIME || day > 100000000 || day < -100000000 { return NO_TIME }
+        return day * DAY + us
+    }
+    let .Some(m) = base.iso_time(t) else { return NO_TIME }
+    if m.zoned { NO_TIME } else { m.us }
+}
+fn read_date(items: Vec<u8>, t: [u8]) -> Option<i64> {
+    let us: i64 = 0
+    read_parts(items, t, false, mut us)
 }
 
 /// Up to `most` digits from `i` on, and where they end.
@@ -169,7 +184,8 @@ fn a_name(t: [u8], i: u64, names: [str]) -> Option<(i64, u64)> {
     .None
 }
 
-fn read_date(items: Vec<u8>, t: [u8]) -> Option<i64> {
+/// The day that the text names by a format, and in `us` the time of it. `times`: the time counts, so a leap second, which no Datetime has, is refused.
+fn read_parts(items: Vec<u8>, t: [u8], times: bool, mut us: i64) -> Option<i64> {
     let (year, month, day, in_year, weekday): (i64, i64, i64, i64, i64) = (0, 1, 1, 0, 0)
     let i: u64 = 0
     let p: u64 = 0
@@ -194,11 +210,19 @@ fn read_date(items: Vec<u8>, t: [u8]) -> Option<i64> {
             i = end
             continue
         }
+        if c == 'p' {
+            if i < t.len() && t[i] == '.' {
+                let .Some((part, end)) = base.fraction(t, i + 1) else { return .None }
+                us += part
+                i = end
+            }
+            continue
+        }
         while i < t.len() && std.text.is_ascii_space(t[i]) { i += 1 }
         let minus = c == 'Y' && i < t.len() && t[i] == '-'
         let plus = c == 'Y' && i < t.len() && t[i] == '+'
         if minus || plus { i += 1 }
-        let found = digits(t, i, if c == 'Y' { if minus || plus { 6 } else { 4 } } else if c == 'j' { 3 } else { 2 })
+        let found = digits(t, i, if c == 'Y' { if minus || plus { 6 } else { 4 } } else if c == 'j' { 3 } else if c == 'f' { 9 } else { 2 })
         let .Some((x, end)) = found else { return .None }
         i = end
         match c {
@@ -210,16 +234,27 @@ fn read_date(items: Vec<u8>, t: [u8]) -> Option<i64> {
                 in_year = x
                 if x == 0 { return .None }
             },
-            'H' => if x > 23 { return .None },
-            'M' => if x > 59 { return .None },
-            _ => if x > 60 { return .None },
+            'H' => {
+                if x > 23 { return .None }
+                us += x * 3600000000
+            },
+            'M' => {
+                if x > 59 { return .None }
+                us += x * 60000000
+            },
+            // Nanoseconds, of which the microseconds are kept.
+            'f' => { us += x / 1000 },
+            _ => {
+                if x > 59 && (times || x > 60) { return .None }
+                us += x * 1000000
+            },
         }
     }
-    if i != t.len() || month < 1 || month > 12 || day < 1 || day > month_days(year, month) { return .None }
-    let out = day_of(year, month, day)
+    if i != t.len() || month < 1 || month > 12 || day < 1 || day > base.month_days(year, month) { return .None }
+    let out = base.day_of(year, month, day)
     if in_year > 0 {
-        if in_year > 365 + (month_days(year, 2) - 28) { return .None }
-        out = day_of(year, 1, 1) + in_year - 1
+        if in_year > 365 + (base.month_days(year, 2) - 28) { return .None }
+        out = base.day_of(year, 1, 1) + in_year - 1
     }
     if weekday > 0 && (out + 3).rem_floor(7) + 1 != weekday { return .None }
     .Some(out)
@@ -241,6 +276,6 @@ fn guess_date(t: [u8]) -> Option<i64> {
     let last = i - start <= 2 && end - k - 1 == 4
     if end != t.len() || !(first || last) { return .None }
     let (y, d) = if first { (a, b) } else { (b, a) }
-    if m < 1 || m > 12 || d < 1 || d > month_days(y, m) { return .None }
-    .Some(day_of(y, m, d))
+    if m < 1 || m > 12 || d < 1 || d > base.month_days(y, m) { return .None }
+    .Some(base.day_of(y, m, d))
 }

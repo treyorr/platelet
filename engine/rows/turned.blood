@@ -52,6 +52,10 @@ impl<K: Key + std.Copy + std.Storable> base.Sink<TurnWorker, Caught> for Turn<K>
         w.rows += n
     }
     fn close(s: Turn<K>, mut w: TurnWorker) -> Caught fails { base.Error } { w.dealt(s.shift, s.ranges) }
+    fn finished(s: Turn<K>, p: Caught, tell: (base.Buffer) -> ()) {
+        tell(.Rows(p.right))
+        tell(.Rows(p.lost))
+    }
 }
 /// The pairs of a batch, without those that found nothing. Answers how many.
 @inline(never)
@@ -128,7 +132,12 @@ pub fn turned(how: How, left: u64, right: u64, move units: Vec<Caught>) -> Pairs
 fn sorted_worker(keep: bool, left: u64, shift: u64, units: [Caught], begins: [u64], q: base.Queue) -> base.Lot<Sorted> needs { base.Caller } {
     let out = base.Lot.new<Sorted>()
     let next: Vec<u32> = []
-    while q.take() is .Some(p) { out.put(q, p, .Ok(sort_range(keep, std.num.min(1u64 << shift, left - (p << shift)), p, units, begins, mut next))) }
+    while q.take() is .Some(p) {
+        let x = sort_range(keep, std.num.min(1u64 << shift, left - (p << shift)), p, units, begins, mut next)
+        base.rest(.Rows(x.right))
+        base.rest(.Rows(x.ends))
+        out.put(q, p, .Ok(move x))
+    }
     out
 }
 /// Sorts range `p`, which has `n` left rows. `keep`: those that nothing found stay, with `NONE`.

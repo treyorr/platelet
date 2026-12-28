@@ -137,9 +137,9 @@ fn Told.of(p: Paths, columns: [u64]) -> Told {
 fn Flow.read_paths(mut f: Flow, st: Store) needs { base.Caller } fails { base.Error } {
     let p = f.file.paths[0].clone()
     let t = Flow.new(.Table, Columns.of([]), p.rel.clone())
-    let layouts = layouts_of(t)
-    let views = views_of(t, st)
-    let shelves = shelves_of(t, st.picks, layouts, views)
+    let layouts = layouts_of(t.rel.parts)
+    let views = views_of(t.rel.parts, st)
+    let shelves = shelves_of(t.rel.parts, st.picks, layouts, views)
     let at = base.Register.new()
     base.locate(shelves[0], p.rows, mut at)
     let Schema { fields, .. } = Schema.decode(f.file.schema)?

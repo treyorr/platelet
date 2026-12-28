@@ -1,0 +1,119 @@
+/// Dates and times from their text, as `push_date` and `push_time` write them and as ISO 8601 has them. A CSV file and `str.to_datetime` read them by these.
+namespace base
+
+/// Days from 1970 of a date in the proleptic Gregorian calendar.
+@inline(always)
+@overflow(wrap)
+pub fn day_of(year: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { year - 1 } else { year }
+    let era = y.div_floor(400)
+    let yoe = y - era * 400
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+pub fn month_days(y: i64, m: i64) -> i64 {
+    match m {
+        2 => if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// The number that two digits at `i` make, or one above 99 if they aren't digits.
+@inline(always)
+@overflow(wrap)
+fn two(t: [u8], i: u64) -> i64 {
+    if i + 2 > t.len() { return 100 }
+    let a = t[i] - '0'
+    let b = t[i + 1] - '0'
+    if a > 9 || b > 9 { return 100 }
+    (a * 10 + b).to_i64()
+}
+/// The date at the start of `t`, `2024-01-02`, and where it ends. A year before 0 or after 9999 has a sign, and may have up to seven digits.
+@overflow(wrap)
+fn date_at(t: [u8]) -> Option<(i64, u64)> {
+    if t.len() < 10 { return .None }
+    let signed = t[0] == '-' || t[0] == '+'
+    let from: u64 = if signed { 1 } else { 0 }
+    let i = from
+    let y: i64 = 0
+    while i < t.len() && i - from < 7 && t[i] - '0' <= 9 {
+        y = y * 10 + (t[i] - '0').to_i64()
+        i += 1
+    }
+    if i - from < 4 || (!signed && i != 4) || i + 6 > t.len() || t[i] != '-' || t[i + 3] != '-' { return .None }
+    if t[0] == '-' { y = -y }
+    let m = two(t, i + 1)
+    let d = two(t, i + 4)
+    if m < 1 || m > 12 || d < 1 || d > month_days(y, m) { return .None }
+    .Some((day_of(y, m, d), i + 6))
+}
+/// A date on its own, as days from 1970.
+pub fn iso_date(t: [u8]) -> Option<i64> {
+    let .Some((day, end)) = date_at(t) else { return .None }
+    if end != t.len() { return .None }
+    .Some(day)
+}
+
+/// Microseconds from 1970 as the text shows them, and how far ahead of UTC it says it is, if it does.
+@derive(Copy)
+pub struct Moment { pub us: i64, pub zoned: bool, pub offset: i64 }
+
+/// The fraction of a second in the digits from `i` on, at most nine, in microseconds, and where they end. Digits beyond the sixth are dropped.
+@overflow(wrap)
+pub fn fraction(t: [u8], i: u64) -> Option<(i64, u64)> {
+    let us: i64 = 0
+    let k = i
+    while k < t.len() && k - i < 9 && t[k] - '0' <= 9 {
+        if k - i < 6 { us = us * 10 + (t[k] - '0').to_i64() }
+        k += 1
+    }
+    if k == i { return .None }
+    for _ in k - i..6 { us *= 10 }
+    .Some((us, k))
+}
+/// `2024-01-02`, alone or with `03:04`, `03:04:05` or `03:04:05.123456` after a `T` or a space, and then `Z` or an offset such as `+02:00`.
+@overflow(wrap)
+pub fn iso_time(t: [u8]) -> Option<Moment> {
+    let .Some((day, i)) = date_at(t) else { return .None }
+    let secs: i64 = 0
+    let us: i64 = 0
+    let zoned = false
+    let offset: i64 = 0
+    if i < t.len() {
+        if t[i] != 'T' && t[i] != ' ' { return .None }
+        let h = two(t, i + 1)
+        let m = two(t, i + 4)
+        if h > 23 || m > 59 || t[i + 3] != ':' { return .None }
+        secs = h * 3600 + m * 60
+        i += 6
+        if i < t.len() && t[i] == ':' {
+            let s = two(t, i + 1)
+            if s > 59 { return .None }
+            secs += s
+            i += 3
+            if i < t.len() && t[i] == '.' {
+                let .Some((part, end)) = fraction(t, i + 1) else { return .None }
+                us = part
+                i = end
+            }
+        }
+        if i < t.len() {
+            zoned = true
+            if t[i] == 'Z' { i += 1 }
+            else if t[i] == '+' || t[i] == '-' {
+                let ahead = two(t, i + 1)
+                let k = if i + 3 < t.len() && t[i + 3] == ':' { i + 4 } else { i + 3 }
+                let part = two(t, k)
+                if ahead > 23 || part > 59 { return .None }
+                offset = (ahead * 3600 + part * 60) * 1000000
+                if t[i] == '-' { offset = -offset }
+                i = k + 2
+            }
+        }
+        if i != t.len() { return .None }
+    }
+    // Far years don't fit 64 bits of microseconds.
+    if day > 100000000 || day < -100000000 { return .None }
+    .Some(Moment { us: day * 86400000000 + secs * 1000000 + us, zoned, offset })
+}

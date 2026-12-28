@@ -35,8 +35,8 @@ const here = {
 };
 
 export default {
-  title: "platelet",
-  titleTemplate: ":title · platelet",
+  title: "Platelet",
+  titleTemplate: ":title · Platelet",
   lang: "en",
   base: "/docs/",
   srcDir: "../docs",
@@ -63,7 +63,7 @@ export default {
   },
   markdown: { theme: code, anchor: { slugify: slug }, config: platelet },
   themeConfig: {
-    siteTitle: "platelet",
+    siteTitle: "Platelet",
     logoLink: { link: "/", target: "_self" },
     nav: [
       { text: "Guide", link: "/", activeMatch: "^/(agents/|databases/|lambda/)?$" },

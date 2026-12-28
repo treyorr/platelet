@@ -3,7 +3,7 @@ namespace rows
 
 /// The sink that finds them. `most` rows are asked for, `only` says that there is no other key, and so many rows are known to have `bound` at most.
 pub struct Front { pub by: By, pub only: bool, pub most: u64, pub bound: u64 }
-/// The rows of a unit, and the least words that its worker has seen until then.
+/// The rows of a unit, and the least of their words.
 pub struct Ahead { pub rows: Vec<u32>, pub best: Vec<u64> }
 pub struct FrontWorker {
     loaded: base.Register
@@ -17,19 +17,14 @@ pub struct FrontWorker {
 
 impl base.Sink<FrontWorker, Ahead> for Front {
     fn start(s: Front) -> FrontWorker { FrontWorker { loaded: base.Register.new(), bound: s.bound, full: false, nulls: false, best: [], row: 0, rows: [] } }
-    fn open(s: Front, mut w: FrontWorker, unit: u64) { w.row = 0 }
+    fn open(s: Front, mut w: FrontWorker, unit: u64) {
+        w.row = 0
+        w.best.clear()
+    }
     fn take(s: Front, mut w: FrontWorker, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } {
-        lanes[0].load(mut w.loaded)
+        load_ranks(lanes[0], s.by, n, mut w.loaded)
         let text = lanes[0].ty.kind() is .Text
-        if text {
-            base.grow(mut w.loaded.words, n, 0)
-            for i in 0..n { w.loaded.words[i] = if base.has(w.loaded.flags(), i) { w.loaded.views[i].word(lanes[0].heap, 0) } else { 0 } }
-        } else { rank_words(lanes[0].ty.kind(), mut w.loaded.words.slice_mut(0, n)) }
-        if s.by.down { turn_words(mut w.loaded.words.slice_mut(0, n)) }
-        if w.loaded.flags().len() > 0 {
-            w.nulls = true
-            for i in 0..n { if !base.has(w.loaded.valid, i) { w.loaded.words[i] = if s.by.last { std.u64.MAX } else { 0 } } }
-        }
+        w.nulls = w.nulls || w.loaded.flags().len() > 0
         let i: u64 = 0
         while i < n {
             let to = std.num.min(i + 64, n)
@@ -55,7 +50,34 @@ impl base.Sink<FrontWorker, Ahead> for Front {
         }
         w.row += n
     }
-    fn close(s: Front, mut w: FrontWorker) -> Ahead fails { base.Error } { Ahead { rows: std.mem.take(mut w.rows), best: w.best.clone() } }
+    fn close(s: Front, mut w: FrontWorker) -> Ahead fails { base.Error } { Ahead { rows: std.mem.take(mut w.rows), best: std.mem.take(mut w.best) } }
+}
+/// Loads a sort key as words whose unsigned order is the one asked for. Of a text it is the first eight bytes, and a null ties with the first or the last word.
+fn load_ranks(lane: base.Lane, by: By, n: u64, mut to: base.Register) {
+    lane.load(mut to)
+    if lane.ty.kind() is .Text {
+        base.grow(mut to.words, n, 0)
+        for i in 0..n { to.words[i] = if base.has(to.flags(), i) { to.views[i].word(lane.heap, 0) } else { 0 } }
+    } else { rank_words(lane.ty.kind(), mut to.words.slice_mut(0, n)) }
+    if by.down { turn_words(mut to.words.slice_mut(0, n)) }
+    if to.flags().len() > 0 { for i in 0..n { if !base.has(to.valid, i) { to.words[i] = if by.last { std.u64.MAX } else { 0 } } } }
+}
+/// Which rows of a batch come no later in the order than `bound`, a bit each.
+pub fn mark_ahead(lane: base.Lane, by: By, bound: u64, n: u64, mut w: Seeker, mut out: Vec<u64>) {
+    if w.loaded.len() == 0 { w.loaded.push(base.Register.new()) }
+    load_ranks(lane, by, n, mut w.loaded[0])
+    base.grow(mut out, base.words(base.BATCH) + 1, 0)
+    mark_within(w.loaded[0].words.view_of()[0..n], bound, mut out)
+}
+@inline(never)
+@overflow(wrap)
+fn mark_within(xs: [u64], bound: u64, mut out: [u64]) {
+    for w in 0..base.words(xs.len()) {
+        let m: u64 = 0
+        let at = w * 64
+        for k in 0..std.num.min(xs.len() - at, 64u64) { m |= (if xs[at + k] <= bound { 1u64 } else { 0u64 }) << k }
+        out[w] = m
+    }
 }
 fn turn_words(mut xs: [u64]) { for x in mut xs { x = ~x } }
 @inline(always)

@@ -28,7 +28,7 @@ SURFACE = {
         is_in is_between fill_null fill_nan abs round clip over shift diff pct_change forward_fill backward_fill cum_sum cum_min cum_max cum_count
         rolling_sum rolling_mean rolling_min rolling_max rank str dt""",
     "group_by": "agg len",
-    "str": "contains starts_with ends_with replace slice to_lowercase to_uppercase strip_chars len_chars to_date",
+    "str": "contains starts_with ends_with replace slice to_lowercase to_uppercase strip_chars len_chars to_date to_datetime",
     "dt": "year month day hour weekday truncate",
 }
 OWNERS = {
@@ -154,7 +154,7 @@ def test_repr_and_explain_never_run_the_query(pl):
 
 def test_explain_says_what_holds_all_rows(pl):
     f, a = pl.from_arrow(pa.table({"a": [1, 2], "b": [1, 2]})), pl.col("a")
-    holds = [f.sort("a"), f.unique(), f.with_columns(a - a.mean()), f.select(a.shift(1)), f.filter(a.rank() < 2), f.group_by("b").agg(a.median())]
+    holds = [f.sort("a"), f.unique(), f.with_columns(a - a.mean()), f.select(a.shift(1)), f.filter(a.rank() < 2), f.group_by("b").agg(a.median()), f.tail(1)]
     streams = [f.select(a.sum()), f.filter(a > 1), f.with_columns(a + 1), f.group_by("b").agg(a.mean()), f.head(1)]
     for q in holds:
         assert "holds all rows" in q.explain(), q.explain()

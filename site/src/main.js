@@ -1,5 +1,5 @@
 import { Living, animate, calm } from "./motion.js";
-import { holding, holdingBack, picture, sitting, stuck, tiny } from "./poses.mjs";
+import { holding, holdingBack, surfing, tiny } from "./poses.mjs";
 import { isOn, play, toggle } from "./sound.js";
 
 const $ = (selector, from = document) => from.querySelector(selector);
@@ -9,16 +9,6 @@ const draw = (tag, attributes, parent) => {
   const node = document.createElementNS(NS, tag);
   for (const key in attributes) node.setAttribute(key, attributes[key]);
   return parent.appendChild(node);
-};
-/** Turns a piece of text into a button that looks the same. Without the script it stays text. */
-const press = (node, label) => {
-  const button = document.createElement("button");
-  button.type = "button";
-  button.append(...node.childNodes);
-  for (const { name, value } of node.attributes) button.setAttribute(name, value);
-  if (label) button.setAttribute("aria-label", label);
-  node.replaceWith(button);
-  return button;
 };
 
 // ---- Sound
@@ -31,98 +21,71 @@ sound.addEventListener("click", () => {
   play("relay");
 });
 
-// ---- The hero's platelet. It reaches for the pointer. Each poke throws one more download of platelet at Polars' cell, until that is full.
+// ---- The hero. The platelet keeps its balance. It leans to the pointer and reaches for it, ducks when it is right above, and turns over in the air when it is pressed.
 
-const stand = press($("#poke"), "Poke the platelet"), hero = new Living($("svg", stand), sitting, { alive: true, stirs: wave });
-const [, polars, platelet] = $(".cells").dataset.bytes.split(",").map(Number);
-const FULL = Math.floor(polars / platelet), AREA = picture(sitting).area, SIDE = 100 / stand.style.getPropertyValue("--k");  // the radius of Polars' cell, in the units of the platelet
-const clot = draw("svg", { class: "clot", viewBox: `${-SIDE} ${-SIDE} ${2 * SIDE} ${2 * SIDE}`, "aria-hidden": "true" }, $(".cells .polars"));
-const tally = document.createElement("span");
-tally.className = "poked";
-tally.setAttribute("role", "status");
-tally.textContent = "poke it";
-stand.after(tally);
-let thrown = 0;
+const rider = $(".rider"), front = $(".front"), surfer = new Living($(".cell", rider), surfing, { alive: true, stirs: rock, moved: ({ leanX, leanY, tilt }) => {
+  surfer.svg.style.translate = `${(50 * leanX).toFixed(2)}% ${(50 * leanY).toFixed(2)}%`;
+  rider.style.rotate = `${tilt.toFixed(2)}deg`;
+} });
+let flying;
+/** The water moves under it for as long as it stirs. */
+function rock() {
+  if (flying || calm.matches) return;
+  const how = { duration: 1600, easing: "ease-in-out" };
+  rider.animate([{ transform: "none" }, { transform: "translate(-2.2%, 1.6%) rotate(-3deg)", offset: 0.35 }, { transform: "translate(1.2%, -1%) rotate(1.5deg)", offset: 0.72 }, { transform: "none" }], how);
+  front.animate([{ transform: "none" }, { transform: "translate(.35%, .5%)", offset: 0.4 }, { transform: "none" }], how);
+}
 
-// Where they land: a sunflower's seeds fill a disc evenly. The side of the platelet goes first.
-function layout() {
-  const disc = $(".cells .polars .red").getBoundingClientRect(), from = hero.svg.getBoundingClientRect();
-  const x = ((from.x + from.width / 2 - disc.x) / disc.width * 2 - 1) * SIDE, y = ((from.y + from.height / 2 - disc.y) / disc.height * 2 - 1) * SIDE;
-  const seeds = Array.from({ length: FULL }, (_, i) => {
-    const r = Math.sqrt((i + 0.5) / FULL) * (SIDE - 80), t = i * 2.39996 + 0.5;
-    return [r * Math.cos(t), r * Math.sin(t)];
+const between = (x) => Math.max(0, Math.min(1, x)), soft = (x) => between(x) ** 2 * (3 - 2 * between(x));
+let pointer, bored;
+/** What it does about the pointer. All lengths are radii of its body. */
+function notice() {
+  const box = surfer.svg.getBoundingClientRect(), { leanX, leanY } = surfer.now, r = surfer.svg.clientWidth / 2;
+  const x = (pointer.x - box.x - box.width / 2) / r - leanX, y = (pointer.y - box.y - box.height / 2) / r - leanY, far = Math.hypot(x, y) || 1;
+  const care = soft((8 - far) / 6), above = soft((1.15 - far) / 0.8);  // from across the hero it only leans a little
+  if (!care) return leave();
+  const angle = Math.atan2(y, x), { now } = surfer;
+  if (now.stretch < 0.02) now.toward = angle;  // its arms are at rest, so nobody sees the turn
+  const side = (x / far) * care * (1 - above);
+  surfer.to({
+    leanX: 0.3 * side, leanY: (y > 0 ? 0.2 : 0.26) * (y / far) * care * (1 - above) + 0.3 * above,
+    tilt: 4.5 * side, stretch: soft((6 - far) / 4) * (1 - above), toward: now.toward + Math.atan2(Math.sin(angle - now.toward), Math.cos(angle - now.toward)),
+    activation: surfer.rest.activation + 0.14 * above, life: 1,
   });
-  return { x, y, seeds: seeds.sort((a, b) => Math.hypot(a[0] - x, a[1] - y) - Math.hypot(b[0] - x, b[1] - y)) };
+  clearTimeout(bored);
+  bored = setTimeout(() => surfer.to({ life: 0 }), 4000);
 }
-
-function throwOne(i) {
-  const { x, y, seeds } = layout(), [cx, cy] = seeds[i];
-  const { ink, dots, area } = picture(stuck(i * 2.4 + 1));  // the area is the same as that of the one that sits
-  const group = draw("g", {}, draw("g", { transform: `translate(${cx.toFixed(1)} ${cy.toFixed(1)}) scale(${Math.sqrt(AREA / area).toFixed(4)})` }, clot));
-  draw("path", { d: ink, class: "ink" }, group);
-  draw("path", { d: dots, class: "dots" }, group);
-  if (!calm.matches) group.animate([
-    { transform: `translate(${x - cx}px, ${y - cy}px) rotate(-80deg) scale(.8)` }, { transform: "scale(1.08)", offset: 0.85 }, { transform: "none" },
-  ], { duration: 240, easing: "cubic-bezier(.3, 0, .6, 1)" });
+function leave() {
+  clearTimeout(bored);
+  if (surfer.goal.life || surfer.goal.leanX || surfer.goal.leanY) surfer.relax();
 }
-function takeBack() {
-  const { x, y } = layout();
-  [...clot.children].reverse().forEach((old, i) => {
-    if (calm.matches) return old.remove();
-    const { e, f } = old.transform.baseVal[0].matrix;
-    old.firstChild.animate([{ transform: "none" }, { transform: `translate(${x - e}px, ${y - f}px) scale(.5)` }],
-      { duration: 200, delay: i * 14, easing: "cubic-bezier(.5, 0, .9, .6)", fill: "forwards" }).onfinish = () => old.remove();
-  });
-}
-
-let pointer, over = false;
-const reach = () => {
-  const box = stand.getBoundingClientRect(), x = pointer.x - box.x - box.width / 2, y = pointer.y - box.y - box.height / 2;
-  const away = Math.hypot(x, y) - box.width / 2, inside = away < 0;
-  if (!inside) hero.toward = Math.atan2(y, x);
-  const pull = inside ? 0 : Math.max(0, 1 - away / (box.width * 2));
-  if (inside && !over) play("thread", { length: 0.5, hover: true });
-  if (pull || inside || over || hero.goal.reach) hero.to({ reach: pull && 0.3 + 0.7 * pull, activation: inside ? 1.12 : hero.rest.activation });
-  over = inside;
-};
 if (matchMedia("(hover: hover)").matches) {
   let queued = false;
   addEventListener("pointermove", (event) => {
-    if (!hero.awake || event.pointerType === "touch") return;
     pointer = event;
-    if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; reach(); }); }
+    if (queued || flying || calm.matches || event.pointerType === "touch") return;
+    queued = true;
+    requestAnimationFrame(() => { queued = false; if (surfer.awake && !flying) notice(); });
   }, { passive: true });
-  document.documentElement.addEventListener("pointerleave", () => { over = false; hero.relax(); });
-}
-/** Until somebody touches it, it waves when it stirs. */
-function wave() {
-  if (thrown || hero.goal.reach || over) return;
-  hero.toward = -1.05;
-  [0.95, 0.35, 0.95, 0.35, 0.95, 0].forEach((far, i) => setTimeout(() => { if (!over) hero.to({ reach: far }); }, i * 170));
+  document.documentElement.addEventListener("pointerleave", leave);
 }
 
-stand.addEventListener("click", (event) => {
-  const box = stand.getBoundingClientRect();
-  if (event.detail && !calm.matches) {  // it jumps, away from the finger
-    const x = event.clientX - box.x - box.width / 2, y = event.clientY - box.y - box.height / 2, far = Math.hypot(x, y) || 1;
-    hero.to({ x: (-x / far) * box.width * 0.07, y: -box.height * 0.16 });
-    setTimeout(() => hero.to({ x: 0, y: 0 }), 330);
-  }
-  hero.startle(300);
-  if (thrown === FULL) {
-    thrown = 0;
-    takeBack();
-    tally.textContent = "poke it";
-    tally.classList.remove("stuck");
-    play("thread", { length: 1.4, pitch: 0.7 });
-    return;
-  }
-  throwOne(thrown++);
-  play("knock", { pitch: 1.25 - thrown * 0.022 }, calm.matches ? 0 : 0.19);
+surfer.svg.addEventListener("pointerdown", (event) => {
+  if (flying) return;
   play("thread", { length: 0.8 });
-  tally.textContent = thrown === FULL ? `${thrown} fit in Polars` : `${thrown} x ${(platelet / 1e6).toFixed(1)}\u00a0MB`;
-  tally.classList.add("stuck");
-  if (thrown === FULL) play("thump", { pitch: 0.8, length: 1.4 }, 0.3);
+  if (calm.matches) return surfer.startle(420);
+  const transformOrigin = "50% 23%";  // the middle of its body
+  flying = rider.animate([
+    { transformOrigin, transform: "none", easing: "cubic-bezier(.2, .7, .5, 1)" }, { transformOrigin, transform: "translate(1%, -6%) rotate(-190deg)", offset: 0.48, easing: "cubic-bezier(.5, 0, .8, .5)" },
+    { transformOrigin, transform: "translate(0, 2.2%) rotate(-360deg)", offset: 0.86, easing: "ease-out" }, { transformOrigin, transform: "rotate(-360deg)" },
+  ], { duration: 780 });
+  surfer.to({ leanX: 0, leanY: -0.16, tilt: 0, stretch: 0, activation: 1.25 });  // it jumps out of its knees, and lands in them
+  setTimeout(() => surfer.to({ leanY: 0.34, activation: 1.1 }), 610);
+  play("thump", { pitch: 1.1 }, 0.66);
+  flying.onfinish = () => {
+    flying = undefined;
+    if (event.pointerType === "mouse" && surfer.awake) { pointer ??= event; notice(); } else surfer.relax();
+  };
 });
 
 // ---- The command, wherever it stands. The cell beside it copies it, and holds on to it for a moment.
@@ -131,7 +94,7 @@ function install(command) {
   const code = $("code", command), copy = document.createElement("button");
   copy.type = "button";
   copy.className = "copy";
-  copy.innerHTML = `<svg class="cell" viewBox="-100 -100 200 200" aria-hidden="true"><path class="ink"/></svg><span>copy</span>`;
+  copy.innerHTML = `<svg class="cell" viewBox="-100 -100 200 200" aria-hidden="true"><path class="ink"/></svg><span>Copy</span>`;
   const spoken = document.createElement("span");
   spoken.className = "hidden";
   spoken.setAttribute("role", "status");
@@ -178,7 +141,7 @@ function install(command) {
   };
   function letGo() {
     holding = 0;
-    word.textContent = "copy";
+    word.textContent = "Copy";
     spoken.textContent = "";
     code.style.translate = "";
     hand.relax();
@@ -190,13 +153,13 @@ function install(command) {
       await navigator.clipboard.writeText(code.textContent);
     } catch {
       getSelection().selectAllChildren(code);
-      word.textContent = "selected";
+      word.textContent = "Selected";
       spoken.textContent = "Couldn\u2019t copy. The command is selected.";
       play("tick", { pitch: 0.6 });
       forget = setTimeout(letGo, 2600);
       return;
     }
-    word.textContent = "held";
+    word.textContent = "Copied";
     spoken.textContent = `Copied ${code.textContent}`;
     holding = 1;
     hand.to({ activation: 1.2 });
@@ -211,10 +174,9 @@ function install(command) {
 }
 $$(".command").forEach(install);
 
-// The prompt for agents. Its cell holds on to it as well.
-for (const button of $$(".agent")) {
-  const word = $("span", button), hand = new Living($("svg", button), tiny), rest = word.textContent;
-  const spoken = document.createElement("span");
+// The prompt for coding agents.
+for (const button of $$(".agent button")) {
+  const rest = button.textContent, spoken = document.createElement("span");
   spoken.className = "hidden";
   spoken.setAttribute("role", "status");
   button.after(spoken);
@@ -223,20 +185,16 @@ for (const button of $$(".agent")) {
     clearTimeout(forget);
     try {
       await navigator.clipboard.writeText(button.dataset.prompt);
-      word.textContent = "Copied for your agent";
-      hand.to({ activation: 1.25 });
-      play("thread", { pitch: 1.1 });
-      play("snap", {}, calm.matches ? 0 : 0.165);
+      button.textContent = "Copied. Paste it there";
+      play("snap");
       reactOnce();
     } catch {
-      word.textContent = "Couldn\u2019t copy. See /llms.txt";
+      button.textContent = "Couldn\u2019t copy. See /llms.txt";
       play("tick", { pitch: 0.6 });
     }
-    spoken.textContent = word.textContent;
-    forget = setTimeout(() => { word.textContent = rest; spoken.textContent = ""; hand.relax(); }, 2600);
+    spoken.textContent = button.textContent;
+    forget = setTimeout(() => { button.textContent = rest; spoken.textContent = ""; }, 2600);
   });
-  button.addEventListener("pointerenter", () => hand.to({ activation: 1.1 }));
-  button.addEventListener("pointerleave", () => hand.relax());
 }
 
 // The tab holds it too. Once.
@@ -246,7 +204,7 @@ function reactOnce() {
   reacted = true;
   const icon = $("link[rel=icon]"), rest = icon.href, title = document.title;
   icon.href = "/favicon-held.svg";
-  document.title = "held. platelet";
+  document.title = "Copied. Platelet";
   setTimeout(() => { icon.href = rest; document.title = title; }, 2400);
 }
 
@@ -256,23 +214,28 @@ const SLOW = [100, 10, 1];  // how many times slower than real; the slowest that
 const RACE = 2700, FILL = 2048;  // ms; MiB per second
 const pitchOf = (x) => 1.55 - 0.3 * Math.log10(Math.max(1, x));  // 1.5 ms is high, 1,067.5 ms is low
 let running;
+/** Draws a bar from zero. What stands behind it comes along. */
+function grow(lane, duration) {
+  const bar = $("i", lane), behind = lane.matches(".ours:not(.in), .out") ? [$(".who", lane), $("b", lane)] : [];
+  return [
+    bar.animate([{ clipPath: "inset(0 100% 0 0)" }, { clipPath: "inset(0)" }], { duration }),
+    ...behind.map((word) => word.animate([{ transform: `translateX(${-bar.offsetWidth}px)` }, { transform: "none" }], { duration })),
+  ];
+}
 
 function run(section, button) {
   running?.();
   const { unit } = section.dataset, memory = unit === "MiB", digits = memory ? 0 : 1, per = unit === "s" ? 1000 : 1;
-  const lanes = $$(".lane", section).map((lane) => ({ lane, x: +lane.dataset.x, text: $("b", lane), final: $("b", lane).textContent }));
+  const lanes = $$(".lane[data-x]", section).map((lane) => ({ lane, x: +lane.dataset.x, text: $("b", lane), final: $("b", lane).textContent }));
   const most = Math.max(...lanes.map(({ x }) => x));
   const slow = memory ? 1000 / FILL : SLOW.find((n) => most * n <= RACE) ?? 1;
   const count = (x) => `${(x / per).toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits })} ${unit}`;
-  button.textContent = memory ? "2 GiB a second" : slow === 1 ? "in real time" : `slowed ${slow}x`;
+  button.textContent = memory ? "2 GiB a second" : slow === 1 ? "In real time" : `Slowed ${slow}x`;
   button.setAttribute("aria-busy", "true");
   for (const one of lanes) {
-    const { lane, x } = one, ours = lane.classList.contains("ours"), bar = $("i", lane), duration = x * slow;
+    const { lane, x } = one, ours = lane.classList.contains("ours"), duration = x * slow;
     one.end = duration;
-    if (!calm.matches) {
-      one.moves = [bar.animate([{ clipPath: "inset(0 100% 0 0)" }, { clipPath: "inset(0)" }], { duration })];
-      if (lane.matches(".ours:not(.in), .out")) for (const word of [$(".who", lane), one.text]) one.moves.push(word.animate([{ transform: `translateX(${-bar.offsetWidth}px)` }, { transform: "none" }], { duration }));
-    }
+    if (!calm.matches) one.moves = grow(lane, duration);
     if (ours) play("tick", { pitch: pitchOf(x) }, duration / 1000);
     else play("thump", { pitch: pitchOf(x), length: 0.7 + 0.25 * Math.log10(x) }, duration / 1000);
   }
@@ -281,7 +244,7 @@ function run(section, button) {
   const finish = () => {
     over = true;
     running = undefined;
-    button.textContent = "run it";
+    button.textContent = "Run it";
     button.removeAttribute("aria-busy");
     for (const { text, final, moves = [] } of lanes) { text.textContent = final; for (const move of moves) move.cancel(); }
   };
@@ -297,15 +260,26 @@ function run(section, button) {
 }
 
 for (const section of $$(".race")) {
+  // The first time that they come into view, the bars grow, all at one speed. The numbers stand there from the start.
+  const lanes = $(".lanes", section);
+  if (!calm.matches && lanes.getBoundingClientRect().top > innerHeight) {
+    lanes.classList.add("still");
+    new IntersectionObserver(([{ isIntersecting }], observer) => {
+      if (!isIntersecting) return;
+      observer.disconnect();
+      lanes.classList.remove("still");
+      for (const lane of $$(".lane[data-x]", lanes)) grow(lane, 900 * lane.style.getPropertyValue("--v"));
+    }, { threshold: 0.35 }).observe(lanes);
+  }
   const button = document.createElement("button");
   button.type = "button";
-  button.className = "run";
-  button.textContent = "run it";
-  button.setAttribute("aria-describedby", $("h2", section).id);
-  $(".task p", section).append(button);
+  button.className = "again";
+  button.textContent = "Run it";
+  button.setAttribute("aria-describedby", section.getAttribute("aria-labelledby"));
+  $(".task", section).append(button);
   button.addEventListener("click", () => run(section, button));
-  $(".lanes", section).addEventListener("click", () => { if (!String(getSelection())) run(section, button); });  // not when somebody selects a number
-  for (const lane of $$(".lane", section)) lane.addEventListener("pointerenter", (event) => {
+  lanes.addEventListener("click", () => { if (!String(getSelection())) run(section, button); });  // not when somebody selects a number
+  for (const lane of $$(".lane[data-x]", section)) lane.addEventListener("pointerenter", (event) => {
     if (event.pointerType !== "touch") play("tick", { pitch: pitchOf(+lane.dataset.x), hover: true });
   });
 }

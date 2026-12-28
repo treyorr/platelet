@@ -1,21 +1,23 @@
 import { FAR, settle } from "./crowd.mjs";
-import { LIBRARIES, NAMES, claims, download, mb } from "./data.mjs";
-import { UNIT, engrave, grain, rod } from "./engrave.mjs";
+import { NAMES, claims, failed, large as joined, limit } from "./data.mjs";
+import { engrave, grain, rod } from "./engrave.mjs";
 import { escape, highlight } from "./highlight.mjs";
-import { holding, holdingBack, picture, seated, sitting, tiny } from "./poses.mjs";
+import { holding, holdingBack, picture, surfing, tiny } from "./poses.mjs";
+import { HIGH, LEFT, RIGHT, SCALE, drawWave } from "./wave.mjs";
 
 const GITHUB = "https://github.com/treyorr/platelet";
 const PYPI = "https://pypi.org/project/platelet/";
-const TITLE = "platelet: DataFrames for Python";
+const TITLE = "Platelet: DataFrames for Python";
 // What the button for agents copies.
-const PROMPT = `Use platelet for DataFrames in this project. It is a small, fast Python library with the core of the Polars API.
+const PROMPT = `Use Platelet for DataFrames in this project. It is a small, fast Python library with the core of the Polars API.
 
-1. Read https://platelet.dev/llms.txt first. It has the rules, and what to write instead of the Polars calls that platelet lacks. All of the docs are in https://platelet.dev/llms-full.txt.
+1. Read https://platelet.dev/llms.txt first. It has the rules, and what to write instead of the Polars calls that Platelet lacks. All of the docs are in https://platelet.dev/llms-full.txt.
 2. Install it with: uv add platelet
 3. Import it with: import platelet as pl
 
 Use only functions that the docs list.`;
-const DESCRIPTION = `DataFrames for Python. Reads like Polars. A ${mb(download.platelet)} download, and no dependencies.`;
+const WHAT = "Filter, join and summarize large CSV and Parquet files. The code reads like Polars, and there is nothing else to install.";
+const DESCRIPTION = `DataFrames for Python. ${WHAT}`;
 
 // ---- Cells
 
@@ -33,35 +35,33 @@ const short = (path) => path.replace(/M([^Q]+)Q([^Z]+)Z/g, (_, start, curves) =>
 /** A platelet at rest. The script makes it move. */
 const platelet = ({ ink, dots }) => `<svg class="cell" viewBox="-100 -100 200 200" aria-hidden="true"><path class="ink" d="${short(ink)}"/><path class="dots" d="${dots}"/></svg>`;
 
-// The hero's three cells are to scale by area. A red cell is a disc. platelet is measured as it sits there, with its arms.
-const hero = picture(sitting), [left, top, right, bottom] = hero.box;
-const share = (library) => Math.sqrt(download[library] / download.polars);  // the diameter of a disc of this size, for a Polars of 1
-const scale = (share("platelet") / 2) / Math.sqrt(hero.area / Math.PI);  // one unit of the drawing, for a Polars of 1
 const round = (x) => +x.toFixed(5);
-const redCell = (library, options) => {
-  const { disc, cuts } = engrave(options);
-  return `<svg class="red" style="--w:${round(share(library))}" viewBox="${-UNIT} ${-UNIT} ${2 * UNIT} ${2 * UNIT}" aria-hidden="true"><path d="${disc}"/><path class="cuts" d="${cuts}"/></svg>`;
-};
-const DRAWN = {
-  pandas: redCell("pandas", { seed: 11, lines: 36, steps: 44, tilt: 0.5 }),
-  polars: redCell("polars", { seed: 3, lines: 58, steps: 56 }),
-  // Its box is the box of this pose, so that it sits on the floor.
-  platelet: `<span class="stand" id="poke" style="--w:${round((right - left) * scale)};--h:${round((bottom - top) * scale)};--x:${round(-(left + 100) * scale)};--y:${round(-(top + 100) * scale)};--k:${round(200 * scale)}">${platelet(hero)}</span>`,
-};
-const cells = `<div class="cells" data-bytes="${LIBRARIES.map((library) => download[library])}">
-      ${LIBRARIES.map((library) => `<div class="${library}">${DRAWN[library]}<p><span class="who">${NAMES[library]}</span> <b>${mb(download[library])}</b></p></div>`).join("\n      ")}
-    </div>`;
 
 const command = `<div class="command"><code>uv add platelet</code></div>
-      <button type="button" class="agent" data-prompt="${escape(PROMPT)}">${platelet(picture(tiny))}<span>Copy for your agent</span></button>`;
+      <p class="agent">Or <button type="button" data-prompt="${escape(PROMPT)}">copy a prompt for coding agents</button></p>`;
 
 // ---- The ending: a crowd of red cells, all of one drawing, and the platelet that stops them
 
 const RED = (() => { const { disc, cuts } = engrave({ seed: 5, lines: 15, steps: 24, scale: 500, depth: 0.6 }); return `<g id="red"><circle r="535" class="edge"/><path d="${disc}"/><path class="cuts" d="${cuts}"/></g>`; })();
-const crowd = `<svg class="crowd" viewBox="${-FAR} -150 ${FAR + 700} 1250"><defs>${RED}</defs>${settle().map(({ x, y, r, turn, speed }) => {
-  const far = x < -330 ? ' class="far"' : "";  // a narrow screen shows where the crowd begins
+const crowd = `<svg class="crowd" viewBox="${-FAR} -150 ${FAR + 700} 1250">${settle().map(({ x, y, r, turn, speed }) => {
+  const far = x < -60 ? ' class="far"' : "";  // a narrow screen shows where the crowd begins
   return `<use href="#red"${far} data-speed="${Math.round(speed)}" transform="translate(${Math.round(x)} ${Math.round(y)})rotate(${Math.round(turn)})scale(${(r / 500).toFixed(3)})"/>`;
 }).join("")}</svg>`;
+// ---- The hero: the platelet rides a wave of red cells. In layers, because the script moves the rider and the water before it.
+
+const sea = (inside, name = "") => `<svg class="sea${name}" viewBox="${LEFT} 0 ${RIGHT - LEFT} ${HIGH}"><g transform="scale(${1 / SCALE})">${inside}</g></svg>`;
+const BOARD = "M-300 6Q-230-16 0-16Q190-16 262-6Q276 0 262 8Q190 18 0 18Q-210 18-300 6Z";
+const water = (() => {
+  const { body, cuts, swell, swells, foam } = drawWave();
+  const cells = foam.map(({ x, y, r, turn }) => `<use href="#red" transform="translate(${Math.round(x * SCALE)} ${Math.round(y * SCALE)})rotate(${Math.round(turn)})scale(${+(r * SCALE / 500).toFixed(3)})"/>`).join("");
+  return { back: `<path d="${body}"/><path class="cuts" d="${cuts}"/>${cells}`, front: `<path class="swell" d="${swell}"/><path class="cuts" d="${swells}"/>` };
+})();
+const scene = `<div class="scene" aria-hidden="true">
+      ${sea(water.back)}
+      <div class="rider"><svg class="board" viewBox="-300 -300 600 600"><path transform="rotate(-17)" d="${BOARD}"/></svg>${platelet(picture(surfing))}</div>
+      ${sea(water.front, " front")}
+    </div>`;
+
 const ending = `<footer>
   <div class="flow" aria-hidden="true">${crowd}${platelet(picture(holdingBack))}</div>
   <div class="last">
@@ -78,31 +78,30 @@ const ending = `<footer>
 const X = "M-5 0V-10Q8 -12 24 -28Q44 -52 73 -93L181 -242Q176 -250 161 -276Q146 -302 130 -327Q114 -353 97.5 -380Q81 -407 64 -436Q43 -469 29 -482.5Q15 -496 -5 -498V-508H255V-498Q223 -496 220.5 -470Q218 -444 237 -412Q252 -386 266 -362Q280 -338 294 -315L361 -409Q386 -444 382.5 -470Q379 -496 349 -498V-508H494V-498Q472 -495 457 -481Q434 -455 406 -415L312 -285Q336 -243 371 -185.5Q406 -128 447 -61Q464 -34 476.5 -23Q489 -12 508 -10V0H248V-10Q279 -12 284 -36Q289 -60 267 -97Q250 -128 233 -156.5Q216 -185 199 -213L111 -89Q88 -57 96.5 -34.5Q105 -12 140 -10V0Z";
 const times = (n) => `<span class="times">${n}<svg viewBox="-5 -508 513 508" aria-hidden="true"><path d="${X}"/></svg><span class="hidden">x</span></span>`;
 
-// What fits into a bar, in hundredths of the page, of which a bar has 90 at most. A label that doesn't fit stands behind its bar, and the cuts keep away from it.
-const WIDE = { pad: 1.6, name: 6, digit: 1, short: 8 }, NARROW = { pad: 3, name: 10, digit: 2.85, short: 10 }, EMS = { pandas: 3.15, polars: 2.67 };
+// What fits into a bar, in ninetieths of its longest one, on the smallest screen. A name that doesn't fit stands behind its bar, and so may the number alone. The cuts keep away from a text that comes close.
+const PAD = 3, NAME = 10, DIGIT = 2.85, CUTS = 10, EMS = { pandas: 3.15, duckdb: 3.3, polars: 2.67, platelet: 3.2 };
 const fit = ({ library, text, share: part }) => {
-  if (library === "platelet") return part > 0.5 ? "ours in" : "ours";
-  const long = 90 * part, name = (at) => at.pad + EMS[library] * at.name, all = (at) => name(at) + at.pad + text.length * at.digit;
-  const out = long < all(WIDE);
-  if (out !== long < name(NARROW)) throw new Error(`${library}, ${text}: its name fits on one kind of screen only`);
-  if (out) return "theirs out short";
-  const half = long < all(NARROW) + NARROW.pad;  // on a narrow screen only its name fits
-  return ["theirs", half && "half", long - 47 < all(WIDE) && "short", long - NARROW.short < (half ? name : all)(NARROW) && "plain"].filter(Boolean).join(" ");
+  if (part === undefined) return "theirs none";
+  const long = 90 * part, name = PAD + EMS[library] * NAME, all = name + PAD + text.length * DIGIT;
+  if (library === "platelet") return long < name + PAD ? "ours" : long < all + PAD ? "ours in half" : "ours in";
+  if (long < name) return "theirs out";
+  const half = long < all + PAD;  // only its name fits
+  return ["theirs", half && "half", long - CUTS < (half ? name : all) && "plain"].filter(Boolean).join(" ");
 };
 
-const race = ({ id, title, task, words, unit, times: n, bars }) => `
-  <section class="race${bars.at(-1).share > 0.2 ? " long" : ""}" aria-labelledby="${id}" data-unit="${unit}">
-    <div class="task"><h2 id="${id}">${title}</h2> <p>${task && `<span>${task}</span>`}</p></div>
-    <div class="lanes">${bars.map((bar) => `
-      <p class="lane ${fit(bar)}" style="--v:${round(bar.share)}" data-x="${bar.x.toFixed(3)}"><i></i><span class="who">${NAMES[bar.library]}</span> <b>${bar.text}</b></p>`).join("")}
+const race = ({ id, task, words, unit, times: n, bars }, tag) => `
+  <section class="race" aria-labelledby="${id}" data-unit="${unit}">
+    <${tag} class="less" id="${id}">${times(n)} <span class="words">${words} <br>than Polars</span></${tag}>
+    <div class="task"><p id="${id}-task">${task}</p></div>
+    <div class="lanes">${bars.toReversed().map((bar) => `
+      <p class="lane ${fit(bar)}"${bar.share === undefined ? "" : ` style="--v:${round(bar.share)}" data-x="${bar.x.toFixed(3)}"`}><i></i><span class="who">${NAMES[bar.library]}</span> <b>${bar.text}</b></p>`).join("")}
     </div>
-    <p class="less">${times(n)} <span class="words">${words} <br>than Polars</span></p>
   </section>`;
 
 // ---- Page
 
-/** A row of the table that the contract divides. Rejected ones move aside, and then there is room for the reason. */
-const row = ([id, item, price, errors]) => `<li${errors ? ' class="bad"' : ""}><span class="row"><span>${id}</span> <span>${item}</span> <span>${price === null ? "null" : price.toFixed(2)}</span></span>${errors ? ` <span class="why">${escape(errors)}</span>` : ""}</li>`;
+/** A row of the table that the contract divides. Rejected ones move aside, and then there is room for the reason. Their values are the text of the file. */
+const row = ([id, item, price, errors]) => `<li${errors ? ' class="bad"' : ""}><span class="row"><span>${id}</span> <span>${item}</span> <span>${escape(typeof price === "number" ? price.toFixed(2) : price)}</span></span>${errors ? ` <span class="why">${escape(errors)}</span>` : ""}</li>`;
 
 const image = ({ d, width, height }, paint) => `url("data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><path ${paint} d="${d}"/></svg>`).replaceAll("%20", " ").replaceAll("%2F", "/").replaceAll("%3D", "=")}")`;
 /** The style sheet with the drawings of the bars filled in. */
@@ -111,7 +110,7 @@ export const styled = (css) => css
   .replace("$ROD", image(rod({ width: 666, clean: 270 }), 'fill="#090807"'))
   .replace("$GRAIN", image(grain(), 'fill="none" stroke="#090807" stroke-width="1.7" stroke-linecap="round"'));
 
-export const page = ({ css, js, code, output, contract, rows }) => `<!doctype html>
+export const page = ({ css, js, code, output, contract, rows, large }) => `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -131,32 +130,39 @@ export const page = ({ css, js, code, output, contract, rows }) => `<!doctype ht
 <meta property="og:image" content="https://platelet.dev/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="A living platelet sits on the name platelet. DataFrames for Python.">
+<meta property="og:image:alt" content="Platelet: DataFrames for Python. A living platelet surfs a huge wave of red cells.">
 <meta name="twitter:card" content="summary_large_image">
 <style>${css}</style>
 <script>document.documentElement.className="js"</script>
 </head>
 <body>
+<svg class="hidden" aria-hidden="true"><defs>${RED}</defs></svg>
 <header>
   <nav aria-label="Project"><a href="/docs/">Docs</a> <a href="${GITHUB}">GitHub</a> <a href="${PYPI}">PyPI</a></nav>
-  <button type="button" id="sound" aria-pressed="false">sound</button>
+  <button type="button" id="sound" aria-pressed="false">Sound</button>
 </header>
 <main>
   <section class="hero">
-    <h1>platelet</h1>
+    ${scene}
+    <h1>Platelet</h1>
+    <p class="lede">DataFrames for Python.</p>
     <div class="start">
-      <p class="lede">DataFrames for Python.</p>
       ${command}
     </div>
-    <p class="small">Download size</p>
-    ${cells}
   </section>
-${claims.map(race).join("\n")}
-  <p class="results"><a href="/docs/benchmarks/">Benchmarks</a> <a href="/docs/">Docs</a></p>
 
-  <section class="code" aria-labelledby="code">
-    <h2 id="code">Reads like Polars.</h2>
-    <pre class="source"><code>${highlight(code.trimEnd())}</code></pre>
+  <section class="proof" aria-label="Benchmarks">
+    <div class="races">${claims.map((claim) => race(claim, "h2")).join("\n")}
+    </div>
+    <p class="say"><strong>22 analytics queries on 60 million sales rows.</strong> Each library had ${limit} of memory, and pandas ran out in ${failed} of them. <a href="/docs/benchmarks/">All benchmarks</a></p>
+  </section>
+
+  <section class="pair" aria-labelledby="code">
+    <div>
+      <h2 id="code">Reads like Polars.</h2>
+      <p class="say">Total distance per city, for trips over 3 km.</p>
+      <pre class="source"><code>${highlight(code.trimEnd())}</code></pre>
+    </div>
     <div class="slip">
       <pre class="paper"><span class="hidden">Output:
 </span><samp>${escape(output.trimEnd())}</samp></pre>
@@ -164,13 +170,31 @@ ${claims.map(race).join("\n")}
     </div>
   </section>
 
-  <section class="contract" aria-labelledby="contract">
-    <h2 id="contract">Stops bad rows.</h2>
-    <pre class="source"><code>${highlight(contract.replace(/^import .*\n+/, "").trimEnd())}</code></pre>
+  <section class="pair contract" aria-labelledby="contract">
+    <div>
+      <h2 id="contract">Stops bad rows.</h2>
+      <p class="say">Say what a table should look like. Rows that don’t fit are set aside, with the reason.</p>
+      <pre class="source"><code>${highlight(contract.replace(/^import .*\n+/, "").trimEnd())}</code></pre>
+    </div>
+    <div>
     <ol class="rows">
       ${rows.map(row).join("\n      ")}
     </ol>
-    <p class="after">In memory or straight into files, in one pass. <a href="/docs/contracts/">Data contracts</a></p>
+    <p class="more"><a href="/docs/contracts/">How data contracts work</a></p>
+    </div>
+  </section>
+
+  <section class="pair large" aria-labelledby="large">
+    <div>
+      <h2 id="large">Larger than memory.</h2>
+      <p class="say">What doesn’t fit in memory goes to disk. There is nothing to set up.</p>
+      <pre class="source"><code>${highlight(large.replace(/^import .*\n+/, "").trimEnd())}</code></pre>
+    </div>
+    <div>
+      <div class="races">${race(joined, "h3")}
+      </div>
+      <p class="more"><a href="/docs/#larger-than-memory">How it works</a></p>
+    </div>
   </section>
 </main>
 ${ending}
@@ -179,15 +203,18 @@ ${ending}
 </html>
 `;
 
-/** The Open Graph image, 1200 by 630: the first scene of the video, with its places and more room around it. The name's ink is 3423 units wide at a size of 1000. */
+/** The Open Graph image, 1200 by 630: the hero, cut to the wave and the name. On the units of the wave. The name's ink is 3421 units wide at a size of 1000. */
 export const card = (gloock = "") => {
-  const { ink, dots } = picture(seated, {}, { fine: 0.7 }), size = 1792 / 3.423;
+  const { ink, dots } = picture(surfing, {}, { fine: 0.7 }), size = 740 / 3.421, bone = 'fill="#ece7dc" stroke="#090807" stroke-width="9" stroke-linejoin="round" paint-order="stroke"';
   return `<!doctype html>
-<html lang="en"><meta charset="utf-8"><style>@font-face { font-family: Gloock; src: url(${gloock}); } body { margin: 0; background: #090807; } svg { display: block; } text { font-family: Gloock; fill: #ece7dc; }</style>
-<body><svg width="1200" height="630" viewBox="-98 -28 2116 1111">
-<text x="1856" y="${918 + 0.21 * size}" font-size="104" text-anchor="end">DataFrames for Python</text>
-<g transform="translate(${seated.x} ${seated.y}) scale(${seated.r / 100})"><path fill="#ece7dc" d="${ink}"/><path fill="#090807" d="${dots}"/></g>
-<text x="${64 + 0.017 * size}" y="918" font-size="${size}" stroke="#090807" stroke-width="22" stroke-linejoin="round" paint-order="stroke">platelet</text>
+<html lang="en"><meta charset="utf-8"><style>@font-face { font-family: Gloock; src: url(${gloock}); } body { margin: 0; background: #090807; } svg { display: block; } text { font-family: Gloock; fill: #ece7dc; letter-spacing: -0.025em; } .cuts, .edge { fill: #090807; }</style>
+<body><svg width="1200" height="630" viewBox="30 -26 1700 892.5" fill="#c8102e"><defs>${RED}</defs>
+<g transform="scale(${1 / SCALE})">${water.back}</g>
+<path transform="translate(1262 632)rotate(-17)" d="${BOARD}" ${bone}/>
+<g transform="translate(1262 470)scale(1.08)"><path d="${ink}" ${bone}/><path fill="#090807" d="${dots}"/></g>
+<g transform="scale(${1 / SCALE})" stroke-width="20" paint-order="stroke">${water.front.replace('class="swell"', 'stroke="#090807"')}</g>
+<text x="117" y="372" font-size="${size.toFixed(1)}">Platelet</text>
+<text x="122" y="466" font-size="67">DataFrames for Python.</text>
 </svg></body></html>`;
 };
 

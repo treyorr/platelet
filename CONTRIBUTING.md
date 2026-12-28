@@ -18,6 +18,10 @@ python tests/run.py        # the tests
 CI runs them on the three platforms, with the limits of `tests/guard.py`, a fuzzer (`.github/scripts/fuzz.py`) and a build with sanitizers
 (`PLATELET_SANITIZE=1`). A release is a tag `v<version>`, the same version as in `pyproject.toml` and `platelet.__version__`.
 
+A test that stops at a feature platelet doesn't have yet fails, unless its test id is listed in `tests/not_yet.txt`, where it is skipped instead.
+The list only shrinks: remove an id in the same change that implements or removes its test. Random pipelines (`tests/fuzz.py`) still count
+missing features without failing on them.
+
 ## Pull requests
 - Keep PRs focused on one clear change.
 - Include tests for bug fixes and new operators or expressions.

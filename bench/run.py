@@ -44,8 +44,10 @@ LIBRARIES = {"polars": ["polars", "polars-runtime-32"], "platelet": ["platelet"]
 
 
 def peak_rss() -> int:
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return peak if sys.platform == "darwin" else peak * 1024
+    if sys.platform == "darwin":
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    # On Linux ru_maxrss begins with what the process that started this one had.
+    return next(int(line.split()[1]) for line in Path("/proc/self/status").read_text().splitlines() if line.startswith("VmHWM:")) * 1024
 
 
 def worker(library, case_name, rows, threads):
@@ -266,7 +268,9 @@ def import_times(runs=15):
 
     pandas imports pyarrow too where it is installed, as here."""
     source = str(ROOT / "src")
-    code = {"python": "pass", "polars": "import polars", "platelet": "import platelet", "pandas": "import pandas"}
+    code = {"python": "pass", "polars": "import polars", "platelet": "import platelet", "pandas": "import pandas", "duckdb": "import duckdb"}
+    if not installed("duckdb"):
+        del code["duckdb"]
     if not platelet_version():
         del code["platelet"]
     env = {**os.environ, "PYTHONPATH": source} if not installed("platelet") else os.environ
@@ -443,7 +447,7 @@ def main():
         for library in [name for name in LIBRARIES if name in times]:
             print(f"  {library:9} {times[library]['median']:.1f} ms, {times[library]['median'] - bare:.1f} ms net")
     if "size" in names:
-        report["bytes"] = {library: sizes(library, packages) for library, packages in {**LIBRARIES, "pyarrow": ["pyarrow"]}.items()}
+        report["bytes"] = {library: sizes(library, packages) for library, packages in {**LIBRARIES, "duckdb": ["duckdb"], "pyarrow": ["pyarrow"]}.items()}
         print("\nSize, all required wheels:")
         for library, size in report["bytes"].items():
             print(f"  {library:9} wheel {megabytes(size['wheel'])}, installed {megabytes(size['installed'])}{size['note']}")

@@ -204,7 +204,8 @@ fn share(mut f: Flow, mut st: Store, options: [base.Literal]) needs { std.sys.Fs
     if st.dry { return }
     let .Int(place) = options[0] else { fail garbled() }
     let from_file = f.kind is .Parquet || f.kind is .Csv
-    if !from_file || f.guess(st)?.rows * f.live().len().to_f64() <= MOST_KEPT { settle(mut f, mut st, ALL)? }
+    // What it looks up is only looked up once.
+    if !from_file || f.beside.len() > 0 || f.guess(st)?.rows * f.live().len().to_f64() <= MOST_KEPT { settle(mut f, mut st, ALL)? }
     st.shared.push(Shared { place: place.to_u64(), flow: f.clone() })
 }
 @inline(never)

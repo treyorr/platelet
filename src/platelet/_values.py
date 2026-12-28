@@ -7,12 +7,10 @@ from datetime import date, datetime, timedelta, timezone
 from . import _engine, _plan
 from ._args import kind
 from ._errors import OverflowError, TypeMismatchError, UnsupportedError
+from ._plan import _DAY, _EPOCH, _US
 from ._types import (Boolean, DataType, Date, Datetime, Duration, Float32, Float64, Int64, String, UInt64, by_name, encode_schema)
 
-_DAY = date(1970, 1, 1).toordinal()
-_EPOCH = datetime(1970, 1, 1)
 _UTC = _EPOCH.replace(tzinfo=timezone.utc)
-_US = timedelta(microseconds=1)
 _PLAIN = {bool: Boolean, int: Int64, float: Float64, str: String, date: Date, timedelta: Duration}
 
 

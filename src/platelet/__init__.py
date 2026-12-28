@@ -1,4 +1,4 @@
-"""platelet: a DataFrame library with its engine written in Blood."""
+"""Platelet: a DataFrame library with its engine written in Blood."""
 
 from ._config import set_memory_limit
 from ._contract import Contract
@@ -37,7 +37,7 @@ from ._types import (
     UInt64,
 )
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 __all__ = [
     "Boolean", "CastError", "ColumnNotFoundError", "Contract", "DataFrame", "DataType", "Date", "Datetime", "DuplicateColumnError", "Duration",

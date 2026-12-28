@@ -50,7 +50,7 @@ impl base.Sink<WriteWorker, Vec<Vec<u8>>> for Write {
             let at: u64 = 0
             for i in 0..lanes.len() {
                 let size = base.cell_size(s.fields[i].ty)
-                need += s.fill(i, lanes[i], w.columns[i], from, to, mut w.cells.items.slice_mut(at, at + size * CELLS), mut w.lens.items.slice_mut(i * CELLS, (i + 1) * CELLS), mut w.slow)
+                need += s.fill(i, w.columns[i], from, to, mut w.cells.items.slice_mut(at, at + size * CELLS), mut w.lens.items.slice_mut(i * CELLS, (i + 1) * CELLS), mut w.slow)
                 at += size * CELLS
             }
             if w.at + need > w.text.len() { w.text.resize_u8(w.at + need + PIECE, 0) }
@@ -73,7 +73,7 @@ fn WriteWorker.cut(mut w: WriteWorker) {
 }
 
 /// Makes cells of rows `from..to` of column `i`, with what follows each value behind it, and answers how many bytes they need at most.
-fn Write.fill(s: Write, i: u64, lane: base.Lane, c: base.Register, from: u64, to: u64, mut cells: [u8], mut lens: [u8], mut slow: base.Slow) -> u64 {
+fn Write.fill(s: Write, i: u64, c: base.Register, from: u64, to: u64, mut cells: [u8], mut lens: [u8], mut slow: base.Slow) -> u64 {
     let f = s.fields[i]
     let size = base.cell_size(f.ty)
     let n = to - from

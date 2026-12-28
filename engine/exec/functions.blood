@@ -13,7 +13,7 @@ enum Role {
     And, Or, Not
     IsNull, IsNotNull, IsNan, FillNull, FillNan, Coalesce, When
     Broken                          // which rules a row breaks; see `DataFrame.check` and `scalar.broken`
-    Contains, StartsWith, EndsWith, Replace, ReplaceAll, Slice, Lower, Upper, Strip, LenChars, ToDate
+    Contains, StartsWith, EndsWith, Replace, ReplaceAll, Slice, Lower, Upper, Strip, LenChars, ToDate, ToDatetime
     Part(scalar.Part), Truncate
     Rows, Reduce(Reduce)
     Over, Shift, Rank
@@ -71,7 +71,8 @@ fn function(name: str) -> Function fails { base.Error } {
         "str.to_uppercase" => (.Upper, 1, 0, "str.to_uppercase"),
         "str.strip_chars" => (.Strip, 1, 1, "str.strip_chars"),
         "str.len_chars" => (.LenChars, 1, 0, "str.len_chars"),
-        "str.to_date" => (.ToDate, 1, 1, "str.to_date"),
+        "str.to_date" => (.ToDate, 1, 2, "str.to_date"),
+        "str.to_datetime" => (.ToDatetime, 1, 2, "str.to_datetime"),
         "dt.year" => (.Part(.Year), 1, 0, "dt.year"),
         "dt.month" => (.Part(.Month), 1, 0, "dt.month"),
         "dt.day" => (.Part(.Day), 1, 0, "dt.day"),
