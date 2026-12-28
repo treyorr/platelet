@@ -72,8 +72,18 @@ fn deal_picks(s: Shelf, n: u64) -> Deal needs { std.tasks.Tasks, Caller } fails 
 }
 fn region_worker(s: Shelf, n: u64, bits: u64, regions: u64, q: Queue) -> Lot<Dealt> needs { Caller } {
     let out = Lot.new<Dealt>()
-    while q.take() is .Some(b) { out.put(q, b, .Ok(deal_tile(s.picks[b * TILE..std.num.min((b + 1) * TILE, n)], bits, regions))) }
+    while q.take() is .Some(b) {
+        let d = deal_tile(s.picks[b * TILE..std.num.min((b + 1) * TILE, n)], bits, regions)
+        scattered(.Rows(d.rows))
+        scattered(.Rows(d.to))
+        out.put(q, b, .Ok(move d))
+    }
     out
+}
+/// A finished buffer, of which everybody reads a little from many places.
+fn scattered(b: Buffer) needs { Caller } {
+    Caller.use(b, .Rests)
+    Caller.use(b, .Apart)
 }
 /// Rows that are nowhere count as the first one, whose value `pick_cells` gives them too.
 @inline(never)
@@ -143,6 +153,11 @@ priv fn take_worker<T: Cell + std.Copy + std.Storable>(s: Shelf, column: u64, d:
         // Most regions lie in one block of the shelf, or in two.
         let b = if (r << d.bits) < total { s.block(r << d.bits) } else { 0 }
         let end = std.num.min((r + 1) << d.bits, total)
+        for t in d.tiles {
+            let from = if r == 0 { 0 } else { t.ends[r - 1].to_u64() }
+            Caller.use(.Rows(t.rows.view_of()[from..t.ends[r].to_u64()]), .Soon)
+            if texts { Caller.use(.Rows(t.to.view_of()[from..t.ends[r].to_u64()]), .Soon) }
+        }
         for u in 0..tiles {
             let rows = d.tiles[u].rows.view_of()[(if r == 0 { 0 } else { d.tiles[u].ends[r - 1].to_u64() })..d.tiles[u].ends[r].to_u64()]
             let to = at[u].to_u64() * w
@@ -162,9 +177,9 @@ priv fn take_worker<T: Cell + std.Copy + std.Storable>(s: Shelf, column: u64, d:
                 if texts { fits = fits && take_texts(s, column, rows, d.tiles[u].to.view_of()[from..from + rows.len()], u * TILE, b, at[u].to_u64(), mut t) }
             }
         }
-        rest(.Bytes(t.cells))
-        rest(.Bytes(t.heap))
-        rest(.Bytes(t.flags))
+        scattered(.Bytes(t.cells))
+        scattered(.Bytes(t.heap))
+        scattered(.Bytes(t.flags))
         out.put(q, r, .Ok(if fits { .Some(move t) } else { .None }))
     }
     out
@@ -228,7 +243,7 @@ priv fn put_worker<T: Cell + std.Copy>(s: Shelf, column: u64, n: u64, d: Deal, v
     }
     out
 }
-priv fn put_block<T: Cell + std.Copy>(s: Shelf, column: u64, picks: [u32], d: Deal, u: u64, values: [Taken], mut places: Register) -> Option<Column> {
+priv fn put_block<T: Cell + std.Copy>(s: Shelf, column: u64, picks: [u32], d: Deal, u: u64, values: [Taken], mut places: Register) -> Option<Column> needs { Caller } {
     let c = Column.new(s.cols[column].ty)
     let n = picks.len()
     let w = c.ty.width()
@@ -245,6 +260,10 @@ priv fn put_block<T: Cell + std.Copy>(s: Shelf, column: u64, picks: [u32], d: De
         heap.reserve_u8(long)
     }
     for t in tiles {
+        for r in 0..d.regions {
+            Caller.use(.Bytes(d.piece(values[r].cells, t, r, w)), .Soon)
+            if values[r].flags.len() > 0 { Caller.use(.Bytes(d.piece(values[r].flags, t, r, 1)), .Soon) }
+        }
         let bytes = d.tiles[t].to.len() * w
         let _ = c.data.write_zeroed_u8(bytes, |mut dst: [u8]| -> u64 {
             let from: u64 = 0

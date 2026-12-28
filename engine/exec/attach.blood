@@ -86,9 +86,11 @@ fn far_columns(mut f: Flow, g: Flow, row: u64, every: bool) -> Vec<u64> {
 
 /// Columns that a flow looks up, and that needn't be copied when its rows are held: `row` is the operation that finds their rows, and `columns` which of the flow's they are.
 struct Apart { row: u64, columns: Vec<u64> }
-/// Those of `live` for which a list of row numbers is shorter than their values: texts, or several from the same row.
+/// Those of `live` for which a list of row numbers is shorter than their values: texts, or several from the same row. If the memory can't hold what
+/// they are looked up in, all are, because then they are read in the order that they lie in.
 @inline(never)
-fn Flow.apart(f: Flow, live: [u64]) -> Vec<Apart> {
+fn Flow.apart(f: Flow, st: Store, live: [u64]) -> Vec<Apart> needs { base.Caller } {
+    let far = f.outgrown(st, live)
     let out: Vec<Apart> = []
     for i in live {
         let .Far { place, .. } = f.prog.ops[f.ops[i]].act else { continue }
@@ -102,7 +104,17 @@ fn Flow.apart(f: Flow, live: [u64]) -> Vec<Apart> {
         }
         if !known { out.push(Apart { row, columns: [i] }) }
     }
-    [a.clone() for a in out if a.columns.len() > 1 || f.cols.fields[a.columns[0]].ty.kind() is .Text]
+    [a.clone() for a in out if far || a.columns.len() > 1 || f.cols.fields[a.columns[0]].ty.kind() is .Text]
+}
+/// Whether the columns that a flow looks up are more than the memory has room for beside everything else. Then every batch would read pages from all of a file.
+@inline(never)
+fn Flow.outgrown(f: Flow, st: Store, live: [u64]) -> bool needs { base.Caller } {
+    let bytes: u64 = 0
+    for i in live {
+        let .Far { part, column, .. } = f.prog.ops[f.ops[i]].act else { continue }
+        bytes += st.bytes_of(f.beside[part], column)
+    }
+    bytes > base.Caller.budget() / 2
 }
 /// Holds the rows of a flow, but of the columns in `apart` only which rows they are from.
 @inline(never)

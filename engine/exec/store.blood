@@ -23,6 +23,15 @@ pub struct Rel { pub rows: u64, pub parts: Vec<Part>, pub cols: Vec<base.Spot> }
 
 fn Rel.none() -> Rel { Rel { rows: 0, parts: [], cols: [] } }
 
+/// How large a column of a part is.
+fn Store.bytes_of(st: Store, p: Part, column: u64) -> u64 {
+    let bytes: u64 = 0
+    for b in 0..p.rows.len() {
+        let c = piece_view(st, p.pieces[b * p.width + column], p.rows[b])
+        bytes += p.rows[b] * c.ty.width() + c.heap.len()
+    }
+    bytes
+}
 fn piece_view(st: Store, p: Piece, rows: u64) -> base.ColumnView from { st } {
     let v = if p.owner == GIVEN { st.given[p.at] } else { column_view(st.tables[p.owner], p.at) }
     let w = v.ty.width()

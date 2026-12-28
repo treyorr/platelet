@@ -181,7 +181,7 @@ fn settle(mut f: Flow, mut st: Store, limit: u64) needs { std.sys.Fs, std.tasks.
             lay(mut f, mut st, live, fresh)?
         } else {
             let rows = f.rel.rows
-            let apart = f.apart(live)
+            let apart = f.apart(st, live)
             if apart.len() > 0 { settle_apart(mut f, mut st, live, apart, limit)? }
             else {
                 let all = st.add(keep(f, st, f.emits(live), f.fields(live), limit)?)
@@ -215,9 +215,14 @@ fn lay(mut f: Flow, mut st: Store, all: [u64], fresh: [u64]) needs { std.sys.Fs,
 }
 /// Puts rows in memory in their order if a pipeline would read them from places all over a file that the memory doesn't hold. Nothing has been asked of the flow yet.
 @inline(never)
-fn Flow.gather(mut f: Flow, mut st: Store) needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
-    if st.dry || !f.settled() { return }
+fn Flow.gather(mut f: Flow, mut st: Store) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if st.dry { return }
     let live = f.live()
+    if !f.settled() {
+        if !f.outgrown(st, live) { return }
+        settle(mut f, mut st, ALL)?
+        live = f.live()
+    }
     for i in live { if !f.bare(i) { return } }
     for p in 0..f.rel.parts.len() {
         let some: Vec<u64> = [i for i in live if f.rel.cols[f.lane_at(f.ops[i])].shelf == p]
