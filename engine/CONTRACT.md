@@ -111,8 +111,18 @@ cut(groups: [u64], edges: [Vec<u64>], most: u64) -> Vec<Unit>                   
 even_edges(rows, most) -> Vec<u64>                      every `most` rows
 
 struct Seed { a, b }   Seed.of(raw: u64) -> Seed        for hashes of user data; .key() -> std.crypto.SipKey for std.SecureMap
-shareable service Caller { seed() -> Seed  stopped() -> bool  listens() -> bool  clock() -> u64  peak() -> u64 }
-                                                        ask stopped() before every batch: Ctrl-C, the memory limit; peak: most bytes in use since last asked
+shareable service Caller { seed() -> Seed  stopped() -> bool  listens() -> bool  clock() -> u64  peak() -> u64
+                           budget() -> u64  room() -> u64  spilled() -> u64  use(b: Buffer, how: Use) }
+                                                        ask stopped() before every batch: Ctrl-C, the memory limit; peak: most bytes in use since last asked;
+                                                        budget: how many should be in use at most; room: how many something may have that is read in no order;
+                                                        spilled: how many went to disk since last asked
+enum Buffer { Bytes([u8]), Rows([u32]), Words([u64]), Views([View]) }           a whole list, except for Soon
+enum Use { Rests, Wakes, Apart, Soon }                  nobody writes to it any more; somebody will after all; it is read in pieces; this part of one is next
+rest(b: Buffer) needs C                                 what a worker hands over must rest, or it can never go to disk. Writing to it after that is lost:
+                                                        a build with PLATELET_STRICT_REST=1 traps
+scattered(b: Buffer) needs C                            rests, and is read in pieces
+Column.rest(c)   Block.rest(b)   needs C                all of its lists
+hands(bytes) -> u64 needs T, C                          how many workers may run that need so many bytes each. Queue.width_for(q, bytes) is the same for a queue
 layer Alone(raw)                                        a Caller for tests
 struct Queue                                             numbers for workers
 Queue.of(n) -> Queue   .grab() -> Option<u64> needs C   .over() -> bool needs C   .take() -> Option<u64> needs C   .width() -> u64 needs T
@@ -124,6 +134,7 @@ trait Sink<W, P> {                                      W: what a worker reuses.
     open(s, mut w, unit: u64)
     take(s, mut w, lanes: [Lane], n, expected) !        n > 0 rows count in each lane; expected: a guess for the whole unit
     close(s, mut w) -> P !                              the unit ends
+    finished(s, p: P, tell: (Buffer) -> ())             names the lists of what `close` made, which then rest
     rest(s, mut w) -> Option<P>                         default .None; what a worker kept once it gets no more units
 }
 struct Keep { types: Vec<Type>, most: u64 }             implements Sink<KeepWorker, Vec<Block>>: a frame, in blocks of at most so many rows
@@ -297,8 +308,11 @@ Hold<K> implements Sink<HoldWorker<K>, Held<K>>         one side's keys, a lane 
 struct Held<K>                                          opaque
 const TOP = 9223372036854775808
 struct Lookup<K>                                        opaque; an index
-lookup<K: Key + Copy + Storable>(s: Hold<K>, move sides: Vec<Held<K>>, asks: u64) -> Lookup<K> needs T, C !   answers how many rows, or asks for a mark bitmap
-Lookup.once<K>(ix) -> bool   .density<K>(ix) -> f64   .only_marks<K>(ix) -> bool
+lookup<K: Key + Copy + Storable>(s: Hold<K>, move sides: Vec<Held<K>>, asks: u64, most: u64) -> Lookup<K> needs T, C !
+                                                        asks: how many keys will be looked up. An index of more than `most` bytes isn't made, and `is_far`
+parted<K: Key + Copy + Storable>(s: Hold<K>, how, move right: Vec<Held<K>>, move left: Vec<Held<K>>) -> (Pairs, bool) needs T, C !
+                                                        the pairs without an index of everything, and whether no key on the right has two rows
+Lookup.once<K>(ix) -> bool   .is_far<K>(ix) -> bool   .density<K>(ix) -> f64   .only_marks<K>(ix) -> bool
 struct Seeker { loaded, hits }                          private scratch
 Seeker.new() -> Seeker
 seek_rows<K: Key + Copy>(ix, types, nulls_equal, lanes, n, mut w: Seeker, mut out: Vec<u32>)

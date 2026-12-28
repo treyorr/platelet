@@ -105,6 +105,50 @@ def test_the_limit_changes_no_bit(pl, tables, name):
     assert got == [[(want.num_rows, want.num_rows - want.column(0).null_count)]] * 4
 
 
+KEYS = {
+    "whole": lambda r, n: pa.array(r.integers(-n, n, n) * 1_000_003, mask=r.random(n) < 0.002),
+    "short text": lambda r, n: pa.array([f"k{i}" for i in r.integers(0, 2 * n, n)], mask=r.random(n) < 0.002),
+    "long text": lambda r, n: pa.array([f"{'long ' * (i % 6)}key {i}" for i in r.integers(0, 2 * n, n)], mask=r.random(n) < 0.002),
+}
+
+
+@pytest.mark.parametrize("key", [*KEYS, "several"])
+def test_joins_whose_index_has_no_room(pl, key):
+    """The keys of both sides are dealt to shards then. All kinds of joins find the same rows in the same order."""
+    from platelet import _engine
+
+    r = np.random.default_rng(9)
+
+    def side(n, name, twice):
+        made = {key: KEYS[key](r, n)} if key in KEYS else {"a": pa.array(r.integers(0, 600, n) * 1_000_003, mask=r.random(n) < 0.002), "b": [f"some long text {i}" for i in r.integers(0, 600, n)]}
+        t = pa.table({**made, name: np.arange(n)})
+        return pl.DataFrame(t if twice else pa.table(pl.DataFrame(t).unique([*made]).collect()))
+
+    on = [key] if key in KEYS else ["a", "b"]
+    for f, g in ((side(300_000, "x", True), side(90_000, "y", True)), (side(20_000, "x", False), side(300_000, "y", True)), (side(20_000, "x", True), side(300_000, "y", False))):
+        # A row that both sides have, whatever the draw.
+        both = f.head(5_000).join(g.head(5_000), how="cross", suffix="_").head(1).select(*on)
+        queries = [f.join(g, on=on, how=how, nulls_equal=equal) for how in ("inner", "left", "full", "semi", "anti") for equal in (False, True)]
+        queries += [f.join(both, on=on, how="inner"), f.join(g, on=on).group_by("x").agg(pl.len(), pl.col("y").sum()).sort("x")]
+        want = [table(q.collect()) for q in queries]
+        checked = [_fails(pl, f, g, on, how) for how in ("1:m", "m:1")]
+        _engine.set_budget(1)
+        try:
+            for q, w in zip(queries, want):
+                assert table(q.collect()).equals(w), q.explain()
+            assert [_fails(pl, f, g, on, how) for how in ("1:m", "m:1")] == checked
+        finally:
+            _engine.set_budget(0)
+    assert want[0].num_rows > 100
+
+
+def _fails(pl, f, g, on, validate):
+    try:
+        return f.join(g, on=on, validate=validate).collect().height
+    except pl.PlateletError as e:
+        return str(e)
+
+
 def test_files_from_what_is_in_a_file(pl, tables, tmp_path):
     f, g = tables
     query = f.join(g, on="id").sort("key", "y")

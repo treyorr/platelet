@@ -62,11 +62,12 @@ listed](https://github.com/treyorr/platelet/blob/main/docs/benchmarks.md#pds-h-q
 - **The same answer every time.** Row order and float sums don't depend on the number of threads.
 - **Data contracts.** Say what a table should be, and `split` sends the rows that aren't to a file of their own, with the reasons, in one pass over the data. [How it works](https://github.com/treyorr/platelet/blob/main/docs/contracts.md)
 - **Arrow in and out.** Tables from pyarrow and Polars come in, and any library that reads Arrow streams takes a frame.
+- **Larger than memory.** Sorts, joins, group-bys and windows that don't fit go to disk, and give the same result, bit for bit.
 - **No dependencies.**
 
 ## Not yet
 
-Microsoft Windows, nested types, cloud storage and spilling to disk. Joins, sorts and large group-bys must fit in memory; use Polars when they don't.
+Microsoft Windows, nested types and cloud storage.
 
 ## More
 

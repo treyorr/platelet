@@ -177,7 +177,8 @@ def test_analyze_counts_the_rows_of_each_step(pl, tmp_path):
     )
     left = (k % 7 > 2) & (k >= 50_000)
     lines = _analyzed(q)
-    assert [x[3] for x in lines] == [*q.explain().splitlines(), "collect"]
+    # With --spill there is more to say.
+    assert [re.sub(r", \d+ MB written to disk$", "", x[3]) for x in lines] == [*q.explain().splitlines(), "collect"]
     assert [x[1] for x in lines] == [n, None, left.sum(), left.sum(), 1000, 3, 4, 3, 3, 3, 2, 2], lines
     assert all(x[0] is not None for x in lines if x[3].startswith(("group_by", "join", "sort", "collect")))
 

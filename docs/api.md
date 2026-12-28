@@ -80,7 +80,8 @@ platelet.TypeMismatchError: cannot compare Int64 column "riders" with String "2"
 
 ## Memory
 
-A query that needs more memory than there is gets the whole process killed. With a limit it stops with an error that you can catch:
+A query may need more memory than there is. Files are read in pieces, and what a sort, a join, a group-by or a window has to hold goes to disk when it doesn't fit. The result is the same, and only takes longer. That begins when 70% of the
+memory of the machine, or of its container, is in use. To leave more for others, set a limit:
 
 ```python
 pl.set_memory_limit(2_000_000_000)  # bytes; None for no limit
@@ -90,9 +91,18 @@ except pl.MemoryLimitError:
     ...
 ```
 
-The limit counts what queries work on and every frame that is alive, but not data that a frame shares with NumPy or Arrow. The environment variable
-`PLATELET_MEMORY_LIMIT` sets it too. Memory that a query has freed stays with the process for the next one, and goes back to the system after a second
+Queries then begin to write to disk at three quarters of the limit. `MemoryLimitError` means that this wasn't enough: the disk is full, or a single step needs more at one moment. The process goes on after it. With `spill=False` nothing
+is ever written, and a query that needs more than the limit always stops with that error.
+
+The files are where temporary files are, or in the folder that you name with `spill="/data/tmp"`. That should be a disk, and a fast one: on many Linux machines `/tmp` is memory, and platelet then uses `/var/tmp`. They have no names, are gone when
+the process ends in any way, and aren't encrypted. They may need several times the size of the input, since that is compressed.
+
+A result from `collect()` is in memory too. If it may be large, end with `write_parquet`.
+
+The limit counts what queries work on and every frame that is alive, but not data that a frame shares with NumPy or Arrow. The environment variables
+`PLATELET_MEMORY_LIMIT` and `PLATELET_SPILL`, a folder or `off`, set the two too. Memory that a query has freed stays with the process for the next one, and goes back to the system after a second
 without a query.
+
 A table held between steps can have at most 4,294,967,294 rows; a query that would need more stops with `UnsupportedError`.
 
 ## Differences from Polars
@@ -114,8 +124,6 @@ Data contracts (`Contract`, `check`, `split` and `nullable`) are platelet's own.
 ## Not there yet
 
 - Windows, Intel Macs and Linux with musl.
-- Spilling to disk. Sorts, `unique`, `tail`, windows, medians and group-bys with very many groups hold their rows in memory. A join holds its smaller side, and both if the keys of that one repeat, and `concat` holds its rows when another step follows. `explain()` says what each step holds. Polars
-  spills, so use it for those when the data is larger than memory.
 - Lists, structs, `Decimal` and `Categorical`. A Parquet file may have such columns as long as the query doesn't touch them.
 - `filter` of an expression outside an aggregate, and `first()` or `last()` of one.
 - `over()` inside `over()`, and joins on conditions other than equality.

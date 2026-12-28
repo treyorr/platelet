@@ -606,9 +606,32 @@ rewritten through the new ones, in parallel pieces of 65,536 rows.
 is read from the large side is read from all over it. If a `group_by` without `first` or `last` follows, and then a `sort` by all of its keys, no one can tell in which order the rows came, and
 the pairs stay as the large side has them. The same goes for a `select` of such aggregates. Only the last bits of a float sum may tell the two orders apart, and which one it is depends on the plan and never on the threads.
 
-**Out of core.** Scans, filters, projections and low-cardinality aggregates run in memory that doesn't grow with
-the input. High-cardinality group-by, join builds and sort hold their data, and `explain()` says so. We
-don't spill to disk yet; Polars does.
+**Out of core.** Scans, filters, projections, low-cardinality aggregates and the larger side of most joins run in memory that doesn't grow with
+the input. High-cardinality group-bys, join builds, windows and sorts hold their data, and `explain()` says so. What of that doesn't fit goes to disk.
+
+No operator has a second version for this. Everything large that a query holds is a finished list that nobody writes to again, and the operators say so (`base.rest`). Once three quarters of the limit
+are in use, or 70% of the memory of the machine or its container if there is none, `memory.c` writes the oldest of these blocks to a file and maps the file in their place, at the same address. Whoever
+reads them later doesn't know. The kernel reads pages back when they are touched and drops them when it needs the memory, so what is needed again soon mostly stays. If there is nothing left to write, new blocks from 1 MB on are
+pages of files from the start. The alternative was an external sort, a grace join and a partitioned group-by with formats of their own, each of which gives results in another order or needs work to
+give them in the same one. Here a result is the same, bit for bit, at any limit, and the tests run the whole suite with a budget of one byte.
+
+What this can't do by itself is to read in a good order: a page for each value that is needed turns 60M rows into hundreds of gigabytes of reads. So four places ask whether what they read would outgrow half of the
+budget (`Caller.room`), and then read it by region:
+
+- Rows that are picked from a table are sorted by the region of the table that they are in, as is done for the caches anyway. That now goes for texts and nulls too, and is done before a pipeline would read them.
+- A group-by makes fewer and larger partitions, so that a partition's part of a run is many pages and not a piece of one, and puts the texts of the keys in the order of the partitions.
+- A join whose index is too large deals the keys of both sides to shards by their hash, and makes the index of one shard at a time (`rows/parted.blood`). The answers go back to the rows that asked, so the pairs are in the same order.
+- Columns that a join would look up all over a table become row numbers first, and are then picked as above.
+
+The kernel is told which pieces come next, and fewer workers run if each of them needs a large part of the memory.
+
+In a container with 1 GB and no swap, with 60M rows of 4 columns (1.8 GB of Parquet, a third of it text), each query to a file: a sort takes 22 to 24 s, a group-by with 30M groups 6 to 17 s, and a join with 30M rows 21 to 33 s, or
+25 s if its keys are spread so far that the index doesn't fit. The disk was that of a virtual machine, whose speed varied by six times, so these are ranges. Polars 2.2.0 was killed on all three with its defaults, and with only
+`POLARS_OVERRIDE_TOTAL_MEMORY_MB=1024`. With that at 700 and `POLARS_OOC_MEMORY_BUDGET_MB=500`, found by trying, it is faster where it finishes: the sort took 13 s and the group-by 9 s. The join was killed there too.
+Without a limit in reach nothing changes: the core benchmarks take 1.00 times as long as before.
+
+There are eight files, because Linux lets one thread at a time write to one. They are written past the page cache there if the memory itself is the limit: a page that waits to be written is memory that nobody can take. The
+files have no names, so nothing is left behind however the process ends. They aren't encrypted.
 
 **The memory limit.** `set_memory_limit` is for a process that must survive a query that is too large. `memory.c` knows the bytes of all large buffers in use.
 Workers compare them with the limit where they ask about Ctrl-C, before each batch, and a query that is over unwinds in the same way, with a
@@ -618,7 +641,7 @@ whole, but their pages only become memory when a batch writes to them, so a quer
 
 The limit is for the process and not for a query, because the memory that kills a process is all of it. Frames that are alive count. If several
 queries run when it is exceeded, only the one that notices first gives up; the others go on with what it frees. Memory kept for the next query makes
-way for the limit too. Not counted are blocks below 128 KiB, of which a query on 10 threads may have 200 MB, and what others allocated, like
+way for the limit too, and so does what can go to disk: a query fails only if the disk is full, if it may not write there, or if what it works on at one moment is too large. Not counted are blocks below 128 KiB, of which a query on 10 threads may have 200 MB, and what others allocated, like
 the arrays of NumPy that a frame shares. Counting the process as the system does would include these, but that is slower to ask and would stop queries for
 what other libraries do. A sanitized build has no limit.
 

@@ -91,7 +91,7 @@ print(counts["rejected"], counts["errors"], counts["warnings"])
 - For files, start with `scan_parquet` or `scan_csv` and filter early. Only the columns and row groups that are needed get read.
 - For folders such as `sales/year=2026/month=1`, scan the outermost one: `pl.scan_parquet("sales")`. `year` and `month` are columns, and a filter on them leaves files out unopened. `explain()` shows how many are read. With wildcards or a list of files, add `hive_partitioning=True`. A key that should stay text, such as `zip=01234`, needs `hive_schema={"zip": pl.String}`.
 - `write_parquet` has no `partition_by`. For each key, filter, drop the key's column, and write `sales/year=2026/part.parquet` yourself, after `os.makedirs`.
-- For a result larger than memory, end with `write_parquet` or `write_csv`, without `collect()`.
+- For a result larger than memory, end with `write_parquet` or `write_csv`, without `collect()`. Sorts, joins and group-bys that don't fit go to disk by themselves. No setting is needed; `pl.set_memory_limit(bytes)` makes that begin earlier.
 - Combine conditions with `&`, `|` and `~`, and put each comparison in parentheses. Or pass several conditions to `filter`.
 - Test for nulls with `is_null()` and `is_not_null()`, not with `== None`.
 - Text in `select`, `group_by`, `sort` and `pl.coalesce` names a column. In `then`, `otherwise`, `fill_null` and comparisons it is a value.
@@ -119,7 +119,7 @@ These are in Polars but not in platelet:
 | `df.limit(n)` | `df.head(n)` |
 | `df.drop_nulls("a")` | `df.filter(pl.col("a").is_not_null())` |
 | `df.collect(engine="streaming")` | `df.collect()` |
-| `pl.col("day").str.strptime(pl.Date, "%d.%m.%Y")` | `pl.lit("24.12.2026").str.to_date("%d.%m.%Y")` |
+| `pl.lit("24.12.2026").str.strptime(pl.Date, "%d.%m.%Y")` | `pl.lit("24.12.2026").str.to_date("%d.%m.%Y")` |
 | `pl.col("a", "b")`, `pl.all()` | each column by its name |
 | `pl.count()` | `pl.len()` |
 | `pl.Utf8` | `pl.String` |
