@@ -1,9 +1,10 @@
 """Plant known bugs in copies of the engine, one at a time, and see whether the suite notices.
 
-    python tests/mutate.py [--only NAME,...] [-j N] [--tree DIR] [--check]
+    python tests/mutate.py [--only NAME,...] [--shard I/N] [-j N] [--tree DIR] [--check]
 
 Run it by hand before a milestone. It exits with 1 if a bug survives, or if a bug can't be planted: the
 code moved on, so its entry below must too. --check only looks whether every bug can still be planted.
+--shard I/N tries every Nth bug starting at I, so several machines can split the list.
 """
 
 import argparse
@@ -12,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -573,9 +575,20 @@ def whole_suite(copy: Path, parts: int) -> tuple[list[str], str]:
     return [f for failed, _ in done for f in failed], next((trouble for _, trouble in done if trouble), "")
 
 
+_PRUNE = threading.Lock()
+
+
+def prune_cache():
+    """Blood keeps about 170 MB per planted bug. Two gigabytes is enough for two builds at once."""
+    blood = os.environ.get("BLOOD") or str(Path.home() / ".blood/bin/blood")
+    with _PRUNE:
+        subprocess.run([blood, "cache", "prune", "--max-gb", "2"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def clean(copy: Path):
     for part in ("engine", "build", *(p.name for p in copy.glob("tmp*"))):  # over 500 MB, and pytest would keep the files of its last three runs
         shutil.rmtree(copy / part, ignore_errors=True)
+    prune_cache()
 
 
 def suite(copy: Path, *options, part="") -> tuple[list[str], str]:
@@ -608,6 +621,7 @@ def suite(copy: Path, *options, part="") -> tuple[list[str], str]:
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--only", metavar="NAME,...")
+    parser.add_argument("--shard", metavar="I/N", help="try every Nth bug starting at I (0/4 is the first of four)")
     parser.add_argument("-j", type=int, default=3, metavar="N", help="bugs to try side by side (default 3)")
     parser.add_argument("--tree", type=Path, default=ROOT, metavar="DIR", help="the engine to plant them in (default: this repository)")
     parser.add_argument("--check", action="store_true")
@@ -616,6 +630,14 @@ def main():
     if unknown := wanted - {m.name for m in MUTATIONS}:
         parser.error(f"no such mutation: {', '.join(sorted(unknown))}")
     mutations = [m for m in MUTATIONS if m.name in wanted]
+    if args.shard:
+        try:
+            index, parts = map(int, args.shard.split("/"))
+        except ValueError:
+            parser.error(f"--shard wants I/N, not {args.shard!r}")
+        if parts <= 0 or not 0 <= index < parts:
+            parser.error(f"--shard {args.shard} is out of range")
+        mutations = [m for i, m in enumerate(mutations) if i % parts == index]
 
     unplantable = {}
     for m in mutations:

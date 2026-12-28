@@ -1,0 +1,73 @@
+# One-off checks before a release: a sort of 60 million rows in 1 GB, and the planted bugs.
+# Runs on a pull request from `next`, or by hand.
+name: milestone
+
+on:
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: milestone-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-sort:
+    name: sort 60M rows in 1 GB
+    if: github.event_name == 'workflow_dispatch' || github.head_ref == 'next'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq clang-18
+      - run: pip install -q numpy==2.5.5 pyarrow==27.0.0
+      - run: python build_engine.py
+      - name: Write 60 million rows
+        run: python .github/scripts/linux-sort.py --prepare "$RUNNER_TEMP/sort"
+      - name: Sort them in a container of 1 GB
+        run: |
+          data="$RUNNER_TEMP/sort"
+          py=$(command -v python)
+          docker run --rm \
+            --memory=1073741824 --memory-swap=1073741824 \
+            --network=none \
+            --user "$(id -u):$(id -g)" \
+            -v /opt/hostedtoolcache:/opt/hostedtoolcache:ro \
+            -v "$PWD:$PWD:ro" \
+            -v "$data:$data" \
+            -e PYTHONPATH="$PWD/src" \
+            -e HOME="$RUNNER_TEMP" \
+            -w "$PWD" \
+            ubuntu:24.04 \
+            "$py" .github/scripts/linux-sort.py --sort "$data"
+      - name: The file is complete and in order
+        run: python .github/scripts/linux-sort.py --check "$RUNNER_TEMP/sort"
+
+  mutate:
+    name: mutate ${{ matrix.shard }}/4
+    if: github.event_name == 'workflow_dispatch' || github.head_ref == 'next'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq clang-18
+      - run: pip install -q -r .github/requirements-test.txt
+      - run: python tests/mutate.py --shard ${{ matrix.shard }}/4 -j 2
