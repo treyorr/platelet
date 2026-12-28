@@ -1,17 +1,17 @@
-# platelet on AWS Lambda
+# Platelet on AWS Lambda
 
-platelet is small: about 2 MB to download, 4.5 MB installed, 2 to 3 ms to import, and no dependencies. These were
+Platelet is small: about 2 MB to download, 4.5 MB installed, 2 to 3 ms to import, and no dependencies. These were
 [measured on macOS arm64](benchmarks.md#size-and-import). It goes straight into a `.zip` deployment package. It needs no layer and no container image.
 
 ## Runtime and processor
 
-Use the `python3.12` runtime or a newer one. They run on Amazon Linux 2023, and platelet needs glibc 2.28 or later.
+Use the `python3.12` runtime or a newer one. They run on Amazon Linux 2023, and Platelet needs glibc 2.28 or later.
 
-**Python 3.10 and 3.11 don't work.** Those runtimes run on Amazon Linux 2, which has glibc 2.26. The platelet wheel doesn't install there.
+**Python 3.10 and 3.11 don't work.** Those runtimes run on Amazon Linux 2, which has glibc 2.26. The Platelet wheel doesn't install there.
 
 Both architectures work:
 
-- `arm64`: Graviton2 or later, which has the Armv8.2 dot product that platelet needs.
+- `arm64`: Graviton2 or later, which has the Armv8.2 dot product that Platelet needs.
 - `x86_64`: needs x86-64-v3, which means AVX2.
 
 ## Build the package
@@ -38,7 +38,7 @@ Keep the `>=`: without it, pip can install the empty placeholder 0.0.1a0 where n
 
 ## An object in memory
 
-Most events touch a few megabytes. Read the object and pass its bytes to `scan_parquet`. platelet reads them in place, without a copy.
+Most events touch a few megabytes. Read the object and pass its bytes to `scan_parquet`. Platelet reads them in place, without a copy.
 
 This handler runs when an object arrives in S3. It totals sales for each store and writes the result back.
 
@@ -111,7 +111,7 @@ can't hold in memory: sorts, joins and group-bys with very many groups write tha
 
 ## Memory and CPU
 
-Lambda gives a function CPU power in proportion to its memory. At 1,769 MB it has the equivalent of one vCPU. platelet uses all the threads it is
+Lambda gives a function CPU power in proportion to its memory. At 1,769 MB it has the equivalent of one vCPU. Platelet uses all the threads it is
 given, so more memory can also make a query faster. Memory can be set from 128 MB to 10,240 MB. Bytes that you read from S3 count against it, along
 with what the query needs. Measure with your own data.
 

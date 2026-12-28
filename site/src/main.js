@@ -40,7 +40,7 @@ const clot = draw("svg", { class: "clot", viewBox: `${-SIDE} ${-SIDE} ${2 * SIDE
 const tally = document.createElement("span");
 tally.className = "poked";
 tally.setAttribute("role", "status");
-tally.textContent = "poke it";
+tally.textContent = "Poke it";
 stand.after(tally);
 let thrown = 0;
 
@@ -112,7 +112,7 @@ stand.addEventListener("click", (event) => {
   if (thrown === FULL) {
     thrown = 0;
     takeBack();
-    tally.textContent = "poke it";
+    tally.textContent = "Poke it";
     tally.classList.remove("stuck");
     play("thread", { length: 1.4, pitch: 0.7 });
     return;
@@ -131,7 +131,7 @@ function install(command) {
   const code = $("code", command), copy = document.createElement("button");
   copy.type = "button";
   copy.className = "copy";
-  copy.innerHTML = `<svg class="cell" viewBox="-100 -100 200 200" aria-hidden="true"><path class="ink"/></svg><span>copy</span>`;
+  copy.innerHTML = `<svg class="cell" viewBox="-100 -100 200 200" aria-hidden="true"><path class="ink"/></svg><span>Copy</span>`;
   const spoken = document.createElement("span");
   spoken.className = "hidden";
   spoken.setAttribute("role", "status");
@@ -178,7 +178,7 @@ function install(command) {
   };
   function letGo() {
     holding = 0;
-    word.textContent = "copy";
+    word.textContent = "Copy";
     spoken.textContent = "";
     code.style.translate = "";
     hand.relax();
@@ -190,13 +190,13 @@ function install(command) {
       await navigator.clipboard.writeText(code.textContent);
     } catch {
       getSelection().selectAllChildren(code);
-      word.textContent = "selected";
+      word.textContent = "Selected";
       spoken.textContent = "Couldn\u2019t copy. The command is selected.";
       play("tick", { pitch: 0.6 });
       forget = setTimeout(letGo, 2600);
       return;
     }
-    word.textContent = "held";
+    word.textContent = "Copied";
     spoken.textContent = `Copied ${code.textContent}`;
     holding = 1;
     hand.to({ activation: 1.2 });

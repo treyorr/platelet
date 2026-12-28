@@ -7,7 +7,7 @@ const published = read("../../docs/benchmarks.md");
 const pdsh = Object.values(JSON.parse(read("../../bench/pdsh-sf10.json")).queries);
 
 export const LIBRARIES = ["pandas", "polars", "platelet"];
-export const NAMES = { pandas: "pandas", polars: "Polars", platelet: "platelet" };
+export const NAMES = { pandas: "pandas", polars: "Polars", platelet: "Platelet" };
 
 // halfEven, as in Python.
 const number = (value, digits) =>
@@ -31,7 +31,7 @@ const row = (id, title, task, words, unit, values, texts) => {
   return { id, title, task, words, unit, times: times < 3 ? (Math.floor(times * 10) / 10).toFixed(1) : String(Math.floor(times)), bars };
 };
 
-// PDS-H at scale factor 10, which has no pandas version: the time of all queries, and the geometric mean of their peaks.
+// The 22 queries of PDS-H at scale factor 10, which has no pandas version: the time of all queries, and the geometric mean of their peaks. Its largest table has 59,986,052 rows.
 const BOTH = ["polars", "platelet"];
 const total = each((library) => sum(pdsh.map((query) => query[library].median)) * 1000, BOTH);
 const peak = each((library) => Math.exp(sum(pdsh.map((query) => Math.log(query[library].peak_rss))) / pdsh.length) / 2 ** 20, BOTH);
@@ -46,8 +46,11 @@ check("`import`, on top of starting Python", 1, LIBRARIES.map((library) => `${nu
 export const download = each((library) => results.bytes[library].wheel);
 check("Download", 1, LIBRARIES.map((library) => mb(download[library])));
 
+/** What was measured, for a reader who has never heard of PDS-H. */
+const TASK = "22 analytics queries on 60 million sales rows";
 export const claims = [
-  row("memory", "Memory", "PDS-H at SF 10", "less memory", "MiB", peak, mib),
-  row("speed", "Speed", "PDS-H at SF 10", "faster", "s", total, each((library) => `${number(total[library] / 1000, 1)} s`, BOTH)),
-  row("import", "Import", "", "faster", "ms", imports, each((library) => `${number(imports[library], 1)} ms`)),
+  // The memory of a typical query, and the time of all of them.
+  row("memory", "Memory", `${TASK}, typical peak`, "less memory", "MiB", peak, mib),
+  row("speed", "Speed", `${TASK}, total time`, "faster", "s", total, each((library) => `${number(total[library] / 1000, 1)} s`, BOTH)),
+  row("import", "Import", "Time to load the library", "faster", "ms", imports, each((library) => `${number(imports[library], 1)} ms`)),
 ];

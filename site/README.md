@@ -14,9 +14,9 @@ npm run preview    # serves it at http://127.0.0.1:4173
 
 **The build stops** at a dead link or anchor in any page or file for agents, and if the search doesn't know a page.
 
-**Numbers** come from `../bench/results.json`, and for PDS-H from `../bench/pdsh-sf10.json`, and `src/data.mjs` formats them. The build stops if a number on the page differs from the tables in `../docs/benchmarks.md`. The multiples are against Polars, rounded down, and to a tenth if they are below 3. PDS-H has no pandas version. Import times are shown to a tenth of a millisecond, and the docs round them to whole ones.
+**Numbers** come from `../bench/results.json`, and for the 22 analytics queries (PDS-H at scale factor 10) from `../bench/pdsh-sf10.json`, and `src/data.mjs` formats them. The build stops if a number on the page differs from the tables in `../docs/benchmarks.md`. The multiples are against Polars, rounded down, and to a tenth if they are below 3. PDS-H has no pandas version. Import times are shown to a tenth of a millisecond, and the docs round them to whole ones.
 
-**The example** is `src/example.py`. After changing it, or the engine, run `npm run example`: it runs the code on the built engine, as the Python prompt does, and saves the output. `src/highlight.mjs` colours the code at build time.
+**The examples** are `src/example.py`, `src/contract.py` and `src/large.py`, which shows no output. After changing one of the first two, or the engine, run `npm run example`: it runs them on the built engine, as the Python prompt does, and saves the output. `src/highlight.mjs` colours the code at build time.
 
 **The drawings** are code.
 

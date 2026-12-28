@@ -3,6 +3,18 @@
 How 0.2.0 got faster, on the branch `perf-next-gen`. The newest state comes first, and the log of what was tried is at the end.
 Ratios are platelet / Polars unless a line says otherwise, so above 1 is worse. Apple M4 (4 fast and 6 slow cores, 16 GB), Polars 2.2.0 streaming.
 
+## 0.5.0: memory and spilling
+
+Measured on the branch `next`, on the machine below, with `bench/ab.py`, `bench/pdsh.py` and `bench/tasks.py`.
+
+- **Against 0.4.0** nothing got slower: 1.000 in the geometric mean of the 22 queries at SF 1 (memory 1.02), and 1.001 in that of the 25 core queries (memory 1.00).
+- **Against Polars** 0.60 at SF 10 and 0.67 at SF 1, with 0.29 and 0.46 times the memory, faster in 22 of 22 at both. The closest are q15 (0.74) at SF 10 and q5 (0.83) at SF 1.
+- **Without a limit, queries wrote to disk too early.** The budget was a fixed part of the RAM, and each step planned for half of it. A group-by of 100 million rows took 8.2 s
+  instead of 4.8 without a budget, and a sort of three columns 5.8 instead of 4.1 (one run each, busy machine). The budget is now what the system has free, and it is asked again before anything is written.
+- **A sort of 60 million rows in a container of 1 GB** took 53 and 40 s, and 34 and 29 s before the out-of-core sort told the kernel which pieces it reads next. It did so for every
+  piece, and most have about 150 bytes, so the kernel worked 241 and 225 s instead of 179 and 136. Pieces below 64 KB are now left out. On macOS, 20 million rows below 600 MB, that saved a sixth of the
+  kernel's time (6.75 to 5.65 s). It hasn't been timed again on Linux. The rest of the spread is the disk, whose speed fell from 1,340 to 50 MB/s while such tests ran.
+
 ## State
 
 Ready for 0.2.0. The optimizing stops here. Blood 0.0.23. Against the engine of 0.1.0, which is the one at the start of the branch, measured directly with `bench/ab.py` (three rounds of

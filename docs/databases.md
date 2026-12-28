@@ -1,11 +1,11 @@
 # Databases
 
-platelet has no SQL and no database connectors. Data moves through [the Arrow PyCapsule interface](https://arrow.apache.org/docs/format/CDataInterface/PyCapsuleInterface.html),
+Platelet has no SQL and no database connectors. Data moves through [the Arrow PyCapsule interface](https://arrow.apache.org/docs/format/CDataInterface/PyCapsuleInterface.html),
 or as Python values from an ordinary driver.
 
 ## DuckDB
 
-DuckDB can read a platelet frame like a table. A frame in a local variable is found by its name. Neither side needs pyarrow.
+DuckDB can read a Platelet frame like a table. A frame in a local variable is found by its name. Neither side needs pyarrow.
 
 ```python
 import duckdb
@@ -41,7 +41,7 @@ con.sql("select store, units from big_sales order by units").fetchall()
 [('north', 4), ('south', 5)]
 ```
 
-A lazy frame runs when DuckDB reads it. The data passes as Arrow: platelet hands over its memory without a copy.
+A lazy frame runs when DuckDB reads it. The data passes as Arrow: Platelet hands over its memory without a copy.
 
 `pl.from_arrow` takes a DuckDB relation:
 
@@ -64,7 +64,7 @@ String  Int64
 north       7
 ```
 
-The `::bigint` cast matters. DuckDB's `sum` of integers is a `HUGEINT`, which arrives as a `Decimal`, and platelet has no `Decimal` yet. Cast other decimal
+The `::bigint` cast matters. DuckDB's `sum` of integers is a `HUGEINT`, which arrives as a `Decimal`, and Platelet has no `Decimal` yet. Cast other decimal
 columns to `double` or `bigint` in the query too.
 
 ## sqlite3 and other DB-API drivers
@@ -98,7 +98,7 @@ coffee      7.0
 tea         4.5
 ```
 
-platelet infers each type from the values. A column with no values has nothing to infer from, so a query that can return no rows, or only nulls,
+Platelet infers each type from the values. A column with no values has nothing to infer from, so a query that can return no rows, or only nulls,
 needs a `schema`:
 
 ```python
@@ -136,7 +136,7 @@ db.execute("select count(*) from items").fetchone()
 [ADBC](https://arrow.apache.org/adbc/) drivers move Arrow data, so no Python object is made for each value. A cursor's `fetch_arrow()` hands
 a result to `pl.from_arrow`, and `adbc_ingest` takes a frame.
 
-This example needs `adbc-driver-sqlite` and `adbc-driver-manager`. It was checked with version 1.13.0 and without pyarrow. It is not part of platelet's tests.
+This example needs `adbc-driver-sqlite` and `adbc-driver-manager`. It was checked with version 1.13.0 and without pyarrow. It is not part of Platelet's tests.
 
 <!-- not run: needs adbc-driver-sqlite and adbc-driver-manager -->
 ```python
@@ -159,4 +159,4 @@ For other databases, see the list of drivers in the ADBC documentation.
 `pl.from_arrow` takes anything with the method `__arrow_c_stream__`, such as a table of pyarrow or a Polars frame. A pandas 2.2 or later
 frame has it too, and needs pyarrow for it.
 
-The other way round, `pyarrow.table(frame)` and `polars.from_arrow(frame)` read a platelet frame.
+The other way round, `pyarrow.table(frame)` and `polars.from_arrow(frame)` read a Platelet frame.

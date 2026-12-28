@@ -49,7 +49,7 @@ nav a, .results a { display: flex; align-items: center; min-height: 44px; min-wi
 
 /* The hero is a poster of 100 by 62.5 units, as large as the window allows. The red stands together at the left, and platelet alone. */
 .hero { --u: min(var(--c), 1.6svh); --d: calc(35 * var(--u)); position: relative; height: 100svh; }
-h1 { position: absolute; left: 0.015em; top: calc(0.8 * var(--u)); font-size: calc(13.4 * var(--u)); letter-spacing: -0.035em; }
+h1 { position: absolute; left: 0; top: calc(0.8 * var(--u)); font-size: calc(13.4 * var(--u)); letter-spacing: -0.035em; }
 .start { position: absolute; z-index: 1; right: 0; top: calc(10 * var(--u)); width: calc(28 * var(--u)); }
 .lede { font-size: calc(2.67 * var(--u)); white-space: nowrap; }
 .cells { position: absolute; inset: auto 0 calc(3.5 * var(--u) + 21px); display: flex; align-items: flex-end; }

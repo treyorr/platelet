@@ -16,7 +16,7 @@ const FONTS = { gloock: "gloock-latin-400-normal", "commit-mono": "commit-mono-l
 const sheet = (path) => read(path).replace(/\/\*[^]*?\*\//g, "").replace(/\s+/g, " ").trim();
 const css = styled(sheet("src/style.css"));
 const js = buildSync({ entryPoints: [at("src/main.js").pathname], bundle: true, minify: true, format: "iife", target: "es2022", write: false }).outputFiles[0].text.trim();
-const html = page({ css, js, code: read("src/example.py"), output: read("src/example.txt"), contract: read("src/contract.py"), rows: JSON.parse(read("src/contract.json")) });
+const html = page({ css, js, code: read("src/example.py"), output: read("src/example.txt"), contract: read("src/contract.py"), rows: JSON.parse(read("src/contract.json")), large: read("src/large.py") });
 
 // The fonts keep the characters that the page shows, all digits, and the strings that the script and the style sheet show.
 const texts = (from, pattern) => [...from.matchAll(pattern)].map((match) => match.slice(1).join("").replace(/<[^>]+>/g, "")).join("");

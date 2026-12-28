@@ -1,4 +1,4 @@
-"""platelet: a DataFrame library with its engine written in Blood."""
+"""Platelet: a DataFrame library with its engine written in Blood."""
 
 from ._config import set_memory_limit
 from ._contract import Contract

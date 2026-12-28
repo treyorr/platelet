@@ -24,7 +24,7 @@ def set_memory_limit(bytes: int | None, *, spill: bool | str | PathLike[str] = T
     is a good start. Queries check the limit between batches, so they can be over it for a moment. When several run at once, one of them
     stops and the others go on. Making a frame from Python data never fails because of the limit.
 
-    When platelet is imported, the environment variable `PLATELET_MEMORY_LIMIT` sets a limit in bytes, and `PLATELET_SPILL` the folder, or `off`.
+    When Platelet is imported, the environment variable `PLATELET_MEMORY_LIMIT` sets a limit in bytes, and `PLATELET_SPILL` the folder, or `off`.
     """
     if bytes is not None:
         bytes = operator.index(bytes)

@@ -210,7 +210,7 @@ paid_orders = pl.Contract(
 
 ## What it costs
 
-A contract runs in the same pass over the data as the rest of the query. It is measured here against `filter` with the same four rules, which only keeps the good rows. The table is `lineitem` of PDS-H at scale factor 1: 6 million rows, of which 240,000 break a rule. The contract declares all 16 columns, and none of them may be null.
+A contract runs in the same pass over the data as the rest of the query. It is measured here against `filter` with the same four rules, which only keeps the good rows. The table has 6 million rows of generated sales data (`lineitem` of the PDS-H benchmark), of which 240,000 break a rule. The contract declares all 16 columns, and none of them may be null.
 
 | | `filter` | with the contract | ratio |
 |---|--:|--:|--:|

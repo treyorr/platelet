@@ -1,6 +1,6 @@
 # Getting started
 
-platelet is a DataFrame library for Python with the core of the Polars API, under the same names. It is alpha.
+Platelet is a DataFrame library for Python with the core of the Polars API, under the same names. It is alpha.
 
 ## Install
 
@@ -100,7 +100,7 @@ Lima       12.0
 Rome       null
 ```
 
-Bytes are read where they are, without a copy. Use this for data that you fetched yourself. platelet has no network access, so `s3://` and `https://` paths don't work:
+Bytes are read where they are, without a copy. Use this for data that you fetched yourself. Platelet has no network access, so `s3://` and `https://` paths don't work:
 
 ```python
 pl.scan_parquet("s3://bucket/day-01.parquet")
@@ -165,6 +165,16 @@ Oslo        8.1
 Lima       12.0
 ```
 
+## Larger than memory
+
+Nothing needs to be set. A query uses the memory that the machine or its container has free. When that runs out, sorts, joins, group-bys and windows write what they hold to a temporary file and go on. The result is the same, bit for bit, and it takes longer, as a disk is slower than memory.
+
+- Files are read in pieces, so filters, new columns and group-bys with few groups never need the whole table.
+- A join reads the larger table in pieces, and holds only the smaller one. That works if a key appears once in the smaller table, as an id does in a table of customers.
+- End with `write_parquet` or `write_csv` if the result is large too. `collect()` holds all of it.
+
+On a machine that other programs share, [set a limit](reference.md#set_memory_limit) and Platelet stays below it.
+
 ## Check data
 
 A contract says what the columns are and which rules rows should follow. `split` reads the data once, and divides good rows and rejected ones into two frames, or into two files.
@@ -190,7 +200,7 @@ String  Float64  String
 Rome       null  km must not be null
 ```
 
-On a CSV file, a value that isn't of its declared type rejects its row too, and doesn't stop the job.
+On a CSV file, a value that doesn't parse, such as `N/A` in a column of prices, rejects its row too. The job goes on, and the rejected file has the original text.
 
 [Data contracts](contracts.md) has the rest: warnings, nulls, types, CSV files and counts.
 
@@ -210,7 +220,7 @@ print(result.rows(named=True)[0])
 {'city': 'Oslo', 'len': 2}
 ```
 
-`item()` gives a single value, and `to_numpy()` gives an array if NumPy is installed. A frame also speaks the Arrow PyCapsule interface, so pyarrow,
+`item()` gives a single value, and `to_numpy()` gives an array if NumPy is installed, with a column for each column and NaN for nulls. A frame also speaks the Arrow PyCapsule interface, so pyarrow,
 Polars and DuckDB can read it. See [databases](databases.md).
 
 ## Errors
@@ -257,7 +267,7 @@ The [full list](api.md#not-there-yet) has the rest.
 ## Next
 
 - [API reference](reference.md): every function and method.
-- [Coding agents](agents.md): what an agent needs to write platelet code.
+- [Coding agents](agents.md): what an agent needs to write Platelet code.
 - [AWS Lambda](lambda.md): query objects in S3.
 - [Data contracts](contracts.md): rules for rows, and what becomes of the rows that break them.
 - [Databases](databases.md): DuckDB, `sqlite3` and ADBC.

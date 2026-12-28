@@ -6,11 +6,11 @@ import { holding, holdingBack, picture, seated, sitting, tiny } from "./poses.mj
 
 const GITHUB = "https://github.com/treyorr/platelet";
 const PYPI = "https://pypi.org/project/platelet/";
-const TITLE = "platelet: DataFrames for Python";
+const TITLE = "Platelet: DataFrames for Python";
 // What the button for agents copies.
-const PROMPT = `Use platelet for DataFrames in this project. It is a small, fast Python library with the core of the Polars API.
+const PROMPT = `Use Platelet for DataFrames in this project. It is a small, fast Python library with the core of the Polars API.
 
-1. Read https://platelet.dev/llms.txt first. It has the rules, and what to write instead of the Polars calls that platelet lacks. All of the docs are in https://platelet.dev/llms-full.txt.
+1. Read https://platelet.dev/llms.txt first. It has the rules, and what to write instead of the Polars calls that Platelet lacks. All of the docs are in https://platelet.dev/llms-full.txt.
 2. Install it with: uv add platelet
 3. Import it with: import platelet as pl
 
@@ -101,8 +101,8 @@ const race = ({ id, title, task, words, unit, times: n, bars }) => `
 
 // ---- Page
 
-/** A row of the table that the contract divides. Rejected ones move aside, and then there is room for the reason. */
-const row = ([id, item, price, errors]) => `<li${errors ? ' class="bad"' : ""}><span class="row"><span>${id}</span> <span>${item}</span> <span>${price === null ? "null" : price.toFixed(2)}</span></span>${errors ? ` <span class="why">${escape(errors)}</span>` : ""}</li>`;
+/** A row of the table that the contract divides. Rejected ones move aside, and then there is room for the reason. Their values are the text of the file. */
+const row = ([id, item, price, errors]) => `<li${errors ? ' class="bad"' : ""}><span class="row"><span>${id}</span> <span>${item}</span> <span>${escape(typeof price === "number" ? price.toFixed(2) : price)}</span></span>${errors ? ` <span class="why">${escape(errors)}</span>` : ""}</li>`;
 
 const image = ({ d, width, height }, paint) => `url("data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><path ${paint} d="${d}"/></svg>`).replaceAll("%20", " ").replaceAll("%2F", "/").replaceAll("%3D", "=")}")`;
 /** The style sheet with the drawings of the bars filled in. */
@@ -111,7 +111,7 @@ export const styled = (css) => css
   .replace("$ROD", image(rod({ width: 666, clean: 270 }), 'fill="#090807"'))
   .replace("$GRAIN", image(grain(), 'fill="none" stroke="#090807" stroke-width="1.7" stroke-linecap="round"'));
 
-export const page = ({ css, js, code, output, contract, rows }) => `<!doctype html>
+export const page = ({ css, js, code, output, contract, rows, large }) => `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -131,7 +131,7 @@ export const page = ({ css, js, code, output, contract, rows }) => `<!doctype ht
 <meta property="og:image" content="https://platelet.dev/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="A living platelet sits on the name platelet. DataFrames for Python.">
+<meta property="og:image:alt" content="A living platelet sits on the name Platelet. DataFrames for Python.">
 <meta name="twitter:card" content="summary_large_image">
 <style>${css}</style>
 <script>document.documentElement.className="js"</script>
@@ -139,11 +139,11 @@ export const page = ({ css, js, code, output, contract, rows }) => `<!doctype ht
 <body>
 <header>
   <nav aria-label="Project"><a href="/docs/">Docs</a> <a href="${GITHUB}">GitHub</a> <a href="${PYPI}">PyPI</a></nav>
-  <button type="button" id="sound" aria-pressed="false">sound</button>
+  <button type="button" id="sound" aria-pressed="false">Sound</button>
 </header>
 <main>
   <section class="hero">
-    <h1>platelet</h1>
+    <h1>Platelet</h1>
     <div class="start">
       <p class="lede">DataFrames for Python.</p>
       ${command}
@@ -170,7 +170,13 @@ ${claims.map(race).join("\n")}
     <ol class="rows">
       ${rows.map(row).join("\n      ")}
     </ol>
-    <p class="after">In memory or straight into files, in one pass. <a href="/docs/contracts/">Data contracts</a></p>
+    <p class="after">A value that doesn’t parse rejects its row, not the whole job. Good and rejected rows go to separate files in one pass. <a href="/docs/contracts/">Data contracts</a></p>
+  </section>
+
+  <section class="code" aria-labelledby="large">
+    <h2 id="large">Larger than memory.</h2>
+    <pre class="source"><code>${highlight(large.replace(/^import .*\n+/, "").trimEnd())}</code></pre>
+    <p class="after">Files are read in pieces. Joins, sorts and group-bys that don’t fit in memory go to disk, and give the same result. There is nothing to set up. <a href="/docs/#larger-than-memory">How it works</a></p>
   </section>
 </main>
 ${ending}
@@ -179,7 +185,7 @@ ${ending}
 </html>
 `;
 
-/** The Open Graph image, 1200 by 630: the first scene of the video, with its places and more room around it. The name's ink is 3423 units wide at a size of 1000. */
+/** The Open Graph image, 1200 by 630: the first scene of the video, with its places and more room around it. The name's ink begins at 0 and is 3421 units wide at a size of 1000. */
 export const card = (gloock = "") => {
   const { ink, dots } = picture(seated, {}, { fine: 0.7 }), size = 1792 / 3.423;
   return `<!doctype html>
@@ -187,7 +193,7 @@ export const card = (gloock = "") => {
 <body><svg width="1200" height="630" viewBox="-98 -28 2116 1111">
 <text x="1856" y="${918 + 0.21 * size}" font-size="104" text-anchor="end">DataFrames for Python</text>
 <g transform="translate(${seated.x} ${seated.y}) scale(${seated.r / 100})"><path fill="#ece7dc" d="${ink}"/><path fill="#090807" d="${dots}"/></g>
-<text x="${64 + 0.017 * size}" y="918" font-size="${size}" stroke="#090807" stroke-width="22" stroke-linejoin="round" paint-order="stroke">platelet</text>
+<text x="${64 + 0.002 * size}" y="918" font-size="${size}" stroke="#090807" stroke-width="22" stroke-linejoin="round" paint-order="stroke">Platelet</text>
 </svg></body></html>`;
 };
 

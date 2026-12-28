@@ -34,7 +34,7 @@ class ParseError(PlateletError, ValueError):
 
 
 class UnsupportedError(PlateletError, NotImplementedError):
-    """Valid, but beyond what this version of platelet can do. Also a `NotImplementedError`."""
+    """Valid, but beyond what this version of Platelet can do. Also a `NotImplementedError`."""
 
 
 class MemoryLimitError(PlateletError, MemoryError):
@@ -42,7 +42,7 @@ class MemoryLimitError(PlateletError, MemoryError):
 
 
 class EngineError(PlateletError):
-    """A bug in platelet."""
+    """A bug in Platelet."""
 
 
 for _class in list(globals().values()):

@@ -94,7 +94,7 @@ except pl.MemoryLimitError:
 Queries then begin to write to disk at three quarters of the limit. `MemoryLimitError` means that this wasn't enough: the disk is full, or a single step needs more at one moment. The process goes on after it. With `spill=False` nothing
 is ever written, and a query that needs more than the limit always stops with that error.
 
-The files are where temporary files are, or in the folder that you name with `spill="/data/tmp"`. That should be a disk, and a fast one: on many Linux machines `/tmp` is memory, and platelet then uses `/var/tmp`. They have no names, are gone when
+The files are where temporary files are, or in the folder that you name with `spill="/data/tmp"`. That should be a disk, and a fast one: on many Linux machines `/tmp` is memory, and Platelet then uses `/var/tmp`. They have no names, are gone when
 the process ends in any way, and aren't encrypted. They may need several times the size of the input, since that is compressed.
 
 A result from `collect()` is in memory too. If it may be large, end with `write_parquet`.
@@ -107,7 +107,7 @@ A table held between steps can have at most 4,294,967,294 rows; a query that wou
 
 ## Differences from Polars
 
-Where platelet gives another answer than Polars 2.2.0, it is on purpose:
+Where Platelet gives another answer than Polars 2.2.0, it is on purpose:
 
 - Integer overflow raises an error, in sums too. Counts are `Int64`.
 - Rows come out in the same order whatever the number of threads. Groups are in the order in which they first appear.
@@ -115,11 +115,11 @@ Where platelet gives another answer than Polars 2.2.0, it is on purpose:
 - Nothing converts to or from text, Booleans or dates without `cast()`.
 - A plain string is a column only where columns are selected. In `then("big")` it is text.
 - CSV values with leading zeros, such as postcodes, stay text.
-- In CSV, a carriage return after a closing quote must be followed by a newline. Polars reads `"x"\r,y`; platelet refuses it.
+- In CSV, a carriage return after a closing quote must be followed by a newline. Polars reads `"x"\r,y`; Platelet refuses it.
 
 [tests/divergences.py](../tests/divergences.py) has the whole list with the reasons.
 
-Data contracts (`Contract`, `check`, `split` and `nullable`) are platelet's own. Polars has nothing like them. Called right on `scan_csv`, they read the declared columns by their types, and a value that doesn't fit [rejects its row](contracts.md#csv-files).
+Data contracts (`Contract`, `check`, `split` and `nullable`) are Platelet's own. Polars has nothing like them. Called right on `scan_csv`, they read the declared columns by their types, and a value that doesn't fit [rejects its row](contracts.md#csv-files).
 
 ## Not there yet
 
