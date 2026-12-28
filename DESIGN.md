@@ -610,22 +610,29 @@ the pairs stay as the large side has them. The same goes for a `select` of such 
 the input. High-cardinality group-bys, join builds, windows and sorts hold their data, and `explain()` says so. What of that doesn't fit goes to disk.
 
 No operator has a second version for this. Everything large that a query holds is a finished list that nobody writes to again, and the operators say so (`base.rest`). Once three quarters of the limit
-are in use, or 70% of the memory of the machine or its container if there is none, `memory.c` writes the oldest of these blocks to a file and maps the file in their place, at the same address. Whoever
+are in use, or if there is no limit, all that the system can give, `memory.c` writes the oldest of these blocks to a file and maps the file in their place, at the same address. Whoever
 reads them later doesn't know. The kernel reads pages back when they are touched and drops them when it needs the memory, so what is needed again soon mostly stays. If there is nothing left to write, new blocks from 1 MB on are
 pages of files from the start. The alternative was an external sort, a grace join and a partitioned group-by with formats of their own, each of which gives results in another order or needs work to
 give them in the same one. Here a result is the same, bit for bit, at any limit, and the tests run the whole suite with a budget of one byte.
 
-What this can't do by itself is to read in a good order: a page for each value that is needed turns 60M rows into hundreds of gigabytes of reads. So four places ask whether what they read would outgrow half of the
-budget (`Caller.room`), and then read it by region:
+**What the system can give.** A file is a safety valve: a query that fits never waits for one. So without a limit the budget isn't a share of the machine but what is free right now and what we have already, less a tenth of
+the memory (512 MB where that is less, but three tenths at most) for small blocks, which nobody counts, and for everybody else. It is asked again after 50 ms at the earliest, and always before the first byte goes to a file. On Linux it is
+`MemAvailable` or what is left in the container, whichever is less, since Linux ends a process that wants more. On macOS it is at least 70% of the memory whatever others use: the system moves their pages to its own swap file, and a
+query with a file of ours was slower than that. The budget was those 70% everywhere at first, and room for what is read in no order half of that. On a Mac with 16 GB that made a group-by of 100M rows write 0.6 GB and take 8.2 s, against 4.8 s with no
+budget in reach, and a sort of 100M rows 5.8 s against 4.1 s (single runs, with other programs open).
+
+What this can't do by itself is to read in a good order: a page for each value that is needed turns 60M rows into hundreds of gigabytes of reads. So four places ask whether what they read would outgrow what isn't in use yet, or half of the
+budget if that is more (`Caller.room`), and then read it by region:
 
 - Rows that are picked from a table are sorted by the region of the table that they are in, as is done for the caches anyway. That now goes for texts and nulls too, and is done before a pipeline would read them.
 - A group-by makes fewer and larger partitions, so that a partition's part of a run is many pages and not a piece of one, and puts the texts of the keys in the order of the partitions.
 - A join whose index is too large deals the keys of both sides to shards by their hash, and makes the index of one shard at a time (`rows/parted.blood`). The answers go back to the rows that asked, so the pairs are in the same order.
 - Columns that a join would look up all over a table become row numbers first, and are then picked as above.
 
-The kernel is told which pieces come next, and fewer workers run if each of them needs a large part of the memory.
+The kernel is told which pieces of 64 KB or more come next, and fewer workers run if each of them needs a large part of the memory. It was told of every piece at first. A sort of 60M rows has millions of them, of 150 bytes each,
+and took 40 to 53 s in the container below instead of 29 to 34 s, with 225 s and more of processor time in the kernel instead of 136 to 179.
 
-In a container with 1 GB and no swap, with 60M rows of 4 columns (1.8 GB of Parquet, a third of it text), each query to a file: a sort takes 22 to 24 s, a group-by with 30M groups 6 to 17 s, and a join with 30M rows 21 to 33 s, or
+In a container with 1 GB and no swap, with 60M rows of 4 columns (1.8 GB of Parquet, a third of it text), each query to a file: a sort takes 22 to 34 s (before the calls described above came and went), a group-by with 30M groups 6 to 17 s, and a join with 30M rows 21 to 33 s, or
 25 s if its keys are spread so far that the index doesn't fit. The disk was that of a virtual machine, whose speed varied by six times, so these are ranges. Polars 2.2.0 was killed on all three with its defaults, and with only
 `POLARS_OVERRIDE_TOTAL_MEMORY_MB=1024`. With that at 700 and `POLARS_OOC_MEMORY_BUDGET_MB=500`, found by trying, it is faster where it finishes: the sort took 13 s and the group-by 9 s. The join was killed there too.
 Without a limit in reach nothing changes: the core benchmarks take 1.00 times as long as before.

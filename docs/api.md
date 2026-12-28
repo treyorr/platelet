@@ -80,8 +80,8 @@ platelet.TypeMismatchError: cannot compare Int64 column "riders" with String "2"
 
 ## Memory
 
-A query may need more memory than there is. Files are read in pieces, and what a sort, a join, a group-by or a window has to hold goes to disk when it doesn't fit. The result is the same, and only takes longer. That begins when 70% of the
-memory of the machine, or of its container, is in use. To leave more for others, set a limit:
+A query may need more memory than there is. Files are read in pieces, and what a sort, a join, a group-by or a window has to hold goes to disk when it doesn't fit. The result is the same, and only takes longer. By default a query takes the memory that the machine
+or its container has free, and disk only when that runs out. There is nothing to set up. To leave more for others, set a limit:
 
 ```python
 pl.set_memory_limit(2_000_000_000)  # bytes; None for no limit

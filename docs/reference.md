@@ -1141,8 +1141,8 @@ pl.set_memory_limit(
 
 Keep queries and frames within this much memory. What doesn't fit goes to a file on disk, and the results are the same.
 
-Queries begin to write to disk at three quarters of the limit. `None`, the default, is no limit, and then they do at 70% of the memory that the
-machine or its container has. `spill` is the folder for the file, `True` for where temporary files are, or `False` to never write any. The file has no name, and
+You rarely need this. `None`, the default, is no limit: queries use the memory that the machine or its container has free, and write to disk
+only when that runs out. With a limit they begin at three quarters of it. `spill` is the folder for the file, `True` for where temporary files are, or `False` to never write any. The file has no name, and
 is gone when the process ends in any way. It isn't encrypted.
 
 A query that still needs more than the limit stops with a `MemoryLimitError`: if the disk is full, if it may not write there, or if what it is

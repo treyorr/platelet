@@ -27,6 +27,7 @@
 #include <sys/vfs.h>
 #else
 #include <dispatch/dispatch.h>
+#include <mach/mach.h>
 #include <malloc/malloc.h>
 #include <os/lock.h>
 #include <sys/sysctl.h>
@@ -46,6 +47,7 @@
 
 enum {
     LARGE = 1 << 17,   /* bytes; the C library has the rest */
+    SOON = 1 << 16,    /* bytes; less isn't worth telling the kernel about ahead */
     HUGE = 1 << 20,    /* from here on a new block may be pages of a file */
     CLASSES = 80,      /* four sizes for every power of two, up to 128 GiB */
     SLOTS = 1 << 16,
@@ -53,7 +55,7 @@ enum {
 };
 static const size_t MOST = (size_t)1 << 36;
 static const off_t FILE_MOST = (off_t)1 << 43;
-static const uint64_t IDLE = 1000000000ull, STALE = 10000000000ull;
+static const uint64_t IDLE = 1000000000ull, STALE = 10000000000ull, NEWS = 50000000ull;
 static const uint64_t SPARE = 1 << 26;  /* of the disk stays free for everybody else */
 
 /* Every block that we got from the system, by address, in a table with open addressing. */
@@ -85,7 +87,9 @@ static size_t most_live;              /* the most since freed blocks last became
 static size_t peak;                   /* the most in use since `plc_peak` was called */
 static _Atomic size_t limit = SIZE_MAX;
 static uint32_t forks;
-static _Atomic size_t budget;         /* what may be in use before blocks go to the file; 0: not known yet */
+static _Atomic size_t budget;         /* what may be in use before blocks go to the file, if somebody said so; otherwise 0 */
+static _Atomic size_t spare;          /* what we may have in use by what the system says, if there is no limit; 0: it wasn't asked yet */
+static _Atomic uint64_t asked;        /* when it was */
 static int32_t eldest, youngest;      /* 1 + the slots of the first and the last block that rests */
 static char *folder;                  /* where the file is; NULL: where temporary files are; empty: nowhere */
 static int file[FILES] = {-1, -1, -1, -1, -1, -1, -1, -1};  /* they have no names any more */
@@ -347,7 +351,7 @@ static void fit(int c) {
     struct { void *at; size_t n; } old[64];
     for (;;) {
         int n = 0;
-        size_t most = most_live + most_live / 8, room = limit;
+        size_t most = most_live + most_live / 8, room = limit == SIZE_MAX && spare ? spare : limit;
         if (room < most) most = room;
         for (int i = 0; i < CLASSES; i++) {
             int k = i < c ? c - 1 - i : i;
@@ -417,37 +421,130 @@ static void *map(size_t n, int c) {
     return NULL;
 }
 
+#ifdef __linux__
+/* The number behind `key` in a file of the kernel, or the first one if there is no key. SIZE_MAX if there is none, or if it is "max". */
+static size_t told(const char *path, const char *key) {
+    char text[4096];
+    int f = open(path, O_RDONLY | O_CLOEXEC);
+    ssize_t n = f < 0 ? -1 : read(f, text, sizeof text - 1);
+    if (f >= 0) close(f);
+    if (n <= 0) return SIZE_MAX;
+    text[n] = 0;
+    const char *at = text;
+    size_t k = strlen(key);
+    while (k && strncmp(at, key, k)) {
+        at = strchr(at, '\n');
+        if (!at++) return SIZE_MAX;
+    }
+    at += k;
+    while (*at == ' ') at++;
+    return *at >= '0' && *at <= '9' ? (size_t)strtoull(at, NULL, 10) : SIZE_MAX;
+}
+/* The container that we are in, by the two versions of the interface: its limit, what it uses, and what that consists of. */
+static const char *const GROUPS[2][3] = {
+    {"/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory.stat"},
+    {"/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes", "/sys/fs/cgroup/memory/memory.stat"},
+};
+#endif
 /* What the machine has, or the container that we are in. */
 static size_t all_memory(void) {
     size_t most = phys_mem();
 #ifdef __linux__
-    static const char *const names[] = {"/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"};
     for (int i = 0; i < 2; i++) {
-        int f = open(names[i], O_RDONLY | O_CLOEXEC);
-        char text[32] = {0};
-        if (f < 0) continue;
-        unsigned long long n = read(f, text, sizeof text - 1) > 0 ? strtoull(text, NULL, 10) : 0;  /* "max" is none */
-        close(f);
-        if (n && n < most) most = (size_t)n;
+        size_t n = told(GROUPS[i][0], "");
+        if (n && n < most) most = n;
     }
 #endif
     return most;
 }
-/* Three quarters of the limit, so that what can't go to the file has the rest, or else 70% of the memory. */
-uint64_t plc_budget(void) {
-    static _Atomic size_t memory;
-    size_t most = atomic_load_explicit(&limit, memory_order_relaxed);
-    if (most != SIZE_MAX) return most / 4 * 3;
-    if (!memory) memory = all_memory();
-    return memory / 10 * 7;
+/* How much memory the system could still give to somebody, without anybody losing more than pages of files, and in `ours` how much this process has that
+ * isn't pages of files. Answers 0 if the system doesn't say. */
+static int ask_system(size_t *left, size_t *ours) {
+#ifdef __APPLE__
+    static mach_port_t host;
+    if (!host) host = mach_host_self();
+    vm_statistics64_data_t vm;
+    task_vm_info_data_t task;
+    mach_msg_type_number_t n = HOST_VM_INFO64_COUNT, k = TASK_VM_INFO_COUNT;
+    if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &n) || task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&task, &k)) return 0;
+    *left = ((size_t)vm.free_count + vm.inactive_count) * vm_kernel_page_size;
+    *ours = (size_t)task.phys_footprint;
+    return 1;
+#else
+    size_t kb = told("/proc/meminfo", "MemAvailable:");
+    char text[128] = {0};
+    unsigned long long resident, files;
+    int f = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
+    ssize_t n = f < 0 ? -1 : read(f, text, sizeof text - 1);
+    if (f >= 0) close(f);
+    if (kb == SIZE_MAX || n <= 0 || sscanf(text, "%*u %llu %llu", &resident, &files) != 2) return 0;
+    *left = kb << 10;
+    *ours = resident > files ? (size_t)(resident - files) * page_size() : 0;
+    for (int i = 0; i < 2; i++) {
+        size_t most = told(GROUPS[i][0], ""), used = told(GROUPS[i][1], "");
+        if (most == SIZE_MAX || used == SIZE_MAX) continue;
+        size_t old = told(GROUPS[i][2], "inactive_file"), new = told(GROUPS[i][2], "active_file");
+        if (old != SIZE_MAX && new != SIZE_MAX) used -= old + new < used ? old + new : used;
+        size_t room = used < most ? most - used : 0;
+        if (room < *left) *left = room;
+    }
+    return 1;
+#endif
 }
+/* Without a limit we may have all that the system can give, but for a tenth of the memory, and for 512 MB if that isn't more than three tenths. That is for the
+ * small blocks that nobody counts, and for everybody else. The answer is a new one if the last is older than `NEWS`, since others take memory too, and give it back.
+ *
+ * Linux ends a process that wants more than there is. macOS moves what others have to its swap file, and a query was no slower for that than with a
+ * file of its own. So there we may have 70% of the memory whatever others have. */
+static size_t look(void) {
+    uint64_t t = now(), before = asked;
+    size_t was = spare;
+    if (was && (t - before < NEWS || !atomic_compare_exchange_strong(&asked, &before, t))) return was;
+    static _Atomic size_t memory;
+    if (!memory) memory = all_memory();
+    size_t all = memory, small = all / 10 * 3, keep = all / 10, least = 1, left, ours, most = all / 10 * 7;
+    if (small > (size_t)1 << 29) small = (size_t)1 << 29;
+    if (keep < small) keep = small;
+#ifdef __APPLE__
+    least = most;
+#endif
+    if (ask_system(&left, &ours)) {
+        /* What NumPy and others in this process have isn't ours to use again. */
+        size_t have = live + hot_bytes;
+        left += have < ours ? have : ours;
+        most = left > keep + least ? left - keep : least;
+        if (most > all - keep) most = all - keep;
+    }
+    asked = t;
+    spare = most;
+    return most;
+}
+/* Three quarters of the limit, so that what can't go to the file has the rest, or else what the system can give. */
+uint64_t plc_budget(void) {
+    size_t most = atomic_load_explicit(&limit, memory_order_relaxed);
+    return most != SIZE_MAX ? most / 4 * 3 : look();
+}
+/* What may be in use, by what we knew last. */
 static size_t allowed(void) {
-    size_t n = atomic_load_explicit(&budget, memory_order_relaxed);
-    if (!n) budget = n = plc_budget() ? plc_budget() : 1;
-    return n;
+    size_t n = atomic_load_explicit(&budget, memory_order_relaxed), most = atomic_load_explicit(&limit, memory_order_relaxed);
+    if (n) return n;
+    if (most != SIZE_MAX) return most / 4 * 3 ? most / 4 * 3 : 1;
+    n = atomic_load_explicit(&spare, memory_order_relaxed);
+    return n ? n : look();
+}
+/* Whether `more` bytes are too many. Before anything goes to a file the system is asked again. */
+static int over(size_t more) {
+    size_t want = atomic_load_explicit(&live, memory_order_relaxed) + more;
+    if (want <= allowed()) return 0;
+    if (budget || limit != SIZE_MAX) return 1;
+    return want > look();
 }
 
-uint64_t plc_room(void) { return allowed() / 2; }
+/* What isn't in use yet, or half of all if that is more: what is in use then can go to the file. */
+uint64_t plc_room(void) {
+    size_t most = budget ? budget : plc_budget(), used = live;
+    return used < most / 2 ? most - used : most / 2;
+}
 
 /* A file of `size` bytes, or -1. It has no name, so that nothing is left when the process ends in any way. With `solid` it has its place on the disk
  * already, and otherwise it is one hole. It reads `folder`, so it is called with the lock. */
@@ -674,10 +771,15 @@ static void read_apart(uintptr_t at) {
 void plc_use(const void *p, size_t n, uint64_t width, uint64_t how) {
     uintptr_t at = (uintptr_t)p, page = at & ~(page_size() - 1);
     if (how == 3) {
-        if (n && filed) madvise((void *)page, at + n * width - page, MADV_WILLNEED);
+        /* For a few pages the call costs more than it saves: a sort of 60M rows would make millions. */
+        if (filed && n * width >= SOON) madvise((void *)page, at + n * width - page, MADV_WILLNEED);
     } else if (page == at) (how == 0 ? rest : how == 1 ? wake : read_apart)(at);
 }
-void plc_relieve(void) { if (plc_in_use() > allowed()) spill(0); }
+void plc_relieve(void) {
+    /* Others may have taken memory since. A query that has little needn't know. */
+    if (!budget && limit == SIZE_MAX && plc_in_use() > allowed() / 8) look();
+    if (over(0)) spill(0);
+}
 uint64_t plc_spilled(void) {
     lock_pool();
     uint64_t n = written;
@@ -708,7 +810,7 @@ int plc_set_folder(const char *path) {
 static void *take(size_t n, int zeroed) {
     if (n < LARGE || n > MOST) return NULL;
     int c = class_of(n);
-    if (atomic_load_explicit(&live, memory_order_relaxed) + n > allowed()) {
+    if (over(n)) {
         spill(n);
         void *p = n >= HUGE ? map_file(n, c) : NULL;
         if (p) return p;
