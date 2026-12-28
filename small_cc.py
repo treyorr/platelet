@@ -20,9 +20,10 @@ ONCE = (
     r"platelet\.ffi\.",
     r"base\.(in_order|Lot\.|take_worker|put_worker|fetch|create_all|settle|added|judge|thinned)",
     # What starts workers for a step, and what each of them does before and after the rows of a unit.
-    r"exec\.(with_(input|source)|run|worker|write_|blame|catalog_of|grouped_by_hash|hides_order|split|targets_of|told|lower_broken|Checks\.|shown_|Joined\.shown)",
-    # What chooses files by their folders.
-    r"exec\.(Flow\.(choose|with_paths|read_paths|passing|guess_files|is_told|tell_files)|Told\.of|paths_of|places_of|files_left|add_told|changed)",
+    r"exec\.(with_(input|source)|run|worker|write_|blame|catalog_of|grouped_by_hash|hides_order|split|targets_of|told|lower_broken|Checks\.|shown_|Joined\.shown|attach|looked_up|far_columns|foresee|links_of|link_of|traced|abridge|settle_apart)",
+    # What chooses files by their folders, and joins that the planner settles once.
+    r"exec\.(Flow\.(choose|with_paths|read_paths|passing|guess_files|is_told|tell_files|apart|outgrown)|Told\.of|paths_of|places_of|files_left|add_told|changed)",
+    r"platelet\.csv\.(Scan\.(open|infer|declare|agree|copy_texts|broken|project)|declare|agree|copy_texts)",
     r"scalar\.(spell|date_format)",
     r"rows\.(lookup|finish|fill_apart|number_slots|split_slots|hand_over|merge_more|Catalog\.of|Cuts\.of|borders|pairs|turned|different|picked|ranges)",
     r"parquet\.(write_hints|Bad\.|Write\.(footer|put_group)|put_field|put_name)",

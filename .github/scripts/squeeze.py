@@ -22,7 +22,7 @@ class Deflate:
         return b""
 
     def flush(self):
-        return zopfli.zlib.compress(bytes(self.data), numiterations=15)[2:-4]
+        return zopfli.zlib.compress(bytes(self.data), numiterations=25)[2:-4]
 
 
 def squeeze(wheel):
