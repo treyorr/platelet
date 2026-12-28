@@ -44,7 +44,7 @@ pub fn Group.new<K: Key + std.Copy>(move types: Vec<base.Type>, lanes: u64, cell
         exact = exact && c.fold.exact()
     }
     // A partition's part of a run comes from a file as whole pages, so then there are fewer.
-    let tight = input * ROW_BYTES > base.Caller.budget() / 2
+    let tight = input * ROW_BYTES > base.Caller.room()
     let least = if types.len() > 1 { MULTI_PART_ROWS } else { PART_ROWS }
     let bits = if types.len() == 0 { 0 } else { part_bits(input, if tight { std.num.max(least, base.Caller.budget() / (ROW_BYTES * TIGHT_PARTS)) } else { least }) }
     Group<K> { seed: base.Caller.seed(), types: move types, blank: Key.blank<K>(), cells: cells.to_vec(), outs: move outs, values: move values, texts, exact, part_bits: bits, range, catalog, hashed: false, tight }

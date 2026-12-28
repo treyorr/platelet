@@ -44,6 +44,8 @@ pub shareable service Caller {
     fn peak() -> u64
     /// How many bytes queries should have in use at most.
     fn budget() -> u64
+    /// How many bytes something that is read in no order may have. With more, it wouldn't be in memory for long enough.
+    fn room() -> u64
     /// How many bytes went to the spill file since this was last asked.
     fn spilled() -> u64
     fn use(b: Buffer, how: Use)
@@ -57,6 +59,11 @@ pub enum Use {
     Soon    // this part of one will be read next
 }
 pub fn rest(b: Buffer) needs { Caller } { Caller.use(b, .Rests) }
+/// The same for a buffer of which everybody reads a little from many places.
+pub fn scattered(b: Buffer) needs { Caller } {
+    Caller.use(b, .Rests)
+    Caller.use(b, .Apart)
+}
 
 /// A caller that never stops anything, for tests and for calls that are short.
 pub layer Alone(raw: u64): Caller {
@@ -67,5 +74,6 @@ pub layer Alone(raw: u64): Caller {
     fn peak() -> u64 { 0 }
     fn spilled() -> u64 { 0 }
     fn budget() -> u64 { std.u64.MAX }
+    fn room() -> u64 { std.u64.MAX }
     fn use(b: Buffer, how: Use) {}
 }

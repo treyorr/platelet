@@ -16,14 +16,13 @@ fn lighten(mut f: Flow, mut g: Flow, mut st: Store, j: Joined, args: [Node]) -> 
         if g.settled() || ours.share > MOST { return false }
         if !f.settled() { settle(mut f, mut st, ALL)? }
         let (left, right) = keys_for(mut f, mut g, j, args)?
-        ask(f, mut g, mut st, left, right, j.nulls_equal, theirs.rows, false)?
+        let _ = ask(f, mut g, mut st, left, right, j.nulls_equal, theirs.rows, false)?
         return false
     }
     if f.settled() || (!only && (how is .Left || theirs.share > MOST)) { return false }
     if !g.settled() { settle(mut g, mut st, ALL)? }
     let (left, right) = keys_for(mut f, mut g, j, args)?
-    ask(g, mut f, mut st, right, left, j.nulls_equal, ours.rows, how is .Anti)?
-    only
+    ask(g, mut f, mut st, right, left, j.nulls_equal, ours.rows, how is .Anti)? && only
 }
 /// A side that still has this much of what it once had is taken to have the keys of nearly all rows of the other.
 const MOST: f64 = 0.8
@@ -65,6 +64,7 @@ fn ahead(mut f: Flow, mut st: Store, j: Joined, args: [Node]) -> Option<Vec<Node
         for k in x.from..x.to { options.push(.Int(right[k].ty.number().to_i64())) }
         conditions.push(.Call { name: "among", args: args[1 + j.keys + x.from..1 + j.keys + x.to].to_vec(), options: move options })
     }
+    if conditions.len() == 0 { return .None }
     let steps = nodes.clone()
     steps.push(filter_step(conditions))
     .Some(ordered(move steps, st.frames)?)
@@ -75,16 +75,21 @@ fn is_dear(nodes: [Node]) -> bool {
     false
 }
 
-/// Tests the rows of `to`, about `asks` of them, for the keys that `from` has, or if `lost`, that it doesn't have.
-fn ask(from: Flow, mut to: Flow, mut st: Store, keys: [Emit], others: Vec<Emit>, nulls_equal: bool, asks: f64, lost: bool) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    for x in askable(from, mut st, keys, nulls_equal, asks, lost)? { to.tests.push(to.prog.met(x.index, others[x.from..x.to].to_vec(), lost)) }
+/// Tests the rows of `to`, about `asks` of them, for the keys that `from` has, or if `lost`, that it doesn't have. Answers whether it tests all of a key.
+fn ask(from: Flow, mut to: Flow, mut st: Store, keys: [Emit], others: Vec<Emit>, nulls_equal: bool, asks: f64, lost: bool) -> bool needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let whole = false
+    for x in askable(from, mut st, keys, nulls_equal, asks, lost)? {
+        to.tests.push(to.prog.met(x.index, others[x.from..x.to].to_vec(), lost))
+        whole = whole || x.to - x.from == keys.len()
+    }
+    whole
 }
 /// An index of the keys `from..to` of a join.
 @derive(Copy)
 struct Asked { index: u64, from: u64, to: u64 }
 fn askable(from: Flow, mut st: Store, keys: [Emit], nulls_equal: bool, asks: f64, lost: bool) -> Vec<Asked> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let out = if keys.len() > 1 && !lost { alone(from, mut st, keys, nulls_equal, asks)? } else { [] }
-    out.push(Asked { index: known(from, mut st, keys, nulls_equal, from.share, asks)?, from: 0, to: keys.len() })
+    if known(from, mut st, keys, nulls_equal, from.share, asks)? is .Some(index) { out.push(Asked { index, from: 0, to: keys.len() }) }
     out
 }
 /// Those of single keys that few numbers have. One of several keys may tell most rows, and is looked up in no time.
@@ -92,7 +97,7 @@ fn alone(from: Flow, mut st: Store, keys: [Emit], nulls_equal: bool, asks: f64) 
     let out: Vec<Asked> = []
     for i in 0..keys.len() {
         if !is_int(keys[i].ty) && !(keys[i].ty is .Date) { continue }
-        let index = known(from, mut st, keys[i..i + 1], nulls_equal, from.share, asks)?
+        let .Some(index) = known(from, mut st, keys[i..i + 1], nulls_equal, from.share, asks)? else { continue }
         let density = st.indexes[index].words[0].density()
         if density > 0.5 { continue }
         st.indexes[index].share = density
@@ -100,12 +105,14 @@ fn alone(from: Flow, mut st: Store, keys: [Emit], nulls_equal: bool, asks: f64) 
     }
     out
 }
-/// Keeps an index of the keys that a flow has.
-fn known(f: Flow, mut st: Store, keys: [Emit], nulls_equal: bool, share: f64, asks: f64) -> u64 needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+/// Keeps an index of the keys that a flow has, unless the memory can't hold it.
+fn known(f: Flow, mut st: Store, keys: [Emit], nulls_equal: bool, share: f64, asks: f64) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let x = Index { types: [k.ty for k in keys], nulls_equal, ranges: [], words: [], texts: [], share }
-    if keys.len() == 1 && !(keys[0].ty.kind() is .Text) { x.words = [hold<u64>(f, st, keys, nulls_equal, .Known, asks.to_u64())?] } else { x.texts = [hold<base.View>(f, st, keys, nulls_equal, .Known, asks.to_u64())?] }
+    if keys.len() == 1 && !(keys[0].ty.kind() is .Text) { x.words = [hold<u64>(f, st, keys, nulls_equal, .Known, asks.to_u64(), base.Caller.room())?] } else { x.texts = [hold<base.View>(f, st, keys, nulls_equal, .Known, asks.to_u64(), base.Caller.room())?] }
+    for ix in x.words { if ix.is_far() { return .None } }
+    for ix in x.texts { if ix.is_far() { return .None } }
     st.indexes.push(move x)
-    st.indexes.len() - 1
+    .Some(st.indexes.len() - 1)
 }
 
 /// About how many rows come out of a flow, and how many that is of those that were there at first.

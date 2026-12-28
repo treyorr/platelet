@@ -111,6 +111,7 @@ fn before_worker(how: Folding, from: base.Type, to: base.Type, stacks: [Stack], 
         r.high = states[u].1
         r.fits = true
         let b = r.next_block(stacks[u], to)
+        b.rest()
         let made: Option<Vec<base.Block>> = if r.fits { .Some([move b]) } else { .None }
         out.put(q, u, .Ok(move made))
     }

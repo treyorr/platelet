@@ -447,6 +447,8 @@ static size_t allowed(void) {
     return n;
 }
 
+uint64_t plc_room(void) { return allowed() / 2; }
+
 /* A file of `size` bytes, or -1. It has no name, so that nothing is left when the process ends in any way. With `solid` it has its place on the disk
  * already, and otherwise it is one hole. It reads `folder`, so it is called with the lock. */
 static int new_file(off_t size, int solid) {
@@ -868,4 +870,5 @@ int plc_set_folder(const char *path) { return (void)path, 1; }
 int plc_full(void) { return 0; }
 void plc_set_budget(size_t bytes) { (void)bytes; }
 uint64_t plc_budget(void) { return UINT64_MAX; }
+uint64_t plc_room(void) { return UINT64_MAX; }
 #endif

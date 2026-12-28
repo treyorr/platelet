@@ -280,6 +280,7 @@ layer Listening: Caller {
     fn peak() -> u64 { 0 }
     fn spilled() -> u64 { 0 }
     fn budget() -> u64 { std.u64.MAX }
+    fn room() -> u64 { std.u64.MAX }
     fn use(b: Buffer, how: Use) {}
 }
 test "nobody waits for what a trapped worker had taken" {

@@ -62,7 +62,11 @@ fn finish_slots<K: Key + std.Copy>(s: Group<K>, r: Slots, move parts: Vec<Part<K
 }
 fn slot_worker<K: Key + std.Copy>(s: Group<K>, r: Slots, parts: [Part<K>], q: base.Queue) -> base.Lot<Table<K>> needs { base.Caller } {
     let out = base.Lot.new<Table<K>>()
-    while q.take() is .Some(p) { out.put(q, p, .Ok(merge_slots<K>(s, r, parts, p * SLOTS_AT_ONCE, std.num.min((p + 1) * SLOTS_AT_ONCE, r.span + 1)))) }
+    while q.take() is .Some(p) {
+        let t = merge_slots<K>(s, r, parts, p * SLOTS_AT_ONCE, std.num.min((p + 1) * SLOTS_AT_ONCE, r.span + 1))
+        t.groups.buffers() { x => base.rest(x) }
+        out.put(q, p, .Ok(move t))
+    }
     out
 }
 
@@ -154,6 +158,8 @@ impl base.Sink<SlotWorker, Slotted> for NumberSlots {
     fn close(s: NumberSlots, mut w: SlotWorker) -> Slotted fails { base.Error } { std.mem.replace(mut w.now, Slotted { ids: [], first: [], counts: [] }) }
     fn finished(s: NumberSlots, p: Slotted, tell: (base.Buffer) -> ()) {
         tell(.Rows(p.ids))
+        tell(.Rows(p.first))
+        tell(.Rows(p.counts))
     }
 }
 @inline(never)
@@ -167,6 +173,8 @@ fn found_worker(parts: [Slotted], starts: [u32], slots: u64, q: base.Queue) -> b
         let (a, b) = (p * SLOTS_AT_ONCE, std.num.min((p + 1) * SLOTS_AT_ONCE, slots))
         let f = Found { first: Vec.filled(b - a, NONE), counts: Vec.filled(b - a, 0) }
         for u in 0..parts.len() { add_slots(parts[u].first.view_of()[a..b], parts[u].counts.view_of()[a..b], starts[u], mut f.first.view_of_mut(), mut f.counts.view_of_mut()) }
+        base.rest(.Rows(f.first))
+        base.rest(.Rows(f.counts))
         out.put(q, p, .Ok(move f))
     }
     out

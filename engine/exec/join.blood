@@ -13,6 +13,7 @@ struct Joined {
     right: Vec<u64>
     fields: Vec<base.Field>
     twice: Option<str>               // a name that two columns would have
+    turned: bool                     // whether the rows come in the order of the right side if the keys on the left are unique
 }
 
 fn value_error(text: str) -> base.Error { base.Error { class: "ValueError", text: text.clone() } }
@@ -36,7 +37,7 @@ fn Joined.of(args: [Node], options: [base.Literal], left: [base.Field], right: [
     let keys = args.len() / 2
     if kind is .None && keys > 0 { fail value_error("a cross join takes no keys, because it pairs all rows") }
     if kind is .Some(_) && keys == 0 { fail value_error("a join needs keys: on=, or left_on= and right_on=\n  to pair all rows: how=\"cross\"") }
-    let j = Joined { how: kind, nulls_equal, once_left: validate == "1:m" || validate == "1:1", once_right: validate == "m:1" || validate == "1:1", validate: validate.clone(), keys, right: [], fields: left.to_vec(), twice: .None }
+    let j = Joined { how: kind, nulls_equal, once_left: validate == "1:m" || validate == "1:1", once_right: validate == "m:1" || validate == "1:1", validate: validate.clone(), keys, right: [], fields: left.to_vec(), twice: .None, turned: false }
     if how == "semi" || how == "anti" {
         if validate != "m:m" { fail value_error("validate has no meaning for a join with how=\"$how\", which never repeats a row") }
         return j
@@ -71,14 +72,14 @@ fn join(mut f: Flow, mut st: Store, args: [Node], options: [base.Literal], want:
     let a = About.of(f.cols.fields, args, options, want)?
     let g: Vec<Flow> = []
     if st.take_ready(links.ready, mut g) {
-        if attach(mut f, mut g[0], mut st, a.join, args, want, loose)? { return }
+        if attach(mut f, mut g[0], mut st, mut a.join, args, want, loose)? { return }
         if lighten(mut f, mut g[0], mut st, a.join, args)? { return f.numbers.clear() }
         return meet(mut f, mut g[0], mut st, a.join, args, want, loose)?
     }
     let early: Option<Vec<Node>> = if st.dry { .None } else { ahead(mut f, mut st, a.join, args)? }
     if early is .Some(steps) { evaluate(steps, mut st, a.needs, mut g)? } else { other(args[0], mut st, a.needs, mut g)? }
     if !st.dry && links.left.len() + links.right.len() > 0 { look_ahead(mut f, mut g[0], mut st, a.join, links)? }
-    if !st.dry && early is .None { if attach(mut f, mut g[0], mut st, a.join, args, want, loose)? { return } }
+    if !st.dry && early is .None { if attach(mut f, mut g[0], mut st, mut a.join, args, want, loose)? { return } }
     if !st.dry && early is .None { if lighten(mut f, mut g[0], mut st, a.join, args)? { return f.numbers.clear() } }
     meet(mut f, mut g[0], mut st, a.join, args, want, loose)?
 }
@@ -245,17 +246,25 @@ fn fused(mut p: Program, keys: [Emit], ranges: [(u64, u64)]) -> Emit {
     Emit { op: if sum is .Some(s) { s.op } else { 0 }, ty: .Int64, nulls: false }
 }
 
-priv fn hold<K: rows.Key + std.Copy + std.Storable>(f: Flow, st: Store, keys: [Emit], nulls_equal: bool, need: rows.Need, asks: u64) -> rows.Lookup<K> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+priv fn hold<K: rows.Key + std.Copy + std.Storable>(f: Flow, st: Store, keys: [Emit], nulls_equal: bool, need: rows.Need, asks: u64, most: u64) -> rows.Lookup<K> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let types: Vec<base.Type> = [k.ty for k in keys]
     with_input<rows.Lookup<K>>(f, st, keys, .Fine) { g, s => try {
         let sink = rows.Hold.new<K>(types, nulls_equal, need)
-        rows.lookup<K>(sink, run<rows.HoldWorker<K>, rows.Held<K>, rows.Hold<K>>(g, s, sink, 0, s.units())?, asks)?
+        rows.lookup<K>(sink, run<rows.HoldWorker<K>, rows.Held<K>, rows.Hold<K>>(g, s, sink, 0, s.units())?, asks, most)?
     } }?
 }
 priv fn find_pairs<K: rows.Key + std.Copy + std.Storable>(f: Flow, g: Flow, st: Store, left: [Emit], right: [Emit], j: Joined, how: rows.How, loose: bool, args: [Node]) -> rows.Pairs needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
-    if turns(f, g, j, how) && (f.rel.rows * 2 <= g.rel.rows || repeats<K>(g, st, right)?) {
-        let index: Vec<rows.Lookup<K>> = [hold<K>(f, st, left, j.nulls_equal, .Once, g.rel.rows)?]
-        if index[0].once() {
+    // An index that is larger than that makes way for one of a shard at a time.
+    let most = base.Caller.room()
+    let sure = !j.once_left
+    if j.turned || turns(f, g, j, how) && (f.rel.rows * 2 <= g.rel.rows || repeats<K>(g, st, right)?) {
+        let index: Vec<rows.Lookup<K>> = [hold<K>(f, st, left, j.nulls_equal, .Once, g.rel.rows, most)?]
+        if index[0].is_far() {
+            if loose && how is .Inner {
+                let (rows.Pairs { rows, left: b, right: a }, once) = parted<K>(g, f, st, right, left, j.nulls_equal, how, .Once)?
+                if once { return rows.Pairs { rows, left: move a, right: move b } }
+            }
+        } else if index[0].once() {
             if loose && how is .Inner {
                 // The larger side stays in its order, and is read from front to back later on.
                 let rows.Pairs { rows, left: b, right: a } = probed<K>(g, st, right, j, how, index)?
@@ -266,15 +275,29 @@ priv fn find_pairs<K: rows.Key + std.Copy + std.Storable>(f: Flow, g: Flow, st: 
                 run<rows.TurnWorker, rows.Caught, rows.Turn<K>>(p, s, sink, 0, s.units())?
             } }?
             return rows.turned(how, f.rel.rows, g.rel.rows, move units)?
-        }
-        if j.once_left { fail repeated("left", args[1..1 + j.keys], j.validate) }
-    } else if j.once_left {
-        if !hold<K>(f, st, left, j.nulls_equal, .Once, g.rel.rows)?.once() { fail repeated("left", args[1..1 + j.keys], j.validate) }
+        } else if !sure { fail repeated("left", args[1..1 + j.keys], j.validate) }
     }
-    let ix = hold<K>(g, st, right, j.nulls_equal, if j.once_right { .Once } else if how is .Semi || how is .Anti { .Known } else { .Rows }, f.rel.rows)?
+    if !sure && !hold<K>(f, st, left, j.nulls_equal, .Once, g.rel.rows, std.u64.MAX)?.once() { fail repeated("left", args[1..1 + j.keys], j.validate) }
+    let need: rows.Need = if j.once_right { .Once } else if how is .Semi || how is .Anti { .Known } else { .Rows }
+    let ix = hold<K>(g, st, right, j.nulls_equal, need, f.rel.rows, most)?
+    if ix.is_far() {
+        let (pairs, once) = parted<K>(f, g, st, left, right, j.nulls_equal, how, need)?
+        if j.once_right && !once { fail repeated("right", args[1 + j.keys..], j.validate) }
+        return pairs
+    }
     if j.once_right && !ix.once() { fail repeated("right", args[1 + j.keys..], j.validate) }
     let index: Vec<rows.Lookup<K>> = [move ix]
     probed<K>(f, st, left, j, how, index)?
+}
+/// Finds the pairs without an index of all keys. Also answers whether no key of `g` has two rows.
+priv fn parted<K: rows.Key + std.Copy + std.Storable>(f: Flow, g: Flow, st: Store, left: [Emit], right: [Emit], nulls_equal: bool, how: rows.How, need: rows.Need) -> (rows.Pairs, bool) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let sink = rows.Hold.new<K>([k.ty for k in right], nulls_equal, need)
+    let there = held<K>(g, st, right, sink)?
+    let asked = held<K>(f, st, left, rows.Hold.new<K>([k.ty for k in left], nulls_equal, .Rows))?
+    rows.parted<K>(sink, how, move there, move asked)?
+}
+priv fn held<K: rows.Key + std.Copy + std.Storable>(f: Flow, st: Store, keys: [Emit], sink: rows.Hold<K>) -> Vec<rows.Held<K>> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    with_input<Vec<rows.Held<K>>>(f, st, keys, .Fine) { g, s => try run<rows.HoldWorker<K>, rows.Held<K>, rows.Hold<K>>(g, s, sink, 0, s.units()) }?
 }
 /// Looks each row up in the index of the other side.
 priv fn probed<K: rows.Key + std.Copy + std.Storable>(f: Flow, st: Store, keys: [Emit], j: Joined, how: rows.How, index: [rows.Lookup<K>]) -> rows.Pairs needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {

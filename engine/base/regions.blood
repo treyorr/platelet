@@ -46,7 +46,7 @@ fn outgrown(s: Shelf, columns: [u64]) -> bool needs { Caller } {
         bytes += s.starts[s.blocks()] * s.cols[c].ty.width()
         for b in 0..s.blocks() { bytes += s.column(b, c).heap.len() }
     }
-    bytes > Caller.budget() / 2
+    bytes > Caller.room()
 }
 
 /// Whether the memory can't hold the columns of the only shelf, and its rows are picked in no order: then every batch of a pipeline would read pages from all of the file.
@@ -79,11 +79,6 @@ fn region_worker(s: Shelf, n: u64, bits: u64, regions: u64, q: Queue) -> Lot<Dea
         out.put(q, b, .Ok(move d))
     }
     out
-}
-/// A finished buffer, of which everybody reads a little from many places.
-fn scattered(b: Buffer) needs { Caller } {
-    Caller.use(b, .Rests)
-    Caller.use(b, .Apart)
 }
 /// Rows that are nowhere count as the first one, whose value `pick_cells` gives them too.
 @inline(never)

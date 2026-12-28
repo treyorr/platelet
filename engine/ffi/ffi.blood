@@ -17,6 +17,7 @@ priv shareable extern service C {
     fn peak() -> u64 = "plc_peak"
     fn spilled() -> u64 = "plc_spilled"
     fn budget() -> u64 = "plc_budget"
+    fn room() -> u64 = "plc_room"
     fn use_bytes(xs: [u8], width: u64, how: u64) = "plc_use"
     fn use_rows(xs: [u32], width: u64, how: u64) = "plc_use"
     fn use_words(xs: [u64], width: u64, how: u64) = "plc_use"
@@ -32,6 +33,7 @@ layer Calling(call: u64): base.Caller needs { C } {
     fn peak() -> u64 { C.peak() }
     fn spilled() -> u64 { C.spilled() }
     fn budget() -> u64 { C.budget() }
+    fn room() -> u64 { C.room() }
     fn use(b: base.Buffer, how: base.Use) {
         let h: u64 = match how { .Rests => 0, .Wakes => 1, .Apart => 2, .Soon => 3 }
         match b {

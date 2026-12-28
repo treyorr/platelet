@@ -14,6 +14,8 @@ fn number(mut f: Flow, mut st: Store, keys: [Val]) -> u64 needs { std.sys.Fs, st
     let range: Option<rows.Slots> = if keys.len() == 1 { slots_for(f, st, outs[0], 2)? } else { .None }
     let made = if range is .Some(r) { numbered_slots(f, st, outs, rows.NumberSlots { range: r })? } else if one_word(keys) { numbered<u64>(f, st, outs)? } else { numbered<base.View>(f, st, outs)? }
     let rows.Ids { ids, firsts, starts } = move made
+    base.rest(.Rows(firsts))
+    base.rest(.Rows(starts))
     f.numbers.push(Numbering { keys: move ops, list: st.list(move ids), firsts: move firsts, starts: move starts })
     f.numbers.len() - 1
 }

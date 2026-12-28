@@ -44,6 +44,7 @@ impl<K: Key + std.Copy + std.Storable> base.Sink<NumberWorker<K>, Numbered<K>> f
         p.groups.buffers(tell)
         tell(.Rows(p.ids))
         tell(.Rows(p.order))
+        tell(.Rows(p.counts))
     }
 }
 
@@ -55,7 +56,7 @@ struct Matched {
     counts: Vec<u32>        // rows of each group
     latest: Vec<u32>        // the last unit that has it
 }
-fn match_partition<K: Key + std.Copy>(parts: [Numbered<K>], p: u64, seed: base.Seed, mut index: Index) -> Matched {
+fn match_partition<K: Key + std.Copy>(parts: [Numbered<K>], p: u64, seed: base.Seed, mut index: Index) -> Matched needs { base.Caller } {
     let most: u64 = 0
     for x in parts {
         let (a, b) = range(x.ends, p)
@@ -80,6 +81,7 @@ fn match_partition<K: Key + std.Copy>(parts: [Numbered<K>], p: u64, seed: base.S
         }
         m.ends.push(g.keys.len().to_u32())
     }
+    for list in [m.to.view_of(), m.counts.view_of(), m.latest.view_of()] { base.rest(.Rows(list)) }
     m
 }
 fn match_all<K: Key + std.Copy>(s: Number<K>, parts: [Numbered<K>]) -> Vec<Matched> needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
@@ -199,7 +201,7 @@ fn number_worker<K: Key + std.Copy>(parts: [Numbered<K>], matched: [Matched], fr
                 next = next.wrapping_add(1)
             }
         }
-        base.rest(.Rows(ids))
+        for list in [ids.view_of(), firsts.view_of(), counts.view_of()] { base.rest(.Rows(list)) }
         out.put(q, u, .Ok(Unit { ids: move ids, firsts: move firsts, counts: move counts }))
     }
     out

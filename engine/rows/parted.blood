@@ -1,0 +1,124 @@
+/// Joins whose index the memory can't hold. The keys of both sides are dealt to shards by their hash. The index of one shard after another is made, asked for all keys
+/// that the other side has there, and forgotten, and then the answers go back to the rows that asked. The pairs are those that an index of everything finds, in the same order.
+namespace rows
+
+/// What came of a shard: the rows of its keys, if some have several, and for each key that asked what `heads` had for it. `from` says where a unit's begin.
+struct Answers<K> { shard: Shard<K>, once: bool, heads: Vec<u32>, from: Vec<u32> }
+
+/// Pairs the rows of `left` with those of `right`, whose keys may be there `need` times. Also answers whether no key on the right has two rows.
+pub fn parted<K: Key + std.Copy + std.Storable>(s: Hold<K>, how: How, move right: Vec<Held<K>>, move left: Vec<Held<K>>) -> (Pairs, bool) needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let begins: Vec<u64> = []
+    let rows: u64 = 0
+    let keys: u64 = 0
+    let nulls: Vec<u32> = []
+    for h in mut right {
+        begins.push(rows)
+        if s.nulls_equal { for r in h.nulls { nulls.push((rows + r.to_u64()).to_u32()) } }
+        rows += h.rows
+        keys += h.count
+        spell<K>(s, mut h)
+    }
+    if rows >= NONE.to_u64() { fail too_long(rows) }
+    let bits = shard_bits(keys)
+    let ix = Lookup<K> { rows, unique: true, far: true, direct: false, low: 0, span: 0, shift: 64 - bits, seed: base.Caller.seed(), shards: [], bits: [] }
+    let there = deal_keys<K>(ix, 1u64 << bits, true, right)?
+    let asked = deal_keys<K>(ix, 1u64 << bits, true, left)?
+    // The shards have copies.
+    for h in mut right { h.forget() }
+    for h in mut left { h.forget() }
+    let q = base.Queue.of(1u64 << bits)
+    let made = base.in_order(std.tasks.run_workers(q.width()) { _ => answer_worker<K>(ix, s.need is .Rows, right, there, asked, begins, q) })?
+    there = []
+    let heads: Vec<(Vec<u32>, Vec<u32>)> = []
+    for m in move made {
+        let Answers { shard, once, heads: found, from } = move m
+        ix.unique = ix.unique && once
+        ix.shards.push(move shard)
+        heads.push((move found, move from))
+    }
+    ix.close(move nulls)
+    let once = ix.unique
+    let index: Vec<Lookup<K>> = [move ix]
+    let probe = Probe<K> { types: s.types.clone(), nulls_equal: s.nulls_equal, how, index }
+    let units = base.Queue.of(left.len())
+    let parts = base.in_order(std.tasks.run_workers(units.width()) { _ => return_worker<K>(probe, left, asked, heads, units) })?
+    (pairs<K>(how, index[0], move parts)?, once)
+}
+fn answer_worker<K: Key + std.Copy + std.Storable>(ix: Lookup<K>, lists: bool, right: [Held<K>], there: [Dealt<K>], asked: [Dealt<K>], begins: [u64], q: base.Queue) -> base.Lot<Answers<K>> needs { base.Caller } {
+    let out = base.Lot.new<Answers<K>>()
+    let spots: Vec<u32> = []
+    while q.take() is .Some(p) {
+        for d in there { d.soon(p) }
+        let (t, once) = build_shard<K>(ix, p, right, there, begins, lists, mut spots)
+        let n: u64 = 0
+        let from: Vec<u32> = []
+        for d in asked {
+            d.soon(p)
+            let (a, b) = range(d.ends, p)
+            from.push(n.to_u32())
+            n += b - a
+        }
+        let heads: Vec<u32> = Vec.filled(n, NONE)
+        for u in 0..asked.len() {
+            let (a, b) = range(asked[u].ends, p)
+            let at = from[u].to_u64()
+            ask_shard<K>(t, ix.seed, asked[u].keys.view_of()[a..b], asked[u].heap, mut heads.slice_mut(at, at + (b - a)))
+        }
+        base.scattered(.Rows(heads))
+        t.heads = []
+        t.keys = []
+        t.heap = []
+        base.scattered(.Rows(t.starts))
+        base.scattered(.Rows(t.list))
+        out.put(q, p, .Ok(Answers<K> { shard: move t, once, heads: move heads, from: move from }))
+    }
+    out
+}
+@inline(never)
+@overflow(wrap)
+fn ask_shard<K: Key + std.Copy>(t: Shard<K>, seed: base.Seed, keys: [K], heap: [u8], mut out: [u32]) requires keys.len == out.len {
+    let mask = t.heads.len() - 1
+    for i in 0..keys.len() {
+        let h = slot_of(Key.hash<K>(keys[i], heap, seed)) & mask
+        while t.heads[h] != NONE && !Key.same<K>(t.keys[h], t.heap, keys[i], heap) { h = (h + 1) & mask }
+        out[i] = t.heads[h]
+    }
+}
+/// Brings the answers for a unit to its rows, and goes on as if the index had given them.
+fn return_worker<K: Key + std.Copy + std.Storable>(s: Probe<K>, left: [Held<K>], asked: [Dealt<K>], heads: [(Vec<u32>, Vec<u32>)], q: base.Queue) -> base.Lot<Met> needs { base.Caller } {
+    let out = base.Lot.new<Met>()
+    let w = base.Sink.start<Probe<K>>(s)
+    let hits: Vec<u64> = []
+    let last = s.index[0].shards.len() - 1
+    while q.take() is .Some(u) {
+        let rows = left[u].rows
+        base.grow(mut hits, rows, LOST)
+        for i in 0..rows { hits[i] = LOST }
+        if s.nulls_equal && s.index[0].shards[last].heads.len() > 0 { for r in left[u].nulls { hits[r.to_u64()] = found(last, s.index[0].shards[last].heads[0]) } }
+        for p in 0..heads.len() {
+            let (a, b) = range(asked[u].ends, p)
+            let from = heads[p].1[u].to_u64()
+            base.Caller.use(.Rows(heads[p].0.view_of()[from..from + (b - a)]), .Soon)
+        }
+        for p in 0..heads.len() {
+            let (a, b) = range(asked[u].ends, p)
+            let from = heads[p].1[u].to_u64()
+            give_back(p, heads[p].0.view_of()[from..from + (b - a)], asked[u].at.view_of()[a..b], mut hits.view_of_mut())
+        }
+        base.Sink.open<Probe<K>>(s, mut w, u)
+        let at: u64 = 0
+        while at < rows {
+            let n = std.num.min(base.BATCH, rows - at)
+            base.grow(mut w.found.hits, n, 0)
+            for i in 0..n { w.found.hits[i] = hits[at + i] }
+            s.meet(mut w, n)
+            at += n
+        }
+        let m = std.mem.replace(mut w.now, Met.new())
+        base.Sink.finished<Probe<K>>(s, m) { x => base.rest(x) }
+        out.put(q, u, .Ok(move m))
+    }
+    out
+}
+@inline(never)
+fn give_back(p: u64, heads: [u32], at: [u32], mut hits: [u64]) requires heads.len == at.len { for i in 0..heads.len() { hits[at[i].to_u64()] = found(p, heads[i]) } }

@@ -4,13 +4,13 @@ namespace exec
 
 /// Looks the rows of one side up in the other, if that is possible. Then `f` is what comes out of the join.
 @inline(never)
-fn attach(mut f: Flow, mut g: Flow, mut st: Store, j: Joined, args: [Node], want: Wanted, loose: bool) -> bool needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+fn attach(mut f: Flow, mut g: Flow, mut st: Store, mut j: Joined, args: [Node], want: Wanted, loose: bool) -> bool needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let .Some(how) = j.how else { return false }
     if !(how is .Inner || how is .Left) || j.once_left || any_wide(args[1..])? { return false }
     let (ours, theirs) = (f.guess(st)?, g.guess(st)?)
     if ours.rows >= theirs.rows {
         if f.settled() { return false }
-        let .Some(row) = looked_up(mut f, mut g, mut st, j, args, false)? else { return false }
+        let .Some(row) = looked_up(mut f, mut g, mut st, mut j, args, false)? else { return false }
         let far = far_columns(mut f, g, row, how is .Inner)
         let ops = f.ops.clone()
         for i in j.right { ops.push(far[i]) }
@@ -18,7 +18,7 @@ fn attach(mut f: Flow, mut g: Flow, mut st: Store, j: Joined, args: [Node], want
     }
     // Rows come in the order of the larger side.
     if !loose || !(how is .Inner) || g.settled() || j.once_right { return false }
-    let .Some(row) = looked_up(mut g, mut f, mut st, j, args, true)? else { return false }
+    let .Some(row) = looked_up(mut g, mut f, mut st, mut j, args, true)? else { return false }
     let ops = far_columns(mut g, f, row, true)
     for i in j.right { ops.push(g.ops[i]) }
     std.mem.swap(mut f, mut g)
@@ -33,7 +33,7 @@ fn joined(mut f: Flow, move ops: Vec<u64>, j: Joined, want: Wanted) -> bool need
 }
 /// The operation of `f` that finds the row of `g` for each of its own. Nothing if `g` has a key twice.
 @inline(never)
-fn looked_up(mut f: Flow, mut g: Flow, mut st: Store, j: Joined, args: [Node], swapped: bool) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+fn looked_up(mut f: Flow, mut g: Flow, mut st: Store, mut j: Joined, args: [Node], swapped: bool) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     settle(mut g, mut st, ALL)?
     let (left, right) = if swapped { keys_for(mut g, mut f, j, args)? } else { keys_for(mut f, mut g, j, args)? }
     let (mine, others) = if swapped { (move right, move left) } else { (move left, move right) }
@@ -48,10 +48,12 @@ fn looked_up(mut f: Flow, mut g: Flow, mut st: Store, j: Joined, args: [Node], s
     }
     let asks = f.guess(st)?.rows.to_u64()
     if one.len() == 1 && !(one[0].ty.kind() is .Text) {
-        x.words = [hold<u64>(g, st, one, j.nulls_equal, .Once, asks)?]
+        x.words = [hold<u64>(g, st, one, j.nulls_equal, .Once, asks, base.Caller.room())?]
+        j.turned = swapped && x.words[0].is_far()
         if !x.words[0].once() { return .None }
     } else {
-        x.texts = [hold<base.View>(g, st, one, j.nulls_equal, .Once, asks)?]
+        x.texts = [hold<base.View>(g, st, one, j.nulls_equal, .Once, asks, base.Caller.room())?]
+        j.turned = swapped && x.texts[0].is_far()
         if !x.texts[0].once() { return .None }
     }
     st.indexes.push(move x)
@@ -114,7 +116,7 @@ fn Flow.outgrown(f: Flow, st: Store, live: [u64]) -> bool needs { base.Caller } 
         let .Far { part, column, .. } = f.prog.ops[f.ops[i]].act else { continue }
         bytes += st.bytes_of(f.beside[part], column)
     }
-    bytes > base.Caller.budget() / 2
+    bytes > base.Caller.room()
 }
 /// Holds the rows of a flow, but of the columns in `apart` only which rows they are from.
 @inline(never)

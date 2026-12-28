@@ -214,12 +214,13 @@ fn lay(mut f: Flow, mut st: Store, all: [u64], fresh: [u64]) needs { std.sys.Fs,
     f.rel.tidy()
 }
 /// Puts rows in memory in their order if a pipeline would read them from places all over a file that the memory doesn't hold. Nothing has been asked of the flow yet.
+/// `join`: that is what comes next. It has a choice whether it holds the rows, and may add more columns that are looked up.
 @inline(never)
-fn Flow.gather(mut f: Flow, mut st: Store) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+fn Flow.gather(mut f: Flow, mut st: Store, join: bool) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     if st.dry { return }
     let live = f.live()
     if !f.settled() {
-        if !f.outgrown(st, live) { return }
+        if join || !f.outgrown(st, live) { return }
         settle(mut f, mut st, ALL)?
         live = f.live()
     }
