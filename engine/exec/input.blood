@@ -70,11 +70,11 @@ fn Cursor.file_lane(c: Cursor, s: Files, opened: [parquet.Opened], i: u64) -> ba
 }
 
 /// Files that a plan names, which are read one after another as if they were one, and the schema that they must have. `csv` says how to read
-/// those. If folders tell columns, `frame` is the handle of the frame that has them, and a flow has them in `paths`, which is one.
-struct File { kind: Kind, names: Vec<Named>, schema: Vec<u8>, csv: platelet.csv.Options, frame: Option<u64>, paths: Vec<Paths> }
+/// those, `overrides` the types of columns that aren't to be inferred, and `judged` the columns whose values may be of another type, as contracts have them. If folders tell columns, `frame` is the handle of the frame that has them, and a flow has them in `paths`, which is one.
+struct File { kind: Kind, names: Vec<Named>, schema: Vec<u8>, csv: platelet.csv.Options, overrides: Vec<base.Field>, judged: Vec<base.Field>, mark: str, frame: Option<u64>, paths: Vec<Paths> }
 /// A file by its path, or by the handle of a frame whose only column has its bytes. Then `path` is what errors call it.
 struct Named { path: Vec<u8>, held: Option<u64> }
-fn File.none() -> File { File { kind: .Nothing, names: [], schema: [], csv: platelet.csv.Options { separator: ",", has_header: true, nulls: [] }, frame: .None, paths: [] } }
+fn File.none() -> File { File { kind: .Nothing, names: [], schema: [], csv: platelet.csv.Options { separator: ",", has_header: true, nulls: [] }, overrides: [], judged: [], mark: "", frame: .None, paths: [] } }
 fn File.shown(f: File) -> str {
     let first = base.show_path(f.names[0].path)
     if f.names.len() == 1 { first } else { "$first and ${f.names.len() - 1} more" }
@@ -94,12 +94,20 @@ fn file_of(n: Node) -> File fails { base.Error } {
     match name {
         "scan_parquet" => f.kind = .Parquet,
         "scan_csv" => {
-            if options.len() < 2 { fail garbled() }
+            if options.len() < 5 { fail garbled() }
             let .Text(separator) = options[0] else { fail garbled() }
             let .Bool(has_header) = options[1] else { fail garbled() }
+            let .Bytes(types) = options[2] else { fail garbled() }
+            let Schema { fields, .. } = Schema.decode(types)?
+            f.overrides = move fields
+            let .Bytes(names) = options[3] else { fail garbled() }
+            let Schema { fields: judged, .. } = Schema.decode(names)?
+            f.judged = move judged
+            let .Text(mark) = options[4] else { fail garbled() }
+            f.mark = mark.clone()
             f.kind = .Csv
             f.csv = platelet.csv.Options { separator: separator.clone(), has_header, nulls: [] }
-            rest = 2
+            rest = 5
         },
         _ => fail base.unsupported("platelet has no source \"$name\" yet"),
     }
@@ -166,6 +174,12 @@ fn Files.read(f: File, sources: [base.Source]) -> Files from { sources } needs {
     let first = out.fields(0)
     for k in 0..out.names.len() { out.to.push(if k == 0 { [i for i in 0..first.len()] } else { same_columns(first, [], out.names[0], out.fields(k), out.names[k], f.kind is .Parquet)? }) }
     if out.csv.len() > 1 { platelet.csv.agree(mut out.csv, out.to) }
+    platelet.csv.declare(mut out.csv, f.overrides)?
+    if f.judged.len() > 0 {
+        platelet.csv.copy_texts(mut out.csv, f.judged, f.mark)
+        // All files have them, behind their own columns.
+        for k in 0..out.names.len() { for j in 0..f.judged.len() { out.to[k].push(first.len() + j) } }
+    }
     out
 }
 /// Finds the columns of the scan in each file. The file that they are from may be among those that were left out.
@@ -245,7 +259,7 @@ fn Files.project(mut s: Files, columns: [u64], valued: [bool], bounds: [base.Bou
     s.starts = [0]
     for k in 0..s.names.len() {
         let n = if s.csv.len() > 0 {
-            s.csv[k].project([s.to[k][c] for c in columns])
+            s.csv[k].project([s.to[k][c] for c in columns], valued)
             s.csv[k].units()
         } else {
             if s.sources[k].fd == base.CLOSED && s.parquet[k].looks(unit) {

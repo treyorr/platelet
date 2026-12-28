@@ -325,7 +325,10 @@ fn blame(g: Stage, s: Input, c: Cursor, m: Machine, from: u64, row: u64) -> base
             let hint = if own is .String { "cast(pl.$ty, strict=False) makes it null" } else { "cast it to a wider type, or use strict=False to make it null" }
             return base.Error { class: "CastError", text: "cannot cast $first$about to $ty\n  $hint" }
         }
-        if f is .ToDate(_) { return base.Error { class: "CastError", text: "cannot read $first$about as a date\n  the format is the argument of to_date, such as \"%Y-%m-%d\"" } }
+        if f is .ToTime { times, .. } {
+            let (what, name, like) = if times { ("datetime", "to_datetime", "%d/%m/%Y %H:%M") } else { ("date", "to_date", "%Y-%m-%d") }
+            return base.Error { class: "CastError", text: "cannot read $first$about as a $what\n  the format is the argument of $name, such as \"$like\", and strict=False makes it null" }
+        }
     }
     let sign = g.prog.ops[i].shown
     let sum = if shown.len() == 2 { "$first $sign ${shown[1]}" } else { "$sign($first)" }

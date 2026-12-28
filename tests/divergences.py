@@ -90,6 +90,11 @@ DIVERGENCES = {
         "every value may begin with the year or the day, and the year has four digits",
         "a guess that depends on the first row, or reads one date as another, is a silent wrong number",
     ),
+    "to_datetime-leap-seconds": Divergence(
+        'to_datetime reads "03:04:60" as 03:05:00',
+        "CastError",
+        "a time that isn't the one written is a silent wrong number",
+    ),
     "csv-big-integers": Divergence(
         "CSV integers beyond Int64 are read as Int128",
         "UInt64 if every value of the column fits, else String",
@@ -97,8 +102,19 @@ DIVERGENCES = {
     ),
     "csv-leading-zeros": Divergence(
         "a CSV column of 01234 is Int64",
-        "it is String; and if a later value has leading zeros after the samples had none, ParseError",
+        "it is String; and if a later value has leading zeros after the samples had none, or a column whose type schema_overrides gives has one, ParseError",
         "postcodes and account numbers would lose their zeros",
+    ),
+    "csv-dates-are-iso": Divergence(
+        "with schema_overrides, a CSV Date may be 2024-1-2, 2024/01/02 or 02-01-2024, a time with an offset is moved to UTC even in a column without "
+        "a zone, one without an offset is taken for UTC in a column with that zone, and 03:04:60 is 03:05:00",
+        "a ParseError: a date is 2024-01-02, a time in UTC has Z or an offset, and one without a zone has none",
+        "a guess about the order of a date's numbers or about a time zone reads one moment as another",
+    ),
+    "overrides-name-columns": Divergence(
+        "schema_overrides ignores a name that no column has",
+        "ColumnNotFoundError",
+        "a type for a misspelt column must not be dropped silently",
     ),
     "csv-samples": Divergence(
         "types come from the first 100 rows of a CSV file, so a later value of another type fails the query",

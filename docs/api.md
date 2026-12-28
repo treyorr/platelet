@@ -13,13 +13,17 @@ pyarrow, Polars and DuckDB)
 `scan_parquet` and `scan_csv` take a path, a path with wildcards (`"logs/**/*.parquet"`), for Parquet a folder, the bytes of a file, an open file, or a list of these. Many files are
 read one after another as if they were one, a piece at a time, and need the same columns.
 
+`scan_csv` infers the types from samples of the files. `schema_overrides={"zip": pl.String, "price": pl.Float64}` gives some columns their types instead, and then a value that
+isn't of the type is a `ParseError` with its file, row and column. Every type but `Duration` can be read. A date is `2024-01-02`; a time is `2024-01-02 03:04:05.000000`, with a space
+or a `T`, and may stop after the minutes or be the date alone. In a `Datetime` in UTC it ends in `Z` or an offset such as `+00:00`, and in one without a zone it doesn't.
+
 Folders such as `sales/year=2026/month=1` become the columns `year` and `month` of `scan_parquet("sales")`, and a filter on them leaves files out without opening them. `explain()` shows it: `4 of 84 files`. `hive_schema={"month": pl.String}` sets types that would be inferred, and `hive_partitioning=True` does the
 same for a path with wildcards, a file or a list. There is no function that writes such folders: write a file for each key, as [here](start.md#folders-that-name-columns).
 
 **Expressions** `col` (also `col.name`) `lit` `when` `len` `concat` `coalesce`, `sum` `mean` `min` `max` of one column name, operators, and `not_` `alias` `cast` `sum` `mean` `min` `max` `count` `n_unique` `unique` `filter` (inside an aggregate) `std` `var` `median` `quantile` `first`
 `last` `is_null` `is_not_null` `is_nan` `is_in` `is_between` `fill_null` `fill_nan` `abs` `round` `clip` `over` `shift` `diff` `pct_change` `forward_fill` `backward_fill` `cum_sum` `cum_min` `cum_max` `cum_count` `rolling_sum` `rolling_mean` `rolling_min` `rolling_max` `rank`
 
-**Text** `str.` `contains` `starts_with` `ends_with` `replace` `replace_all` `slice` `to_lowercase` `to_uppercase` `strip_chars` `len_chars` `to_date`
+**Text** `str.` `contains` `starts_with` `ends_with` `replace` `replace_all` `slice` `to_lowercase` `to_uppercase` `strip_chars` `len_chars` `to_date` `to_datetime`
 
 **Time** `dt.` `year` `month` `day` `hour` `weekday` `truncate`
 
@@ -105,7 +109,7 @@ Where platelet gives another answer than Polars 2.2.0, it is on purpose:
 
 [tests/divergences.py](../tests/divergences.py) has the whole list with the reasons.
 
-Data contracts (`Contract`, `check`, `split` and `nullable`) are platelet's own. Polars has nothing like them.
+Data contracts (`Contract`, `check`, `split` and `nullable`) are platelet's own. Polars has nothing like them. Called right on `scan_csv`, they read the declared columns by their types, and a value that doesn't fit [rejects its row](contracts.md#csv-files).
 
 ## Not there yet
 
