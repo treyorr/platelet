@@ -2,7 +2,8 @@ import { FAR, settle } from "./crowd.mjs";
 import { NAMES, claims, failed, large as joined, limit } from "./data.mjs";
 import { engrave, grain, rod } from "./engrave.mjs";
 import { escape, highlight } from "./highlight.mjs";
-import { holding, holdingBack, picture, seated, tiny } from "./poses.mjs";
+import { holding, holdingBack, picture, seated, surfing, tiny } from "./poses.mjs";
+import { HIGH, LEFT, RIGHT, SCALE, drawWave } from "./wave.mjs";
 
 const GITHUB = "https://github.com/treyorr/platelet";
 const PYPI = "https://pypi.org/project/platelet/";
@@ -37,15 +38,28 @@ const platelet = ({ ink, dots }) => `<svg class="cell" viewBox="-100 -100 200 20
 const round = (x) => +x.toFixed(5);
 
 const command = `<div class="command"><code>uv add platelet</code></div>
-      <button type="button" class="agent" data-prompt="${escape(PROMPT)}">${platelet(picture(tiny))}<span>Copy for your agent</span></button>`;
+      <p class="agent">Or <button type="button" data-prompt="${escape(PROMPT)}">copy a prompt for coding agents</button></p>`;
 
 // ---- The ending: a crowd of red cells, all of one drawing, and the platelet that stops them
 
 const RED = (() => { const { disc, cuts } = engrave({ seed: 5, lines: 15, steps: 24, scale: 500, depth: 0.6 }); return `<g id="red"><circle r="535" class="edge"/><path d="${disc}"/><path class="cuts" d="${cuts}"/></g>`; })();
-const crowd = `<svg class="crowd" viewBox="${-FAR} -150 ${FAR + 700} 1250"><defs>${RED}</defs>${settle().map(({ x, y, r, turn, speed }) => {
+const crowd = `<svg class="crowd" viewBox="${-FAR} -150 ${FAR + 700} 1250">${settle().map(({ x, y, r, turn, speed }) => {
   const far = x < -60 ? ' class="far"' : "";  // a narrow screen shows where the crowd begins
   return `<use href="#red"${far} data-speed="${Math.round(speed)}" transform="translate(${Math.round(x)} ${Math.round(y)})rotate(${Math.round(turn)})scale(${(r / 500).toFixed(3)})"/>`;
 }).join("")}</svg>`;
+// ---- The hero: the platelet rides a wave of red cells. In layers, because the script moves the rider and the water before it.
+
+const sea = (inside, name = "") => `<svg class="sea${name}" viewBox="${LEFT} 0 ${RIGHT - LEFT} ${HIGH}"><g transform="scale(${1 / SCALE})">${inside}</g></svg>`;
+const scene = (() => {
+  const { body, cuts, swell, swells, foam } = drawWave();
+  const cells = foam.map(({ x, y, r, turn }) => `<use href="#red" transform="translate(${Math.round(x * SCALE)} ${Math.round(y * SCALE)})rotate(${Math.round(turn)})scale(${+(r * SCALE / 500).toFixed(3)})"/>`).join("");
+  return `<div class="scene" aria-hidden="true">
+      ${sea(`<path d="${body}"/><path class="cuts" d="${cuts}"/>${cells}`)}
+      <div class="rider"><svg class="board" viewBox="-300 -300 600 600"><path transform="rotate(-17)" d="M-300 6Q-230-16 0-16Q190-16 262-6Q276 0 262 8Q190 18 0 18Q-210 18-300 6Z"/></svg>${platelet(picture(surfing))}</div>
+      ${sea(`<path class="swell" d="${swell}"/><path class="cuts" d="${swells}"/>`, " front")}
+    </div>`;
+})();
+
 const ending = `<footer>
   <div class="flow" aria-hidden="true">${crowd}${platelet(picture(holdingBack))}</div>
   <div class="last">
@@ -73,13 +87,13 @@ const fit = ({ library, text, share: part }) => {
   return ["theirs", half && "half", long - CUTS < (half ? name : all) && "plain"].filter(Boolean).join(" ");
 };
 
-const race = ({ id, title, task, words, unit, times: n, bars }) => `
+const race = ({ id, task, words, unit, times: n, bars }, tag) => `
   <section class="race" aria-labelledby="${id}" data-unit="${unit}">
-    <div class="task"><h3 id="${id}">${title}</h3> <p>${task && `<span>${task}</span>`}</p></div>
-    <div class="lanes">${bars.map((bar) => `
+    <${tag} class="less" id="${id}">${times(n)} <span class="words">${words} <br>than Polars</span></${tag}>
+    <div class="task"><p id="${id}-task">${task}</p></div>
+    <div class="lanes">${bars.toReversed().map((bar) => `
       <p class="lane ${fit(bar)}"${bar.share === undefined ? "" : ` style="--v:${round(bar.share)}" data-x="${bar.x.toFixed(3)}"`}><i></i><span class="who">${NAMES[bar.library]}</span> <b>${bar.text}</b></p>`).join("")}
     </div>
-    <p class="less">${times(n)} <span class="words">${words} <br>than Polars</span></p>
   </section>`;
 
 // ---- Page
@@ -120,28 +134,25 @@ export const page = ({ css, js, code, output, contract, rows, large }) => `<!doc
 <script>document.documentElement.className="js"</script>
 </head>
 <body>
+<svg class="hidden" aria-hidden="true"><defs>${RED}</defs></svg>
 <header>
-  <button type="button" id="sound" aria-pressed="false">Sound</button>
   <nav aria-label="Project"><a href="/docs/">Docs</a> <a href="${GITHUB}">GitHub</a> <a href="${PYPI}">PyPI</a></nav>
+  <button type="button" id="sound" aria-pressed="false">Sound</button>
 </header>
 <main>
   <section class="hero">
+    ${scene}
     <h1>Platelet</h1>
-    <div class="intro">
-      <p class="lede">DataFrames for Python.</p>
-      <p>${WHAT}</p>
-    </div>
+    <p class="lede">DataFrames for Python.</p>
     <div class="start">
       ${command}
     </div>
   </section>
 
-  <section class="proof" aria-labelledby="proof">
-    <h2 id="proof">Faster, in less memory.</h2>
-    <p class="say">22 analytics queries on 60 million sales rows, with ${limit} of memory for each library. pandas ran out in ${failed} of them.</p>
-  <div class="races">${claims.map(race).join("\n")}
-  </div>
-    <p class="more"><a href="/docs/benchmarks/">All benchmarks</a></p>
+  <section class="proof" aria-label="Benchmarks">
+    <div class="races">${claims.map((claim) => race(claim, "h2")).join("\n")}
+    </div>
+    <p class="say"><strong>22 analytics queries on 60 million sales rows.</strong> Each library had ${limit} of memory, and pandas ran out in ${failed} of them. <a href="/docs/benchmarks/">All benchmarks</a></p>
   </section>
 
   <section class="pair" aria-labelledby="code">
@@ -171,14 +182,14 @@ export const page = ({ css, js, code, output, contract, rows, large }) => `<!doc
     </div>
   </section>
 
-  <section class="pair" aria-labelledby="large">
+  <section class="pair large" aria-labelledby="large">
     <div>
       <h2 id="large">Larger than memory.</h2>
       <p class="say">What doesn’t fit in memory goes to disk. There is nothing to set up.</p>
       <pre class="source"><code>${highlight(large.replace(/^import .*\n+/, "").trimEnd())}</code></pre>
     </div>
     <div>
-      <div class="races">${race(joined)}
+      <div class="races">${race(joined, "h3")}
       </div>
       <p class="more"><a href="/docs/#larger-than-memory">How it works</a></p>
     </div>

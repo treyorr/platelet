@@ -2,20 +2,20 @@
 @font-face { font-family: "Commit Mono"; src: url(/fonts/commit-mono.woff2) format("woff2"); font-display: swap; }
 :root {
   --obsidian: #090807; --bone: #ece7dc; --crimson: #c8102e; --tint: #f0475f; --ash: #8b8378;
-  --c: min(1vw, 11.2px);  /* a hundredth of the page */
-  --edge: calc(5 * var(--c)); --gap: calc(9 * var(--c));
+  --c: max(min(1vw, 11.2px), min(0.5vw, 13px));  /* a hundredth of the page, which grows again on a very wide screen */
+  --edge: calc(5 * var(--c)); --inset: calc(max(0px, 50% - 50 * var(--c)) + var(--edge)); --gap: calc(9 * var(--c));
   --big: calc(3.9 * var(--c)); --mono: 15px;
   color-scheme: dark; background: var(--obsidian); color: var(--bone);
   font: 400 var(--mono)/1.5 "Commit Mono", ui-monospace, monospace; font-synthesis: none; -webkit-text-size-adjust: 100%;
 }
 * { box-sizing: border-box; margin: 0; }
 body { position: relative; }
-main { max-width: 1120px; margin: 0 auto; padding-inline: var(--edge); overflow-x: clip; }
+main > section { padding-inline: var(--inset); overflow-x: clip; }
 h1, h2, h3, .who, .less, .lede, .line { font-family: Gloock, Georgia, serif; font-weight: 400; line-height: 1; letter-spacing: -0.025em; }
 h2 { font-size: var(--big); }
 b { font-weight: 400; white-space: nowrap; }
-a, .run { color: inherit; text-decoration: underline; text-decoration-color: var(--crimson); text-decoration-thickness: 2px; text-underline-offset: 0.3em; }
-a:hover, .run:hover { text-decoration-color: currentColor; }
+a, .again { color: inherit; text-decoration: underline; text-decoration-color: var(--crimson); text-decoration-thickness: 2px; text-underline-offset: 0.3em; }
+a:hover, .again:hover { text-decoration-color: currentColor; }
 :focus-visible { outline: 2px solid var(--bone); outline-offset: 4px; }
 button { font: inherit; color: inherit; background: none; border: 0; padding: 0; text-align: inherit; cursor: pointer; touch-action: manipulation; }
 pre, code, samp { font: inherit; }
@@ -28,7 +28,7 @@ svg { display: block; overflow: visible; }
 .holder .ink, .flow .ink { stroke: var(--obsidian); stroke-width: 9; stroke-linejoin: round; paint-order: stroke; }  /* where it lies on something, it needs an outline */
 .cell, .crowd, .cuts, .dots, .edge, .lane i, .paper, .row { forced-color-adjust: none; }
 
-header { position: absolute; z-index: 3; top: 10px; right: calc(max(0px, 50% - 560px) + var(--edge)); display: flex; gap: 28px; font-size: 14px; }
+header { position: absolute; z-index: 3; top: 10px; left: var(--inset); display: flex; gap: 28px; font-size: 14px; }
 nav { display: flex; gap: 14px; margin-inline: -7px; }
 nav a, .more a { display: flex; align-items: center; min-height: 44px; width: max-content; }
 nav a { padding-inline: 7px; }  /* so that all gaps are alike, and each is large enough to press */
@@ -37,33 +37,46 @@ nav a { padding-inline: 7px; }  /* so that all gaps are alike, and each is large
 #sound::after { content: " off" / ""; color: var(--ash); }
 #sound[aria-pressed="true"]::after { content: " on" / ""; color: inherit; }
 
-.command { position: relative; display: flex; align-items: center; justify-content: space-between; min-height: 60px; }
-.copy { display: flex; align-items: center; justify-content: flex-end; gap: 10px; min-height: 44px; min-width: 88px; }
-.copy .cell { width: 22px; }
-/* The other way to start. It is made of what platelet is made of. */
-.agent { display: none; }
-.js .agent { display: flex; align-items: center; justify-content: center; gap: 16px; width: 100%; min-height: 52px; padding: 0 16px; background: var(--bone); color: var(--obsidian); white-space: nowrap; transition: background-color .15s; }
-.agent:hover { background: #fff; }
-.agent .cell { width: 24px; fill: currentColor; }
-.agent .dots { fill: var(--bone); }
-.arm { position: absolute; inset: 0; width: 100%; height: 100%; fill: var(--bone); pointer-events: none; }
+/* The one bright block of the first screen. */
+.command { position: relative; display: flex; align-items: center; justify-content: space-between; width: 340px; max-width: 100%; min-height: 56px; padding: 0 16px 0 20px; background: var(--bone); color: var(--obsidian); font-size: 16px; }
+.command :focus-visible { outline-color: var(--obsidian); outline-offset: 0; }
+.copy { display: flex; align-items: center; justify-content: flex-end; gap: 10px; min-height: 44px; padding-inline: 10px; margin-right: -10px; }
+.copy .cell { width: 24px; fill: currentColor; }
+.arm { position: absolute; inset: 0; width: 100%; height: 100%; fill: var(--obsidian); pointer-events: none; }
+.agent { display: none; color: var(--ash); font-size: 14px; }
+.js .agent { display: block; }
+.agent button { min-height: 44px; color: var(--bone); text-decoration: underline; text-decoration-color: var(--crimson); text-decoration-thickness: 2px; text-underline-offset: 0.3em; }
+.agent button:hover { text-decoration-color: currentColor; }
 
-/* What it is, and at the right how to get it. */
-.hero { display: grid; grid-template-columns: 1fr calc(28 * var(--c)); column-gap: calc(5 * var(--c)); align-items: end; padding-top: calc(1.6 * var(--c)); }
-h1 { grid-column: 1 / -1; font-size: calc(12 * var(--c)); letter-spacing: -0.035em; }
-.intro { max-width: 58ch; margin-top: calc(2 * var(--c)); }
-.intro p + p { margin-top: calc(1.2 * var(--c)); text-wrap: balance; }
-.lede { font-size: calc(2.9 * var(--c)); white-space: nowrap; }
+/* The scene is as wide as the window, on units of --k. The wave stands at the right of the page, and the water runs out in black above the benchmarks. */
+.hero { --k: max(0.066 * var(--c), 100vw / 3720); --at: calc(50% - 1860 * var(--k)); position: relative; height: calc(810 * var(--k)); padding-top: calc(155 * var(--k)); }
+h1 { font-size: calc(12.4 * var(--c)); letter-spacing: -0.035em; margin-left: -0.01em; }
+.lede { font-size: calc(3.3 * var(--c)); white-space: nowrap; margin-top: calc(0.8 * var(--c)); }
+.start { margin-top: calc(3 * var(--c)); }
+.hero > :not(.scene) { position: relative; width: fit-content; }  /* not wider than its text, or it would cover the platelet */
+.scene { position: absolute; left: var(--at); top: calc(12 * var(--k)); width: calc(4200 * var(--k)); height: calc(900 * var(--k)); pointer-events: none; }
+.sea { position: absolute; inset: 0; width: 100%; height: 100%; overflow: hidden; fill: var(--crimson); }
+.swell { stroke: var(--obsidian); stroke-width: 20; paint-order: stroke; }
+.rider { position: absolute; left: calc(1862 * var(--k)); top: calc(332 * var(--k)); width: calc(600 * var(--k)); height: calc(600 * var(--k)); transform-origin: 48% 50%; }
+.rider .cell { position: absolute; left: calc(192 * var(--k)); top: calc(30 * var(--k)); width: calc(216 * var(--k)); pointer-events: auto; }
+.rider path:not(.dots) { fill: var(--bone); stroke: var(--obsidian); stroke-width: 9; stroke-linejoin: round; paint-order: stroke; }
+/* It arrives once, down the face of the wave. */
+@media (prefers-reduced-motion: no-preference) {
+  .rider { animation: arrive 1.1s cubic-bezier(.16, .8, .3, 1) backwards; }
+  .front { animation: rise 1.3s cubic-bezier(.16, .8, .3, 1) backwards; }
+  @keyframes arrive { from { transform: translate(26%, -13%) rotate(-16deg); } 70% { transform: translate(-1.5%, .8%) rotate(1.5deg); } }
+  @keyframes rise { from { transform: translate(1.2%, 5%); } }
+}
 
 /* A bar runs from zero, and the longest one has the whole width of its column, which is at least 90 --r. */
-.races { --r: calc(0.31 * var(--c)); --h: calc(14 * var(--r)); --name: calc(9 * var(--r)); --digits: calc(24 * var(--r)); display: grid; grid-template-columns: 1fr 1fr; column-gap: calc(5 * var(--c)); margin-top: calc(3 * var(--c)); }
-.pair .races { grid-template-columns: 1fr; margin-top: 0; }
+.races { --r: calc(0.31 * var(--c)); --h: calc(14 * var(--r)); --name: calc(9 * var(--r)); --digits: calc(34 * var(--r)); display: grid; grid-template-columns: 1fr 1fr; column-gap: calc(5 * var(--c)); }
+.pair .races { --digits: calc(24 * var(--r)); grid-template-columns: 1fr; }
+.pair .words { font-size: calc(6.4 * var(--r)); }
 .race { --rods: $RODS; display: grid; grid-row: span 3; grid-template-rows: subgrid; }  /* the bars of both begin at one height */
 .task { display: grid; grid-template-columns: 1fr auto; align-items: center; align-content: start; }
-.race h3 { font-size: calc(9 * var(--r)); }
-.task p { grid-column: 1 / -1; margin-top: calc(2 * var(--r)); color: var(--ash); font-size: 14px; }
-.run { grid-area: 1 / 2; min-height: 44px; margin-block: -10px; font-size: 14px; color: var(--bone); white-space: nowrap; }
-.run[aria-busy="true"] { color: var(--ash); text-decoration: none; }
+.task p { color: var(--ash); font-size: 14px; }
+.again { grid-area: 1 / 2; min-height: 44px; margin-block: -10px; font-size: 14px; color: var(--bone); white-space: nowrap; }
+.again[aria-busy="true"] { color: var(--ash); text-decoration: none; }
 .lanes { margin-top: calc(4 * var(--r)); }
 .js .lanes { cursor: pointer; }
 .lane { --in: calc(3 * var(--r)); position: relative; display: flex; align-items: baseline; gap: var(--in); height: var(--h); padding: calc(var(--h) - 1.115 * var(--name)) 0 0 var(--in); white-space: nowrap; }  /* Gloock's baseline is 0.875 em down */
@@ -75,26 +88,32 @@ h1 { grid-column: 1 / -1; font-size: calc(12 * var(--c)); letter-spacing: -0.035
 .ours.half b { color: var(--bone); }
 .theirs i { background-color: var(--crimson); background-image: var(--rods); }
 .theirs.plain i { background-image: none; }
-.none i { width: 100%; background: none; border: 1px solid var(--crimson); }  /* it couldn't run */
+.still .lane i { clip-path: inset(0 100% 0 0); }  /* until it comes into view */
+.none { color: var(--ash); } .none i { width: 1px; background: var(--crimson); }  /* it couldn't run */
 .ours i { background-color: var(--bone); background-image: $GRAIN; }
 .ours::before, .out::before { content: ""; flex: none; width: calc(var(--v) * 100%); margin-right: calc(-1 * var(--in)); }
 .half .who { flex: none; width: calc(var(--v) * (100% + var(--in)) - var(--in)); }  /* its number stands behind the bar */
-.less { display: flex; align-items: last baseline; gap: calc(3 * var(--r)); padding-top: calc(5 * var(--r)); pointer-events: none; }
+.less { display: flex; align-items: last baseline; gap: calc(3 * var(--r)); margin-bottom: calc(4 * var(--r)); }
 .times { display: flex; align-items: baseline; font-size: var(--digits); letter-spacing: -0.035em; }
 .times svg { height: 0.508em; margin-left: 0.005em; fill: currentColor; }
-.words { font-size: calc(6.4 * var(--r)); line-height: 1.08; white-space: nowrap; }
-.proof { margin-top: calc(0.7 * var(--gap)); }
+.words { font-size: calc(9 * var(--r)); line-height: 1.08; white-space: nowrap; }
+.proof { position: relative; margin-top: calc(3 * var(--c)); }
+.proof .say { margin-top: calc(3 * var(--c)); max-width: 64ch; text-wrap: pretty; }
+.proof strong { color: var(--bone); font-weight: 400; }
+.proof .say a { padding-block: 12px; color: var(--bone); white-space: nowrap; }
 .say { margin-top: calc(1.2 * var(--c)); color: var(--ash); text-wrap: balance; }
 .more { margin-top: var(--c); }
 
 /* The code, and beside it what it does. */
 .pair { display: grid; grid-template-columns: 1fr 1fr; align-items: center; column-gap: calc(5 * var(--c)); margin-top: var(--gap); }
+.large { align-items: start; }
+.contract > :first-child { order: 1; }  /* its table stands at the left, for a change */
 .source { margin-top: calc(2.2 * var(--c)); font-size: calc(1.5 * var(--c)); line-height: 1.6; }
 .source i { font-style: normal; color: var(--tint); }
 .source s { text-decoration: none; color: var(--ash); }
 /* The slip and the platelet that pulls it. --r is the radius of its body, which touches the edge; --pull is how far it has pulled, in radii. */
-.slip { --r: calc(4.8 * var(--c)); position: relative; width: max-content; margin-left: auto; }
-.paper { padding: calc(0.2 * var(--r)) calc(1.4 * var(--c)) calc(0.2 * var(--r)) calc(0.86 * var(--r)); background: var(--bone); color: var(--obsidian); font-size: calc(1.15 * var(--c)); line-height: 1.45; rotate: -3deg; transform-origin: 0 50%; translate: calc(var(--pull, 0) * -1 * var(--r)) 0; }
+.slip { --r: calc(5.4 * var(--c)); position: relative; width: max-content; margin-left: auto; }
+.paper { padding: calc(0.2 * var(--r)) calc(1.4 * var(--c)) calc(0.2 * var(--r)) calc(0.86 * var(--r)); background: var(--bone); color: var(--obsidian); font-size: calc(1.25 * var(--c)); line-height: 1.45; rotate: -3deg; transform-origin: 0 50%; translate: calc(var(--pull, 0) * -1 * var(--r)) 0; }
 .holder { position: absolute; left: calc(-1.935 * var(--r)); top: calc(50% - var(--r)); width: calc(2 * var(--r)); }
 
 /* A table whose bad rows move aside. --aside is how far, and --wide is a row. The bars are those of the benchmarks. */
@@ -110,37 +129,40 @@ h1 { grid-column: 1 / -1; font-size: calc(12 * var(--c)); letter-spacing: -0.035
 .whole .why { opacity: 0; }
 
 /* The ending has the places of the video's last scene, which is 1920 by 1080 units. The crowd comes from beyond the edge of the page, so it grows with a window that is wider than that. */
-footer { --k: max(0.4px, var(--c) / 28, (50vw - 560px) / 1000); --left: max(0px, 50% - 560px); position: relative; height: calc(1080 * var(--k)); margin-top: calc(8 * var(--c) + 100 * var(--k) - 40px); overflow-x: clip; }
+footer { --k: max(0.4px, var(--c) / 28, (50vw - 50 * var(--c)) / 1000); --left: max(0px, 50% - 50 * var(--c)); position: relative; height: calc(1080 * var(--k)); margin-top: calc(8 * var(--c) + 100 * var(--k) - 40px); overflow-x: clip; }
 .flow { position: absolute; left: var(--left); top: 0; width: calc(700 * var(--k)); height: calc(1080 * var(--k)); }
 .crowd { position: absolute; left: calc(-1000 * var(--k)); top: calc(-150 * var(--k)); width: calc(1700 * var(--k)); overflow: hidden; pointer-events: none; translate: calc(var(--pull, 0) * -166 * var(--k)) 0; }
 .flow .cell { position: absolute; left: calc(286 * var(--k)); top: calc(370 * var(--k)); width: calc(332 * var(--k)); }
 .last { position: absolute; left: calc(var(--left) + 780 * var(--k)); top: calc(70 * var(--k)); }
 .line { font-size: calc(6 * var(--c)); line-height: 1.1; white-space: nowrap; }
 .last .command { margin-top: calc(1.6 * var(--c)); }
-.last .command, .last .agent { width: calc(28 * var(--c)); min-width: 300px; }
 .last nav { margin-top: 14px; }
 .about { margin-top: 6px; color: var(--ash); }
 
 @media (max-width: 900px), (max-aspect-ratio: 11/10) {
-  :root { --c: 1vw; --gap: calc(16 * var(--c)); --big: calc(8.4 * var(--c)); --mono: clamp(15px, 2.2vw, 18px); }
+  :root { --c: min(1vw, 7.2px); --gap: calc(17 * var(--c)); --big: calc(8.4 * var(--c)); --mono: clamp(15px, 2.2vw, 18px); }
 
-  .hero { display: block; padding-top: 60px; }
-  h1 { font-size: calc(24 * var(--c)); }
-  .intro { max-width: none; margin-top: calc(3 * var(--c)); }
-  .intro p + p { margin-top: calc(2.4 * var(--c)); }
-  .start { margin-top: calc(3 * var(--c)); }
-  .lede { font-size: calc(6.4 * var(--c)); }
+  header { right: var(--inset); justify-content: space-between; }
+  /* The wave stands under the text, and is cut at both sides. */
+  .hero { --k: max(0.112 * var(--c), 100vw / 1500); --at: calc(50% - 2200 * var(--k)); height: auto; padding-block: 64px calc(818 * var(--k)); }
+  h1 { font-size: calc(24.4 * var(--c)); }
+  .lede { font-size: calc(7.6 * var(--c)); margin-top: calc(1.6 * var(--c)); }
+  .start { margin-top: calc(5.6 * var(--c)); }
+  .hero .start { width: auto; }
+  .command { width: 100%; max-width: 420px; }
+  .scene { top: auto; bottom: calc(-82 * var(--k)); }
 
-  .races { --r: var(--c); --h: calc(10.5 * var(--c)); --name: calc(7.4 * var(--c)); --digits: calc(17 * var(--c)); grid-template-columns: 1fr; row-gap: calc(11 * var(--c)); }
-  .race h3 { font-size: calc(7 * var(--c)); }
+  .races { --r: var(--c); --h: calc(10.5 * var(--c)); --name: calc(7.4 * var(--c)); --digits: calc(25 * var(--c)); grid-template-columns: 1fr; row-gap: calc(11 * var(--c)); }
   .race { grid-row: auto; grid-template-rows: none; }
   .task p { font-size: inherit; }
   .lane b { font-size: max(14px, 2.6 * var(--c)); }
-  .less { padding-top: calc(3 * var(--c)); }
-  .words { font-size: calc(5 * var(--c)); }
+  .words { font-size: calc(7 * var(--c)); }
   .say { margin-top: calc(2.4 * var(--c)); }
-  .races { margin-top: calc(7 * var(--c)); }
-  .pair .races { grid-template-columns: 1fr; }
+  .proof { margin-top: calc(6 * var(--c)); }
+  .proof .say { margin-top: calc(6 * var(--c)); }
+  .contract > :first-child { order: 0; }
+  .pair .races { --digits: calc(19 * var(--c)); }
+  .pair .words { font-size: calc(5.4 * var(--c)); }
   .more { margin-top: calc(3 * var(--c)); }
 
   .pair { grid-template-columns: 1fr; row-gap: calc(6 * var(--c)); }
@@ -160,12 +182,13 @@ footer { --k: max(0.4px, var(--c) / 28, (50vw - 560px) / 1000); --left: max(0px,
   .why { font-size: calc(3.5 * var(--c)); text-align: right; }
 
   /* Here the crowd comes down the page, and the platelet holds it up: the same scene, mirrored at the diagonal too. */
-  footer { --k: calc(var(--c) / 10.8); height: auto; margin-top: calc(10 * var(--c)); padding: calc(790 * var(--k)) var(--edge) calc(8 * var(--c)); }
+  footer { --k: calc(1vw / 10.8); height: auto; margin-top: calc(10 * var(--c)); padding: calc(790 * var(--k)) var(--inset) calc(8 * var(--c)); }
+  .flow { left: 0; }
   .flow { top: calc(80 * var(--k)); transform: matrix(0, 1, 1, 0, 0, 0); transform-origin: 0 0; }
   .crowd .far { display: none; }
   .last { position: static; }
   .line { font-size: calc(11 * var(--c)); line-height: 1.06; }
-  .last .command, .last .agent { width: 100%; }
   .last .command { margin-top: calc(3 * var(--c)); }
 }
-@media (prefers-reduced-motion: reduce) { .run { display: none; } .bad, .row, .why { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .again { display: none; } .bad, .row, .why { transition: none; } }
+

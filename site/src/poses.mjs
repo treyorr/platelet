@@ -38,6 +38,14 @@ export const seated = {
     ].map(([arm, thick, ...places]) => ({ arm, thick, points: over(HUGE, arm, places.map(([x, y]) => [(x - SEAT.x) / SEAT.r, (y - SEAT.y) / SEAT.r]), SEAT.turn) })),
   }),
 };
+/** It rides the wave of the hero: two arms stand on the board, and the others keep the balance. */
+export const surfing = {
+  skin: LARGE,
+  pose: () => ({
+    activation: 0.98, turn: -0.1, trim: { 0: 0.9, 1: 0.5, 4: 0.45, 5: 0.75, 6: 1.12, 7: 0.9, 10: 1.05 },
+    leads: [[3, 0.15, [-0.5, 1.02], [-0.78, 1.36], [-0.72, 1.78]], [2, 0.15, [0.86, 0.72], [1.06, 1.02], [0.9, 1.28]]].map(([arm, thick, ...places]) => ({ arm, thick, points: over(LARGE, arm, places, -0.1) })),
+  }),
+};
 /** A few pixels wide: only its outline. */
 export const tiny = { skin: SMALL, stipple: false, pose: () => ({ activation: 0.8, trim: { 3: 0.6, 10: 0.5 } }) };
 

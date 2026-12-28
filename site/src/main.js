@@ -1,5 +1,5 @@
 import { Living, animate, calm } from "./motion.js";
-import { holding, holdingBack, tiny } from "./poses.mjs";
+import { holding, holdingBack, surfing, tiny } from "./poses.mjs";
 import { isOn, play, toggle } from "./sound.js";
 
 const $ = (selector, from = document) => from.querySelector(selector);
@@ -20,6 +20,48 @@ sound.addEventListener("click", () => {
   sound.setAttribute("aria-pressed", isOn());
   play("relay");
 });
+
+// ---- The hero. The platelet keeps its balance, reaches for the pointer, and turns over in the air when it is touched.
+
+const rider = $(".rider"), front = $(".front"), surfer = new Living($(".cell", rider), surfing, { alive: true, stirs: rock });
+let flying;
+/** The water moves under it for as long as it stirs. */
+function rock() {
+  if (flying || calm.matches) return;
+  const how = { duration: 1600, easing: "ease-in-out" };
+  rider.animate([{ transform: "none" }, { transform: "translate(-2.2%, 1.6%) rotate(-3deg)", offset: 0.35 }, { transform: "translate(1.2%, -1%) rotate(1.5deg)", offset: 0.72 }, { transform: "none" }], how);
+  front.animate([{ transform: "none" }, { transform: "translate(.35%, .5%)", offset: 0.4 }, { transform: "none" }], how);
+}
+surfer.svg.addEventListener("pointerdown", () => {
+  if (flying) return;
+  surfer.startle(420);
+  play("thread", { length: 0.8 });
+  if (calm.matches) return;
+  const transformOrigin = "50% 23%";  // the middle of its body
+  flying = rider.animate([
+    { transformOrigin, transform: "none", easing: "cubic-bezier(.2, .7, .5, 1)" }, { transformOrigin, transform: "translate(1%, -6%) rotate(-190deg)", offset: 0.48, easing: "cubic-bezier(.5, 0, .8, .5)" },
+    { transformOrigin, transform: "translate(0, 2.2%) rotate(-360deg)", offset: 0.86, easing: "ease-out" }, { transformOrigin, transform: "rotate(-360deg)" },
+  ], { duration: 780 });
+  flying.onfinish = () => { flying = undefined; };
+  play("thump", { pitch: 1.1 }, 0.66);
+});
+if (matchMedia("(hover: hover)").matches) {
+  let pointer, queued = false;
+  addEventListener("pointermove", (event) => {
+    if (!surfer.awake || flying || event.pointerType === "touch") return;
+    pointer = event;
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => {
+      queued = false;
+      const box = surfer.svg.getBoundingClientRect(), x = pointer.x - box.x - box.width / 2, y = pointer.y - box.y - box.height / 2;
+      const near = Math.max(0, Math.min(1, 1.3 - Math.hypot(x, y) / (box.width * 1.6)));
+      if (near) surfer.toward = Math.atan2(y, x);
+      if (near || surfer.goal.reach) surfer.to({ reach: near });
+    });
+  }, { passive: true });
+  document.documentElement.addEventListener("pointerleave", () => surfer.relax());
+}
 
 // ---- The command, wherever it stands. The cell beside it copies it, and holds on to it for a moment.
 
@@ -107,10 +149,9 @@ function install(command) {
 }
 $$(".command").forEach(install);
 
-// The prompt for agents. Its cell holds on to it as well.
-for (const button of $$(".agent")) {
-  const word = $("span", button), hand = new Living($("svg", button), tiny), rest = word.textContent;
-  const spoken = document.createElement("span");
+// The prompt for coding agents.
+for (const button of $$(".agent button")) {
+  const rest = button.textContent, spoken = document.createElement("span");
   spoken.className = "hidden";
   spoken.setAttribute("role", "status");
   button.after(spoken);
@@ -119,20 +160,16 @@ for (const button of $$(".agent")) {
     clearTimeout(forget);
     try {
       await navigator.clipboard.writeText(button.dataset.prompt);
-      word.textContent = "Copied for your agent";
-      hand.to({ activation: 1.25 });
-      play("thread", { pitch: 1.1 });
-      play("snap", {}, calm.matches ? 0 : 0.165);
+      button.textContent = "Copied. Paste it there";
+      play("snap");
       reactOnce();
     } catch {
-      word.textContent = "Couldn\u2019t copy. See /llms.txt";
+      button.textContent = "Couldn\u2019t copy. See /llms.txt";
       play("tick", { pitch: 0.6 });
     }
-    spoken.textContent = word.textContent;
-    forget = setTimeout(() => { word.textContent = rest; spoken.textContent = ""; hand.relax(); }, 2600);
+    spoken.textContent = button.textContent;
+    forget = setTimeout(() => { button.textContent = rest; spoken.textContent = ""; }, 2600);
   });
-  button.addEventListener("pointerenter", () => hand.to({ activation: 1.1 }));
-  button.addEventListener("pointerleave", () => hand.relax());
 }
 
 // The tab holds it too. Once.
@@ -152,6 +189,14 @@ const SLOW = [100, 10, 1];  // how many times slower than real; the slowest that
 const RACE = 2700, FILL = 2048;  // ms; MiB per second
 const pitchOf = (x) => 1.55 - 0.3 * Math.log10(Math.max(1, x));  // 1.5 ms is high, 1,067.5 ms is low
 let running;
+/** Draws a bar from zero. What stands behind it comes along. */
+function grow(lane, duration) {
+  const bar = $("i", lane), behind = lane.matches(".ours:not(.in), .out") ? [$(".who", lane), $("b", lane)] : [];
+  return [
+    bar.animate([{ clipPath: "inset(0 100% 0 0)" }, { clipPath: "inset(0)" }], { duration }),
+    ...behind.map((word) => word.animate([{ transform: `translateX(${-bar.offsetWidth}px)` }, { transform: "none" }], { duration })),
+  ];
+}
 
 function run(section, button) {
   running?.();
@@ -163,12 +208,9 @@ function run(section, button) {
   button.textContent = memory ? "2 GiB a second" : slow === 1 ? "In real time" : `Slowed ${slow}x`;
   button.setAttribute("aria-busy", "true");
   for (const one of lanes) {
-    const { lane, x } = one, ours = lane.classList.contains("ours"), bar = $("i", lane), duration = x * slow;
+    const { lane, x } = one, ours = lane.classList.contains("ours"), duration = x * slow;
     one.end = duration;
-    if (!calm.matches) {
-      one.moves = [bar.animate([{ clipPath: "inset(0 100% 0 0)" }, { clipPath: "inset(0)" }], { duration })];
-      if (lane.matches(".ours:not(.in), .out")) for (const word of [$(".who", lane), one.text]) one.moves.push(word.animate([{ transform: `translateX(${-bar.offsetWidth}px)` }, { transform: "none" }], { duration }));
-    }
+    if (!calm.matches) one.moves = grow(lane, duration);
     if (ours) play("tick", { pitch: pitchOf(x) }, duration / 1000);
     else play("thump", { pitch: pitchOf(x), length: 0.7 + 0.25 * Math.log10(x) }, duration / 1000);
   }
@@ -193,14 +235,25 @@ function run(section, button) {
 }
 
 for (const section of $$(".race")) {
+  // The first time that they come into view, the bars grow, all at one speed. The numbers stand there from the start.
+  const lanes = $(".lanes", section);
+  if (!calm.matches && lanes.getBoundingClientRect().top > innerHeight) {
+    lanes.classList.add("still");
+    new IntersectionObserver(([{ isIntersecting }], observer) => {
+      if (!isIntersecting) return;
+      observer.disconnect();
+      lanes.classList.remove("still");
+      for (const lane of $$(".lane[data-x]", lanes)) grow(lane, 900 * lane.style.getPropertyValue("--v"));
+    }, { threshold: 0.35 }).observe(lanes);
+  }
   const button = document.createElement("button");
   button.type = "button";
-  button.className = "run";
+  button.className = "again";
   button.textContent = "Run it";
-  button.setAttribute("aria-describedby", $("h3", section).id);
+  button.setAttribute("aria-describedby", section.getAttribute("aria-labelledby"));
   $(".task", section).append(button);
   button.addEventListener("click", () => run(section, button));
-  $(".lanes", section).addEventListener("click", () => { if (!String(getSelection())) run(section, button); });  // not when somebody selects a number
+  lanes.addEventListener("click", () => { if (!String(getSelection())) run(section, button); });  // not when somebody selects a number
   for (const lane of $$(".lane[data-x]", section)) lane.addEventListener("pointerenter", (event) => {
     if (event.pointerType !== "touch") play("tick", { pitch: pitchOf(+lane.dataset.x), hover: true });
   });

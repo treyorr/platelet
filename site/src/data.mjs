@@ -53,11 +53,11 @@ check("Download", 1, LIBRARIES.map((library) => mb(download[library])));
 
 export const claims = [
   // The page says above them what was measured.
-  row("speed", "Speed", "All 22 queries", "faster", "s", total, { ...NONE, ...each((library) => `${number(total[library] / 1000, 1)} s`, RAN) }),
-  row("memory", "Memory", "Typical peak of a query", "less memory", "MiB", peak, { ...NONE, ...mib }),
+  row("speed", "Speed", "Time for all 22 queries", "faster", "s", total, { ...NONE, ...each((library) => `${number(total[library] / 1000, 1)} s`, RAN) }),
+  row("memory", "Memory", "Typical peak memory", "less memory", "MiB", peak, { ...NONE, ...mib }),
 ];
 
 /** The memory of the large join, which bench/tasks.py measures. */
 const join = lines.find((line) => line.startsWith("| Join, peak memory |")).split("|").map((cell) => cell.trim()).slice(2);
 const held = each((library) => join[LIBRARIES.indexOf(library)]);
-export const large = row("join", "Join", "60 million rows with 100,000", "less memory", "MiB", each((library) => parseFloat(held[library].replace(",", ""))), held);
+export const large = row("join", "Join", "Peak memory, joining 60 million rows with 100,000", "less memory", "MiB", each((library) => parseFloat(held[library].replace(",", ""))), held);
