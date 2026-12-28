@@ -71,7 +71,9 @@ fn run_unit<W, P, S: base.Sink<W, P>>(g: Stage, s: Input, sink: S, unit: u64, ma
         base.Sink.take<S>(sink, mut w, lanes, m.kept, (hits.to_f64() / seen.to_f64() * rows.to_f64()).to_u64())?
     }
     if s.meter.len() > 0 { s.meter[0].add(seen, hits) }
-    base.Sink.close<S>(sink, mut w)?
+    let out = base.Sink.close<S>(sink, mut w)?
+    base.Sink.finished<S>(sink, out) { b => base.rest(b) }
+    out
 }
 
 fn worker<W, P, S: base.Sink<W, P>>(g: Stage, s: Input, sink: S, first: u64, marks: [Vec<u64>], units: base.Queue) -> base.Lot<P> needs { std.sys.Fs, base.Caller } {
@@ -92,7 +94,14 @@ fn run<W, P, S: base.Sink<W, P>>(g: Stage, s: Input, sink: S, from: u64, to: u64
     let marks: Vec<Vec<u64>> = []
     prepare(g, s, from, to, mut opened, mut marks)?
     let t = s.with(opened)
-    base.in_order(std.tasks.run_workers(units.width()) { _ => worker<W, P, S>(g, t, sink, from, marks, units) })?
+    base.in_order(std.tasks.run_workers(units.width_for(g.load())) { _ => worker<W, P, S>(g, t, sink, from, marks, units) })?
+}
+
+/// About how many bytes a worker needs: the buffers of a unit, and what the sink makes of it.
+fn Stage.load(g: Stage) -> u64 {
+    let row: u64 = 0
+    for e in g.outs { row += if e.ty.kind() is .Text { 32 } else { e.ty.width() } }
+    row * base.UNIT * 2
 }
 
 /// Opens the pages that units `from..to` will read, if the scan is one whose units share pages. If there are tests, those of their columns come first, and then the others that still have a row that counts.

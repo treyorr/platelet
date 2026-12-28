@@ -22,10 +22,14 @@ pl.scan_csv(
     separator: str = ',',
     has_header: bool = True,
     null_values: str | Iterable[str] | None = None,
+    schema_overrides: Mapping[str, DataType] | None = None,
 ) -> DataFrame
 ```
 
 A frame over CSV files. Only samples are read, to infer the types, until the query runs. `source` is as for `scan_parquet`.
+
+`schema_overrides` gives columns types that aren't to be inferred: `{"zip": pl.String, "price": pl.Float64}`. All types but `Duration` can be
+read, dates and times as `write_csv` writes them: `2024-01-02` and `2024-01-02 03:04:05.000000`. A value that isn't of its column's type is a `ParseError`.
 
 `pl.read_csv` is the same function.
 
@@ -420,6 +424,8 @@ What a table should be: its columns with their types, and rules that every row s
 
 A column holds no nulls unless its type says `.nullable()`. The rules are conditions that good rows meet, as for `filter`, each under its name. One in `errors` rejects
 the rows that break it, and one in `warnings` only marks them. A rule passes where one of its own columns is null. `reasons` names the two columns that `check` adds.
+
+Used right on `scan_csv`, the declared columns are read by their types, and a value that doesn't fit breaks the rule `<column> must be <Type>`.
 
 Use it with `DataFrame.check` and `DataFrame.split`. [Data contracts](contracts.md) shows how.
 
@@ -905,10 +911,28 @@ The number of characters, that is, Unicode code points.
 ### `Expr.str.to_date`
 
 ```python
-Expr.str.to_date(format: str | None = None) -> Expr
+Expr.str.to_date(
+    format: str | None = None,
+    *,
+    strict: bool = True,
+) -> Expr
 ```
 
-The text read as a date, such as `"%d/%m/%Y"`; without a format, as one of the usual ones.
+The text read as a date, such as `"%d/%m/%Y"`; without a format, as one of the usual ones. One that isn't a date raises, or becomes null if
+`strict` is False.
+
+### `Expr.str.to_datetime`
+
+```python
+Expr.str.to_datetime(
+    format: str | None = None,
+    *,
+    strict: bool = True,
+) -> Expr
+```
+
+The text read as a `Datetime` without a time zone, such as `"%d/%m/%Y %H:%M"`; without a format, as `2024-01-02 03:04:05`, with a space or a
+`T`, up to nine digits of a second, without the seconds, or the date alone. One that isn't a time raises, or becomes null if `strict` is False.
 
 ## Time
 
@@ -1108,19 +1132,28 @@ The type with a time zone. `time_unit` can only be "us".
 ### `set_memory_limit`
 
 ```python
-pl.set_memory_limit(bytes: int | None) -> None
+pl.set_memory_limit(
+    bytes: int | None,
+    *,
+    spill: bool | str | PathLike[str] = True,
+) -> None
 ```
 
-Stop queries that need more memory than this, with a `MemoryLimitError`. `None` lifts the limit.
+Keep queries and frames within this much memory. What doesn't fit goes to a file on disk, and the results are the same.
 
-An error can be caught, and the process goes on. Without a limit, a system that is short of memory may kill it.
+Queries begin to write to disk at three quarters of the limit. `None`, the default, is no limit, and then they do at 70% of the memory that the
+machine or its container has. `spill` is the folder for the file, `True` for where temporary files are, or `False` to never write any. The file has no name, and
+is gone when the process ends in any way. It isn't encrypted.
+
+A query that still needs more than the limit stops with a `MemoryLimitError`: if the disk is full, if it may not write there, or if what it is
+working on right now is too large. The error can be caught, and the process goes on. Without a limit, a system that is short of memory may kill it.
 
 The limit is for the process. It counts the data that queries work on and all frames that are alive. It doesn't count small buffers, data
 that a frame shares with NumPy or Arrow, or what Python and other libraries use. Leave room for those: 80% of what the process may use
 is a good start. Queries check the limit between batches, so they can be over it for a moment. When several run at once, one of them
 stops and the others go on. Making a frame from Python data never fails because of the limit.
 
-The environment variable `PLATELET_MEMORY_LIMIT` sets a limit in bytes when platelet is imported.
+When platelet is imported, the environment variable `PLATELET_MEMORY_LIMIT` sets a limit in bytes, and `PLATELET_SPILL` the folder, or `off`.
 
 ## Errors
 

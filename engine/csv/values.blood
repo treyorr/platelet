@@ -88,6 +88,8 @@ trait Reads { fn read(r: Self, d: [u8], from: u64, to: u64) -> u64 fails { Unfit
 @derive(Copy) struct UInts {}
 @derive(Copy) struct Floats {}
 @derive(Copy) struct Bools {}
+/// The types that samples never show, which `schema_overrides` and contracts name. `utc`: a Datetime in that zone.
+@derive(Copy) struct Others { ty: base.Type, utc: bool }
 
 /// Polars takes spaces before a number and a plus once it knows the type, though not to infer it, and so do we.
 fn number_from(d: [u8], from: u64, to: u64) -> u64 {
@@ -152,6 +154,42 @@ impl Reads for Bools {
 @inline(always)
 fn lower(b: [u8], at: u64) -> u32 { std.bytes.load_u32_le(b, at) | 0x20202020 }
 
+impl Reads for Others {
+    @overflow(wrap)
+    fn read(r: Others, d: [u8], from: u64, to: u64) -> u64 fails { Unfit } {
+        match r.ty {
+            .Int8 | .Int16 | .Int32 => {
+                let x = any_int(d, from, to)?
+                let half = 1u64 << (r.ty.width() * 8 - 1)
+                if x + half >= half * 2 { fail Unfit {} }
+                x
+            },
+            .UInt8 | .UInt16 | .UInt32 => {
+                let x = Reads.read<UInts>(UInts {}, d, from, to)?
+                if (x >> (r.ty.width() * 8)) != 0 { fail Unfit {} }
+                x
+            },
+            // Parsed as what it is, since going through Float64 would round twice.
+            .Float32 => {
+                let p = number_from(d, from, to)
+                check_padding(d, p, to)?
+                (std.num.parse_f32_bytes(d[p..to]) catch { _ => fail Unfit {} }).to_f64().to_bits()
+            },
+            .Date => {
+                let .Some(day) = base.iso_date(d[from..to]) else { fail Unfit {} }
+                if day > std.i32.MAX.to_i64() || day < std.i32.MIN.to_i64() { fail Unfit {} }
+                day.to_u64()
+            },
+            // A time in UTC has to say its offset, and one without a zone must not have one: neither is guessed.
+            _ => {
+                let .Some(m) = base.iso_time(d[from..to]) else { fail Unfit {} }
+                if m.zoned != r.utc { fail Unfit {} }
+                (m.us - m.offset).to_u64()
+            },
+        }
+    }
+}
+
 /// Which fields of a batch are the values of one column: field `column` of `rows` rows of `width` fields, which begin
 /// at `at`.
 @derive(Copy)
@@ -163,11 +201,11 @@ fn Fields.value(f: Fields, d: [u8], row: u64, how: Format) -> Value {
     value(d, f.at[k].to_u64(), f.at[k + 1].to_u64(), how, f.crs)
 }
 
-/// Reads a column of numbers or Booleans. Empty text is null, even in quotes. `nulls` counts them. Answers
-/// the first row that doesn't fit the type, if one does not.
+/// Reads a column of numbers, Booleans or times. Empty text is null, even in quotes. `nulls` counts them. Answers
+/// the first row that doesn't fit the type, if one does not. `lenient`: such a row is null instead, and the reading goes on.
 @inline(never)
 @overflow(wrap)
-fn read_values<R: Reads + std.Copy>(r: R, d: [u8], f: Fields, how: Format, mut out: [u64], mut valid: [u64], mut nulls: u64) -> Option<u64> {
+fn read_values<R: Reads + std.Copy>(r: R, d: [u8], f: Fields, how: Format, lenient: bool, mut out: [u64], mut valid: [u64], mut nulls: u64) -> Option<u64> {
     let bits: u64 = 0
     for row in 0..f.rows {
         let v = f.value(d, row, how)
@@ -175,9 +213,17 @@ fn read_values<R: Reads + std.Copy>(r: R, d: [u8], f: Fields, how: Format, mut o
             out[row] = 0
             nulls += 1
         } else {
-            let .Ok(x) = try Reads.read<R>(r, d, v.from, v.to) else { return .Some(row) }
-            out[row] = x
-            bits |= 1u64 << (row & 63)
+            match try Reads.read<R>(r, d, v.from, v.to) {
+                .Ok(x) => {
+                    out[row] = x
+                    bits |= 1u64 << (row & 63)
+                },
+                .Err(_) => {
+                    if !lenient { return .Some(row) }
+                    out[row] = 0
+                    nulls += 1
+                },
+            }
         }
         if (row & 63) == 63 || row + 1 == f.rows {
             valid[row >> 6] = bits
@@ -188,14 +234,14 @@ fn read_values<R: Reads + std.Copy>(r: R, d: [u8], f: Fields, how: Format, mut o
 }
 
 /// Reads a column of text, as views into `d`, where doubled quotes become single ones. `checked`: all of it is UTF-8.
-/// Answers the first row that isn't.
+/// Answers the first row that isn't. `copy`: the text of a column that is read as another type too, so that what is null there is null here: `""` as well.
 @inline(never)
 @overflow(wrap)
-fn read_texts(mut d: [u8], f: Fields, how: Format, checked: bool, mut out: [base.View], mut valid: [u64], mut nulls: u64) -> Option<u64> {
+fn read_texts(mut d: [u8], f: Fields, how: Format, checked: bool, copy: bool, mut out: [base.View], mut valid: [u64], mut nulls: u64) -> Option<u64> {
     let bits: u64 = 0
     for row in 0..f.rows {
         let v = f.value(d, row, how)
-        if v.null {
+        if v.null || (copy && v.from == v.to) {
             out[row] = base.NO_VIEW
             nulls += 1
         } else {
@@ -210,6 +256,21 @@ fn read_texts(mut d: [u8], f: Fields, how: Format, checked: bool, mut out: [base
         }
     }
     .None
+}
+
+/// Which rows of a text copy are null, without the text.
+@inline(never)
+@overflow(wrap)
+fn null_texts(d: [u8], f: Fields, how: Format, mut valid: [u64], mut nulls: u64) {
+    let bits: u64 = 0
+    for row in 0..f.rows {
+        let v = f.value(d, row, how)
+        if v.null || v.from == v.to { nulls += 1 } else { bits |= 1u64 << (row & 63) }
+        if (row & 63) == 63 || row + 1 == f.rows {
+            valid[row >> 6] = bits
+            bits = 0
+        }
+    }
 }
 
 /// Packs `n` words of 0 and 1 into a bitmap, in place.

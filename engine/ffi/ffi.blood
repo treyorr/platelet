@@ -15,6 +15,13 @@ priv shareable extern service C {
     fn listens(call: u64) -> i32 = "plc_listens"
     fn clock() -> u64 = "plc_clock"
     fn peak() -> u64 = "plc_peak"
+    fn spilled() -> u64 = "plc_spilled"
+    fn budget() -> u64 = "plc_budget"
+    fn room() -> u64 = "plc_room"
+    fn use_bytes(xs: [u8], width: u64, how: u64) = "plc_use"
+    fn use_rows(xs: [u32], width: u64, how: u64) = "plc_use"
+    fn use_words(xs: [u64], width: u64, how: u64) = "plc_use"
+    fn use_views(xs: [base.View], width: u64, how: u64) = "plc_use"
 }
 
 /// Whoever made a call, a `Call` in `csrc/shim.h`. It is zero for one that is too short to be stopped.
@@ -24,6 +31,18 @@ layer Calling(call: u64): base.Caller needs { C } {
     fn listens() -> bool { call != 0 && C.listens(call) != 0 }
     fn clock() -> u64 { C.clock() }
     fn peak() -> u64 { C.peak() }
+    fn spilled() -> u64 { C.spilled() }
+    fn budget() -> u64 { C.budget() }
+    fn room() -> u64 { C.room() }
+    fn use(b: base.Buffer, how: base.Use) {
+        let h: u64 = match how { .Rests => 0, .Wakes => 1, .Apart => 2, .Soon => 3 }
+        match b {
+            .Bytes(xs) => C.use_bytes(xs, 1, h),
+            .Rows(xs) => C.use_rows(xs, 4, h),
+            .Words(xs) => C.use_words(xs, 8, h),
+            .Views(xs) => C.use_views(xs, 16, h),
+        }
+    }
 }
 
 const OK: i32 = 1

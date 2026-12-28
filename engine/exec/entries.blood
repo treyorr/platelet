@@ -19,7 +19,7 @@ fn only_lane(prog: Program, ops: [u64], place: [u64]) -> Option<u64> {
                 if found.is_some() || prog.ops[i].ty is .Boolean { return .None }
                 found = .Some(place[x])
             },
-            .Seek { .. } | .Met { .. } => return .None,
+            .Seek { .. } | .Met { .. } | .Row { .. } | .Ahead { .. } | .Place { .. } | .Far { .. } => return .None,
             _ => (),
         }
     }

@@ -78,6 +78,10 @@ def call(name: str, args=(), options=()) -> bytes:
     return b"\x03" + text(name) + many(args) + many(map(literal, options))
 
 
+def is_call(node: bytes, name: str) -> bool:
+    return node.startswith(b"\x03" + text(name))
+
+
 def column(name: str) -> bytes:
     return b"\x01" + text(name)
 

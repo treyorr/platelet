@@ -34,8 +34,8 @@ fn partition_groups<K: Key + std.Copy>(g: Groups<K>, bits: u64) -> (Vec<u32>, Ve
     (order, ends)
 }
 
-/// Orders leftover rows by partition, keeping file order within each.
-fn scatter<K: Key + std.Copy>(move r: Rest<K>, bits: u64, seed: base.Seed) -> (Rest<K>, Vec<u32>) {
+/// Orders leftover rows by partition, keeping file order within each. The texts of their keys stay where they are, unless `texts` says that they move too.
+fn scatter<K: Key + std.Copy>(move r: Rest<K>, bits: u64, seed: base.Seed, texts: bool) -> (Rest<K>, Vec<u32>) {
     let n = r.rows.len()
     let out = Rest.new<K>(r.values.len())
     if n == 0 { return (out, []) }
@@ -62,7 +62,11 @@ fn scatter<K: Key + std.Copy>(move r: Rest<K>, bits: u64, seed: base.Seed) -> (R
         out.hashes = Vec.filled(n, 0)
         scatter_by(part, hashes, at, mut out.hashes.view_of_mut())
     }
-    out.heap = move r.heap
+    if texts && r.heap.len() > 0 {
+        out.heap.reserve_u8(r.heap.len())
+        for k in mut out.keys { k = Key.keep<K>(k, r.heap, mut out.heap) }
+        out.heap.resize_u8(out.heap.len() + base.SLACK, 0)
+    } else { out.heap = move r.heap }
     out.rows = Vec.filled(n, 0)
     scatter_by(part, r.rows, at, mut out.rows.view_of_mut())
     if r.key_valid.len() != 0 {

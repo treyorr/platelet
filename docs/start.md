@@ -78,6 +78,8 @@ The query runs when the data is needed: by `collect()`, by `rows()` or `to_dict(
 
 `read_parquet` and `read_csv` are the same functions. All are lazy: they read the Parquet footers or a CSV sample for the schema, and then only the columns and row groups that the query needs.
 
+If `scan_csv` would guess a type wrong, give it: `pl.scan_csv("a.csv", schema_overrides={"zip": pl.String})`.
+
 Many files are read one after another as one table, and need the same columns. Paths that a wildcard matches are sorted by name.
 
 ```python
@@ -188,7 +190,9 @@ String  Float64  String
 Rome       null  km must not be null
 ```
 
-[Data contracts](contracts.md) has the rest: warnings, nulls, types and counts.
+On a CSV file, a value that isn't of its declared type rejects its row too, and doesn't stop the job.
+
+[Data contracts](contracts.md) has the rest: warnings, nulls, types, CSV files and counts.
 
 ## Get data out
 
@@ -247,7 +251,7 @@ To get an error in place of a killed process when memory runs out, [set a limit]
 
 ## Not there yet
 
-Microsoft Windows, lists and structs, `Decimal`, cloud storage and spilling to disk. Joins, sorts and large group-bys must fit in memory; use Polars when they don't.
+Microsoft Windows, lists and structs, `Decimal` and cloud storage.
 The [full list](api.md#not-there-yet) has the rest.
 
 ## Next

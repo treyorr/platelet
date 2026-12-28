@@ -7,6 +7,7 @@ struct Flow {
     kind: Kind
     file: File                       // if `kind` is one of a file
     rel: Rel                         // rows in memory
+    beside: Vec<Part>                // rows of other frames, which operations look up
     width: u64
     had: u64                         // rows of the source, if they were counted
     share: f64                       // a guess at how many of the rows that it once had it still has
@@ -26,7 +27,7 @@ const ALL: u64 = 18446744073709551615
 
 fn Flow.new(kind: Kind, move cols: Columns, move rel: Rel) -> Flow needs { base.Caller } {
     let f = Flow {
-        kind, file: File.none(), rel: move rel, width: cols.fields.len(), had: 0, share: 1.0, cols: move cols, ops: [], prog: Program.new(), tests: [], numbers: [], made: []
+        kind, file: File.none(), rel: move rel, beside: [], width: cols.fields.len(), had: 0, share: 1.0, cols: move cols, ops: [], prog: Program.new(), tests: [], numbers: [], made: []
         done: std.SecureMap.with_key<str, u64>(base.Caller.seed().key()), outside: .None, unfiltered: [], filtered: []
     }
     f.all_lanes()
@@ -70,21 +71,24 @@ fn with_input<T>(f: Flow, st: Store, outs: [Emit], grain: base.Grain, work: (Sta
 fn with_source<T>(f: Flow, st: Store, outs: [Emit], grain: base.Grain, work: (Stage, Input) -> Result<T, base.Error>) -> T needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let g = Stage.of(f.prog, f.tests, outs)
     let meter = Meter.of(st)
+    let far_layouts = layouts_of(f.beside)
+    let far_views = views_of(f.beside, st)
+    let beside = shelves_of(f.beside, st.picks, far_layouts, far_views)
     if f.kind is .Parquet || f.kind is .Csv {
         let sources = f.file.open(st)?
         let done = try {
             let all: Vec<Files> = [read_files(f, sources, g, grain)?]
-            work(g, Input { indexes: st.indexes, kind: f.kind, files: all, opened: [], table: base.TableScan.of([], [], 0, grain, []), meter })?
+            work(g, Input { indexes: st.indexes, beside, kind: f.kind, files: all, opened: [], table: base.TableScan.of([], [], 0, grain, []), meter })?
         }
         close_all(sources)
         tell_lines(meter, f, st)
         return (move done)?
     }
-    let layouts = layouts_of(f)
-    let views = views_of(f, st)
-    let shelves = shelves_of(f, st.picks, layouts, views)
+    let layouts = layouts_of(f.rel.parts)
+    let views = views_of(f.rel.parts, st)
+    let shelves = shelves_of(f.rel.parts, st.picks, layouts, views)
     let spots: Vec<base.Spot> = [f.rel.cols[c] for c in g.columns]
-    let done = work(g, Input { indexes: st.indexes, kind: .Table, table: base.TableScan.of(shelves, spots, f.rel.rows, grain, g.valued), files: [], opened: [], meter })?
+    let done = work(g, Input { indexes: st.indexes, beside, kind: .Table, table: base.TableScan.of(shelves, spots, f.rel.rows, grain, g.valued), files: [], opened: [], meter })?
     tell_lines(meter, f, st)
     move done
 }
@@ -106,22 +110,22 @@ fn read_files(f: Flow, sources: [base.Source], g: Stage, grain: base.Grain) -> F
     files
 }
 @inline(never)
-fn layouts_of(f: Flow) -> Vec<base.Layout> { [base.Layout.of(p.rows) for p in f.rel.parts] }
+fn layouts_of(parts: [Part]) -> Vec<base.Layout> { [base.Layout.of(p.rows) for p in parts] }
 /// The blocks' columns, part after part.
 @inline(never)
-fn views_of(f: Flow, st: Store) -> Vec<base.ColumnView> from { st } {
+fn views_of(parts: [Part], st: Store) -> Vec<base.ColumnView> from { st } {
     let views: Vec<base.ColumnView> = []
-    for p in f.rel.parts { for i in 0..p.pieces.len() { views.push(piece_view(st, p.pieces[i], p.rows[i / p.width])) } }
+    for p in parts { for i in 0..p.pieces.len() { views.push(piece_view(st, p.pieces[i], p.rows[i / p.width])) } }
     views
 }
 /// The first of `picks` is empty, for parts that don't pick.
 @inline(never)
-fn shelves_of(f: Flow, picks: [Vec<u32>], layouts: [base.Layout], views: [base.ColumnView]) -> Vec<base.Shelf> from { picks, layouts, views } {
+fn shelves_of(parts: [Part], picks: [Vec<u32>], layouts: [base.Layout], views: [base.ColumnView]) -> Vec<base.Shelf> from { picks, layouts, views } {
     let shelves: Vec<base.Shelf> = []
     let at: u64 = 0
     for i in 0..layouts.len() {
-        let end = at + f.rel.parts[i].pieces.len()
-        shelves.push(base.Shelf.of(layouts[i], f.rel.parts[i].width, views[at..end], f.rel.parts[i].picked is .Some(_), picks[f.rel.parts[i].picked ?? 0]))
+        let end = at + parts[i].pieces.len()
+        shelves.push(base.Shelf.of(layouts[i], parts[i].width, views[at..end], parts[i].picked is .Some(_), picks[parts[i].picked ?? 0]))
         at = end
     }
     shelves
@@ -176,13 +180,15 @@ fn settle(mut f: Flow, mut st: Store, limit: u64) needs { std.sys.Fs, std.tasks.
             let fresh: Vec<u64> = [i for i in live if !f.bare(i)]
             lay(mut f, mut st, live, fresh)?
         } else {
-            let t = keep(f, st, f.emits(live), f.fields(live), limit)?
-            let n: u64 = 0
-            for b in t.blocks { n += b.rows }
-            f.share *= if f.kind is .Table { std.num.min(n.to_f64() / std.num.max(f.rel.rows, 1).to_f64(), 1.0) } else if f.had > 0 { std.num.min(n.to_f64() / f.had.to_f64(), 1.0) } else { f.chances(st) }
-            f.rel = Rel.of(st.add(move t))
-            // Rows without columns still count.
-            f.rel.rows = n
+            let rows = f.rel.rows
+            let apart = f.apart(st, live)
+            if apart.len() > 0 { settle_apart(mut f, mut st, live, apart, limit)? }
+            else {
+                let all = st.add(keep(f, st, f.emits(live), f.fields(live), limit)?)
+                f.rel = Rel.of(move all)
+            }
+            let n = f.rel.rows
+            f.share *= if f.kind is .Table { std.num.min(n.to_f64() / std.num.max(rows, 1).to_f64(), 1.0) } else if f.had > 0 { std.num.min(n.to_f64() / f.had.to_f64(), 1.0) } else { f.chances(st) }
         }
         if f.rel.rows > limit { f.rel.slice(mut st, 0, limit) }
         if f.rel.rows >= base.NOWHERE.to_u64() { fail base.unsupported("platelet can't hold more than 4,294,967,294 rows in memory at once") }
@@ -207,10 +213,47 @@ fn lay(mut f: Flow, mut st: Store, all: [u64], fresh: [u64]) needs { std.sys.Fs,
     f.rel.cols = move spots
     f.rel.tidy()
 }
+/// Puts rows in memory in their order if a pipeline would read them from places all over a file that the memory doesn't hold. Nothing has been asked of the flow yet.
+/// `join`: that is what comes next. It has a choice whether it holds the rows, and may add more columns that are looked up.
+@inline(never)
+fn Flow.gather(mut f: Flow, mut st: Store, join: bool) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if st.dry { return }
+    let live = f.live()
+    if !f.settled() {
+        if join || !f.outgrown(st, live) { return }
+        settle(mut f, mut st, ALL)?
+        live = f.live()
+    }
+    for i in live { if !f.bare(i) { return } }
+    for p in 0..f.rel.parts.len() {
+        let some: Vec<u64> = [i for i in live if f.rel.cols[f.lane_at(f.ops[i])].shelf == p]
+        if some.len() == 0 || f.rel.parts[p].picked is .None { continue }
+        let made = f.gathered(st, p, some)?
+        if move made is .Some(blocks) {
+            let part = st.add(base.Table { fields: f.fields(some), blocks: move blocks })
+            f.rel.parts[p] = move part
+            // Those that nobody wants any more have to be some column too.
+            for x in mut f.rel.cols { if x.shelf == p { x.column = 0 } }
+            for k in 0..some.len() { f.rel.cols[f.lane_at(f.ops[some[k]])] = base.Spot { shelf: p, column: k } }
+        }
+    }
+}
+fn Flow.gathered(f: Flow, st: Store, part: u64, some: [u64]) -> Option<Vec<base.Block>> from {} needs { std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let parts = f.rel.parts[part..part + 1]
+    let layouts = layouts_of(parts)
+    let views = views_of(parts, st)
+    let shelves = shelves_of(parts, st.picks, layouts, views)
+    let spots: Vec<base.Spot> = [base.Spot { shelf: 0, column: f.rel.cols[f.lane_at(f.ops[i])].column } for i in some]
+    let scan = base.TableScan.of(shelves, spots, f.rel.rows, .Full, [])
+    if !scan.thrashes() { return .None }
+    scan.save([i for i in 0..some.len()], f.rel.rows)?
+}
+
 /// Starts over from the rows in memory, whose columns are those that aren't dead.
 fn Flow.restart(mut f: Flow) needs { base.Caller } {
     f.prog = Program.new()
     f.tests = []
+    f.beside = []
     f.had = 0
     f.numbers = []
     f.unfiltered = []

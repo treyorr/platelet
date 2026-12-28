@@ -249,6 +249,7 @@ static int fill(Kid *k, PyObject *values, int type, Py_ssize_t rows) {
                 nulls++;
             } else if (type == STRING ? put_text(k, data, i, v, &room) : put(data, i, v, type)) return -1;
         }
+        for (int i = 0; i < 3; i++) plc_use(k->buffers[i], 0, 1, 0);
     }
     k->buffers[3] = &k->heap_len;
     k->array = (struct ArrowArray){.length = rows, .null_count = nulls, .n_buffers = type == STRING ? 4 : 2, .buffers = k->buffers, .release = keep_quiet};

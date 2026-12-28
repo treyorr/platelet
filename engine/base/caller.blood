@@ -27,6 +27,10 @@ pub fn Seed.key(s: Seed) -> std.crypto.SipKey {
     std.crypto.SipKey.from_bytes(k)
 }
 
+/// All of a list, whatever it is of.
+@derive(Copy)
+pub enum Buffer { Bytes([u8]), Rows([u32]), Words([u64]), Views([View]) }
+
 pub shareable service Caller {
     fn seed() -> Seed
     /// Whether the query should give up. Workers ask before every batch, and what they give up with doesn't matter.
@@ -38,6 +42,27 @@ pub shareable service Caller {
     fn clock() -> u64
     /// The most bytes that the engine had in use since this was last asked.
     fn peak() -> u64
+    /// How many bytes queries should have in use at most.
+    fn budget() -> u64
+    /// How many bytes something that is read in no order may have. With more, it wouldn't be in memory for long enough.
+    fn room() -> u64
+    /// How many bytes went to the spill file since this was last asked.
+    fn spilled() -> u64
+    fn use(b: Buffer, how: Use)
+}
+/// What becomes of a buffer. Nothing depends on being told, except that a buffer that rests can be in the spill file, and moving there loses what is written to it.
+@derive(Copy)
+pub enum Use {
+    Rests   // nobody will write to it any more, and it is read as before
+    Wakes   // somebody will write to it after all, a little
+    Apart   // it will be read a piece here and a piece there
+    Soon    // this part of one will be read next
+}
+pub fn rest(b: Buffer) needs { Caller } { Caller.use(b, .Rests) }
+/// The same for a buffer of which everybody reads a little from many places.
+pub fn scattered(b: Buffer) needs { Caller } {
+    Caller.use(b, .Rests)
+    Caller.use(b, .Apart)
 }
 
 /// A caller that never stops anything, for tests and for calls that are short.
@@ -47,4 +72,8 @@ pub layer Alone(raw: u64): Caller {
     fn listens() -> bool { false }
     fn clock() -> u64 { 0 }
     fn peak() -> u64 { 0 }
+    fn spilled() -> u64 { 0 }
+    fn budget() -> u64 { std.u64.MAX }
+    fn room() -> u64 { std.u64.MAX }
+    fn use(b: Buffer, how: Use) {}
 }

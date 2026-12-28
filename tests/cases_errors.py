@@ -224,6 +224,15 @@ error("cast/text to date, two-digit year", lambda pl, f: f.t.select(pl.col("a").
 error("cast/text to date", lambda pl, f: f.t.select(pl.col("a").str.to_date("%Y-%m-%d")), "CastError", '"a"', '"x"',
       at="collect", polars="InvalidOperationError", tables={"t": {"a": ["2024-01-01", "x"]}})
 
+error("cast/text to datetime", lambda pl, f: f.t.select(pl.col("a").str.to_datetime("%Y-%m-%d %H:%M")), "CastError", '"a"', '"x"',
+      at="collect", polars="InvalidOperationError", tables={"t": {"a": ["2024-01-01 10:00", "x"]}})
+error("cast/text to datetime, not by cast", lambda pl, f: f.t.select(pl.col("a").cast(pl.Datetime)), "TypeMismatchError", ".str.to_datetime()",
+      polars="InvalidOperationError", tables={"t": {"a": ["x"]}})
+for name, value, polars_raises in [("with a zone", "2024-01-02T03:04:05Z", "ComputeError"), ("with an offset", "2024-01-02 03:04:05+02:00", "ComputeError"),
+                                   ("a leap second", "2024-01-02 03:04:60", ())]:
+    error(f"cast/text to datetime, {name}", lambda pl, f: f.t.select(pl.col("a").str.to_datetime()), "CastError", '"a"', value,
+          at="collect", tables={"t": {"a": [value]}}, polars=polars_raises, diverges=() if polars_raises else "to_datetime-leap-seconds")
+
 # --- filter and unique as expressions ------------------------------------------------------------
 
 for name, query, says in (

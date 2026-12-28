@@ -28,7 +28,7 @@ pub enum Function {
     Lower, Upper
     Strip(Option<Vec<u32>>)                // these characters, or whitespace
     LenChars
-    ToDate(Option<Vec<u8>>)                // a format, or whatever is usual
+    ToTime { format: Option<Vec<u8>>, times: bool, strict: bool }        // a Datetime if `times`, else a Date. No format: whatever is usual
     Part(Part)
     Truncate(Every)
     Broken(Vec<str>)                       // the names of the arguments, all Boolean, that are false: "a; b", or null if none is
@@ -128,6 +128,10 @@ pub fn run(f: Function, ty: base.Type, args: [Arg], n: u64, mut out: base.Regist
         _ => {
             if f is .Concat { both_valid(args[0], args[1], n, mut out) } else { same_valid(args[0], n, mut out) }
             if f is .Part(_) || f is .Truncate(_) { of_time(f, args[0], n, mut out) } else { of_text(f, args, n, mut out, mut bad)? }
+            if f is .ToTime { strict: false, .. } && bad.any {
+                bad.spare(out.flags(), n)
+                drop_bad(n, mut out, mut bad)
+            }
         },
     }
     if bad.any { bad.spare(out.flags(), n) }

@@ -31,6 +31,9 @@ impl base.Sink<HashingWorker, Part<u64>> for Hashing {
         base.Sink.take<Group<u64>>(s.to, mut w.to, all, n, expected)?
     }
     fn close(s: Hashing, mut w: HashingWorker) -> Part<u64> fails { base.Error } { base.Sink.close<Group<u64>>(s.to, mut w.to)? }
+    fn finished(s: Hashing, p: Part<u64>, tell: (base.Buffer) -> ()) {
+        p.buffers(tell)
+    }
 }
 /// Works another key into hashes. Null has a hash of its own.
 @inline(never)

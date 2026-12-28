@@ -2,8 +2,9 @@
 /// rows, which gives each group of them a number, and the rows are grouped by the number.
 namespace exec
 
-/// Keys that a number stands for: which of the keys they are, the part that they are from and its columns, and for each number a row of that part.
-struct Brief { keys: Vec<u64>, part: u64, columns: Vec<u64>, rows: Vec<u32> }
+/// Keys that a number stands for: which of the keys they are, the part that they are from and its columns, and for each number a row of that part. It is
+/// one of `Flow.beside` if the rows are `looked_up`.
+struct Brief { keys: Vec<u64>, looked_up: bool, part: u64, columns: Vec<u64>, rows: Vec<u32> }
 
 /// With fewer rows than this there is nothing to win.
 const BRIEF_FROM: u64 = 65536
@@ -15,10 +16,12 @@ const MARKERS: u64 = 16
 @inline(never)
 fn abridge(mut f: Flow, mut st: Store, mut keys: Vec<Val>) -> Vec<Brief> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let out: Vec<Brief> = []
-    if st.dry || !(f.kind is .Table) || f.rel.rows < BRIEF_FROM { return out }
+    if st.dry { return out }
+    if f.beside.len() > 0 { return abridge_far(mut f, mut st, mut keys)? }
+    if !(f.kind is .Table) || f.rel.rows < BRIEF_FROM { return out }
     let made: Vec<Val> = []
     for part in 0..f.rel.parts.len() {
-        let b = Brief { keys: [], part, columns: [], rows: [] }
+        let b = Brief { keys: [], looked_up: false, part, columns: [], rows: [] }
         let text = false
         for i in 0..keys.len() {
             let lane = f.lane_at(keys[i].op)
@@ -36,7 +39,12 @@ fn abridge(mut f: Flow, mut st: Store, mut keys: Vec<Val>) -> Vec<Brief> needs {
             out.push(move b)
         }
     }
-    if out.len() == 0 { return out }
+    shorten(mut keys, out, move made)
+    out
+}
+/// Leaves the keys that no number stands for, and puts the numbers behind them.
+fn shorten(mut keys: Vec<Val>, out: [Brief], move made: Vec<Val>) {
+    if out.len() == 0 { return }
     let left: Vec<Val> = []
     for i in 0..keys.len() {
         let gone = false
@@ -45,6 +53,43 @@ fn abridge(mut f: Flow, mut st: Store, mut keys: Vec<Val>) -> Vec<Brief> needs {
     }
     for v in move made { left.push(move v) }
     keys = move left
+}
+/// The same for keys that a flow looks up as its rows come by. All rows of a part are numbered, since nobody knows yet which ones are needed.
+@inline(never)
+fn abridge_far(mut f: Flow, mut st: Store, mut keys: Vec<Val>) -> Vec<Brief> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let out: Vec<Brief> = []
+    let made: Vec<Val> = []
+    let rows = f.guess(st)?.rows.to_u64()
+    for part in 0..f.beside.len() {
+        let b = Brief { keys: [], looked_up: true, part, columns: [], rows: [] }
+        let text = false
+        let from: u64 = 0
+        for i in 0..keys.len() {
+            let .Far { place, part: p, column } = f.prog.ops[keys[i].op].act else { continue }
+            let .Place { row, every, .. } = f.prog.ops[place].act else { continue }
+            if p != part || !every || keys[i].ty.kind() is .Float || f.prog.ops[keys[i].op].ty != keys[i].ty { continue }
+            text = text || keys[i].ty.kind() is .Text
+            from = row
+            b.keys.push(i)
+            b.columns.push(column)
+        }
+        let all = if f.beside[part].picked is .Some(l) { st.picks[l].len() } else { f.beside[part].count() }
+        if (!text && b.keys.len() < 2) || rows < BRIEF_FROM || all * 2 > rows { continue }
+        let g = Flow.over(st, Rel { rows: all, parts: [f.beside[part].clone()], cols: [base.Spot { shelf: 0, column: c } for c in b.columns] })
+        let vals: Vec<Val> = []
+        for i in b.keys { vals.push(g.add_lane(base.Field { name: keys[i].about.clone(), ty: keys[i].ty, note: keys[i].note.clone() }, keys[i].about)) }
+        let at = number(mut g, mut st, vals)?
+        b.rows = [if f.beside[part].picked is .Some(l) { st.picks[l][x.to_u64()] } else { x } for x in g.numbers[at].firsts]
+        let c = base.Column.sized(.UInt32, all)
+        let every_row: Vec<u32> = [i.to_u32() for i in 0..all]
+        c.put([x.to_u64() for x in st.picks[g.numbers[at].list]], every_row)
+        let field = base.Field.of("", .UInt32)
+        let numbers = st.add(base.Table { fields: [field.clone()], blocks: [base.Block { rows: all, cols: [move c] }] })
+        f.beside.push(move numbers)
+        made.push(Val { op: f.prog.far(from, true, f.beside.len() - 1, 0, field), ty: .UInt32, note: "", lit: .None, about: "", plain: false })
+        out.push(move b)
+    }
+    shorten(mut keys, out, move made)
     out
 }
 
@@ -103,13 +148,13 @@ fn marks_of(list: [u32], n: u64) -> Vec<u64> {
 }
 
 /// The rows of the parts that the numbers in column `at` of the groups stand for, as another part.
-fn Brief.show(b: Brief, f: Flow, mut st: Store, groups: Part, at: u64) -> Part needs { std.tasks.Tasks } {
+fn Brief.show(b: Brief, f: Flow, mut st: Store, groups: Part, at: u64) -> Part needs { base.Caller, std.tasks.Tasks } {
     let list: Vec<u32> = []
     for k in 0..groups.rows.len() {
         let c = piece_view(st, groups.pieces[k * groups.width + at], groups.rows[k])
         for i in 0..groups.rows[k] { list.push(b.rows[std.bytes.load_u32_le(c.data, i * 4).to_u64()]) }
     }
-    Part { picked: .Some(st.list(move list)), ..f.rel.parts[b.part].clone() }
+    Part { picked: .Some(st.list(move list)), ..if b.looked_up { f.beside[b.part].clone() } else { f.rel.parts[b.part].clone() } }
 }
 /// Where the `asked` keys are among the parts of a result, of which the first has those that no number stands for. Those in `but` get their place later.
 fn key_spots(asked: u64, briefs: [Brief], but: Vec<u64>) -> Vec<base.Spot> {
@@ -140,7 +185,7 @@ fn shown_by_row(f: Flow, keys: [Val], briefs: u64) -> Vec<u64> {
     out
 }
 /// Adds the parts that keys are from to a result, with the first row of each group. Column `at` of the first part numbers those rows.
-fn pick_keys(f: Flow, mut st: Store, keys: [Val], shown: [u64], mut out: Rel, at: u64) needs { std.tasks.Tasks } {
+fn pick_keys(f: Flow, mut st: Store, keys: [Val], shown: [u64], mut out: Rel, at: u64) needs { base.Caller, std.tasks.Tasks } {
     let list = numbers_of(st, out.parts[0], at, out.rows)
     let r = Rel.none()
     let parts: Vec<u64> = []

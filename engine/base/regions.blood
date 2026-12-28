@@ -17,12 +17,12 @@ struct Dealt { rows: Vec<u32>, to: Vec<u32>, ends: Vec<u32> }
 /// The picks of all tiles. `at` tells for a region and a tile where the tile's values begin among the region's, with one more for the end.
 struct Deal { bits: u64, regions: u64, tiles: Vec<Dealt>, at: Vec<u32> }
 
-/// Whether the first `n` picks of a shelf are far apart from each other, and the shelf so long that this matters.
-fn picks_far(s: Shelf, n: u64) -> bool {
+/// Whether the first `n` picks of a shelf are far apart from each other, and the shelf so long that this matters. `outgrown` says whether the memory can't hold it.
+fn picks_far(s: Shelf, n: u64, outgrown: bool) -> bool {
     if !s.picked || n < FAR_PICKS { return false }
     let rows = s.starts[s.blocks()]
-    // With fewer picks, most lines are read for a single one anyway.
-    if rows * 16 < FAR_BYTES || n * 4 < rows { return false }
+    // With fewer picks, most lines are read for a single one anyway, or most pages if they come from a file.
+    if rows * 16 < FAR_BYTES || n * (if outgrown { 256 } else { 4 }) < rows { return false }
     let far: u64 = 0
     for w in 0..16u64 {
         let from = n / 16 * w
@@ -36,10 +36,21 @@ fn picks_far(s: Shelf, n: u64) -> bool {
 /// Whether a column of such a shelf is copied by region.
 fn by_region(s: Shelf, column: u64) -> bool {
     let w = s.cols[column].ty.width()
-    if s.cols[column].ty is .Boolean || w < 4 || s.starts[s.blocks()] * w < FAR_BYTES { return false }
-    for b in 0..s.blocks() { if s.column(b, column).valid.len() > 0 { return false } }
-    true
+    !(s.cols[column].ty is .Boolean) && w >= 4 && s.starts[s.blocks()] * w >= FAR_BYTES
 }
+
+/// Whether these columns of a shelf are more than the memory has room for beside everything else.
+fn outgrown(s: Shelf, columns: [u64]) -> bool needs { Caller } {
+    let bytes: u64 = 0
+    for c in columns {
+        bytes += s.starts[s.blocks()] * s.cols[c].ty.width()
+        for b in 0..s.blocks() { bytes += s.column(b, c).heap.len() }
+    }
+    bytes > Caller.room()
+}
+
+/// Whether the memory can't hold the columns of the only shelf, and its rows are picked in no order: then every batch of a pipeline would read pages from all of the file.
+pub fn TableScan.thrashes(s: TableScan) -> bool needs { Caller } { s.shelves[0].picked && outgrown(s.shelves[0], [x.column for x in s.spots]) && picks_far(s.shelves[0], s.total, true) }
 
 fn deal_picks(s: Shelf, n: u64) -> Deal needs { std.tasks.Tasks, Caller } fails { Error } {
     let rows = s.starts[s.blocks()]
@@ -61,7 +72,12 @@ fn deal_picks(s: Shelf, n: u64) -> Deal needs { std.tasks.Tasks, Caller } fails 
 }
 fn region_worker(s: Shelf, n: u64, bits: u64, regions: u64, q: Queue) -> Lot<Dealt> needs { Caller } {
     let out = Lot.new<Dealt>()
-    while q.take() is .Some(b) { out.put(q, b, .Ok(deal_tile(s.picks[b * TILE..std.num.min((b + 1) * TILE, n)], bits, regions))) }
+    while q.take() is .Some(b) {
+        let d = deal_tile(s.picks[b * TILE..std.num.min((b + 1) * TILE, n)], bits, regions)
+        scattered(.Rows(d.rows))
+        scattered(.Rows(d.to))
+        out.put(q, b, .Ok(move d))
+    }
     out
 }
 /// Rows that are nowhere count as the first one, whose value `pick_cells` gives them too.
@@ -91,6 +107,10 @@ fn deal_tile(picks: [u32], bits: u64, regions: u64) -> Dealt {
     Dealt { rows: move rows, to: move to, ends: move ends }
 }
 
+/// What a region gives, tile by tile: the values, the texts that don't fit their views, and for a column with nulls a byte for each value, which is 0 if
+/// it is null. The texts have the order of their views, so those of a tile are one piece.
+struct Taken { cells: Vec<u8>, heap: Vec<u8>, flags: Vec<u8> }
+
 /// The column for all blocks. Nothing if one of them would get too much text.
 fn copy_by_region(s: Shelf, column: u64, n: u64, d: Deal) -> Option<Vec<Column>> needs { std.tasks.Tasks, Caller } fails { Error } {
     match s.cols[column].ty.width() {
@@ -101,16 +121,24 @@ fn copy_by_region(s: Shelf, column: u64, n: u64, d: Deal) -> Option<Vec<Column>>
 }
 priv fn copy_regions<T: Cell + std.Copy + std.Storable>(s: Shelf, column: u64, n: u64, d: Deal) -> Option<Vec<Column>> needs { std.tasks.Tasks, Caller } fails { Error } {
     let q = Queue.of(d.regions)
-    let values = in_order(std.tasks.run_workers(q.width()) { _ => take_worker<T>(s, column, d, q) })?
+    let values: Vec<Taken> = []
+    let taken = in_order(std.tasks.run_workers(q.width()) { _ => take_worker<T>(s, column, d, q) })?
+    for x in move taken { if move x is .Some(t) { values.push(move t) } else { return .None } }
     let p = Queue.of((n + BLOCK - 1) / BLOCK)
     let made = in_order(std.tasks.run_workers(p.width()) { _ => put_worker<T>(s, column, n, d, values, p) })?
     let out: Vec<Column> = []
     for c in move made { if move c is .Some(x) { out.push(move x) } else { return .None } }
     .Some(move out)
 }
-/// The values of a region, tile by tile.
-priv fn take_worker<T: Cell + std.Copy + std.Storable>(s: Shelf, column: u64, d: Deal, q: Queue) -> Lot<Vec<u8>> needs { Caller } {
-    let out = Lot.new<Vec<u8>>()
+/// Nothing if a region has too much text.
+priv fn take_worker<T: Cell + std.Copy + std.Storable>(s: Shelf, column: u64, d: Deal, q: Queue) -> Lot<Option<Taken>> needs { Caller } {
+    let out = Lot.new<Option<Taken>>()
+    let texts = false
+    let nulls = false
+    for b in 0..s.blocks() {
+        texts = texts || (s.cols[column].ty is .String && s.column(b, column).heap.len() > 0)
+        nulls = nulls || s.column(b, column).valid.len() > 0
+    }
     let w = s.cols[column].ty.width()
     let tiles = d.tiles.len()
     let total = s.starts[s.blocks()]
@@ -120,6 +148,11 @@ priv fn take_worker<T: Cell + std.Copy + std.Storable>(s: Shelf, column: u64, d:
         // Most regions lie in one block of the shelf, or in two.
         let b = if (r << d.bits) < total { s.block(r << d.bits) } else { 0 }
         let end = std.num.min((r + 1) << d.bits, total)
+        for t in d.tiles {
+            let from = if r == 0 { 0 } else { t.ends[r - 1].to_u64() }
+            Caller.use(.Rows(t.rows.view_of()[from..t.ends[r].to_u64()]), .Soon)
+            if texts { Caller.use(.Rows(t.to.view_of()[from..t.ends[r].to_u64()]), .Soon) }
+        }
         for u in 0..tiles {
             let rows = d.tiles[u].rows.view_of()[(if r == 0 { 0 } else { d.tiles[u].ends[r - 1].to_u64() })..d.tiles[u].ends[r].to_u64()]
             let to = at[u].to_u64() * w
@@ -128,9 +161,53 @@ priv fn take_worker<T: Cell + std.Copy + std.Storable>(s: Shelf, column: u64, d:
             else if s.starts[b + 2] >= end { take_two<T>(s.column(b, column).data, s.column(b + 1, column).data, rows, s.starts[b], s.starts[b + 1], mut out) }
             else { take_apart<T>(s, column, rows, mut out) }
         }
-        out.put(q, r, .Ok(move xs))
+        let t = Taken { cells: move xs, heap: [], flags: if nulls { Vec.zeroed_u8(at[tiles].to_u64()) } else { [] } }
+        let fits = true
+        if texts || nulls {
+            if texts { t.heap.reserve_u8(std.num.min(text_bytes(t.cells), MAX_HEAP)) }
+            for u in 0..tiles {
+                let from = if r == 0 { 0 } else { d.tiles[u].ends[r - 1].to_u64() }
+                let rows = d.tiles[u].rows.view_of()[from..d.tiles[u].ends[r].to_u64()]
+                if nulls { take_flags(s, column, rows, b, mut t.flags.items.slice_mut(at[u].to_u64(), at[u].to_u64() + rows.len())) }
+                if texts { fits = fits && take_texts(s, column, rows, d.tiles[u].to.view_of()[from..from + rows.len()], u * TILE, b, at[u].to_u64(), mut t) }
+            }
+        }
+        scattered(.Bytes(t.cells))
+        scattered(.Bytes(t.heap))
+        scattered(.Bytes(t.flags))
+        out.put(q, r, .Ok(if fits { .Some(move t) } else { .None }))
     }
     out
+}
+/// Which of these rows aren't null. The first of them may be in block `b`, and none is before it.
+@inline(never)
+priv fn take_flags(s: Shelf, column: u64, rows: [u32], b: u64, mut out: [u8]) {
+    for i in 0..rows.len() {
+        let p = rows[i].to_u64()
+        let k = b
+        while s.starts[k + 1] <= p { k += 1 }
+        let v = s.column(k, column)
+        let bit = v.shift + p - s.starts[k]
+        out[i] = if v.valid.len() == 0 { 1 } else { (v.valid[bit >> 3] >> (bit & 7).to_u8()) & 1 }
+    }
+}
+/// Takes the texts behind the views of these rows, which begin at number `at` of the region's. Rows that are nowhere have none. Answers whether there was room.
+@inline(never)
+priv fn take_texts(s: Shelf, column: u64, rows: [u32], to: [u32], tile: u64, b: u64, at: u64, mut t: Taken) -> bool {
+    for i in 0..rows.len() {
+        let v = Cell.get<View>(t.cells, at + i)
+        if v.len() <= INLINE { continue }
+        let p = rows[i].to_u64()
+        if p == 0 && s.picks[tile + to[i].to_u64()] == NOWHERE || t.flags.len() > 0 && t.flags[at + i] == 0 {
+            Cell.set<View>(mut t.cells.view_of_mut(), at + i, NO_VIEW)
+            continue
+        }
+        if t.heap.len() + v.len() > MAX_HEAP { return false }
+        let k = b
+        while s.starts[k + 1] <= p { k += 1 }
+        Cell.set<View>(mut t.cells.view_of_mut(), at + i, View.keep(v, s.column(k, column).heap, mut t.heap))
+    }
+    true
 }
 @inline(never)
 @overflow(wrap)
@@ -151,40 +228,94 @@ priv fn take_apart<T: Cell + std.Copy>(s: Shelf, column: u64, rows: [u32], mut o
         Cell.set<T>(mut out, i, Cell.get<T>(s.column(b, column).data, p - s.starts[b]))
     }
 }
-priv fn put_worker<T: Cell + std.Copy>(s: Shelf, column: u64, n: u64, d: Deal, values: [Vec<u8>], q: Queue) -> Lot<Option<Column>> needs { Caller } {
+priv fn put_worker<T: Cell + std.Copy>(s: Shelf, column: u64, n: u64, d: Deal, values: [Taken], q: Queue) -> Lot<Option<Column>> needs { Caller } {
     let out = Lot.new<Option<Column>>()
     let places = Register.new()
-    while q.take() is .Some(u) { out.put(q, u, .Ok(put_block<T>(s, column, s.picks[u * BLOCK..std.num.min((u + 1) * BLOCK, n)], d, u, values, mut places))) }
+    while q.take() is .Some(u) {
+        let c = put_block<T>(s, column, s.picks[u * BLOCK..std.num.min((u + 1) * BLOCK, n)], d, u, values, mut places)
+        if c is .Some(x) { x.rest() }
+        out.put(q, u, .Ok(move c))
+    }
     out
 }
-priv fn put_block<T: Cell + std.Copy>(s: Shelf, column: u64, picks: [u32], d: Deal, u: u64, values: [Vec<u8>], mut places: Register) -> Option<Column> {
+priv fn put_block<T: Cell + std.Copy>(s: Shelf, column: u64, picks: [u32], d: Deal, u: u64, values: [Taken], mut places: Register) -> Option<Column> needs { Caller } {
     let c = Column.new(s.cols[column].ty)
     let n = picks.len()
     let w = c.ty.width()
     c.reserve(n)
-    for t in u * (BLOCK / TILE)..u * (BLOCK / TILE) + (n + TILE - 1) / TILE {
+    find_missing(picks, mut places)
+    let texts = false
+    for x in values { texts = texts || x.heap.len() > 0 }
+    let heap: Vec<u8> = []
+    let tiles = u * (BLOCK / TILE)..u * (BLOCK / TILE) + (n + TILE - 1) / TILE
+    if texts {
+        let long: u64 = 0
+        for t in tiles { for r in 0..d.regions { long += text_bytes(d.piece(values[r].cells, t, r, w)) } }
+        if long > MAX_HEAP { return .None }
+        heap.reserve_u8(long)
+    }
+    for t in tiles {
+        for r in 0..d.regions {
+            Caller.use(.Bytes(d.piece(values[r].cells, t, r, w)), .Soon)
+            if values[r].flags.len() > 0 { Caller.use(.Bytes(d.piece(values[r].flags, t, r, 1)), .Soon) }
+        }
         let bytes = d.tiles[t].to.len() * w
         let _ = c.data.write_zeroed_u8(bytes, |mut dst: [u8]| -> u64 {
             let from: u64 = 0
             for r in 0..d.regions {
                 let end = d.tiles[t].ends[r].to_u64()
-                let at = d.at[r * (d.tiles.len() + 1) + t].to_u64()
-                put_values<T>(values[r].view_of()[at * w..(at + end - from) * w], d.tiles[t].to.view_of()[from..end], mut dst)
+                let to = d.tiles[t].to.view_of()[from..end]
+                put_values<T>(d.piece(values[r].cells, t, r, w), to, mut dst)
+                if texts { put_texts(d.piece(values[r].cells, t, r, w), values[r].heap, to, mut heap, mut dst) }
+                if values[r].flags.len() > 0 { put_nulls(d.piece(values[r].flags, t, r, 1), to, (t - u * (BLOCK / TILE)) * TILE, n, mut places) }
                 from = end
             }
             bytes
         })
     }
-    find_missing(picks, mut places)
     flag_more(mut c, 0, n, places)
     c.rows = n
-    if c.ty is .String {
-        let cols: Vec<ColumnView> = [s.column(b, column) for b in 0..s.blocks()]
-        let valid: Vec<u64> = places.flags().to_vec()
-        if any_text(cols) && cols.len() > 1 { locate(s, picks, mut places) }
-        if !own_text(mut c, 0, cols, places.words.view_of()[0..if cols.len() > 1 && any_text(cols) { n } else { 0 }], picks, valid) { return .None }
-    }
+    c.heap = move heap
+    // Rows that are nowhere got the first one's value.
+    if c.ty is .String && places.nulls { for i in 0..n { if !has(places.valid, i) { Cell.set<View>(mut c.data.view_of_mut(), i, NO_VIEW) } } }
     .Some(move c)
+}
+/// What tile `t` has of a list for region `r`, which has `w` bytes for a value.
+fn Deal.piece(d: Deal, list: [u8], t: u64, r: u64, w: u64) -> [u8] from { list } {
+    let at = r * (d.tiles.len() + 1) + t
+    list[d.at[at].to_u64() * w..d.at[at + 1].to_u64() * w]
+}
+/// Copies the texts of these views, which are in one piece, and says in `out` where they are now.
+@inline(never)
+@overflow(wrap)
+priv fn put_texts(xs: [u8], from: [u8], to: [u32], mut heap: Vec<u8>, mut out: [u8]) {
+    let long = text_bytes(xs)
+    if long == 0 { return }
+    let first: Option<u64> = .None
+    let base = heap.len()
+    for i in 0..to.len() {
+        let v = Cell.get<View>(xs, i)
+        if v.len() <= INLINE { continue }
+        let start = first ?? v.at()
+        if first is .None { first = .Some(start) }
+        Cell.set<View>(mut out, to[i].to_u64(), v.moved(v.at() - start + base))
+    }
+    let start = first ?? 0
+    heap.push_bytes(from[start..start + long])
+}
+/// Clears the flags of the rows that are null, whose tile begins at row `tile` of the `n` that the block has.
+@inline(never)
+priv fn put_nulls(flags: [u8], to: [u32], tile: u64, n: u64, mut places: Register) {
+    for i in 0..to.len() {
+        if flags[i] != 0 { continue }
+        if !places.nulls {
+            grow(mut places.valid, words(n) + 1, 0)
+            for w in 0..words(n) { places.valid[w] = low_bits(n - w * 64) }
+            places.nulls = true
+        }
+        let k = tile + to[i].to_u64()
+        places.valid[k >> 6] &= ~(1u64 << (k & 63))
+    }
 }
 @inline(never)
 @overflow(wrap)

@@ -13,13 +13,17 @@ pyarrow, Polars and DuckDB)
 `scan_parquet` and `scan_csv` take a path, a path with wildcards (`"logs/**/*.parquet"`), for Parquet a folder, the bytes of a file, an open file, or a list of these. Many files are
 read one after another as if they were one, a piece at a time, and need the same columns.
 
+`scan_csv` infers the types from samples of the files. `schema_overrides={"zip": pl.String, "price": pl.Float64}` gives some columns their types instead, and then a value that
+isn't of the type is a `ParseError` with its file, row and column. Every type but `Duration` can be read. A date is `2024-01-02`; a time is `2024-01-02 03:04:05.000000`, with a space
+or a `T`, and may stop after the minutes or be the date alone. In a `Datetime` in UTC it ends in `Z` or an offset such as `+00:00`, and in one without a zone it doesn't.
+
 Folders such as `sales/year=2026/month=1` become the columns `year` and `month` of `scan_parquet("sales")`, and a filter on them leaves files out without opening them. `explain()` shows it: `4 of 84 files`. `hive_schema={"month": pl.String}` sets types that would be inferred, and `hive_partitioning=True` does the
 same for a path with wildcards, a file or a list. There is no function that writes such folders: write a file for each key, as [here](start.md#folders-that-name-columns).
 
 **Expressions** `col` (also `col.name`) `lit` `when` `len` `concat` `coalesce`, `sum` `mean` `min` `max` of one column name, operators, and `not_` `alias` `cast` `sum` `mean` `min` `max` `count` `n_unique` `unique` `filter` (inside an aggregate) `std` `var` `median` `quantile` `first`
 `last` `is_null` `is_not_null` `is_nan` `is_in` `is_between` `fill_null` `fill_nan` `abs` `round` `clip` `over` `shift` `diff` `pct_change` `forward_fill` `backward_fill` `cum_sum` `cum_min` `cum_max` `cum_count` `rolling_sum` `rolling_mean` `rolling_min` `rolling_max` `rank`
 
-**Text** `str.` `contains` `starts_with` `ends_with` `replace` `replace_all` `slice` `to_lowercase` `to_uppercase` `strip_chars` `len_chars` `to_date`
+**Text** `str.` `contains` `starts_with` `ends_with` `replace` `replace_all` `slice` `to_lowercase` `to_uppercase` `strip_chars` `len_chars` `to_date` `to_datetime`
 
 **Time** `dt.` `year` `month` `day` `hour` `weekday` `truncate`
 
@@ -76,7 +80,8 @@ platelet.TypeMismatchError: cannot compare Int64 column "riders" with String "2"
 
 ## Memory
 
-A query that needs more memory than there is gets the whole process killed. With a limit it stops with an error that you can catch:
+A query may need more memory than there is. Files are read in pieces, and what a sort, a join, a group-by or a window has to hold goes to disk when it doesn't fit. The result is the same, and only takes longer. That begins when 70% of the
+memory of the machine, or of its container, is in use. To leave more for others, set a limit:
 
 ```python
 pl.set_memory_limit(2_000_000_000)  # bytes; None for no limit
@@ -86,9 +91,18 @@ except pl.MemoryLimitError:
     ...
 ```
 
-The limit counts what queries work on and every frame that is alive, but not data that a frame shares with NumPy or Arrow. The environment variable
-`PLATELET_MEMORY_LIMIT` sets it too. Memory that a query has freed stays with the process for the next one, and goes back to the system after a second
+Queries then begin to write to disk at three quarters of the limit. `MemoryLimitError` means that this wasn't enough: the disk is full, or a single step needs more at one moment. The process goes on after it. With `spill=False` nothing
+is ever written, and a query that needs more than the limit always stops with that error.
+
+The files are where temporary files are, or in the folder that you name with `spill="/data/tmp"`. That should be a disk, and a fast one: on many Linux machines `/tmp` is memory, and platelet then uses `/var/tmp`. They have no names, are gone when
+the process ends in any way, and aren't encrypted. They may need several times the size of the input, since that is compressed.
+
+A result from `collect()` is in memory too. If it may be large, end with `write_parquet`.
+
+The limit counts what queries work on and every frame that is alive, but not data that a frame shares with NumPy or Arrow. The environment variables
+`PLATELET_MEMORY_LIMIT` and `PLATELET_SPILL`, a folder or `off`, set the two too. Memory that a query has freed stays with the process for the next one, and goes back to the system after a second
 without a query.
+
 A table held between steps can have at most 4,294,967,294 rows; a query that would need more stops with `UnsupportedError`.
 
 ## Differences from Polars
@@ -105,13 +119,11 @@ Where platelet gives another answer than Polars 2.2.0, it is on purpose:
 
 [tests/divergences.py](../tests/divergences.py) has the whole list with the reasons.
 
-Data contracts (`Contract`, `check`, `split` and `nullable`) are platelet's own. Polars has nothing like them.
+Data contracts (`Contract`, `check`, `split` and `nullable`) are platelet's own. Polars has nothing like them. Called right on `scan_csv`, they read the declared columns by their types, and a value that doesn't fit [rejects its row](contracts.md#csv-files).
 
 ## Not there yet
 
 - Windows, Intel Macs and Linux with musl.
-- Spilling to disk. Joins, sorts, `unique`, `tail`, windows, medians and group-bys with very many groups hold their rows in memory, and so does `concat` when another step follows it. `explain()` says which steps do. Polars
-  spills, so use it for those when the data is larger than memory.
 - Lists, structs, `Decimal` and `Categorical`. A Parquet file may have such columns as long as the query doesn't touch them.
 - `filter` of an expression outside an aggregate, and `first()` or `last()` of one.
 - `over()` inside `over()`, and joins on conditions other than equality.

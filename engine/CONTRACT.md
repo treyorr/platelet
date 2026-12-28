@@ -74,6 +74,10 @@ linear struct Closed { file: NewFile, done: Result<(), Error> }                 
 settle(move files: Vec<Closed>, move bad: Option<Error>) needs F !              places all, the last one first, or drops all if anything failed
 push_float(mut to: Bytes, x, small: bool, mut raw: str)                         as Polars writes numbers; small: a Float32
 civil(day: i64) -> (i64, u64, u64)                      year, month, day of days from 1970
+day_of(y, m, d) -> i64   month_days(y, m) -> i64        the other way, and how long a month is
+iso_date(t: [u8]) -> Option<i64>                        a date as `push_date` writes it
+iso_time(t: [u8]) -> Option<Moment>                     ISO 8601. Moment { us, zoned, offset }: as shown, and how far ahead of UTC it says it is
+fraction(t: [u8], at) -> Option<(i64, u64)>             up to nine digits of a second, as microseconds, and where they end
 push_date(mut to: Bytes, day: i64)                     2024-01-02
 push_time(mut to: Bytes, us: i64, between: u8)         with 03:04:05.000000 after `between`
 cell_size(ty: Type) -> u64                              a cell of text for `spell`
@@ -107,8 +111,18 @@ cut(groups: [u64], edges: [Vec<u64>], most: u64) -> Vec<Unit>                   
 even_edges(rows, most) -> Vec<u64>                      every `most` rows
 
 struct Seed { a, b }   Seed.of(raw: u64) -> Seed        for hashes of user data; .key() -> std.crypto.SipKey for std.SecureMap
-shareable service Caller { seed() -> Seed  stopped() -> bool  listens() -> bool  clock() -> u64  peak() -> u64 }
-                                                        ask stopped() before every batch: Ctrl-C, the memory limit; peak: most bytes in use since last asked
+shareable service Caller { seed() -> Seed  stopped() -> bool  listens() -> bool  clock() -> u64  peak() -> u64
+                           budget() -> u64  room() -> u64  spilled() -> u64  use(b: Buffer, how: Use) }
+                                                        ask stopped() before every batch: Ctrl-C, the memory limit; peak: most bytes in use since last asked;
+                                                        budget: how many should be in use at most; room: how many something may have that is read in no order;
+                                                        spilled: how many went to disk since last asked
+enum Buffer { Bytes([u8]), Rows([u32]), Words([u64]), Views([View]) }           a whole list, except for Soon
+enum Use { Rests, Wakes, Apart, Soon }                  nobody writes to it any more; somebody will after all; it is read in pieces; this part of one is next
+rest(b: Buffer) needs C                                 what a worker hands over must rest, or it can never go to disk. Writing to it after that is lost:
+                                                        a build with PLATELET_STRICT_REST=1 traps
+scattered(b: Buffer) needs C                            rests, and is read in pieces
+Column.rest(c)   Block.rest(b)   needs C                all of its lists
+hands(bytes) -> u64 needs T, C                          how many workers may run that need so many bytes each. Queue.width_for(q, bytes) is the same for a queue
 layer Alone(raw)                                        a Caller for tests
 struct Queue                                             numbers for workers
 Queue.of(n) -> Queue   .grab() -> Option<u64> needs C   .over() -> bool needs C   .take() -> Option<u64> needs C   .width() -> u64 needs T
@@ -120,10 +134,11 @@ trait Sink<W, P> {                                      W: what a worker reuses.
     open(s, mut w, unit: u64)
     take(s, mut w, lanes: [Lane], n, expected) !        n > 0 rows count in each lane; expected: a guess for the whole unit
     close(s, mut w) -> P !                              the unit ends
+    finished(s, p: P, tell: (Buffer) -> ())             names the lists of what `close` made, which then rest
     rest(s, mut w) -> Option<P>                         default .None; what a worker kept once it gets no more units
 }
 struct Keep { types: Vec<Type>, most: u64 }             implements Sink<KeepWorker, Vec<Block>>: a frame, in blocks of at most so many rows
-struct Fork<S> { good: S, bad: Vec<S>, reasons, rules, errors }                  implements Sink<ForkWorker<W>, Forked<P>> for any sink S
+struct Fork<S> { good: S, bad: Vec<S>, width, rules, errors }                    implements Sink<ForkWorker<W>, Forked<P>> for any sink S
                                                         lanes: those for `good`, `reasons` more for `bad`, then the rules, which are Booleans.
                                                         A row that breaks one of the first `errors` rules goes to `bad`
 Fork.none<S>(move good: S) -> Fork<S>                   no rules, and all rows to one sink
@@ -173,6 +188,7 @@ struct Spot { shelf, column }                           one for each lane
 TableScan.save(s, lanes: [u64], rows) -> Option<Vec<Block>> needs T, C !         the first rows of these lanes, without batches; nothing if a
                                                         block would get more than MAX_HEAP of text, which Keep splits
 locate(s: Shelf, picks: [u32], mut r: Register)         picks rows of a shelf into r
+find(s: Shelf, rows: [u32], mut r: Register)            the same for rows of what the shelf shows, so through its picks
 fetch(s: Shelf, column, from: Register, mut r: Register)                gathers one column of the picked rows
 fetched(s: Shelf, column, r: Register) -> Lane from { s, r }            what fetch made, as a lane
 ```
@@ -206,7 +222,11 @@ Press.finish(move d, s: Write, failed: bool) -> base.Closed needs F
 struct Options { separator: str, has_header: bool, nulls: Vec<str> }             separator: one byte, no quote or newline
 struct Scan                                              opaque
 Scan.open(src: base.Source, path: [u8], o: Options) -> Scan needs F, C !        infers the types from samples
-Scan.project(mut s, columns: [u64])                     nothing to skip rows by
+Scan.project(mut s, columns: [u64], valued: [bool])     nothing to skip rows by
+declare(mut files: Vec<Scan>, types: [Field]) needs C ! the types of these columns, in place of inferred ones
+copy_texts(mut files: Vec<Scan>, judged: [Field], mark: str) needs C
+                                                        appends the text of these columns as `{mark}t0`, ..; a value of one of
+                                                        them that doesn't fit its type is then null and not an error
 Scan.fields(s) -> Vec<Field>   Scan.units(s) -> u64   Scan.rows(s, unit) -> u64
 agree(mut files: Vec<Scan>, to: [Vec<u64>])             gives files the same columns as the first
 struct Cursor                                            opaque; Cursor as above, but next/load take only c, s, src (and i); lane is from { c }
@@ -243,11 +263,10 @@ struct Hashing { to: Group<u64>, keys: u64 }            implements Sink<HashingW
 struct Alike { a: u32, b: u32 }                         two rows with the same hash
 struct Same {}                                          implements Sink<SameWorker, bool>: the first half of the lanes equals the second
 seem_repeated<K: Key + Copy + Storable>(sides: [Held<K>]) -> bool needs C
-unify_floats(mut stacks: Vec<Stack>) needs T
 different(g: Grouping, stacks: [Stack], numbers: [u32]) -> Vec<Block> needs T, C !
 
 struct By { ty: Type, down: bool, last: bool }          last: nulls go last
-struct Pile { by: Vec<By> }                             implements Sink<PileWorker, Vec<Stack>>: the keys of a sort, one lane each. More lanes stay as they are
+struct Pile { by: Vec<By>, different: bool }            implements Sink<PileWorker, Vec<Stack>>: the keys of a sort, one lane each. More lanes stay as they are
 struct Stack                                            opaque; sorted keys of a unit
 struct Carried { ty: Type, lane: u64 }                  a lane that moves with the keys
 order(by: [By], stacks: [Stack], carried: [Carried], wanted: bool) -> Order needs T, C !   the rows in order, for a shelf to pick; lanes after the keys move along
@@ -269,6 +288,7 @@ struct Grouping { ids: [u32], starts: [u32], rows: u64 }                       w
 
 struct Front { by: By, only: bool, most: u64, bound: u64 }                     implements Sink<FrontWorker, Ahead>: rows among the first `most` of a sort
 struct Ahead { rows: Vec<u32>, best: Vec<u64> }
+mark_ahead(lane, by: By, bound, n, mut w: Seeker, mut out: Vec<u64>)      which rows of a batch come no later than bound
 struct Middle { low: u64, high: u64 }                   implements Sink<ZoneWorker, Zones>: how many quantiles are below, at and between two words
 struct Zones                                            opaque
 Zones.join(move parts: Vec<Zones>, low, high) -> Zones   .count(z) -> u64   .at(z, rank) -> Option<u64>   .between(z, q, from, to) -> Option<u64>
@@ -288,12 +308,16 @@ Hold<K> implements Sink<HoldWorker<K>, Held<K>>         one side's keys, a lane 
 struct Held<K>                                          opaque
 const TOP = 9223372036854775808
 struct Lookup<K>                                        opaque; an index
-lookup<K: Key + Copy + Storable>(s: Hold<K>, move sides: Vec<Held<K>>, asks: u64) -> Lookup<K> needs T, C !   answers how many rows, or asks for a mark bitmap
-Lookup.once<K>(ix) -> bool   .density<K>(ix) -> f64   .only_marks<K>(ix) -> bool
+lookup<K: Key + Copy + Storable>(s: Hold<K>, move sides: Vec<Held<K>>, asks: u64, most: u64) -> Lookup<K> needs T, C !
+                                                        asks: how many keys will be looked up. An index of more than `most` bytes isn't made, and `is_far`
+parted<K: Key + Copy + Storable>(s: Hold<K>, how, move right: Vec<Held<K>>, move left: Vec<Held<K>>) -> (Pairs, bool) needs T, C !
+                                                        the pairs without an index of everything, and whether no key on the right has two rows
+Lookup.once<K>(ix) -> bool   .is_far<K>(ix) -> bool   .density<K>(ix) -> f64   .only_marks<K>(ix) -> bool
 struct Seeker { loaded, hits }                          private scratch
 Seeker.new() -> Seeker
 seek_rows<K: Key + Copy>(ix, types, nulls_equal, lanes, n, mut w: Seeker, mut out: Vec<u32>)
 mark_rows<K: Key + Copy>(ix, types, nulls_equal, lanes, n, mut w: Seeker, mut out: Vec<u64>)
+seek_fused(ix: Lookup<u64>, ranges: [(u64, u64)], lanes, n, mut w: Seeker, mut out: Vec<u32>)              several integers that the index has as one; ranges: the least and the span of each
 struct Spans { signed: Vec<bool> }                      implements Sink<HoldWorker<u64>, Vec<(u64, u64)>>
 enum How { Inner, Left, Full, Semi, Anti }
 struct Probe<K> { types: Vec<Type>, nulls_equal: bool, how: How, index: [Lookup<K>] }   implements Sink<ProbeWorker, Met>: the other side
@@ -323,9 +347,9 @@ enum Within { Chain(Vec<Vec<u8>>), Regex(regex.Matcher) }                     ma
 enum Pattern { Plain(Vec<u8>), Regex(regex.Matcher) }   made by Pattern.of(text, literal, with)
 Set { words, views, heap }   Set.of_text(texts: [str]) -> Set
 Part { Year Month Day Hour Weekday }   Every { months, us, base }
-Every.of(text) -> Every !   date_format(format) -> Vec<u8> !   Pattern.of(text, literal: bool, with: str) -> Pattern !   Within.of(text, literal: bool) -> Within !
+Every.of(text) -> Every !   date_format(format, times: bool) -> Vec<u8> !   Pattern.of(text, literal: bool, with: str) -> Pattern !   Within.of(text, literal: bool) -> Within !
 can_convert(from: Type, to: Type) -> bool   limits(ty: Type) -> (u64, u64)       which casts there are; the least and greatest integer
-shown(ty: Type, x: u64) -> str                          a value as a cast to String writes it
+write_value(ty: Type, zoned: bool, x: u64, mut t: str)                          a value as a cast to String writes it
 const DAY = 86400000000
 ```
 
@@ -392,10 +416,12 @@ What Python writes and `exec/functions.blood` answers. Arguments are nodes; what
 `x..` repeats. A name that isn't built yet fails with `UnsupportedError`.
 
 ```
-sources   scan_parquet(files..; schema, told)   frame(; handle)   scan_csv(files..; separator, has_header, null_texts.., schema, told)
+sources   scan_parquet(files..; schema, told)   frame(; handle)
+          scan_csv(files..; separator, has_header, types, judged, mark, null_texts.., schema, told)
           shared(; place, schema)                       internal, written by shared.blood
           a file is a path as Bytes, or the handle of a frame of one UInt8 column that has its bytes.
           schema is Bytes; told is the handle of a frame with a row for each file, whose columns the scan has too.
+          types: a schema of the columns whose types aren't to be inferred. judged, mark: the columns for `copy_texts`, and the names of their texts.
           Returned frame handles come from `frames(plan)`.
 
 steps     filter(predicate..)                 select(expr..)                 with_columns(expr..)
@@ -410,9 +436,11 @@ steps     filter(predicate..)                 select(expr..)                 wit
           share(; place)                        internal, written by shared.blood
           write_parquet(; path, compression)                                 the last step, and only in collect does it write;
           write_csv(; path, separator, include_header)                       the frame that comes back has no rows
-          split(rule column.., errors column, warnings column; error count)
-                                              also the last step: the good rows, then the bad ones. The first rules are errors
-          write_parquet and write_csv take the same columns, and as more options the path for bad rows and the number of errors
+          split(rule column.., errors column, warnings column, (column, its text)..; error count, pair count)
+                                              also the last step: the good rows, then the bad ones, with all columns of both: the good ones have null
+                                              reasons and texts, the bad ones null in place of each column that has a text. The first rules are errors
+          write_parquet and write_csv take the same columns, and as more options the path for bad rows, the number of errors and the number of pairs.
+                                              The bad rows have each text in place of its column
 
 naming    alias(x; name)
 rules     broken(rule..; name..)               the names of the rules that are false, with "; " in between, or null
@@ -430,7 +458,7 @@ window    over(x, key.., order..; how many order, descending, nulls last)   shif
 text      str.contains(x; pattern, literal)   str.starts_with str.ends_with (x; text)
           str.replace str.replace_all (x; pattern, value, literal)   str.slice(x; offset, length or null)
           str.to_lowercase str.to_uppercase str.len_chars (x)   str.strip_chars(x; characters or null)
-          str.to_date(x; format or null)
+          str.to_date str.to_datetime (x; format or null, strict)
 time      dt.year dt.month dt.day dt.hour dt.weekday (x)   dt.truncate(x; every)
 ```
 

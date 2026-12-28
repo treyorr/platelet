@@ -28,7 +28,7 @@ SURFACE = {
         is_in is_between fill_null fill_nan abs round clip over shift diff pct_change forward_fill backward_fill cum_sum cum_min cum_max cum_count
         rolling_sum rolling_mean rolling_min rolling_max rank str dt""",
     "group_by": "agg len",
-    "str": "contains starts_with ends_with replace slice to_lowercase to_uppercase strip_chars len_chars to_date",
+    "str": "contains starts_with ends_with replace slice to_lowercase to_uppercase strip_chars len_chars to_date to_datetime",
     "dt": "year month day hour weekday truncate",
 }
 OWNERS = {

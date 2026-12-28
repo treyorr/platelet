@@ -61,6 +61,11 @@ because expressions say the same. The decisions:
 - Every rule has a name, which is what people read in the results. Names that are made from the code change with it, and then nothing in last month's file matches.
 - A wrong contract fails where it is made: rules may use declared columns only, and are checked against the declared types. A frame without a column, or with one of another type, fails when it is checked, before
   any data is read, with everything that is wrong. More columns than declared are fine, and nothing is cast.
+- The exception is a frame that is a `scan_csv` and nothing else. A CSV file holds text, so the types that the frame has are a guess from samples, and one `N/A` in a price would stop the job or make the
+  column text. There the contract is the truth: its columns are read by its types, and a value that doesn't fit rejects its row, under a rule `<column> must be <Type>`. That row breaks no other rule on
+  account of the value. The rejected rows keep these columns as text, as in the file, so their types are the same every day. A frame with other steps is judged by the types that it has, since an earlier
+  step may already have used the guessed ones.
+- `counts` lists the type rules only where a value can break them, on CSV: a rule in there means that rows were judged by it. Their names are taken in every contract, so that it is the same contract on both.
 - Every row is on one side. DQX gives rows with warnings to both, so nobody can add the parts up again. Good rows are exactly the input's columns, ready for the next table, and warnings are counted.
 - The reasons are one text with the names of the rules, or null. We have no lists, and text can be searched and written to CSV.
 - `split` returns both halves and the counts from one run. Two lazy frames would read the data twice, since each is a plan of its own. Paths take the place of memory in the same method, and their ending says the format.
@@ -92,7 +97,7 @@ alias cast  filter unique  sum mean min max count len n_unique std var median qu
 is_null is_not_null is_nan is_in is_between fill_null fill_nan abs round clip
 over shift diff pct_change forward_fill backward_fill cum_sum cum_min cum_max cum_count rank
 rolling_sum rolling_mean rolling_min rolling_max
-str: contains starts_with ends_with replace replace_all slice to_lowercase to_uppercase strip_chars len_chars to_date
+str: contains starts_with ends_with replace replace_all slice to_lowercase to_uppercase strip_chars len_chars to_date to_datetime
 dt:  year month day hour weekday truncate
 ```
 
@@ -145,6 +150,8 @@ is a column name, keyword arguments included: `select(total="revenue")` renames.
 - Timestamps in milliseconds are read as microseconds. Nanoseconds are too if nothing is lost, and raise `CastError` otherwise.
 - CSV values with leading zeros are text.
 - CSV integers beyond `Int64` are inferred as `UInt64` if they fit, else String.
+- `str.to_date` and `str.to_datetime` take `strict=False`, which makes a value that they can't read null. Without a format, `to_datetime` reads the ISO forms of
+  `schema_overrides` (section 8) and no zone. Its format letters are chrono's: `%f` is nanoseconds, `%.f` a fraction with its point; microseconds are kept.
 - `str.contains` and `str.replace` take a regular expression, or plain text with `literal=True`.
 - The mean and median of a Date, Datetime or Duration are exact, rounded down to a microsecond.
 
@@ -348,7 +355,8 @@ Whether picks are far apart is seen from a sample of them.
 those that can be null without a null in their columns in a `coalesce`. `broken` looks at 64 rows at a time, so
 rows that break nothing cost a few operations on bitmaps for each rule, and it keeps the texts of up to 64 sets of broken rules, since rows tend to break the same ones. `split` ends
 the plan with a step that gets the rules as Boolean columns, and hands every batch to a fork: a sink made of two of the same kind. It counts, and passes each half on as the same lanes with
-another selection, so no value is copied to divide a batch, and a batch without bad rows goes on untouched. The sinks behind it are the ones that `collect`, `write_parquet` and `write_csv` use. Rules and reasons
+another selection, so no value is copied to divide a batch, and a batch without bad rows goes on untouched. Each side has lanes of its own: for a contract on CSV, the good rows get the parsed columns and the bad ones their text, which the scan reads
+beside them in the same pass, as views into the file. The sinks behind it are the ones that `collect`, `write_parquet` and `write_csv` use. Rules and reasons
 are operations of the program like any others, so what a rule and a later column have in common is computed once.
 
 A sink is a trait. A source can't be one, because Blood's traits are pure and a source reads files. So every source has
@@ -488,7 +496,7 @@ Sums of integers are 128 bits wide, so only a result can overflow. As long as a 
 unit, and it adds with those.
 
 **Keys from a joined table** repeat with its rows. A group-by over a join finds the same customer's name, address and nation again for each of their orders.
-If several keys come from one side of a join, or one that is a text, the rows that the join named are grouped first, each once. That gives every row of
+If several keys come from one side of a join, or one that is a text, the rows that the join named are grouped first, each once. If the larger side streams, nobody knows yet which rows those will be, so all of the smaller side are. That gives every row of
 the side a number, which takes the place of those keys. The result picks the keys from the side by a row of each number, so no text is copied either. It is done
 from 65,536 rows on, if the join named each row twice on the mean, or eight times below 1,048,576 rows. Floats are left out because zeros of both signs are one
 key and the group shows the first of its rows. So are left joins with rows that found nothing.
@@ -522,6 +530,8 @@ piece, it goes down a tree instead.
 If only the first rows are asked for, up to 16,384 and a sixty-fourth of all, only rows that may be among them are sorted (`engine/rows/front.blood`). So many rows of a sample
 taken over the whole input give a bound to begin with, and each worker lowers its own as it finds better rows. Only the first key is looked at; ties stay in, unless there is
 no other key and enough rows come before. The bound changes how many rows are sorted, and never which come out.
+If the rows are still to be read, a few runs of units from the beginning, the end and in between give the bound, which becomes a test of the scan. So `sort(..).head(10)` of a file reads
+the key twice in a few places, and holds next to nothing.
 
 **Windows.** `over` moves inwards to the aggregates and windows it is around. The rows are numbered by group, in the order in which
 groups first appear; windows with the same keys share the numbers. An aggregate over groups is a group-by whose result is not copied to
@@ -576,7 +586,18 @@ frame that it is from. If that frame is still to be read and has at least eight 
 first. If it has lost a fifth of its rows, its keys become a test of the frame. The later join still runs. The rows left out are those that
 it would have dropped, so nothing in the result changes. A window, a slice, `validate` or a full join in between ends the search.
 
-What comes out is a list of row numbers for each side, and no column is touched until a step reads it. A left join in which every row finds
+**Only the smaller side is held** (`engine/exec/attach.blood`). If the side that seems smaller has no key twice, each row of the other one meets one row at most. The join is then
+two more operations of the scan: one finds the row of the index, which is a test if the join is an inner one, and the other reads a column there. The larger side is never held, and
+several joins, the filters behind them and a group-by run in one pass. A join of 60 million rows with 100,000 takes 94 MiB instead of 2,918. The order is that of the larger side,
+so a left frame that is the smaller one takes part only if nobody sees the order. If the keys turn out to repeat, or the join is a full one or asks for unique keys on the left, both
+sides are held as described above. Several integer keys are one number here too, by the ranges of the held side alone: a key outside of them has no row.
+
+If a later step has to hold the rows, columns of the smaller side stay where they are, and a list of row numbers is kept for them, unless there is just one of fixed width.
+
+**Tables are freed when no later step reads them.** After each step, what the plan has made since it began is looked through: tables, row lists and indexes that neither the rows of
+that step nor those kept for a later one point to are empty from then on, and their numbers stay.
+
+What a join of two held sides leaves is a list of row numbers for each, and no column is touched until a step reads it. A left join in which every row finds
 at most one has no list for the left. The lists' length is counted before they are allocated, so a join with more rows
 than a `u32` can number fails with `UnsupportedError` at once. When joins follow each other, the lists of the earlier ones are
 rewritten through the new ones, in parallel pieces of 65,536 rows.
@@ -585,9 +606,32 @@ rewritten through the new ones, in parallel pieces of 65,536 rows.
 is read from the large side is read from all over it. If a `group_by` without `first` or `last` follows, and then a `sort` by all of its keys, no one can tell in which order the rows came, and
 the pairs stay as the large side has them. The same goes for a `select` of such aggregates. Only the last bits of a float sum may tell the two orders apart, and which one it is depends on the plan and never on the threads.
 
-**Out of core.** Scans, filters, projections and low-cardinality aggregates run in memory that doesn't grow with
-the input. High-cardinality group-by, join builds and sort hold their data, and `explain()` says so. We
-don't spill to disk yet; Polars does.
+**Out of core.** Scans, filters, projections, low-cardinality aggregates and the larger side of most joins run in memory that doesn't grow with
+the input. High-cardinality group-bys, join builds, windows and sorts hold their data, and `explain()` says so. What of that doesn't fit goes to disk.
+
+No operator has a second version for this. Everything large that a query holds is a finished list that nobody writes to again, and the operators say so (`base.rest`). Once three quarters of the limit
+are in use, or 70% of the memory of the machine or its container if there is none, `memory.c` writes the oldest of these blocks to a file and maps the file in their place, at the same address. Whoever
+reads them later doesn't know. The kernel reads pages back when they are touched and drops them when it needs the memory, so what is needed again soon mostly stays. If there is nothing left to write, new blocks from 1 MB on are
+pages of files from the start. The alternative was an external sort, a grace join and a partitioned group-by with formats of their own, each of which gives results in another order or needs work to
+give them in the same one. Here a result is the same, bit for bit, at any limit, and the tests run the whole suite with a budget of one byte.
+
+What this can't do by itself is to read in a good order: a page for each value that is needed turns 60M rows into hundreds of gigabytes of reads. So four places ask whether what they read would outgrow half of the
+budget (`Caller.room`), and then read it by region:
+
+- Rows that are picked from a table are sorted by the region of the table that they are in, as is done for the caches anyway. That now goes for texts and nulls too, and is done before a pipeline would read them.
+- A group-by makes fewer and larger partitions, so that a partition's part of a run is many pages and not a piece of one, and puts the texts of the keys in the order of the partitions.
+- A join whose index is too large deals the keys of both sides to shards by their hash, and makes the index of one shard at a time (`rows/parted.blood`). The answers go back to the rows that asked, so the pairs are in the same order.
+- Columns that a join would look up all over a table become row numbers first, and are then picked as above.
+
+The kernel is told which pieces come next, and fewer workers run if each of them needs a large part of the memory.
+
+In a container with 1 GB and no swap, with 60M rows of 4 columns (1.8 GB of Parquet, a third of it text), each query to a file: a sort takes 22 to 24 s, a group-by with 30M groups 6 to 17 s, and a join with 30M rows 21 to 33 s, or
+25 s if its keys are spread so far that the index doesn't fit. The disk was that of a virtual machine, whose speed varied by six times, so these are ranges. Polars 2.2.0 was killed on all three with its defaults, and with only
+`POLARS_OVERRIDE_TOTAL_MEMORY_MB=1024`. With that at 700 and `POLARS_OOC_MEMORY_BUDGET_MB=500`, found by trying, it is faster where it finishes: the sort took 13 s and the group-by 9 s. The join was killed there too.
+Without a limit in reach nothing changes: the core benchmarks take 1.00 times as long as before.
+
+There are eight files, because Linux lets one thread at a time write to one. They are written past the page cache there if the memory itself is the limit: a page that waits to be written is memory that nobody can take. The
+files have no names, so nothing is left behind however the process ends. They aren't encrypted.
 
 **The memory limit.** `set_memory_limit` is for a process that must survive a query that is too large. `memory.c` knows the bytes of all large buffers in use.
 Workers compare them with the limit where they ask about Ctrl-C, before each batch, and a query that is over unwinds in the same way, with a
@@ -597,7 +641,7 @@ whole, but their pages only become memory when a batch writes to them, so a quer
 
 The limit is for the process and not for a query, because the memory that kills a process is all of it. Frames that are alive count. If several
 queries run when it is exceeded, only the one that notices first gives up; the others go on with what it frees. Memory kept for the next query makes
-way for the limit too. Not counted are blocks below 128 KiB, of which a query on 10 threads may have 200 MB, and what others allocated, like
+way for the limit too, and so does what can go to disk: a query fails only if the disk is full, if it may not write there, or if what it works on at one moment is too large. Not counted are blocks below 128 KiB, of which a query on 10 threads may have 200 MB, and what others allocated, like
 the arrays of NumPy that a frame shares. Counting the process as the system does would include these, but that is slower to ask and would stop queries for
 what other libraries do. A sanitized build has no limit.
 
@@ -622,7 +666,11 @@ A query may ask of a column only which rows are null, as `is_not_null()` does an
 pages aren't read. A program knows for each lane whether anyone looks at its values (`Stage.valued`), and `Scan.whole` holds the chunks that can be left out. If only the sink does (`Stage.read` is
 false), an operation takes the nulls alone and the sink gets the lane as it came: decoding every declared column for its nulls took as much time as the rules themselves.
 
-**CSV.** Types are inferred from 100 rows at the beginning and at eight more places. Values with leading zeros, such as
+**CSV.** Types are inferred from 100 rows at the beginning and at eight more places. `schema_overrides`, as in Polars, gives some columns their types instead; a
+value that isn't of the type is an error, as below. It reads every type but `Duration`, which has no form in CSV. Dates and times are read only as `write_csv` writes them
+and ISO 8601 has them (`base/iso.blood`): a date is `2024-01-02`, and a time may stop after the minutes, have up to nine digits of a second, of which microseconds
+are kept, or be the date alone. A time in UTC has to say its offset and one without a zone must not, since either guess reads one moment as another. Every reader of
+a type, whoever asked for it, is the same one (`csv/values.blood`), so `007` is no number. Values with leading zeros, such as
 `01234`, stay String, and one that turns up in a column of numbers after all is an error, as is any other value that isn't of
 the column's type. If the first rows hold text of several lines, only they are looked at, since a sample from within such a
 text could pass for rows.

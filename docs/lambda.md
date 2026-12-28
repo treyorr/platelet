@@ -106,8 +106,8 @@ def daily(event, context):
 
 The files must have the same columns. If no object matches the prefix, the scan raises `FileNotFoundError`.
 
-`/tmp` holds 512 MB by default, and can be set up to 10,240 MB. Joins, sorts and group-bys with very many groups hold their rows in memory, and
-platelet doesn't spill to disk. `explain()` says which steps hold rows.
+`/tmp` holds 512 MB by default, and can be set up to 10,240 MB. The files that you download need room there, and so does what a query
+can't hold in memory: sorts, joins and group-bys with very many groups write that to `/tmp`. It may be several times the size of the Parquet files. `explain()` says what each step holds.
 
 ## Memory and CPU
 
@@ -116,8 +116,8 @@ given, so more memory can also make a query faster. Memory can be set from 128 M
 with what the query needs. Measure with your own data.
 
 When a function runs out of memory, Lambda stops it without a Python error. To get one, set a limit below the function's memory. For 2,048 MB, set the
-environment variable `PLATELET_MEMORY_LIMIT` to `1600000000`. A query that needs more then raises `pl.MemoryLimitError`, and the next event finds a
-process that still works.
+environment variable `PLATELET_MEMORY_LIMIT` to `1600000000`. Queries then write to `/tmp` what doesn't fit. One that still needs more raises
+`pl.MemoryLimitError`, and the next event finds a process that still works.
 
 ## Errors
 
