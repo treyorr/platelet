@@ -86,7 +86,7 @@ print(counts["rejected"], counts["errors"], counts["warnings"])
 ## Rules
 
 - There is one frame class, `pl.DataFrame`, and it is always lazy. `read_parquet` and `scan_parquet` are the same function, and `lazy()` does nothing.
-- Names and types are checked when a method is called. The work happens in `collect()`, `rows()`, `to_dict()`, `item()`, `height` and the `write_` methods.
+- Names and types are checked when a method is called. The work happens in `collect()`, `rows()`, `to_dict()`, `to_dicts()`, `item()`, `height`, `shape` and the `write_` methods.
 - Call `collect()` once and keep the result if you use it more than once. A frame that isn't collected runs its query each time.
 - For files, start with `scan_parquet` or `scan_csv` and filter early. Only the columns and row groups that are needed get read.
 - For folders such as `sales/year=2026/month=1`, scan the outermost one: `pl.scan_parquet("sales")`. `year` and `month` are columns, and a filter on them leaves files out unopened. `explain()` shows how many are read. With wildcards or a list of files, add `hive_partitioning=True`. A key that should stay text, such as `zip=01234`, needs `hive_schema={"zip": pl.String}`.
@@ -114,8 +114,8 @@ These are in Polars but not in Platelet:
 | Polars | Platelet |
 |---|---|
 | `df["a"]`, `pl.Series` | `df.select("a").to_dict()["a"]` |
-| `df.to_dicts()`, `df.iter_rows()` | `df.rows(named=True)`, `df.rows()` |
-| `df.shape`, `df.width` | `df.height`, `len(df.columns)` |
+| `df.iter_rows()` | `df.rows()` |
+| `df.width` | `len(df.columns)` |
 | `df.collect_schema()`, `df.dtypes` | `df.schema` |
 | `df.limit(n)` | `df.head(n)` |
 | `df.drop_nulls("a")` | `df.filter(pl.col("a").is_not_null())` |
@@ -130,7 +130,7 @@ These are in Polars but not in Platelet:
 | `expr.map_elements(f)` | expressions |
 | `pl.from_pandas(df)` | `pl.from_arrow(df)` |
 | `df.to_pandas()`, `df.to_arrow()` | `pyarrow.table(df).to_pandas()`, `pyarrow.table(df)` |
-| `pl.from_dicts(rows)` | `pl.DataFrame({"a": [row["a"] for row in rows]})` |
+| `pl.from_dicts(rows)` | `pl.DataFrame(rows)` |
 
 There are also no lists, structs, `Decimal` or `Categorical`, no `pivot` or `explode`, no SQL, and no JSON files. If a query needs one of these, use Polars or DuckDB for that step. Both read a Platelet frame as Arrow, as [Databases](databases.md) shows.
 

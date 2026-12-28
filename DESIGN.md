@@ -29,13 +29,13 @@ What is still open in Polars 2.2.0, and what we do instead:
 
 ## 2. The Python surface
 
-About 60 names. One spelling each, using the Polars name where Polars has one.
+About 60 names. One spelling each, using the Polars name where Polars has one. `height`, `shape`, `to_dict`, `to_dicts` and `rows` are the inspect names: `shape` is `(height, columns)`, `to_dicts` is `rows(named=True)`, and the older names stay because they already shipped.
 
 **Frames.** `pl.DataFrame` is the only frame class. `pl.LazyFrame` is another name for it, since code written for Polars has it in annotations. Methods return a new frame and check names and types
-at once. Work happens on `collect()`, and when data leaves the library: `to_dict`, `rows`, `item`,
-`to_numpy` (Fortran order, one memcpy per numeric column), `len()`, `__arrow_c_stream__`, `write_*`. `collect()` returns a `DataFrame` that holds its
+at once. Work happens on `collect()`, and when data leaves the library: `to_dict`, `to_dicts`, `rows`, `item`,
+`to_numpy` (Fortran order, one memcpy per numeric column), `len()`, `height`, `shape`, `__arrow_c_stream__`, `write_*`. `collect()` returns a `DataFrame` that holds its
 data. `repr` never runs a query: it shows data for a collected frame, and the schema and plan otherwise. So does a notebook,
-as a table.
+as a table. `schema` and `columns` read no data. `shape` reads the column count from the schema and the row count as `len()` does.
 
 **Arrow.** Frames speak the PyCapsule interface, so any library that does too can read them, and nobody needs pyarrow for it.
 `__arrow_c_schema__` answers without running the query. `__arrow_c_stream__` hands over the frame's memory in the types it has: a
@@ -43,7 +43,7 @@ as a table.
 
 ```
 select  with_columns  filter  group_by(...).agg  group_by(...).len  join  sort  unique  head  tail  slice
-drop  rename  collect  explain  schema  columns  to_dict  rows  item  to_numpy
+drop  rename  collect  explain  schema  columns  height  shape  to_dict  to_dicts  rows  item  to_numpy
 unpivot  describe
 write_parquet  write_csv  sink_parquet  sink_csv
 check(contract)  split(contract)
@@ -71,8 +71,8 @@ because expressions say the same. The decisions:
 - `split` returns both halves and the counts from one run. Two lazy frames would read the data twice, since each is a plan of its own. Paths take the place of memory in the same method, and their ending says the format.
 - Nothing raises because of bad rows. When to stop a job is a comparison of two counts, and it differs from job to job.
 
-**Input.** `read_parquet`, `read_csv`, `from_arrow` (any object with an Arrow PyCapsule method) and
-`DataFrame(dict)`. `read_*` is lazy: it reads the footer or a CSV sample for the schema, and pushes
+**Input.** `read_parquet`, `read_csv`, `from_arrow` (any object with an Arrow PyCapsule method),
+`DataFrame(dict)` and `DataFrame([row dicts])`. A constructed frame holds its data. Row dicts become columns in the order the keys first appear; a missing key is null. `schema=` still names types that aren't to be inferred, and a schema name that isn't among the data is an error, as for `DataFrame(dict)`. Empty row dicts with no keys make a frame of that many rows and no columns, unless `schema=` gives the columns. `read_*` is lazy: it reads the footer or a CSV sample for the schema, and pushes
 projections, filters and limits into the scan. `scan_parquet` and `scan_csv` are the same functions
 under their Polars names, so Polars lazy code runs unchanged. `lazy()` returns the frame itself.
 

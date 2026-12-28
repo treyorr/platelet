@@ -159,4 +159,4 @@ For other databases, see the list of drivers in the ADBC documentation.
 `pl.from_arrow` takes anything with the method `__arrow_c_stream__`, such as a table of pyarrow or a Polars frame. A pandas 2.2 or later
 frame has it too, and needs pyarrow for it.
 
-The other way round, `pyarrow.table(frame)` and `polars.from_arrow(frame)` read a Platelet frame.
+The other way round, `pyarrow.table(frame)` and `polars.from_arrow(frame)` read a Platelet frame. pandas 3 and scikit-learn are in [pandas and scikit-learn](interop.md).
