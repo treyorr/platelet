@@ -39,6 +39,7 @@ def pytest_configure(config):
 # A test that takes this many seconds is stuck. Polars 2.2.0 can be: once a streaming window spills to disk, every
 # thread of its pool may wait for another.
 STUCK = 120
+STUCK_SPILLING = 400  # each of 40,000 columns goes to a file of its own, and all shards wait for the same disk
 STDERR = pytest.StashKey[int]()
 RUNNING = Path(__file__).parent.parent / ".cache" / "running"  # .0, .1 ...: the test that each shard is at, for run.py
 
@@ -47,7 +48,7 @@ RUNNING = Path(__file__).parent.parent / ".cache" / "running"  # .0, .1 ...: the
 def pytest_runtest_protocol(item):
     """Ends the run with a trace of all threads if a test is stuck, since nothing else can stop native code."""
     RUNNING.with_suffix("." + item.config.option.shard.split("/")[0]).write_text(item.nodeid)
-    faulthandler.dump_traceback_later(STUCK, exit=True, file=item.config.stash[STDERR])
+    faulthandler.dump_traceback_later(STUCK_SPILLING if item.config.option.spill else STUCK, exit=True, file=item.config.stash[STDERR])
     try:
         return (yield)
     finally:

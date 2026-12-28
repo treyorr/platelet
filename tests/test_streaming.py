@@ -1,7 +1,9 @@
 """Joins that hold only one side, and sorts that hold only the first rows. Each answer is compared with that of Polars, and a memory limit shows what is held."""
 
 import datetime as dt
+import pathlib
 import random
+import tempfile
 
 import numpy as np
 import polars
@@ -131,16 +133,22 @@ def test_first_rows_of_an_ordered_file(pl, tmp_path):
             assert got == want
 
 
+@pytest.fixture(scope="module")
+def long_file():
+    """10M rows. It is 250 MB, too much for pytest, which keeps the folders of its last three runs."""
+    r = np.random.default_rng(0)
+    with tempfile.TemporaryDirectory(prefix="platelet-tests-") as folder:
+        path = pathlib.Path(folder) / "lines.parquet"
+        with pq.ParquetWriter(path, pa.schema([("k", pa.int64()), ("a", pa.float64()), ("b", pa.float64()), ("c", pa.float64())])) as w:
+            for _ in range(10):
+                w.write_table(pa.table({"k": r.integers(0, 1000, 1_000_000), "a": r.random(1_000_000), "b": r.random(1_000_000), "c": r.random(1_000_000)}))
+        yield path
+
+
 HELD = """
-import sys, numpy as np, pyarrow as pa, pyarrow.parquet as pq, tempfile, pathlib
 import platelet as pl
-folder = pathlib.Path(tempfile.mkdtemp())
-r = np.random.default_rng(0)
-with pq.ParquetWriter(folder / "lines.parquet", pa.schema([("k", pa.int64()), ("a", pa.float64()), ("b", pa.float64()), ("c", pa.float64())])) as w:
-    for _ in range(10):
-        w.write_table(pa.table({"k": r.integers(0, 1000, 1_000_000), "a": r.random(1_000_000), "b": r.random(1_000_000), "c": r.random(1_000_000)}))
 small = pl.DataFrame({"k": list(range(1000)), "name": [f"a name that is long {i % 10}" for i in range(1000)]})
-lines = pl.scan_parquet(folder / "lines.parquet")
+lines = pl.scan_parquet(PATH)
 pl.set_memory_limit(220_000_000)
 """
 
@@ -152,6 +160,6 @@ pl.set_memory_limit(220_000_000)
     'lines.join(small, on="k").sort("a").head(10)',
     'lines.sort("c", descending=True).head(1000)',
 ])
-def test_the_larger_side_is_not_held(query):
+def test_the_larger_side_is_not_held(long_file, query):
     """The rows have 320 MB in memory, and the limit is below that."""
-    run(HELD + f"{query}.collect()\n")
+    run(HELD.replace("PATH", repr(str(long_file))) + f"{query}.collect()\n")
