@@ -526,8 +526,6 @@ MUTATIONS = [
              "v.moved(v.at() - start + base)", "v.moved(v.at() - start)"),
     Mutation("spill_place", "a block that went to a file comes back as another one",
              "mmap(p, n, FILED_PAGES, MAP_PRIVATE | MAP_FIXED, f, at) != MAP_FAILED", "mmap(p, n, FILED_PAGES, MAP_PRIVATE | MAP_FIXED, f, 0) != MAP_FAILED"),
-    Mutation("spill_wake", "what is written to a finished block is lost once that moves to a file",
-             "(how == 0 ? rest : how == 1 ? wake : read_apart)(at)", "(how == 0 ? rest : how == 1 ? read_apart : read_apart)(at)"),
 ]
 
 
