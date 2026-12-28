@@ -96,30 +96,57 @@ export const LEFT = -900, RIGHT = 3300, HIGH = 900;
 const above = (low) => (x, y) => x > LEFT - 30 && x < RIGHT + 30 && y < low;
 const edge = (at, s, n = 160) => Array.from({ length: n + 1 }, (_, i) => at(s, i / n));
 
+/** Where they are across the stream, how wide, and how far along it they go. */
+const STRIPES = [[0.17, 0.011, 0.88], [0.3, 0.016, 0.96], [0.43, 0.012, 0.84], [0.55, 0.017, 0.94], [0.68, 0.012, 0.82], [0.8, 0.015, 0.92], [0.91, 0.009, 0.8]];
+
 export function drawWave() {
   const body = path([...edge(wave, 0), ...edge(wave, 1).reverse(), [RIGHT + 200, 820], [LEFT, 820]].map((p) => p.map((v) => v * SCALE)));
   const cuts = cut(wave, { seen: above(830), dark: (s, t, x, y) => {
-    const under = smooth((0.42 - s) / 0.42) * smooth((t - 0.42) / 0.25);       // below the lip there is no light
-    const bands = 0.5 + 0.5 * Math.sin(s * 19 + 1.2 * Math.sin(t * 5));           // the water is striped
-    const back = smooth((x - 1650) / 1300), low = smooth((y - 470) / 330);
-    return 0.06 + 0.5 * bands * (0.45 + 0.55 * t) + 0.42 * under + 0.35 * back + 0.8 * low - 0.35 * smooth((s - 0.72) / 0.2) * smooth((t - 0.5) / 0.3);
+    const under = smooth((0.4 - s) / 0.4) * smooth((t - 0.4) / 0.25);  // below the lip there is no light
+    const back = smooth((x - 1700) / 1300), low = smooth((y - 470) / 330);
+    // Broad dark stripes give the water its bulk. They begin at the foot, and run out before the crest.
+    const stripe = STRIPES.reduce((most, [at, wide, end]) => Math.max(most, smooth(1.5 - Math.abs(s - at - 0.02 * Math.sin(t * 6)) / (wide * (1.15 - 0.75 * t))) * smooth((end - t) / 0.16)), 0);
+    const fine = 0.5 + 0.5 * Math.sin(s * 34 + 1.4 * Math.sin(t * 5));
+    return 0.05 + 0.3 * fine * (0.4 + 0.6 * t) + 0.95 * stripe + 0.4 * under + 0.3 * back + 0.75 * low;
   } });
   const swell = path([...edge(front, 0), ...edge(front, 0.5).reverse()].map((p) => p.map((v) => v * SCALE)));
-  const swells = cut(front, { seen: above(HIGH), pitch: 8, steps: 160, dark: (s, t, x) => 1.1 * smooth(s / 0.4) + (0.2 - 0.4 * s) * Math.sin(x / 150 + s * 9) });
-  return { body, cuts, swell, swells, foam: foam() };
+  const swells = cut(front, { seen: above(HIGH + 100), pitch: 8, steps: 160, dark: (s, t, x) => 1.1 * smooth(s / 0.4) + (0.2 - 0.4 * s) * Math.sin(x / 150 + s * 9) });
+  return { body, cuts, swell, swells, ...foam() };
 }
 
-/** The crest breaks into cells: thick along the lip, and fewer the further they fly. */
+/** The claws of the crest: where they begin (across and along the stream), their direction there, how long and how wide they are, and how far they bend. */
+const CLAWS = [
+  [1, 0.8, 3.12, 105, 21, 0.9], [1, 0.865, 3.22, 160, 33, 1.3], [1, 0.925, 3.1, 200, 42, 1.25], [1, 0.975, 2.7, 215, 46, 1.0],
+  [0.5, 0.995, 2.2, 190, 44, 0.7], [0, 0.965, 1.9, 130, 33, 0.35],
+];
+/** The crest breaks into claws of froth, which bend down and get thin to their tips. Drops fly off them, and off the board. */
 function foam() {
-  const next = random(23), cells = [];
-  const add = (x, y, r) => { if (cells.every((c) => Math.hypot(c.x - x, c.y - y) > (c.r + r) * 0.82)) cells.push({ x, y, r, turn: (next() - 0.5) * 80 }); };
-  for (let i = 0; i < 900; i++) {
-    const t = 0.7 + 0.3 * Math.sqrt(next()), side = next(), [x, y] = wave(side < 0.6 ? 1 : 0, t), k = (t - 0.7) / 0.3;
-    add(x + (next() - 0.65) * 60 * k, y + (next() - 0.4) * 60 * k, (9 + 26 * next() ** 1.6) * (0.45 + 0.75 * k));
+  const next = random(31), foam = [], drops = [];
+  const add = (list, x, y, r, close) => { if (list.every((c) => Math.hypot(c.x - x, c.y - y) > (c.r + r) * close)) list.push({ x, y, r, turn: (next() - 0.5) * 80 }); };
+  const claws = CLAWS.map(([s, t, angle, long, wide, bend]) => {
+    const line = [[...wave(s, t), angle]];
+    for (let i = 1; i <= 20; i++) { const [x, y, a] = line.at(-1); line.push([x + Math.cos(a) * long / 20, y + Math.sin(a) * long / 20, a - (bend / 20) * (0.4 + 1.2 * i / 20)]); }
+    return { line, wide };
+  });
+  // The large cells first, and then smaller ones into the gaps.
+  for (let round = 0; round < 6; round++) for (const { line, wide } of claws) for (let n = 0; n < 60; n++) {
+    const u = next() ** 1.15, [x, y, a] = line[Math.round(u * 20)], w = wide * (1 - u) ** 0.8 + 3, v = (next() * 2 - 1) * w * 0.8;
+    add(foam, x - Math.sin(a) * v, y + Math.cos(a) * v, Math.max(3.5, w * (0.8 - 0.12 * round) * (0.75 + 0.4 * next())), 0.8);
   }
-  for (let i = 0; i < 90; i++) {
-    const far = next() ** 1.7, a = Math.PI * (0.62 + 0.6 * next());
-    add(1085 + Math.cos(a) * (40 + 190 * far), 300 + Math.sin(a) * (30 + 190 * far) + 160 * far * far, (5 + 22 * next() ** 2) * (1 - 0.55 * far));
+  // The rim behind them, thinner the further back.
+  for (let n = 0; n < 420; n++) {
+    const u = next() ** 0.6, t = 0.66 + 0.34 * u, [x, y] = wave(1, t);
+    add(foam, x + (next() - 0.5) * 34 * u, y + (next() - 0.45) * 32 * u, 3.5 + 19 * u * next() ** 1.4, 0.82);
   }
-  return cells.sort((a, b) => a.r - b.r);
+  for (const { line } of claws) {
+    const [x, y, a] = line.at(-1);
+    for (let i = 0; i < 7; i++) { const far = 14 + 85 * next() ** 1.3, turn = a + (next() - 0.5) * 0.9; add(drops, x + Math.cos(turn) * far, y + Math.sin(turn) * far + far * far / 260, (3 + 8 * next() ** 2) * (1.15 - far / 140), 1.15); }
+  }
+  // The board throws a fan before its nose.
+  for (let n = 0; n < 34; n++) {
+    const u = next(), a = -Math.PI + 0.1 + 0.85 * next();
+    add(drops, 985 + Math.cos(a) * (14 + 120 * u), 712 + Math.sin(a) * (12 + 115 * u), (12 - 8.5 * u) * (0.6 + 0.5 * next()), 1.05);
+  }
+  const free = ({ x, y, r }) => x < 1120 && foam.every((c) => Math.hypot(c.x - x, c.y - y) > c.r + r);  // not on the foam or the water
+  return { drops: drops.filter(free), foam: foam.sort((a, b) => a.r - b.r) };
 }

@@ -49,13 +49,13 @@ nav a { padding-inline: 7px; }  /* so that all gaps are alike, and each is large
 .agent button:hover { text-decoration-color: currentColor; }
 
 /* The scene is as wide as the window, on units of --k. The wave stands at the right of the page, and the water runs out in black above the benchmarks. */
-.hero { --k: max(0.066 * var(--c), 100vw / 3720); --at: calc(50% - 1860 * var(--k)); position: relative; height: calc(810 * var(--k)); padding-top: calc(155 * var(--k)); }
+.hero { --k: max(0.066 * var(--c), 100vw / 3480); --at: calc(50% - 1860 * var(--k)); position: relative; height: calc(810 * var(--k)); padding-top: calc(155 * var(--k)); }
 h1 { font-size: calc(12.4 * var(--c)); letter-spacing: -0.035em; margin-left: -0.01em; }
 .lede { font-size: calc(3.3 * var(--c)); white-space: nowrap; margin-top: calc(0.8 * var(--c)); }
 .start { margin-top: calc(3 * var(--c)); }
 .hero > :not(.scene) { position: relative; width: fit-content; }  /* not wider than its text, or it would cover the platelet */
 .scene { position: absolute; left: var(--at); top: calc(12 * var(--k)); width: calc(4200 * var(--k)); height: calc(900 * var(--k)); pointer-events: none; }
-.sea { position: absolute; inset: 0; width: 100%; height: 100%; overflow: hidden; fill: var(--crimson); }
+.sea { position: absolute; inset: 0; width: 100%; height: 100%; fill: var(--crimson); }
 .swell { stroke: var(--obsidian); stroke-width: 20; paint-order: stroke; }
 .rider { position: absolute; left: calc(1862 * var(--k)); top: calc(332 * var(--k)); width: calc(600 * var(--k)); height: calc(600 * var(--k)); transform-origin: 48% 50%; }
 .rider .cell { position: absolute; left: calc(192 * var(--k)); top: calc(30 * var(--k)); width: calc(216 * var(--k)); pointer-events: auto; cursor: pointer; }

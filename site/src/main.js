@@ -27,6 +27,17 @@ const rider = $(".rider"), front = $(".front"), surfer = new Living($(".cell", r
   surfer.svg.style.translate = `${(50 * leanX).toFixed(2)}% ${(50 * leanY).toFixed(2)}%`;
   rider.style.rotate = `${tilt.toFixed(2)}deg`;
 } });
+const drops = $$(".drops use");
+/** The drops fall out of the picture, and the water throws new ones into their places, from `below`. */
+function splash(below) {
+  drops.forEach((drop, i) => {
+    const side = ((i * 7) % 11) - 7, down = 44 + ((i * 5) % 9) * 6;
+    drop.animate([
+      { translate: "0 0", opacity: 1, easing: "ease-in" }, { translate: `${side * 3}px ${down}px`, opacity: 0, offset: 0.45 },
+      { translate: `${-side * 2}px ${below}px`, opacity: 0, offset: 0.46, easing: "cubic-bezier(.2, .7, .4, 1)" }, { translate: "0 0", opacity: 1 },
+    ], { duration: 1100 + ((i * 13) % 7) * 70, delay: ((i * 3) % 8) * 45 });
+  });
+}
 let flying;
 /** The water moves under it for as long as it stirs. */
 function rock() {
@@ -34,6 +45,7 @@ function rock() {
   const how = { duration: 1600, easing: "ease-in-out" };
   rider.animate([{ transform: "none" }, { transform: "translate(-2.2%, 1.6%) rotate(-3deg)", offset: 0.35 }, { transform: "translate(1.2%, -1%) rotate(1.5deg)", offset: 0.72 }, { transform: "none" }], how);
   front.animate([{ transform: "none" }, { transform: "translate(.35%, .5%)", offset: 0.4 }, { transform: "none" }], how);
+  splash(-40);
 }
 
 const between = (x) => Math.max(0, Math.min(1, x)), soft = (x) => between(x) ** 2 * (3 - 2 * between(x));
@@ -80,7 +92,7 @@ surfer.svg.addEventListener("pointerdown", (event) => {
     { transformOrigin, transform: "translate(0, 2.2%) rotate(-360deg)", offset: 0.86, easing: "ease-out" }, { transformOrigin, transform: "rotate(-360deg)" },
   ], { duration: 780 });
   surfer.to({ leanX: 0, leanY: -0.16, tilt: 0, stretch: 0, activation: 1.25 });  // it jumps out of its knees, and lands in them
-  setTimeout(() => surfer.to({ leanY: 0.34, activation: 1.1 }), 610);
+  setTimeout(() => { surfer.to({ leanY: 0.34, activation: 1.1 }); splash(90); }, 610);
   play("thump", { pitch: 1.1 }, 0.66);
   flying.onfinish = () => {
     flying = undefined;

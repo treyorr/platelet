@@ -47,14 +47,15 @@ const crowd = `<svg class="crowd" viewBox="${-FAR} -150 ${FAR + 700} 1250">${set
   const far = x < -60 ? ' class="far"' : "";  // a narrow screen shows where the crowd begins
   return `<use href="#red"${far} data-speed="${Math.round(speed)}" transform="translate(${Math.round(x)} ${Math.round(y)})rotate(${Math.round(turn)})scale(${(r / 500).toFixed(3)})"/>`;
 }).join("")}</svg>`;
-// ---- The hero: the platelet rides a wave of red cells. In layers, because the script moves the rider and the water before it.
+// ---- The hero: the platelet rides a wave of red cells. In layers, because the script moves the drops, the rider and the water before it.
 
 const sea = (inside, name = "") => `<svg class="sea${name}" viewBox="${LEFT} 0 ${RIGHT - LEFT} ${HIGH}"><g transform="scale(${1 / SCALE})">${inside}</g></svg>`;
 const scene = (() => {
-  const { body, cuts, swell, swells, foam } = drawWave();
-  const cells = foam.map(({ x, y, r, turn }) => `<use href="#red" transform="translate(${Math.round(x * SCALE)} ${Math.round(y * SCALE)})rotate(${Math.round(turn)})scale(${+(r * SCALE / 500).toFixed(3)})"/>`).join("");
+  const { body, cuts, swell, swells, foam, drops } = drawWave();
+  const cells = (list) => list.map(({ x, y, r, turn }) => `<use href="#red" transform="translate(${Math.round(x * SCALE)} ${Math.round(y * SCALE)})rotate(${Math.round(turn)})scale(${+(r * SCALE / 500).toFixed(3)})"/>`).join("");
   return `<div class="scene" aria-hidden="true">
-      ${sea(`<path d="${body}"/><path class="cuts" d="${cuts}"/>${cells}`)}
+      ${sea(`<path d="${body}"/><path class="cuts" d="${cuts}"/>${cells(foam)}`)}
+      ${sea(cells(drops), " drops")}
       <div class="rider"><svg class="board" viewBox="-300 -300 600 600"><path transform="rotate(-17)" d="M-300 6Q-230-16 0-16Q190-16 262-6Q276 0 262 8Q190 18 0 18Q-210 18-300 6Z"/></svg>${platelet(picture(surfing))}</div>
       ${sea(`<path class="swell" d="${swell}"/><path class="cuts" d="${swells}"/>`, " front")}
     </div>`;
