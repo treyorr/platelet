@@ -270,4 +270,4 @@ The [full list](api.md#not-there-yet) has the rest.
 - [Coding agents](agents.md): what an agent needs to write Platelet code.
 - [AWS Lambda](lambda.md): query objects in S3.
 - [Data contracts](contracts.md): rules for rows, and what becomes of the rows that break them.
-- [Databases](databases.md): DuckDB, `sqlite3` and ADBC.
+- [Databases](databases.md): DuckDB, `sqlite3`, ADBC and Narwhals.

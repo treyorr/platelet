@@ -29,6 +29,12 @@ classifiers = [
 Homepage = "https://github.com/treyorr/platelet"
 Repository = "https://github.com/treyorr/platelet"
 
+[project.optional-dependencies]
+narwhals = ["narwhals>=2.10"]
+
+[project.entry-points."narwhals.plugins"]
+narwhals-platelet = "platelet._narwhals"
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/platelet"]
 

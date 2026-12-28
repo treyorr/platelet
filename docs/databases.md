@@ -160,3 +160,23 @@ For other databases, see the list of drivers in the ADBC documentation.
 frame has it too, and needs pyarrow for it.
 
 The other way round, `pyarrow.table(frame)` and `polars.from_arrow(frame)` read a Platelet frame.
+
+## Narwhals
+
+Narwhals can wrap a Platelet frame. Platelet does not depend on Narwhals, and importing Platelet does not import it. Install Narwhals beside Platelet, then:
+
+```python
+import narwhals as nw
+import platelet as pl
+
+sales = pl.DataFrame({"store": ["north", "south", "north"], "units": [3, 5, 4]})
+(
+    nw.from_native(sales)
+    .group_by("store")
+    .agg(nw.col("units").sum())
+    .sort("store")
+    .collect()
+)
+```
+
+The wrapper is lazy, as a Platelet frame is. `collect()` runs the query and returns a Narwhals DataFrame of Arrow. `nw.to_native` of the lazy wrapper is the Platelet frame again.
