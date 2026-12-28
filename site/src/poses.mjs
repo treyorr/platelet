@@ -4,10 +4,6 @@ import { draw, over, toward } from "./living.ts";
 const skin = (dot, close, wide) => ({ seed: 38, arms: 11, dot, gap: [close, wide] });
 const SMALL = skin(0.026, 0.066, 0.4), LARGE = skin(0.0165, 0.041, 0.26), HUGE = skin(0.0088, 0.0215, 0.14);  // its dots, for the size that it is shown at
 
-/** On the floor, for the hero. */
-export const sitting = { skin: SMALL, pose: () => ({ activation: 0.92, droop: 0.3, floor: 0.9, turn: 0.2, trim: { 0: 0.6, 10: 0.45 } }) };
-/** The same without a floor, turned any way: it sticks to a cell. */
-export const stuck = (turn) => ({ skin: SMALL, pose: () => ({ activation: 0.92, turn }) });
 /** Three arms hold the edge at its right, and `pull` moves the edge to the left. */
 export const holding = {
   skin: LARGE,

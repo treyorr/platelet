@@ -1,5 +1,5 @@
 import { Living, animate, calm } from "./motion.js";
-import { holding, holdingBack, picture, sitting, stuck, tiny } from "./poses.mjs";
+import { holding, holdingBack, tiny } from "./poses.mjs";
 import { isOn, play, toggle } from "./sound.js";
 
 const $ = (selector, from = document) => from.querySelector(selector);
@@ -10,16 +10,6 @@ const draw = (tag, attributes, parent) => {
   for (const key in attributes) node.setAttribute(key, attributes[key]);
   return parent.appendChild(node);
 };
-/** Turns a piece of text into a button that looks the same. Without the script it stays text. */
-const press = (node, label) => {
-  const button = document.createElement("button");
-  button.type = "button";
-  button.append(...node.childNodes);
-  for (const { name, value } of node.attributes) button.setAttribute(name, value);
-  if (label) button.setAttribute("aria-label", label);
-  node.replaceWith(button);
-  return button;
-};
 
 // ---- Sound
 
@@ -29,100 +19,6 @@ sound.addEventListener("click", () => {
   toggle();
   sound.setAttribute("aria-pressed", isOn());
   play("relay");
-});
-
-// ---- The hero's platelet. It reaches for the pointer. Each poke throws one more download of platelet at Polars' cell, until that is full.
-
-const stand = press($("#poke"), "Poke the platelet"), hero = new Living($("svg", stand), sitting, { alive: true, stirs: wave });
-const [, , polars, platelet] = $(".cells").dataset.bytes.split(",").map(Number);
-const FULL = Math.floor(polars / platelet), AREA = picture(sitting).area, SIDE = 100 / stand.style.getPropertyValue("--k");  // the radius of Polars' cell, in the units of the platelet
-const clot = draw("svg", { class: "clot", viewBox: `${-SIDE} ${-SIDE} ${2 * SIDE} ${2 * SIDE}`, "aria-hidden": "true" }, $(".cells .polars"));
-const tally = document.createElement("span");
-tally.className = "poked";
-tally.setAttribute("role", "status");
-tally.textContent = "Poke it";
-stand.after(tally);
-let thrown = 0;
-
-// Where they land: a sunflower's seeds fill a disc evenly. The side of the platelet goes first.
-function layout() {
-  const disc = $(".cells .polars .red").getBoundingClientRect(), from = hero.svg.getBoundingClientRect();
-  const x = ((from.x + from.width / 2 - disc.x) / disc.width * 2 - 1) * SIDE, y = ((from.y + from.height / 2 - disc.y) / disc.height * 2 - 1) * SIDE;
-  const seeds = Array.from({ length: FULL }, (_, i) => {
-    const r = Math.sqrt((i + 0.5) / FULL) * (SIDE - 80), t = i * 2.39996 + 0.5;
-    return [r * Math.cos(t), r * Math.sin(t)];
-  });
-  return { x, y, seeds: seeds.sort((a, b) => Math.hypot(a[0] - x, a[1] - y) - Math.hypot(b[0] - x, b[1] - y)) };
-}
-
-function throwOne(i) {
-  const { x, y, seeds } = layout(), [cx, cy] = seeds[i];
-  const { ink, dots, area } = picture(stuck(i * 2.4 + 1));  // the area is the same as that of the one that sits
-  const group = draw("g", {}, draw("g", { transform: `translate(${cx.toFixed(1)} ${cy.toFixed(1)}) scale(${Math.sqrt(AREA / area).toFixed(4)})` }, clot));
-  draw("path", { d: ink, class: "ink" }, group);
-  draw("path", { d: dots, class: "dots" }, group);
-  if (!calm.matches) group.animate([
-    { transform: `translate(${x - cx}px, ${y - cy}px) rotate(-80deg) scale(.8)` }, { transform: "scale(1.08)", offset: 0.85 }, { transform: "none" },
-  ], { duration: 240, easing: "cubic-bezier(.3, 0, .6, 1)" });
-}
-function takeBack() {
-  const { x, y } = layout();
-  [...clot.children].reverse().forEach((old, i) => {
-    if (calm.matches) return old.remove();
-    const { e, f } = old.transform.baseVal[0].matrix;
-    old.firstChild.animate([{ transform: "none" }, { transform: `translate(${x - e}px, ${y - f}px) scale(.5)` }],
-      { duration: 200, delay: i * 14, easing: "cubic-bezier(.5, 0, .9, .6)", fill: "forwards" }).onfinish = () => old.remove();
-  });
-}
-
-let pointer, over = false;
-const reach = () => {
-  const box = stand.getBoundingClientRect(), x = pointer.x - box.x - box.width / 2, y = pointer.y - box.y - box.height / 2;
-  const away = Math.hypot(x, y) - box.width / 2, inside = away < 0;
-  if (!inside) hero.toward = Math.atan2(y, x);
-  const pull = inside ? 0 : Math.max(0, 1 - away / (box.width * 2));
-  if (inside && !over) play("thread", { length: 0.5, hover: true });
-  if (pull || inside || over || hero.goal.reach) hero.to({ reach: pull && 0.3 + 0.7 * pull, activation: inside ? 1.12 : hero.rest.activation });
-  over = inside;
-};
-if (matchMedia("(hover: hover)").matches) {
-  let queued = false;
-  addEventListener("pointermove", (event) => {
-    if (!hero.awake || event.pointerType === "touch") return;
-    pointer = event;
-    if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; reach(); }); }
-  }, { passive: true });
-  document.documentElement.addEventListener("pointerleave", () => { over = false; hero.relax(); });
-}
-/** Until somebody touches it, it waves when it stirs. */
-function wave() {
-  if (thrown || hero.goal.reach || over) return;
-  hero.toward = -1.05;
-  [0.95, 0.35, 0.95, 0.35, 0.95, 0].forEach((far, i) => setTimeout(() => { if (!over) hero.to({ reach: far }); }, i * 170));
-}
-
-stand.addEventListener("click", (event) => {
-  const box = stand.getBoundingClientRect();
-  if (event.detail && !calm.matches) {  // it jumps, away from the finger
-    const x = event.clientX - box.x - box.width / 2, y = event.clientY - box.y - box.height / 2, far = Math.hypot(x, y) || 1;
-    hero.to({ x: (-x / far) * box.width * 0.07, y: -box.height * 0.16 });
-    setTimeout(() => hero.to({ x: 0, y: 0 }), 330);
-  }
-  hero.startle(300);
-  if (thrown === FULL) {
-    thrown = 0;
-    takeBack();
-    tally.textContent = "Poke it";
-    tally.classList.remove("stuck");
-    play("thread", { length: 1.4, pitch: 0.7 });
-    return;
-  }
-  throwOne(thrown++);
-  play("knock", { pitch: 1.25 - thrown * 0.022 }, calm.matches ? 0 : 0.19);
-  play("thread", { length: 0.8 });
-  tally.textContent = thrown === FULL ? `${thrown} fit in Polars` : `${thrown} x ${(platelet / 1e6).toFixed(1)}\u00a0MB`;
-  tally.classList.add("stuck");
-  if (thrown === FULL) play("thump", { pitch: 0.8, length: 1.4 }, 0.3);
 });
 
 // ---- The command, wherever it stands. The cell beside it copies it, and holds on to it for a moment.

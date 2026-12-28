@@ -1,8 +1,8 @@
 import { FAR, settle } from "./crowd.mjs";
-import { LIBRARIES, NAMES, claims, download, failed, large as joined, limit, mb } from "./data.mjs";
-import { UNIT, engrave, grain, rod } from "./engrave.mjs";
+import { NAMES, claims, failed, large as joined, limit } from "./data.mjs";
+import { engrave, grain, rod } from "./engrave.mjs";
 import { escape, highlight } from "./highlight.mjs";
-import { holding, holdingBack, picture, seated, sitting, tiny } from "./poses.mjs";
+import { holding, holdingBack, picture, seated, tiny } from "./poses.mjs";
 
 const GITHUB = "https://github.com/treyorr/platelet";
 const PYPI = "https://pypi.org/project/platelet/";
@@ -15,7 +15,7 @@ const PROMPT = `Use Platelet for DataFrames in this project. It is a small, fast
 3. Import it with: import platelet as pl
 
 Use only functions that the docs list.`;
-const WHAT = `Filter, join and summarize CSV and Parquet files. The code reads like Polars, the download is ${mb(download.platelet)}, and there is nothing else to install.`;
+const WHAT = "Filter, join and summarize large CSV and Parquet files. The code reads like Polars, and there is nothing else to install.";
 const DESCRIPTION = `DataFrames for Python. ${WHAT}`;
 
 // ---- Cells
@@ -34,25 +34,7 @@ const short = (path) => path.replace(/M([^Q]+)Q([^Z]+)Z/g, (_, start, curves) =>
 /** A platelet at rest. The script makes it move. */
 const platelet = ({ ink, dots }) => `<svg class="cell" viewBox="-100 -100 200 200" aria-hidden="true"><path class="ink" d="${short(ink)}"/><path class="dots" d="${dots}"/></svg>`;
 
-// The hero's three cells are to scale by area. A red cell is a disc. platelet is measured as it sits there, with its arms.
-const hero = picture(sitting), [left, top, right, bottom] = hero.box;
-const share = (library) => Math.sqrt(download[library] / download.polars);  // the diameter of a disc of this size, for a Polars of 1
-const scale = (share("platelet") / 2) / Math.sqrt(hero.area / Math.PI);  // one unit of the drawing, for a Polars of 1
 const round = (x) => +x.toFixed(5);
-const redCell = (library, options) => {
-  const { disc, cuts } = engrave(options);
-  return `<svg class="red" style="--w:${round(share(library))}" viewBox="${-UNIT} ${-UNIT} ${2 * UNIT} ${2 * UNIT}" aria-hidden="true"><path d="${disc}"/><path class="cuts" d="${cuts}"/></svg>`;
-};
-const DRAWN = {
-  pandas: redCell("pandas", { seed: 11, lines: 36, steps: 44, tilt: 0.5 }),
-  duckdb: redCell("duckdb", { seed: 7, lines: 34, steps: 44, tilt: -0.2 }),
-  polars: redCell("polars", { seed: 3, lines: 58, steps: 56 }),
-  // Its box is the box of this pose, so that it sits on the floor.
-  platelet: `<span class="stand" id="poke" style="--w:${round((right - left) * scale)};--h:${round((bottom - top) * scale)};--x:${round(-(left + 100) * scale)};--y:${round(-(top + 100) * scale)};--k:${round(200 * scale)}">${platelet(hero)}</span>`,
-};
-const cells = `<div class="cells" data-bytes="${LIBRARIES.map((library) => download[library])}">
-      ${LIBRARIES.map((library) => `<div class="${library}">${DRAWN[library]}<p><span class="who">${NAMES[library]}</span> <b>${mb(download[library])}</b></p></div>`).join("\n      ")}
-    </div>`;
 
 const command = `<div class="command"><code>uv add platelet</code></div>
       <button type="button" class="agent" data-prompt="${escape(PROMPT)}">${platelet(picture(tiny))}<span>Copy for your agent</span></button>`;
@@ -152,9 +134,16 @@ export const page = ({ css, js, code, output, contract, rows, large }) => `<!doc
     <div class="start">
       ${command}
     </div>
-    <p class="small">Download size, to scale</p>
-    ${cells}
   </section>
+
+  <section class="proof" aria-labelledby="proof">
+    <h2 id="proof">Faster, in less memory.</h2>
+    <p class="say">22 analytics queries on 60 million sales rows, with ${limit} of memory for each library. pandas ran out in ${failed} of them.</p>
+  <div class="races">${claims.map(race).join("\n")}
+  </div>
+    <p class="more"><a href="/docs/benchmarks/">All benchmarks</a></p>
+  </section>
+
   <section class="pair" aria-labelledby="code">
     <div>
       <h2 id="code">Reads like Polars.</h2>
@@ -166,14 +155,6 @@ export const page = ({ css, js, code, output, contract, rows, large }) => `<!doc
 </span><samp>${escape(output.trimEnd())}</samp></pre>
       <span class="holder">${platelet(picture(holding))}</span>
     </div>
-  </section>
-
-  <section class="proof" aria-labelledby="proof">
-    <h2 id="proof">Faster, in less memory.</h2>
-    <p class="say">22 analytics queries on 60 million sales rows, with ${limit} of memory for each library. pandas ran out in ${failed} of them.</p>
-  <div class="races">${claims.map(race).join("\n")}
-  </div>
-    <p class="more"><a href="/docs/benchmarks/">All benchmarks</a></p>
   </section>
 
   <section class="pair contract" aria-labelledby="contract">

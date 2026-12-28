@@ -62,11 +62,6 @@ export function voice(ctx, bus, name, { pitch = 1, length = 1 } = {}, at = ctx.c
       body(at + 0.017, "sine", 330 * tune, 210 * tune, 0.045, 0.03);
       return 0.08;
     },
-    knock() {  // a knuckle on wood
-      scrape(at, "lowpass", 1800 * tune, 0.7, 0.08, 0.006);
-      body(at, "sine", 620 * tune, 390 * tune, 0.085, 0.055);
-      return 0.1;
-    },
     thump() {  // a heart, heard through a wall
       const seconds = 0.2 * length;
       body(at, "sine", 104 * tune, 62 * tune, 0.1, seconds, 0.005);

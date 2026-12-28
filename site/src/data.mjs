@@ -53,9 +53,8 @@ check("Download", 1, LIBRARIES.map((library) => mb(download[library])));
 
 export const claims = [
   // The page says above them what was measured.
-  row("memory", "Memory", "Typical peak of a query", "less memory", "MiB", peak, { ...NONE, ...mib }),
   row("speed", "Speed", "All 22 queries", "faster", "s", total, { ...NONE, ...each((library) => `${number(total[library] / 1000, 1)} s`, RAN) }),
-  row("import", "Import", "Time to load the library", "faster", "ms", imports, each((library) => `${number(imports[library], 1)} ms`)),
+  row("memory", "Memory", "Typical peak of a query", "less memory", "MiB", peak, { ...NONE, ...mib }),
 ];
 
 /** The memory of the large join, which bench/tasks.py measures. */
