@@ -86,15 +86,17 @@ def build():
         cwd=ROOT / "engine", env=env, check=True)
     _drop_hashes(work / "libplatelet.a")
     c_sources = [str(ROOT / "csrc" / name) for name in ("_engine.c", "values.c", "shim.c", "memory.c")]
+    # Glue and the allocator: the kernels are Blood at -O3. -Os and one section per function let the linker drop what Python never calls.
+    c_opt = ["-Os", "-ffunction-sections", "-fdata-sections"]
     if sys.platform == "darwin":
         # -x drops local symbols while linking. Running strip afterwards would break the signature.
-        cmd = [cc, "-O2", "-Wall", "-Wextra", "-bundle", "-undefined", "dynamic_lookup", "-fvisibility=hidden",
+        cmd = [cc, *c_opt, "-Wall", "-Wextra", "-bundle", "-undefined", "dynamic_lookup", "-fvisibility=hidden",
                f"-I{sysconfig.get_path('include')}", f"-I{work}", *c_sources, str(work / "libplatelet.a"),
                "-Wl,-exported_symbol,_PyInit__engine", "-Wl,-dead_strip", "-Wl,-x", "-o", str(OUT)]
     else:
         # The C files are for any processor of the architecture, whatever this compiler's default: the import checks the processor first.
         baseline = "-march=x86-64" if machine == "x86_64" else "-march=armv8-a"
-        cmd = [cc, "-O2", baseline, "-Wall", "-Wextra", "-shared", "-fPIC", "-fvisibility=hidden",
+        cmd = [cc, *c_opt, baseline, "-Wall", "-Wextra", "-shared", "-fPIC", "-fvisibility=hidden",
                f"-I{sysconfig.get_path('include')}", f"-I{work}", *c_sources, str(work / "libplatelet.a"),
                "-Wl,-Bsymbolic-functions", "-Wl,--gc-sections", "-Wl,--exclude-libs,ALL", "-Wl,--strip-all", "-lm", "-lpthread", "-ldl", "-o", str(OUT)]
         if _has_lld(cc) and not sanitize:
