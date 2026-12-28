@@ -2,13 +2,13 @@
 
 It is the parts of the Polars API that analytical queries are made of, under the same names. `help(pl.scan_parquet)` and the like describe each function.
 
-**Frames** `select` `with_columns` `filter` `group_by().agg` `group_by().len` `join` `sort` `unique` `head` `tail` `slice` `drop` `rename` `collect` `explain` `schema` `columns` `height` `unpivot` `describe`
-`to_dict` `rows` `item` `to_numpy` `write_parquet` `write_csv` `sink_parquet` `sink_csv`
+**Frames** `select` `with_columns` `filter` `group_by().agg` `group_by().len` `join` `sort` `unique` `head` `tail` `slice` `drop` `rename` `collect` `explain` `schema` `columns` `height` `shape` `unpivot` `describe`
+`to_dict` `to_dicts` `rows` `item` `to_numpy` `write_parquet` `write_csv` `sink_parquet` `sink_csv`
 
 **[Data contracts](contracts.md)** `Contract` `check` `split` `DataType.nullable`
 
-**Input** `DataFrame(dict)` `scan_parquet` `scan_csv` `read_parquet` `read_csv` `from_arrow` (a table of any library that hands out Arrow streams, such as
-pyarrow, Polars and DuckDB)
+**Input** `DataFrame(dict)` `DataFrame([row dicts])` `scan_parquet` `scan_csv` `read_parquet` `read_csv` `from_arrow` (a table of any library that hands out Arrow streams, such as
+pyarrow, Polars and DuckDB). A missing key in a row dict is null. `schema=` gives types that aren't to be inferred.
 
 `scan_parquet` and `scan_csv` take a path, a path with wildcards (`"logs/**/*.parquet"`), for Parquet a folder, the bytes of a file, an open file, or a list of these. Many files are
 read one after another as if they were one, a piece at a time, and need the same columns.
@@ -29,9 +29,9 @@ same for a path with wildcards, a file or a list. There is no function that writ
 
 ## Frames are plans
 
-There is one kind of frame. It is a plan until its data is needed: by `collect()`, by `rows()` or `to_dict()`, by writing a file, or by any library that
+There is one kind of frame. It is a plan until its data is needed: by `collect()`, by `rows()`, `to_dict()` or `to_dicts()`, by `height`, `shape` or `len()`, by writing a file, or by any library that
 reads Arrow streams, such as `pyarrow.table(frame)`, `polars.from_arrow(frame)` and `duckdb.sql("select * from frame")`. They share the memory of the frame, and
-none of them needs pyarrow for it. Files are read in pieces, and only the columns and row groups that a query needs.
+none of them needs pyarrow for it. Files are read in pieces, and only the columns and row groups that a query needs. `schema` and `columns` read no data.
 
 ```python
 import platelet as pl

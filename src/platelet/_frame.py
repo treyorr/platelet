@@ -48,18 +48,22 @@ class DataFrame:
 
     __slots__ = ("_steps", "_schema", "_data", "_holds", "_csv")
 
-    def __init__(self, data: Mapping[str, Iterable[Any]] | Any = None, schema: Mapping[str, DataType] | None = None) -> None:
-        """A frame of `{"name": values}`, or of anything that speaks Arrow. `schema` gives types that aren't to be inferred."""
+    def __init__(self, data: Mapping[str, Iterable[Any]] | Iterable[Mapping[str, Any]] | Any = None, schema: Mapping[str, DataType] | None = None) -> None:
+        """A frame of `{"name": values}`, of row dicts `[{"name": value}]`, or of anything that speaks Arrow. `schema` gives types that aren't to be inferred.
+        A missing key in a row is null."""
         if schema is None and (hasattr(data, "__arrow_c_stream__") or hasattr(data, "__arrow_c_array__")):
             made = from_capsule(data)
         else:
-            if data is not None and not hasattr(data, "items"):
-                raise refuse("DataFrame", 'a dict such as {"name": [1, 2]}', data, polars=hasattr(type(data), "__iter__"))
             if schema is not None and not hasattr(schema, "items"):
                 raise refuse("schema", 'a dict such as {"name": pl.Int64}', schema, polars=hasattr(type(schema), "__iter__"))
-            from ._values import frame
+            from ._values import frame, from_rows
 
-            made = frame(dict.fromkeys(schema or (), ()) if data is None else dict(data), schema and dict(schema))
+            if data is None or hasattr(data, "items"):
+                made = frame(dict.fromkeys(schema or (), ()) if data is None else dict(data), schema and dict(schema))
+            elif isinstance(data, (str, bytes)) or not hasattr(type(data), "__iter__"):
+                raise refuse("DataFrame", 'a dict such as {"name": [1, 2]} or row dicts such as [{"name": 1}]', data)
+            else:
+                made = from_rows(data, schema and dict(schema))
         self._steps, self._schema, self._data, self._holds, self._csv = (_plan.call("frame", options=[made.handle]),), made.schema(), made, (made,), None
 
     @classmethod
@@ -98,6 +102,11 @@ class DataFrame:
     def height(self) -> int:
         """The number of rows. Runs the query unless the frame is collected."""
         return len(self)
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        """The number of rows and of columns. The rows run the query unless the frame is collected."""
+        return len(self), len(self.schema)
 
     def __len__(self) -> int:
         return len(self.collect()._data)
@@ -253,6 +262,10 @@ class DataFrame:
     def to_dict(self) -> dict[str, list]:
         """The data as a list of Python values for each column."""
         return dict(zip(self.columns, self._values(0, 2**62)))
+
+    def to_dicts(self) -> list[dict[str, Any]]:
+        """The data as a dict for each row. Null is `None`, and NaN stays NaN."""
+        return self.rows(named=True)
 
     def rows(self, *, named: bool = False) -> list:
         """The data as a tuple for each row, or as a dict if `named`."""

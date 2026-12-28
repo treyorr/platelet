@@ -11,6 +11,7 @@ export const PAGES = [
   { file: "agents.md", path: "agents/", group: "Guide", label: "Coding agents", description: "The rules for writing Platelet code, and what to write instead of Polars calls that it lacks." },
   { file: "contracts.md", path: "contracts/", group: "Guide", label: "Data contracts", description: "Say what a table should be, and split good rows from rejected ones in one pass." },
   { file: "databases.md", path: "databases/", group: "Guide", label: "Databases", description: "Move data to and from DuckDB, sqlite3, ADBC and other Arrow libraries." },
+  { file: "interop.md", path: "interop/", group: "Guide", label: "pandas and scikit-learn", description: "Move tables through Arrow to pandas 3 and NumPy arrays for scikit-learn." },
   { file: "lambda.md", path: "lambda/", group: "Guide", label: "AWS Lambda", description: "Package Platelet for Lambda and query objects in S3." },
   { file: "api.md", path: "overview/", group: "Reference", label: "API at a glance", description: "All names on one page, the differences from Polars, and what isn't there yet." },
   { file: "reference.md", path: "api/", group: "Reference", label: "API reference", description: "The signature and meaning of every public function, method, type and error." },

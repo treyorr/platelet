@@ -62,7 +62,7 @@ plan:
   select "city", "km"
 ```
 
-The query runs when the data is needed: by `collect()`, by `rows()` or `to_dict()`, by writing a file, or by a library that reads Arrow streams.
+The query runs when the data is needed: by `collect()`, by `rows()`, `to_dict()` or `to_dicts()`, by `height` or `shape`, by writing a file, or by a library that reads Arrow streams.
 `collect()` returns a frame that holds its data.
 
 ## Read files
@@ -227,17 +227,19 @@ result = trips.group_by("city").len().collect()
 
 print(result.rows())
 print(result.to_dict())
-print(result.rows(named=True)[0])
+print(result.to_dicts()[0])
+print(result.shape)
 ```
 
 ```
 [('Oslo', 2), ('Lima', 1), ('Rome', 1)]
 {'city': ['Oslo', 'Lima', 'Rome'], 'len': [2, 1, 1]}
 {'city': 'Oslo', 'len': 2}
+(3, 2)
 ```
 
 `item()` gives a single value, and `to_numpy()` gives a Fortran-order array if NumPy is installed, with a column for each column and NaN for nulls. A frame also speaks the Arrow PyCapsule interface, so pyarrow,
-Polars and DuckDB can read it. See [databases](databases.md).
+Polars and DuckDB can read it. See [databases](databases.md) and [pandas and scikit-learn](interop.md).
 
 ## Errors
 
@@ -287,3 +289,4 @@ The [full list](api.md#not-there-yet) has the rest.
 - [AWS Lambda](lambda.md): query objects in S3.
 - [Data contracts](contracts.md): rules for rows, and what becomes of the rows that break them.
 - [Databases](databases.md): DuckDB, `sqlite3` and ADBC.
+- [pandas and scikit-learn](interop.md): Arrow in and out, without adding dependencies to Platelet.

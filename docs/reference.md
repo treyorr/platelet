@@ -62,14 +62,15 @@ the source is a folder. Then only the footer of the first file is read until the
 
 ```python
 pl.DataFrame(
-    data: Mapping[str, Iterable[Any]] | Any = None,
+    data: Mapping[str, Iterable[Any]] | Iterable[Mapping[str, Any]] | Any = None,
     schema: Mapping[str, DataType] | None = None,
 )
 ```
 
 A table. Methods describe work and check it at once; `collect()` does it, and so does taking data out.
 
-A frame of `{"name": values}`, or of anything that speaks Arrow. `schema` gives types that aren't to be inferred.
+A frame of `{"name": values}`, of row dicts `[{"name": value}]`, or of anything that speaks Arrow. `schema` gives types that aren't to be inferred.
+A missing key in a row is null.
 
 `pl.LazyFrame` is another name for it.
 
@@ -96,6 +97,14 @@ DataFrame.height -> int
 ```
 
 The number of rows. Runs the query unless the frame is collected.
+
+### `DataFrame.shape`
+
+```python
+DataFrame.shape -> tuple[int, int]
+```
+
+The number of rows and of columns. The rows run the query unless the frame is collected.
 
 ### `DataFrame.explain`
 
@@ -321,6 +330,14 @@ DataFrame.to_dict() -> dict[str, list]
 ```
 
 The data as a list of Python values for each column.
+
+### `DataFrame.to_dicts`
+
+```python
+DataFrame.to_dicts() -> list[dict[str, Any]]
+```
+
+The data as a dict for each row. Null is `None`, and NaN stays NaN.
 
 ### `DataFrame.rows`
 
