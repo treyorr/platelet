@@ -3,6 +3,7 @@
 #define Py_LIMITED_API 0x030a0000
 #include <Python.h>
 #include <errno.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -112,6 +113,97 @@ end:
     Py_XDECREF(values);
     Py_XDECREF(nulls);
     return out;
+}
+
+int plc_has_nulls(uint64_t frame, uint64_t column) {
+    platelet_ffi_Shape shape = {0};
+    platelet_ffi_Place p = {0};
+    pl_frame_shape(frame, &shape);
+    for (uint64_t block = 0; block < shape.blocks; block++) {
+        if (pl_frame_place(frame, block, column, &p) != 1) {
+            PyErr_SetString(PyExc_IndexError, "no such column");
+            return -1;
+        }
+        if (p.valid) return 1;
+    }
+    return 0;
+}
+
+static double load_f64(const char *from, uint64_t i, int ty, uint64_t shift) {
+    switch (ty) {
+    case BOOLEAN: return bit((const uint8_t *)from, i + shift);
+    case INT8: { int8_t x; memcpy(&x, from + i, 1); return x; }
+    case INT16: { int16_t x; memcpy(&x, from + i * 2, 2); return x; }
+    case INT32: case DATE: { int32_t x; memcpy(&x, from + i * 4, 4); return x; }
+    case INT64: case DATETIME: case DURATION: { int64_t x; memcpy(&x, from + i * 8, 8); return (double)x; }
+    case UINT8: return (uint8_t)from[i];
+    case UINT16: { uint16_t x; memcpy(&x, from + i * 2, 2); return x; }
+    case UINT32: { uint32_t x; memcpy(&x, from + i * 4, 4); return x; }
+    case UINT64: { uint64_t x; memcpy(&x, from + i * 8, 8); return (double)x; }
+    case FLOAT32: { float x; memcpy(&x, from + i * 4, 4); return x; }
+    default: { double x; memcpy(&x, from + i * 8, 8); return x; }
+    }
+}
+
+static int64_t load_i64(const char *from, uint64_t i, int ty, uint64_t shift) {
+    switch (ty) {
+    case BOOLEAN: return bit((const uint8_t *)from, i + shift);
+    case INT8: return (int8_t)from[i];
+    case INT16: { int16_t x; memcpy(&x, from + i * 2, 2); return x; }
+    case INT32: case DATE: { int32_t x; memcpy(&x, from + i * 4, 4); return x; }
+    case UINT8: return (uint8_t)from[i];
+    case UINT16: { uint16_t x; memcpy(&x, from + i * 2, 2); return x; }
+    case UINT32: { uint32_t x; memcpy(&x, from + i * 4, 4); return x; }
+    case UINT64: { uint64_t x; memcpy(&x, from + i * 8, 8); return (int64_t)x; }
+    case FLOAT32: { float x; memcpy(&x, from + i * 4, 4); return (int64_t)x; }
+    case FLOAT64: { double x; memcpy(&x, from + i * 8, 8); return (int64_t)x; }
+    default: { int64_t x; memcpy(&x, from + i * 8, 8); return x; }
+    }
+}
+
+/* mode 0: native bytes (Boolean as a byte per row). 1: float64, null -> NaN. 2: float32, null -> NaN. 3: int64. */
+int plc_fill(uint64_t frame, uint64_t column, uint64_t dest, uint64_t n, uint64_t stride, int mode) {
+    platelet_ffi_Shape shape = {0};
+    platelet_ffi_Place p = {0};
+    pl_frame_shape(frame, &shape);
+    if (stride == 0 || n < shape.rows) {
+        PyErr_SetString(PyExc_ValueError, "buffer is too small for this column");
+        return -1;
+    }
+    uint64_t at = 0;
+    for (uint64_t block = 0; block < shape.blocks; block++, at += p.rows) {
+        if (pl_frame_place(frame, block, column, &p) != 1 || p.ty > DURATION || p.ty == STRING) {
+            PyErr_SetString(PyExc_ValueError, "no such column of numbers");
+            return -1;
+        }
+        const char *from = (const char *)(uintptr_t)p.values;
+        const uint8_t *valid = (const uint8_t *)(uintptr_t)p.valid;
+        char *to = (char *)(uintptr_t)dest + at * stride;
+        size_t width = p.ty == BOOLEAN ? 1 : (size_t)plc_width((int)p.ty);
+        if (mode == 0 && p.ty != BOOLEAN && stride == width && p.rows) {
+            memcpy(to, from, p.rows * width);
+            continue;
+        }
+        for (uint64_t i = 0; i < p.rows; i++) {
+            char *cell = to + i * stride;
+            int gone = valid && !bit(valid, i + p.shift);
+            if (mode == 1) {
+                double x = gone ? NAN : load_f64(from, i, (int)p.ty, p.shift);
+                memcpy(cell, &x, 8);
+            } else if (mode == 2) {
+                float x = gone ? NAN : (float)load_f64(from, i, (int)p.ty, p.shift);
+                memcpy(cell, &x, 4);
+            } else if (mode == 3) {
+                int64_t x = gone ? 0 : load_i64(from, i, (int)p.ty, p.shift);
+                memcpy(cell, &x, 8);
+            } else if (p.ty == BOOLEAN) {
+                cell[0] = (char)bit((const uint8_t *)from, i + p.shift);
+            } else {
+                memcpy(cell, from + i * width, width);
+            }
+        }
+    }
+    return 0;
 }
 
 /* --- In: a stream of one batch, whose memory goes with it. --- */

@@ -85,5 +85,7 @@ int plc_width(int type);
 #ifdef Py_PYTHON_H
 PyObject *plc_values(uint64_t frame, uint64_t column, uint64_t from, uint64_t n);
 PyObject *plc_packed(uint64_t frame, uint64_t column);
+int plc_has_nulls(uint64_t frame, uint64_t column);
+int plc_fill(uint64_t frame, uint64_t column, uint64_t dest, uint64_t n, uint64_t stride, int mode);
 int plc_lists(PyObject *schema, PyObject *columns, Py_ssize_t rows, struct ArrowArrayStream *out);
 #endif

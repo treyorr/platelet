@@ -220,7 +220,7 @@ print(result.rows(named=True)[0])
 {'city': 'Oslo', 'len': 2}
 ```
 
-`item()` gives a single value, and `to_numpy()` gives an array if NumPy is installed, with a column for each column and NaN for nulls. A frame also speaks the Arrow PyCapsule interface, so pyarrow,
+`item()` gives a single value, and `to_numpy()` gives a Fortran-order array if NumPy is installed, with a column for each column and NaN for nulls. A frame also speaks the Arrow PyCapsule interface, so pyarrow,
 Polars and DuckDB can read it. See [databases](databases.md).
 
 ## Errors
