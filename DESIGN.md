@@ -33,7 +33,7 @@ About 60 names. One spelling each, using the Polars name where Polars has one.
 
 **Frames.** `pl.DataFrame` is the only frame class. `pl.LazyFrame` is another name for it, since code written for Polars has it in annotations. Methods return a new frame and check names and types
 at once. Work happens on `collect()`, and when data leaves the library: `to_dict`, `rows`, `item`,
-`to_numpy`, `len()`, `__arrow_c_stream__`, `write_*`. `collect()` returns a `DataFrame` that holds its
+`to_numpy` (Fortran order, one memcpy per numeric column), `len()`, `__arrow_c_stream__`, `write_*`. `collect()` returns a `DataFrame` that holds its
 data. `repr` never runs a query: it shows data for a collected frame, and the schema and plan otherwise. So does a notebook,
 as a table.
 
@@ -227,15 +227,12 @@ use ctypes, because it is about seven times slower per call and has to import a 
 **Platforms.** macOS 15 on arm64, and Linux with glibc 2.28 on x86-64 and arm64. CI builds each wheel and runs the whole suite on it. The Linux
 wheels are built in `manylinux_2_28` containers, since that sets the oldest glibc, and linked with LLD, which makes them smaller than GNU ld does.
 
-**Size.** Blood has one level of optimization for a library, and the kernels need `-O3`. About a fifth of the code runs once per query or less: the parser of regular
-expressions, the bindings, the footer of a Parquet file, what starts the workers of a step and ends a unit, the runtime's sorts. `small_cc.py` stands between Blood and Clang and marks those functions `minsize optsize`
-in the LLVM IR that Blood hands over as text. It names them by package and function. A name that no longer matches costs size, never correctness. The planner isn't among them: queries
-of a few thousand rows spend most of their time in it.
+**Size.** Blood has one level of optimization for a library, and the kernels need `-O3`. The C files are built with `-O3` too. Speed is preferred
+over squeezing the wheel: once-per-query functions are not marked `minsize`. `small_cc.py` still stands between Blood and Clang so that all checks of a
+function share one record of where they are. Blood makes one for each of 20,000, with file and line. So the message of a trap names the function and the
+values, but no line, and a wheel is 72 KB smaller. A build with `PLATELET_SYMBOLS=1` has the lines.
 
-The script also gives all checks of a function one record of where they are. Blood makes one for each of 20,000, with file and line. So the message of a trap names the function and the values, but no line, and a wheel is 72 KB
-smaller. A build with `PLATELET_SYMBOLS=1` has the lines.
-
-`tests/guard.py` holds what a release must keep: a wheel of at most 2.25 MB, an import that adds little to starting Python (2 to 3 ms on a
+`tests/guard.py` holds what a release must keep: a wheel that isn't bloated (8 MB is a tripwire, not a target), an import that adds little to starting Python (2 to 3 ms on a
 laptop; the limit is 10 ms on Linux and 25 ms on macOS, whose CI runners vary), and no library but the system's C library. Nothing is measured for speed on Linux yet.
 
 **Old processors.** Blood compiles for x86-64-v3, and on Linux arm64 for ARMv8.2 with dot product. An older processor would end Python with

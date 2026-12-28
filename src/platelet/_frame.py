@@ -280,27 +280,44 @@ class DataFrame:
         return f._values(row % height, 1, [column])[0][0]
 
     def to_numpy(self) -> Any:
-        """The data as a numpy array with a column for each column. Nulls in numbers become NaN."""
+        """The data as a numpy array with a column for each column, in Fortran order. Nulls in numbers become NaN."""
         import numpy
 
         f = self.collect()
-        columns = []
-        for i, (name, ty) in enumerate(f.schema.items()):
-            plain = {"Boolean": "bool", "Date": "i4", "Datetime": "M8[us]", "Duration": "m8[us]"}.get(ty.name, ty.name.lower())
+        n, cols = len(f), list(f.schema.items())
+        if not cols:
+            return numpy.empty((n, 0))
+        specs = []
+        for i, (name, ty) in enumerate(cols):
             number = ty.name.startswith(("Int", "UInt", "Float"))
-            if ty.name in NAMES and ty != String and not ty.note:
-                values, nulls = f._data.packed(i)
-                if nulls is None or number:
-                    column = numpy.frombuffer(values, plain)
-                    if ty == Date:
-                        column = column.astype("M8[D]")
-                    elif nulls is not None:
-                        column = column.astype("float32" if ty == Float32 else "float64")
-                        column[numpy.frombuffer(nulls, "bool")] = numpy.nan
-                    columns.append(column)
-                    continue
-            columns.append(numpy.array(f._values(0, 2**62, [name])[0], dtype=object))
-        return numpy.stack(columns, axis=1) if columns else numpy.empty((len(f), 0))
+            if ty.name not in NAMES or ty == String or ty.note:
+                specs = None
+                break
+            nulls = f._data.has_nulls(i)
+            if nulls and not number:
+                specs = None
+                break
+            if nulls:
+                specs.append((i, numpy.dtype("float32" if ty == Float32 else "float64"), 2 if ty == Float32 else 1))
+            elif ty == Date:
+                specs.append((i, numpy.dtype("M8[D]"), 3))
+            else:
+                plain = {"Boolean": "?", "Datetime": "M8[us]", "Duration": "m8[us]"}.get(ty.name, ty.name.lower())
+                specs.append((i, numpy.dtype(plain), 0))
+        if specs is None:
+            columns = []
+            for i, (name, ty) in enumerate(cols):
+                columns.append(numpy.array(f._values(0, 2**62, [name])[0], dtype=object))
+            return numpy.stack(columns, axis=1)
+        out_dtype = numpy.result_type(*(dtype for _, dtype, _ in specs))
+        out = numpy.empty((n, len(specs)), dtype=out_dtype, order="F")
+        if n:
+            for j, (i, dtype, mode) in enumerate(specs):
+                if out_dtype != dtype:
+                    mode = 2 if out_dtype == numpy.dtype("float32") else 1 if out_dtype.kind == "f" else 3
+                col = out[:, j]
+                f._data.fill(i, col.ctypes.data, n, col.strides[0], mode)
+        return out
 
     def write_parquet(self, path: str | os.PathLike[str], *, compression: str = "zstd") -> None:
         """Run the query and write the result to a Parquet file, a row group at a time, so that the result doesn't have to fit in memory."""

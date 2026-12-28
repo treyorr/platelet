@@ -150,13 +150,21 @@ Three tasks that 0.5.0 does better than 0.4.0, or that 0.4.0 couldn't do. The re
 | `to_numpy()`, 10 million rows of 4 floats | 8 ms | 1,254 ms | 39 ms | 901 MiB | 2,483 MiB | 952 MiB |
 | Split a CSV file of 5 million orders, 1% with `N/A` for a price, into good and rejected rows | 91 ms | stops | 56 ms | 751 MiB | | 352 MiB |
 
-- **Polars is still more than four times faster in `to_numpy()`.**
+- **`to_numpy()` packed each column and stacked them (39 ms).** Polars was more than four times faster. 0.5.1 writes Fortran-order columns: [New in 0.5.1](#new-in-051).
 - Polars has no contracts. There the third task is a query written by hand: it reads all values as text, casts them, and writes two files. Unlike a contract, it gives no reasons.
 - Medians of five warm runs in one process for each, with `bench/tasks.py`.
 - Everything else takes as long as in 0.4.0: the ratio is 1.00 in the geometric mean of the 25 queries at the top, and 1.00 in that of the 22 at the small size.
   The other tables on this page were measured with 0.2.0.
 
 When memory runs out, a query goes on from disk, and then the disk sets the pace. No time is given for that, as it varied by a factor of two between runs on this machine.
+
+## New in 0.5.1
+
+`to_numpy()` writes Fortran-order columns directly: one copy per numeric column. 7 ms for 10 million rows of four floats, against 8 ms in Polars and 39 ms in 0.5.0. Peak memory is unchanged.
+
+| | Polars | 0.5.0 | 0.5.1 | Polars, peak | 0.5.0, peak | 0.5.1, peak |
+|---|--:|--:|--:|--:|--:|--:|
+| `to_numpy()`, 10 million rows of 4 floats | 8 ms | 39 ms | 7 ms | 901 MiB | 952 MiB | 952 MiB |
 
 ## Writing files
 

@@ -346,7 +346,7 @@ The only value of a frame with one row and one column, or the value at a place.
 DataFrame.to_numpy() -> Any
 ```
 
-The data as a numpy array with a column for each column. Nulls in numbers become NaN.
+The data as a numpy array with a column for each column, in Fortran order. Nulls in numbers become NaN.
 
 ### `DataFrame.write_parquet`
 

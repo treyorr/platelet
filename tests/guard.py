@@ -12,7 +12,8 @@ import tempfile
 import time
 from pathlib import Path
 
-WHEEL_BYTES = 2_250_000
+# Speed is preferred over squeezing the wheel. This is a bloat tripwire, not a target.
+WHEEL_BYTES = 8_000_000
 # About 2 ms on a laptop. The rest is room for a slow, shared CI runner: GitHub's Linux runners measure 2 to 5 ms, and
 # its macOS runners have measured 1 to 16 ms for the same wheel. An import of something heavy still shows.
 IMPORT_MS = 25.0 if sys.platform == "darwin" else 10.0

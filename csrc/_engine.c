@@ -226,6 +226,22 @@ static PyObject *frame_packed(PyObject *self, PyObject *args) {
     return plc_packed(((Frame *)self)->handle, column);
 }
 
+static PyObject *frame_has_nulls(PyObject *self, PyObject *args) {
+    unsigned long long column;
+    if (!PyArg_ParseTuple(args, "K", &column)) return NULL;
+    int v = plc_has_nulls(((Frame *)self)->handle, column);
+    if (v < 0) return NULL;
+    return PyBool_FromLong(v);
+}
+
+static PyObject *frame_fill(PyObject *self, PyObject *args) {
+    unsigned long long column, dest, n, stride;
+    int mode;
+    if (!PyArg_ParseTuple(args, "KKKKi", &column, &dest, &n, &stride, &mode)) return NULL;
+    if (plc_fill(((Frame *)self)->handle, column, dest, n, stride, mode)) return NULL;
+    Py_RETURN_NONE;
+}
+
 /* As the signed number that the option of a `frame` node is. */
 static PyObject *frame_handle(PyObject *self, void *Py_UNUSED(closure)) { return PyLong_FromLongLong((long long)((Frame *)self)->handle); }
 
@@ -234,6 +250,8 @@ static PyMethodDef frame_methods[] = {
     {"schema", frame_schema, METH_NOARGS, "The frame's schema."},
     {"values", frame_values, METH_VARARGS, "values(column, from, n) -> a list, with dates, times and durations as whole numbers"},
     {"packed", frame_packed, METH_VARARGS, "packed(column) -> the values of a column that isn't text as bytes, and None or a byte for each row that is 1 where it is null"},
+    {"has_nulls", frame_has_nulls, METH_VARARGS, "has_nulls(column) -> whether any block of the column has a validity bitmap"},
+    {"fill", frame_fill, METH_VARARGS, "fill(column, buffer, mode) -> write the column into a writable buffer"},
     {0}};
 static PyGetSetDef frame_getset[] = {{"handle", frame_handle, NULL, "Names the frame in a plan while this object is alive.", NULL}, {0}};
 static PyType_Slot frame_slots[] = {

@@ -96,7 +96,7 @@ print(counts["rejected"], counts["errors"], counts["warnings"])
 - Test for nulls with `is_null()` and `is_not_null()`, not with `== None`.
 - Text in `select`, `group_by`, `sort` and `pl.coalesce` names a column. In `then`, `otherwise`, `fill_null` and comparisons it is a value.
 - Types don't convert by themselves. Write `cast(pl.Float64)` and the like, with a type of Platelet, not with `str` or `int`.
-- For NumPy, use `frame.to_numpy()`. It gives an array with a column for each column, so select the numeric ones first. Nulls in numbers become NaN.
+- For NumPy, use `frame.to_numpy()`. It gives a Fortran-order array with a column for each column, so select the numeric ones first. Nulls in numbers become NaN.
 - Integers that overflow raise `pl.OverflowError`. Cast to a wider type first.
 - Rows keep their order, and groups come out in the order in which they first appear. Sort only if you need another one.
 - To validate data, make a `pl.Contract(columns, errors={...}, warnings={...})` once and use it with two methods. `frame.check(contract)` returns all rows, still lazy, with the reasons in `_errors` and `_warnings`. `frame.split(contract)` runs the query and returns `(good, rejected, counts)`. With `good="a.parquet", rejected="b.parquet"` it writes files of any size instead of holding the rows.
