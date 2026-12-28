@@ -2,7 +2,7 @@ import { FAR, settle } from "./crowd.mjs";
 import { NAMES, claims, failed, large as joined, limit } from "./data.mjs";
 import { engrave, grain, rod } from "./engrave.mjs";
 import { escape, highlight } from "./highlight.mjs";
-import { holding, holdingBack, picture, seated, surfing, tiny } from "./poses.mjs";
+import { holding, holdingBack, picture, surfing, tiny } from "./poses.mjs";
 import { HIGH, LEFT, RIGHT, SCALE, drawWave } from "./wave.mjs";
 
 const GITHUB = "https://github.com/treyorr/platelet";
@@ -50,15 +50,17 @@ const crowd = `<svg class="crowd" viewBox="${-FAR} -150 ${FAR + 700} 1250">${set
 // ---- The hero: the platelet rides a wave of red cells. In layers, because the script moves the rider and the water before it.
 
 const sea = (inside, name = "") => `<svg class="sea${name}" viewBox="${LEFT} 0 ${RIGHT - LEFT} ${HIGH}"><g transform="scale(${1 / SCALE})">${inside}</g></svg>`;
-const scene = (() => {
+const BOARD = "M-300 6Q-230-16 0-16Q190-16 262-6Q276 0 262 8Q190 18 0 18Q-210 18-300 6Z";
+const water = (() => {
   const { body, cuts, swell, swells, foam } = drawWave();
   const cells = foam.map(({ x, y, r, turn }) => `<use href="#red" transform="translate(${Math.round(x * SCALE)} ${Math.round(y * SCALE)})rotate(${Math.round(turn)})scale(${+(r * SCALE / 500).toFixed(3)})"/>`).join("");
-  return `<div class="scene" aria-hidden="true">
-      ${sea(`<path d="${body}"/><path class="cuts" d="${cuts}"/>${cells}`)}
-      <div class="rider"><svg class="board" viewBox="-300 -300 600 600"><path transform="rotate(-17)" d="M-300 6Q-230-16 0-16Q190-16 262-6Q276 0 262 8Q190 18 0 18Q-210 18-300 6Z"/></svg>${platelet(picture(surfing))}</div>
-      ${sea(`<path class="swell" d="${swell}"/><path class="cuts" d="${swells}"/>`, " front")}
-    </div>`;
+  return { back: `<path d="${body}"/><path class="cuts" d="${cuts}"/>${cells}`, front: `<path class="swell" d="${swell}"/><path class="cuts" d="${swells}"/>` };
 })();
+const scene = `<div class="scene" aria-hidden="true">
+      ${sea(water.back)}
+      <div class="rider"><svg class="board" viewBox="-300 -300 600 600"><path transform="rotate(-17)" d="${BOARD}"/></svg>${platelet(picture(surfing))}</div>
+      ${sea(water.front, " front")}
+    </div>`;
 
 const ending = `<footer>
   <div class="flow" aria-hidden="true">${crowd}${platelet(picture(holdingBack))}</div>
@@ -128,7 +130,7 @@ export const page = ({ css, js, code, output, contract, rows, large }) => `<!doc
 <meta property="og:image" content="https://platelet.dev/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="A living platelet sits on the name Platelet. DataFrames for Python.">
+<meta property="og:image:alt" content="Platelet: DataFrames for Python. A living platelet surfs a huge wave of red cells.">
 <meta name="twitter:card" content="summary_large_image">
 <style>${css}</style>
 <script>document.documentElement.className="js"</script>
@@ -201,15 +203,18 @@ ${ending}
 </html>
 `;
 
-/** The Open Graph image, 1200 by 630: the first scene of the video, with its places and more room around it. The name's ink begins at 0 and is 3421 units wide at a size of 1000. */
+/** The Open Graph image, 1200 by 630: the hero, cut to the wave and the name. On the units of the wave. The name's ink is 3421 units wide at a size of 1000. */
 export const card = (gloock = "") => {
-  const { ink, dots } = picture(seated, {}, { fine: 0.7 }), size = 1792 / 3.423;
+  const { ink, dots } = picture(surfing, {}, { fine: 0.7 }), size = 740 / 3.421, bone = 'fill="#ece7dc" stroke="#090807" stroke-width="9" stroke-linejoin="round" paint-order="stroke"';
   return `<!doctype html>
-<html lang="en"><meta charset="utf-8"><style>@font-face { font-family: Gloock; src: url(${gloock}); } body { margin: 0; background: #090807; } svg { display: block; } text { font-family: Gloock; fill: #ece7dc; }</style>
-<body><svg width="1200" height="630" viewBox="-98 -28 2116 1111">
-<text x="1856" y="${918 + 0.21 * size}" font-size="104" text-anchor="end">DataFrames for Python</text>
-<g transform="translate(${seated.x} ${seated.y}) scale(${seated.r / 100})"><path fill="#ece7dc" d="${ink}"/><path fill="#090807" d="${dots}"/></g>
-<text x="${64 + 0.002 * size}" y="918" font-size="${size}" stroke="#090807" stroke-width="22" stroke-linejoin="round" paint-order="stroke">Platelet</text>
+<html lang="en"><meta charset="utf-8"><style>@font-face { font-family: Gloock; src: url(${gloock}); } body { margin: 0; background: #090807; } svg { display: block; } text { font-family: Gloock; fill: #ece7dc; letter-spacing: -0.025em; } .cuts, .edge { fill: #090807; }</style>
+<body><svg width="1200" height="630" viewBox="30 -26 1700 892.5" fill="#c8102e"><defs>${RED}</defs>
+<g transform="scale(${1 / SCALE})">${water.back}</g>
+<path transform="translate(1262 632)rotate(-17)" d="${BOARD}" ${bone}/>
+<g transform="translate(1262 470)scale(1.08)"><path d="${ink}" ${bone}/><path fill="#090807" d="${dots}"/></g>
+<g transform="scale(${1 / SCALE})" stroke-width="20" paint-order="stroke">${water.front.replace('class="swell"', 'stroke="#090807"')}</g>
+<text x="117" y="372" font-size="${size.toFixed(1)}">Platelet</text>
+<text x="122" y="466" font-size="67">DataFrames for Python.</text>
 </svg></body></html>`;
 };
 

@@ -105,11 +105,11 @@ export function drawWave() {
     return 0.06 + 0.5 * bands * (0.45 + 0.55 * t) + 0.42 * under + 0.35 * back + 0.8 * low - 0.35 * smooth((s - 0.72) / 0.2) * smooth((t - 0.5) / 0.3);
   } });
   const swell = path([...edge(front, 0), ...edge(front, 0.5).reverse()].map((p) => p.map((v) => v * SCALE)));
-  const swells = cut(front, { seen: above(HIGH), pitch: 8, steps: 160, dark: (s, t, x) => 1.1 * smooth(s / 0.4) + (0.2 - 0.4 * s) * Math.sin(x / 150 + s * 9) });
+  const swells = cut(front, { seen: above(HIGH + 100), pitch: 8, steps: 160, dark: (s, t, x) => 1.1 * smooth(s / 0.4) + (0.2 - 0.4 * s) * Math.sin(x / 150 + s * 9) });
   return { body, cuts, swell, swells, foam: foam() };
 }
 
-/** The crest breaks into cells: thick along the lip, and fewer the further they fly. */
+/** The crest breaks into cells, thickest at the lip. All of them hang on to the water or to each other: a loose one looks like a mistake. */
 function foam() {
   const next = random(23), cells = [];
   const add = (x, y, r) => { if (cells.every((c) => Math.hypot(c.x - x, c.y - y) > (c.r + r) * 0.82)) cells.push({ x, y, r, turn: (next() - 0.5) * 80 }); };
@@ -117,9 +117,8 @@ function foam() {
     const t = 0.7 + 0.3 * Math.sqrt(next()), side = next(), [x, y] = wave(side < 0.6 ? 1 : 0, t), k = (t - 0.7) / 0.3;
     add(x + (next() - 0.65) * 60 * k, y + (next() - 0.4) * 60 * k, (9 + 26 * next() ** 1.6) * (0.45 + 0.75 * k));
   }
-  for (let i = 0; i < 90; i++) {
-    const far = next() ** 1.7, a = Math.PI * (0.62 + 0.6 * next());
-    add(1085 + Math.cos(a) * (40 + 190 * far), 300 + Math.sin(a) * (30 + 190 * far) + 160 * far * far, (5 + 22 * next() ** 2) * (1 - 0.55 * far));
-  }
-  return cells.sort((a, b) => a.r - b.r);
+  const shore = [...edge(wave, 0, 600), ...edge(wave, 1, 600)];
+  const held = new Set(cells.filter((c) => shore.some(([x, y]) => Math.hypot(c.x - x, c.y - y) < c.r * 0.9)));
+  for (const c of held) for (const o of cells) if (Math.hypot(c.x - o.x, c.y - o.y) < c.r + o.r) held.add(o);  // a set also visits what is added on the way
+  return [...held].sort((a, b) => a.r - b.r);
 }

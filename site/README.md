@@ -21,7 +21,7 @@ npm run preview    # serves it at http://127.0.0.1:4173
 **The drawings** are code.
 
 - `src/living.ts` draws the platelet: one outline around a body and its arms, and dots that stick to its skin. The launch video draws the same platelet, from the same seed, with a longer version of this module.
-- `src/poses.mjs` says what the platelet does: it rides the wave at the top, holds the result, holds back the crowd at the end, and sits on its name in the share image. On a narrow screen, the last two scenes of the page are mirrored at the diagonal, which keeps the light at the upper left.
+- `src/poses.mjs` says what the platelet does: it rides the wave at the top and in the share image, holds the result, and holds back the crowd at the end. On a narrow screen, the last two scenes of the page are mirrored at the diagonal, which keeps the light at the upper left.
 - `src/wave.mjs` draws the wave: lines between a few hand-placed profiles, which split where the water widens, and a crest that breaks into red cells. The scene has three layers, because the script moves the platelet and the water in front of it.
 - `src/engrave.mjs` cuts the lines into the red cells of the ending and the bars, and `src/crowd.mjs` pushes the crowd of the ending together. Only the build uses these and the wave.
 - `src/motion.js` moves the platelets. One that is in view stirs for 1.6 seconds every 9 seconds and stands still in between, so that a slow phone has little to do.

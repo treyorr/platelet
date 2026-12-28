@@ -2,7 +2,7 @@
 import { draw, over, toward } from "./living.ts";
 
 const skin = (dot, close, wide) => ({ seed: 38, arms: 11, dot, gap: [close, wide] });
-const SMALL = skin(0.026, 0.066, 0.4), LARGE = skin(0.0165, 0.041, 0.26), HUGE = skin(0.0088, 0.0215, 0.14);  // its dots, for the size that it is shown at
+const SMALL = skin(0.026, 0.066, 0.4), LARGE = skin(0.0165, 0.041, 0.26);  // its dots, for the size that it is shown at
 
 /** Three arms hold the edge at its right, and `pull` moves the edge to the left. */
 export const holding = {
@@ -24,18 +24,6 @@ export const holdingBack = {
   pose: ({ grip = 1, pull = 0 }) => ({
     activation: 0.75 + 0.3 * grip, trim: { 0: 0.7, 1: 0.8, 2: 0.7, 10: 0.4 },
     leads: WALL.arms.map(({ arm, points }) => ({ arm, weight: grip, points: points.map(([x, y]) => [(x - WALL.x) / WALL.r - pull, (y - WALL.y) / WALL.r]) })),
-  }),
-};
-/** On its name, in the dip between the second l and the last t, with an arm over each of the two. The places are those of the video's first scene. */
-const SEAT = { x: 1573, y: 352, r: 304, turn: -0.32 };
-export const seated = {
-  ...SEAT, skin: HUGE,
-  pose: () => ({
-    activation: 0.92, turn: SEAT.turn, trim: { 0: 0.5, 1: 0.5, 6: 1.22, 7: 1.15, 8: 0.48, 9: 0.5, 10: 0.46 },
-    leads: [
-      [5, 0.1, [1372, 450], [1288, 458], [1218, 500], [1198, 598]], [2, 0.09, [1784, 530], [1834, 562], [1845, 610]],
-      [4, 0.1, [1480, 602], [1464, 634]], [3, 0.1, [1612, 612], [1636, 644]],
-    ].map(([arm, thick, ...places]) => ({ arm, thick, points: over(HUGE, arm, places.map(([x, y]) => [(x - SEAT.x) / SEAT.r, (y - SEAT.y) / SEAT.r]), SEAT.turn) })),
   }),
 };
 /** It rides the wave of the hero: two arms stand on the board, and the others keep the balance. */
