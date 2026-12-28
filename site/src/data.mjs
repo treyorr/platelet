@@ -54,3 +54,6 @@ export const claims = [
   row("speed", "Speed", `${TASK}, total time`, "faster", "s", total, each((library) => `${number(total[library] / 1000, 1)} s`, BOTH)),
   row("import", "Import", "Time to load the library", "faster", "ms", imports, each((library) => `${number(imports[library], 1)} ms`)),
 ];
+
+/** The memory of the large join under "New in 0.5.0", which bench/tasks.py measures. */
+export const joined = lines.find((line) => line.startsWith("| Join 60 million sales rows with 100,000 suppliers")).split("|").at(-2).trim();

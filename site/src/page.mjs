@@ -1,5 +1,5 @@
 import { FAR, settle } from "./crowd.mjs";
-import { LIBRARIES, NAMES, claims, download, mb } from "./data.mjs";
+import { LIBRARIES, NAMES, claims, download, joined, mb } from "./data.mjs";
 import { UNIT, engrave, grain, rod } from "./engrave.mjs";
 import { escape, highlight } from "./highlight.mjs";
 import { holding, holdingBack, picture, seated, sitting, tiny } from "./poses.mjs";
@@ -59,7 +59,7 @@ const command = `<div class="command"><code>uv add platelet</code></div>
 
 const RED = (() => { const { disc, cuts } = engrave({ seed: 5, lines: 15, steps: 24, scale: 500, depth: 0.6 }); return `<g id="red"><circle r="535" class="edge"/><path d="${disc}"/><path class="cuts" d="${cuts}"/></g>`; })();
 const crowd = `<svg class="crowd" viewBox="${-FAR} -150 ${FAR + 700} 1250"><defs>${RED}</defs>${settle().map(({ x, y, r, turn, speed }) => {
-  const far = x < -330 ? ' class="far"' : "";  // a narrow screen shows where the crowd begins
+  const far = x < -60 ? ' class="far"' : "";  // a narrow screen shows where the crowd begins
   return `<use href="#red"${far} data-speed="${Math.round(speed)}" transform="translate(${Math.round(x)} ${Math.round(y)})rotate(${Math.round(turn)})scale(${(r / 500).toFixed(3)})"/>`;
 }).join("")}</svg>`;
 const ending = `<footer>
@@ -78,20 +78,18 @@ const ending = `<footer>
 const X = "M-5 0V-10Q8 -12 24 -28Q44 -52 73 -93L181 -242Q176 -250 161 -276Q146 -302 130 -327Q114 -353 97.5 -380Q81 -407 64 -436Q43 -469 29 -482.5Q15 -496 -5 -498V-508H255V-498Q223 -496 220.5 -470Q218 -444 237 -412Q252 -386 266 -362Q280 -338 294 -315L361 -409Q386 -444 382.5 -470Q379 -496 349 -498V-508H494V-498Q472 -495 457 -481Q434 -455 406 -415L312 -285Q336 -243 371 -185.5Q406 -128 447 -61Q464 -34 476.5 -23Q489 -12 508 -10V0H248V-10Q279 -12 284 -36Q289 -60 267 -97Q250 -128 233 -156.5Q216 -185 199 -213L111 -89Q88 -57 96.5 -34.5Q105 -12 140 -10V0Z";
 const times = (n) => `<span class="times">${n}<svg viewBox="-5 -508 513 508" aria-hidden="true"><path d="${X}"/></svg><span class="hidden">x</span></span>`;
 
-// What fits into a bar, in hundredths of the page, of which a bar has 90 at most. A label that doesn't fit stands behind its bar, and the cuts keep away from it.
-const WIDE = { pad: 1.6, name: 6, digit: 1, short: 8 }, NARROW = { pad: 3, name: 10, digit: 2.85, short: 10 }, EMS = { pandas: 3.15, polars: 2.67 };
+// What fits into a bar, in ninetieths of its longest one, on the smallest screen. A name that doesn't fit stands behind its bar, and so may the number alone. The cuts keep away from a text that comes close.
+const PAD = 3, NAME = 10, DIGIT = 2.85, CUTS = 10, EMS = { pandas: 3.15, polars: 2.67 };
 const fit = ({ library, text, share: part }) => {
   if (library === "platelet") return part > 0.5 ? "ours in" : "ours";
-  const long = 90 * part, name = (at) => at.pad + EMS[library] * at.name, all = (at) => name(at) + at.pad + text.length * at.digit;
-  const out = long < all(WIDE);
-  if (out !== long < name(NARROW)) throw new Error(`${library}, ${text}: its name fits on one kind of screen only`);
-  if (out) return "theirs out short";
-  const half = long < all(NARROW) + NARROW.pad;  // on a narrow screen only its name fits
-  return ["theirs", half && "half", long - 47 < all(WIDE) && "short", long - NARROW.short < (half ? name : all)(NARROW) && "plain"].filter(Boolean).join(" ");
+  const long = 90 * part, name = PAD + EMS[library] * NAME, all = name + PAD + text.length * DIGIT;
+  if (long < name) return "theirs out";
+  const half = long < all + PAD;  // only its name fits
+  return ["theirs", half && "half", long - CUTS < (half ? name : all) && "plain"].filter(Boolean).join(" ");
 };
 
 const race = ({ id, title, task, words, unit, times: n, bars }) => `
-  <section class="race${bars.at(-1).share > 0.2 ? " long" : ""}" aria-labelledby="${id}" data-unit="${unit}">
+  <section class="race" aria-labelledby="${id}" data-unit="${unit}">
     <div class="task"><h2 id="${id}">${title}</h2> <p>${task && `<span>${task}</span>`}</p></div>
     <div class="lanes">${bars.map((bar) => `
       <p class="lane ${fit(bar)}" style="--v:${round(bar.share)}" data-x="${bar.x.toFixed(3)}"><i></i><span class="who">${NAMES[bar.library]}</span> <b>${bar.text}</b></p>`).join("")}
@@ -151,12 +149,15 @@ export const page = ({ css, js, code, output, contract, rows, large }) => `<!doc
     <p class="small">Download size</p>
     ${cells}
   </section>
-${claims.map(race).join("\n")}
+  <div class="races">${claims.map(race).join("\n")}
+  </div>
   <p class="results"><a href="/docs/benchmarks/">Benchmarks</a> <a href="/docs/">Docs</a></p>
 
-  <section class="code" aria-labelledby="code">
-    <h2 id="code">Reads like Polars.</h2>
-    <pre class="source"><code>${highlight(code.trimEnd())}</code></pre>
+  <section class="pair" aria-labelledby="code">
+    <div>
+      <h2 id="code">Reads like Polars.</h2>
+      <pre class="source"><code>${highlight(code.trimEnd())}</code></pre>
+    </div>
     <div class="slip">
       <pre class="paper"><span class="hidden">Output:
 </span><samp>${escape(output.trimEnd())}</samp></pre>
@@ -164,19 +165,25 @@ ${claims.map(race).join("\n")}
     </div>
   </section>
 
-  <section class="contract" aria-labelledby="contract">
-    <h2 id="contract">Stops bad rows.</h2>
-    <pre class="source"><code>${highlight(contract.replace(/^import .*\n+/, "").trimEnd())}</code></pre>
+  <section class="pair contract" aria-labelledby="contract">
+    <div>
+      <h2 id="contract">Stops bad rows.</h2>
+      <pre class="source"><code>${highlight(contract.replace(/^import .*\n+/, "").trimEnd())}</code></pre>
+    </div>
+    <div>
     <ol class="rows">
       ${rows.map(row).join("\n      ")}
     </ol>
     <p class="after">A value that doesn’t parse rejects its row, not the whole job. Good and rejected rows go to separate files in one pass. <a href="/docs/contracts/">Data contracts</a></p>
+    </div>
   </section>
 
-  <section class="code" aria-labelledby="large">
-    <h2 id="large">Larger than memory.</h2>
-    <pre class="source"><code>${highlight(large.replace(/^import .*\n+/, "").trimEnd())}</code></pre>
-    <p class="after">Files are read in pieces. Joins, sorts and group-bys that don’t fit in memory go to disk, and give the same result. There is nothing to set up. <a href="/docs/#larger-than-memory">How it works</a></p>
+  <section class="pair" aria-labelledby="large">
+    <div>
+      <h2 id="large">Larger than memory.</h2>
+      <pre class="source"><code>${highlight(large.replace(/^import .*\n+/, "").trimEnd())}</code></pre>
+    </div>
+    <p class="after">Files are read in pieces. What doesn’t fit in memory goes to disk, and the result is the same. There is nothing to set up. Joining 60 million rows with 100,000 takes ${joined}. <a href="/docs/#larger-than-memory">How it works</a></p>
   </section>
 </main>
 ${ending}

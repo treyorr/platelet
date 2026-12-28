@@ -246,7 +246,7 @@ function reactOnce() {
   reacted = true;
   const icon = $("link[rel=icon]"), rest = icon.href, title = document.title;
   icon.href = "/favicon-held.svg";
-  document.title = "held. platelet";
+  document.title = "Copied. Platelet";
   setTimeout(() => { icon.href = rest; document.title = title; }, 2400);
 }
 
@@ -264,7 +264,7 @@ function run(section, button) {
   const most = Math.max(...lanes.map(({ x }) => x));
   const slow = memory ? 1000 / FILL : SLOW.find((n) => most * n <= RACE) ?? 1;
   const count = (x) => `${(x / per).toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits })} ${unit}`;
-  button.textContent = memory ? "2 GiB a second" : slow === 1 ? "in real time" : `slowed ${slow}x`;
+  button.textContent = memory ? "2 GiB a second" : slow === 1 ? "In real time" : `Slowed ${slow}x`;
   button.setAttribute("aria-busy", "true");
   for (const one of lanes) {
     const { lane, x } = one, ours = lane.classList.contains("ours"), bar = $("i", lane), duration = x * slow;
@@ -281,7 +281,7 @@ function run(section, button) {
   const finish = () => {
     over = true;
     running = undefined;
-    button.textContent = "run it";
+    button.textContent = "Run it";
     button.removeAttribute("aria-busy");
     for (const { text, final, moves = [] } of lanes) { text.textContent = final; for (const move of moves) move.cancel(); }
   };
@@ -300,9 +300,9 @@ for (const section of $$(".race")) {
   const button = document.createElement("button");
   button.type = "button";
   button.className = "run";
-  button.textContent = "run it";
+  button.textContent = "Run it";
   button.setAttribute("aria-describedby", $("h2", section).id);
-  $(".task p", section).append(button);
+  $(".task", section).append(button);
   button.addEventListener("click", () => run(section, button));
   $(".lanes", section).addEventListener("click", () => { if (!String(getSelection())) run(section, button); });  // not when somebody selects a number
   for (const lane of $$(".lane", section)) lane.addEventListener("pointerenter", (event) => {
