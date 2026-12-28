@@ -28,6 +28,8 @@ export function animate(step) {
 
 // At rest a platelet stirs for a moment: its arms sway to another place. Then it stands still. In seconds; the first time is soon after it comes into view.
 const STIR = 1.6, EVERY = 9, FIRST = 2.5, FRAME = 1 / 30;
+// What a pose can have of its own, on springs: they swing past their goal a little. Stiffness and damping.
+const SPRINGS = { leanX: [85, 11.5], leanY: [120, 12.5], tilt: [42, 8.5], toward: [90, 16], stretch: [110, 16], life: [20, 9] };
 
 /** A drawn platelet in one of the poses. It springs out fast and lets go slowly. One that is `alive` also stirs now and then while it is on the screen, and calls `stirs`. */
 export class Living {
@@ -36,8 +38,9 @@ export class Living {
     this.ink = svg.querySelector(".ink");
     this.dots = svg.querySelector(".dots");
     const { activation, droop = 0 } = kind.pose({});
-    this.rest = { activation, droop, reach: 0, pull: 0, grip: 1 };
-    this.now = { ...this.rest, x: 0, y: 0 };
+    this.rest = { activation, droop, reach: 0, pull: 0, grip: 1, ...kind.rest };
+    this.now = { ...this.rest, x: 0, y: 0, ...kind.free };
+    this.speed = {};
     this.goal = { ...this.now };
     this.step = this.step.bind(this);
     if (alive) new IntersectionObserver(([{ intersectionRatio, boundingClientRect }]) => {
@@ -65,22 +68,32 @@ export class Living {
     if (this.stirring && !before) this.stirs?.();
     let changing = false;
     for (const key in this.goal) {
-      const gap = this.goal[key] - this.now[key];
-      if (!gap) continue;
+      const gap = this.goal[key] - this.now[key], spring = key in (this.kind.rest ?? {}) || key in (this.kind.free ?? {}) ? SPRINGS[key] : undefined;
+      if (!gap && !this.speed[key]) continue;
       changing = true;
+      if (spring) { this.swing(key, spring, dt); continue; }
       const speed = key === "x" || key === "y" ? 0.04 : gap > 0 ? 0.045 : 0.11;
       this.now[key] = Math.abs(gap) < 0.008 ? this.goal[key] : this.now[key] + gap * (1 - Math.exp(-dt / speed));
     }
+    if (this.now.life) { this.time += dt * this.now.life; changing = true; }  // awake: it sways for as long as somebody is there
     this.idle += dt;
     this.due ||= changing || this.stirring;
     if (this.due && this.idle > (changing ? 0.012 : FRAME - 0.012)) this.draw();  // not more than about 60 a second
     return changing || this.due || (this.stirring ? FRAME : alive && EVERY - t);
   }
+  swing(key, [stiff, damp], dt) {
+    let at = this.now[key], speed = this.speed[key] ?? 0;
+    const goal = this.goal[key], steps = Math.ceil(dt * 120), h = dt / steps;
+    for (let i = 0; i < steps; i++) { speed += ((goal - at) * stiff - speed * damp) * h; at += speed * h; }
+    const still = Math.abs(goal - at) < 0.003 && Math.abs(speed) < 0.02;
+    this.now[key] = still ? goal : at;
+    this.speed[key] = still ? 0 : speed;
+  }
   draw() {
     this.idle = 0;
     this.due = false;
     const { x, y, ...pose } = this.now;
-    const { ink, dots } = picture(this.kind, { ...pose, toward: this.toward, time: this.time }, this.how);
+    const { ink, dots } = picture(this.kind, { toward: this.toward, ...pose, reach: pose.stretch ?? pose.reach, time: this.time }, this.how);
     this.ink.setAttribute("d", ink);
     this.dots?.setAttribute("d", dots);
     this.svg.style.translate = x || y ? `${x.toFixed(1)}px ${y.toFixed(1)}px` : "";

@@ -21,9 +21,12 @@ sound.addEventListener("click", () => {
   play("relay");
 });
 
-// ---- The hero. The platelet keeps its balance, reaches for the pointer, and turns over in the air when it is touched.
+// ---- The hero. The platelet keeps its balance. It leans to the pointer and reaches for it, ducks when it is right above, and turns over in the air when it is pressed.
 
-const rider = $(".rider"), front = $(".front"), surfer = new Living($(".cell", rider), surfing, { alive: true, stirs: rock });
+const rider = $(".rider"), front = $(".front"), surfer = new Living($(".cell", rider), surfing, { alive: true, stirs: rock, moved: ({ leanX, leanY, tilt }) => {
+  surfer.svg.style.translate = `${(50 * leanX).toFixed(2)}% ${(50 * leanY).toFixed(2)}%`;
+  rider.style.rotate = `${tilt.toFixed(2)}deg`;
+} });
 let flying;
 /** The water moves under it for as long as it stirs. */
 function rock() {
@@ -32,36 +35,58 @@ function rock() {
   rider.animate([{ transform: "none" }, { transform: "translate(-2.2%, 1.6%) rotate(-3deg)", offset: 0.35 }, { transform: "translate(1.2%, -1%) rotate(1.5deg)", offset: 0.72 }, { transform: "none" }], how);
   front.animate([{ transform: "none" }, { transform: "translate(.35%, .5%)", offset: 0.4 }, { transform: "none" }], how);
 }
-surfer.svg.addEventListener("pointerdown", () => {
+
+const between = (x) => Math.max(0, Math.min(1, x)), soft = (x) => between(x) ** 2 * (3 - 2 * between(x));
+let pointer, bored;
+/** What it does about the pointer. All lengths are radii of its body. */
+function notice() {
+  const box = surfer.svg.getBoundingClientRect(), { leanX, leanY } = surfer.now, r = surfer.svg.clientWidth / 2;
+  const x = (pointer.x - box.x - box.width / 2) / r - leanX, y = (pointer.y - box.y - box.height / 2) / r - leanY, far = Math.hypot(x, y) || 1;
+  const care = soft((8 - far) / 6), above = soft((1.15 - far) / 0.8);  // from across the hero it only leans a little
+  if (!care) return leave();
+  const angle = Math.atan2(y, x), { now } = surfer;
+  if (now.stretch < 0.02) now.toward = angle;  // its arms are at rest, so nobody sees the turn
+  const side = (x / far) * care * (1 - above);
+  surfer.to({
+    leanX: 0.3 * side, leanY: (y > 0 ? 0.2 : 0.26) * (y / far) * care * (1 - above) + 0.3 * above,
+    tilt: 4.5 * side, stretch: soft((6 - far) / 4) * (1 - above), toward: now.toward + Math.atan2(Math.sin(angle - now.toward), Math.cos(angle - now.toward)),
+    activation: surfer.rest.activation + 0.14 * above, life: 1,
+  });
+  clearTimeout(bored);
+  bored = setTimeout(() => surfer.to({ life: 0 }), 4000);
+}
+function leave() {
+  clearTimeout(bored);
+  if (surfer.goal.life || surfer.goal.leanX || surfer.goal.leanY) surfer.relax();
+}
+if (matchMedia("(hover: hover)").matches) {
+  let queued = false;
+  addEventListener("pointermove", (event) => {
+    pointer = event;
+    if (queued || flying || calm.matches || event.pointerType === "touch") return;
+    queued = true;
+    requestAnimationFrame(() => { queued = false; if (surfer.awake && !flying) notice(); });
+  }, { passive: true });
+  document.documentElement.addEventListener("pointerleave", leave);
+}
+
+surfer.svg.addEventListener("pointerdown", (event) => {
   if (flying) return;
-  surfer.startle(420);
   play("thread", { length: 0.8 });
-  if (calm.matches) return;
+  if (calm.matches) return surfer.startle(420);
   const transformOrigin = "50% 23%";  // the middle of its body
   flying = rider.animate([
     { transformOrigin, transform: "none", easing: "cubic-bezier(.2, .7, .5, 1)" }, { transformOrigin, transform: "translate(1%, -6%) rotate(-190deg)", offset: 0.48, easing: "cubic-bezier(.5, 0, .8, .5)" },
     { transformOrigin, transform: "translate(0, 2.2%) rotate(-360deg)", offset: 0.86, easing: "ease-out" }, { transformOrigin, transform: "rotate(-360deg)" },
   ], { duration: 780 });
-  flying.onfinish = () => { flying = undefined; };
+  surfer.to({ leanX: 0, leanY: -0.16, tilt: 0, stretch: 0, activation: 1.25 });  // it jumps out of its knees, and lands in them
+  setTimeout(() => surfer.to({ leanY: 0.34, activation: 1.1 }), 610);
   play("thump", { pitch: 1.1 }, 0.66);
+  flying.onfinish = () => {
+    flying = undefined;
+    if (event.pointerType === "mouse" && surfer.awake) { pointer ??= event; notice(); } else surfer.relax();
+  };
 });
-if (matchMedia("(hover: hover)").matches) {
-  let pointer, queued = false;
-  addEventListener("pointermove", (event) => {
-    if (!surfer.awake || flying || event.pointerType === "touch") return;
-    pointer = event;
-    if (queued) return;
-    queued = true;
-    requestAnimationFrame(() => {
-      queued = false;
-      const box = surfer.svg.getBoundingClientRect(), x = pointer.x - box.x - box.width / 2, y = pointer.y - box.y - box.height / 2;
-      const near = Math.max(0, Math.min(1, 1.3 - Math.hypot(x, y) / (box.width * 1.6)));
-      if (near) surfer.toward = Math.atan2(y, x);
-      if (near || surfer.goal.reach) surfer.to({ reach: near });
-    });
-  }, { passive: true });
-  document.documentElement.addEventListener("pointerleave", () => surfer.relax());
-}
 
 // ---- The command, wherever it stands. The cell beside it copies it, and holds on to it for a moment.
 

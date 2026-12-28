@@ -41,9 +41,15 @@ export const seated = {
 /** It rides the wave of the hero: two arms stand on the board, and the others keep the balance. */
 export const surfing = {
   skin: LARGE,
-  pose: () => ({
+  /** Its body leans by `leanX` and `leanY` radii, and its feet stay where they are. `stretch` is how far its arms go `toward` something, `tilt` turns the board, and it sways with `life`. */
+  rest: { leanX: 0, leanY: 0, tilt: 0, stretch: 0, life: 0 }, free: { toward: 0 },
+  pose: ({ leanX = 0, leanY = 0 }) => ({
     activation: 0.98, turn: -0.1, trim: { 0: 0.9, 1: 0.5, 4: 0.45, 5: 0.75, 6: 1.12, 7: 0.9, 10: 1.05 },
-    leads: [[3, 0.15, [-0.5, 1.02], [-0.78, 1.36], [-0.72, 1.78]], [2, 0.15, [0.86, 0.72], [1.06, 1.02], [0.9, 1.28]]].map(([arm, thick, ...places]) => ({ arm, thick, points: over(LARGE, arm, places, -0.1) })),
+    leads: [[3, 0.15, [-0.5, 1.02], [-0.78, 1.36], [-0.72, 1.78]], [2, 0.15, [0.86, 0.72], [1.06, 1.02], [0.9, 1.28]]].map(([arm, thick, hip, knee, foot]) => {
+      const out = arm === 3 ? -1 : 1, bent = Math.max(0, leanY);
+      const places = [[hip[0] - 0.2 * leanX, hip[1] - 0.25 * leanY], [knee[0] - 0.55 * leanX + 0.75 * out * bent, knee[1] - 0.7 * leanY], [foot[0] - leanX, foot[1] - leanY]];
+      return { arm, thick, points: over(LARGE, arm, places, -0.1) };
+    }),
   }),
 };
 /** A few pixels wide: only its outline. */
