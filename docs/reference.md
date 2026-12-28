@@ -70,7 +70,7 @@ pl.DataFrame(
 A table. Methods describe work and check it at once; `collect()` does it, and so does taking data out.
 
 A frame of `{"name": values}`, of row dicts `[{"name": value}]`, or of anything that speaks Arrow. `schema` gives types that aren't to be inferred.
-A missing key in a row is null.
+A missing key in a row is null. Keys become columns in the order they first appear. `[{}, {}]` is two rows and no columns, unless `schema=` names columns.
 
 `pl.LazyFrame` is another name for it.
 

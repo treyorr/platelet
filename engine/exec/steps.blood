@@ -389,12 +389,12 @@ fn packed_front(mut f: Flow, mut st: Store, by: [rows.By], keys: [Emit], most: u
         }
     }
     let (pack, _) = rows.pack_plan(by, low, high)
-    let n = if pack.len() > 0 { pack.len() } else { keys.len() }
     let bound = std.u64.MAX
     let best: Vec<u64> = []
-    let sampled = with_input<Vec<rows.PackedAhead>>(f, st, keys[0..n], .Coarse) { g, s => try {
+    let sampled = with_input<Vec<rows.PackedAhead>>(f, st, keys, .Coarse) { g, s => try {
         let packed: Vec<rows.Pack> = []
         for x in pack { packed.push(x) }
+        // Ties stay: a value the sample missed shares a code with others outside the range, so the word is not the whole order.
         let sink = rows.Packed { by: by.to_vec(), pack: packed, only: false, most, bound }
         packed_run(g, s, sink)?
     } }?
@@ -405,7 +405,7 @@ fn packed_front(mut f: Flow, mut st: Store, by: [rows.By], keys: [Emit], most: u
     }
     f.rel = move all
     let left: Vec<u32> = []
-    let kept = with_input<Vec<rows.PackedAhead>>(f, st, keys[0..n], .Coarse) { g, s => try {
+    let kept = with_input<Vec<rows.PackedAhead>>(f, st, keys, .Coarse) { g, s => try {
         let packed: Vec<rows.Pack> = []
         for x in pack { packed.push(x) }
         let sink = rows.Packed { by: by.to_vec(), pack: packed, only: false, most, bound }

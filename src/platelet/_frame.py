@@ -50,7 +50,7 @@ class DataFrame:
 
     def __init__(self, data: Mapping[str, Iterable[Any]] | Iterable[Mapping[str, Any]] | Any = None, schema: Mapping[str, DataType] | None = None) -> None:
         """A frame of `{"name": values}`, of row dicts `[{"name": value}]`, or of anything that speaks Arrow. `schema` gives types that aren't to be inferred.
-        A missing key in a row is null."""
+        A missing key in a row is null. Keys become columns in the order they first appear. `[{}, {}]` is two rows and no columns, unless `schema=` names columns."""
         if schema is None and (hasattr(data, "__arrow_c_stream__") or hasattr(data, "__arrow_c_array__")):
             made = from_capsule(data)
         else:
@@ -227,7 +227,7 @@ class DataFrame:
         return self
 
     def __narwhals_lazyframe__(self):
-        """The Narwhals wrapper. Loaded only when Narwhals asks for it."""
+        """The Narwhals wrapper. Loaded only when Narwhals asks for it. Narwhals then calls `_with_version` for stable.v1 and v2."""
         from narwhals._utils import Version
 
         from ._narwhals._dataframe import PlateletLazyFrame

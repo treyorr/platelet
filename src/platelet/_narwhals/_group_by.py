@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from narwhals._utils import Implementation
+from narwhals import Implementation
 
 from ._utils import evaluate_exprs
 

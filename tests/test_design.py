@@ -194,6 +194,7 @@ ORDER_SENSITIVE = {
     "join": lambda pl, t, big: t.select("many", "x").join(big, on="many"),
     "join with many duplicates": lambda pl, t, big: t.select("id", "few").join(t.select("few", "x").head(1000), on="few"),
     "sort with ties": lambda pl, t, big: t.select("id", "few", "f").sort("few", "f"),
+    "multi-key top-n": lambda pl, t, big: t.select("id", "few", "many").sort("few", "many").head(10),
     "rolling and running float sums": lambda pl, t, big: t.select(a=pl.col("x").cum_sum(), b=pl.col("x").rolling_sum(1000), c=pl.col("x").rolling_mean(300_000, min_samples=1)),
     "windows in order": lambda pl, t, big: t.select(a=pl.col("x").cum_sum().over("few", order_by="f"), b=pl.col("x").rolling_mean(9).over("many", order_by="f")),
     "unique": lambda pl, t, big: t.select("text_few", "f").unique(),

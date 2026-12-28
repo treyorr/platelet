@@ -79,6 +79,9 @@ def test_row_dicts_empty_null_nan_and_schema(pl):
     assert mixed.schema["x"] == pl.Float64
     assert mixed.to_dicts()[0]["x"] == 1.0 and math.isnan(mixed.to_dicts()[1]["x"]) and mixed.to_dicts()[2]["x"] is None
     assert pl.DataFrame([{"a": 1}], schema={"a": pl.Float64}).schema["a"] == pl.Float64
+    assert pl.DataFrame([{"a": None}], schema={"a": pl.Int64}).to_dicts() == [{"a": None}]
+    from datetime import date
+    assert pl.DataFrame([{"d": date(2024, 1, 2), "n": 1}]).to_dicts() == [{"d": date(2024, 1, 2), "n": 1}]
     assert pl.DataFrame(({"a": 1}, {"a": 2})).to_dicts() == [{"a": 1}, {"a": 2}]
     assert pl.DataFrame(iter([{"a": 1}])).to_dicts() == [{"a": 1}]
 
@@ -147,18 +150,19 @@ def test_constructed_frames_are_deterministic(pl):
     assert a.to_dicts() == b.to_dicts()
     assert a.to_dict() == b.to_dict()
     script = (
-        "import sys; sys.path[:0] = sys.argv[1:]; from harness import import_platelet; pl = import_platelet(); "
+        "import sys; sys.path.insert(0, sys.argv[1]); from harness import import_platelet; pl = import_platelet(); "
         "rows = [{'k': i % 7, 'v': None if i % 11 == 0 else float(i)} for i in range(200)]; "
-        "print(pl.DataFrame(rows).to_dicts())"
+        "print(pl.__file__); print(pl.DataFrame(rows).to_dicts())"
     )
     tests = os.path.dirname(__file__)
-    src = os.path.join(os.path.dirname(tests), "src")
     seen = set()
     for threads in ("1", "10"):
-        done = subprocess.run([sys.executable, "-c", script, tests, src], capture_output=True, text=True,
+        done = subprocess.run([sys.executable, "-c", script, tests], capture_output=True, text=True,
                               env={**os.environ, "BLOOD_THREADS": threads})
         assert done.returncode == 0, done.stderr
-        seen.add(done.stdout)
+        path, _, rows = done.stdout.partition("\n")
+        assert path == pl.__file__
+        seen.add(rows)
     assert len(seen) == 1
 
 

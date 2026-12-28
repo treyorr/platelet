@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from narwhals._utils import Implementation
+from narwhals import Implementation
 from narwhals.compliant import CompliantNamespace
 
 from ._dataframe import PlateletLazyFrame
@@ -37,6 +37,9 @@ class PlateletNamespace(CompliantNamespace[PlateletLazyFrame, PlateletExpr]):
     def lit(self, value: Any, dtype):
         import platelet as pl
 
+        if value is None and dtype is None:
+            raise TypeError("a None by itself has no type; give nw.lit(None, dtype=...) a type")
+
         def names(_frame):
             return ["literal"]
 
@@ -46,7 +49,9 @@ class PlateletNamespace(CompliantNamespace[PlateletLazyFrame, PlateletExpr]):
                 expr = expr.cast(narwhals_to_native_dtype(dtype, self._version))
             return [expr]
 
-        return PlateletExpr(call, evaluate_output_names=names, alias_output_names=None, version=self._version)
+        literal = PlateletExpr(call, evaluate_output_names=names, alias_output_names=None, version=self._version)
+        literal._literal = value
+        return literal
 
     def len(self):
         import platelet as pl
@@ -136,7 +141,7 @@ class PlateletNamespace(CompliantNamespace[PlateletLazyFrame, PlateletExpr]):
         return self._horizontal(exprs, lambda left, right: left | right, False if ignore_nulls else None)
 
     def sum_horizontal(self, *exprs):
-        return self._horizontal(exprs, lambda left, right: left + right)
+        return self._horizontal(exprs, lambda left, right: left + right, 0)
 
     def mean_horizontal(self, *exprs):
         raise NotImplementedError("mean_horizontal is not supported for Platelet")
@@ -144,12 +149,18 @@ class PlateletNamespace(CompliantNamespace[PlateletLazyFrame, PlateletExpr]):
     def min_horizontal(self, *exprs):
         import platelet as pl
 
-        return self._horizontal(exprs, lambda left, right: pl.when(left < right).then(left).otherwise(right))
+        def smaller(left, right):
+            return pl.when(left.is_null()).then(right).when(right.is_null()).then(left).when(left < right).then(left).otherwise(right)
+
+        return self._horizontal(exprs, smaller)
 
     def max_horizontal(self, *exprs):
         import platelet as pl
 
-        return self._horizontal(exprs, lambda left, right: pl.when(left > right).then(left).otherwise(right))
+        def larger(left, right):
+            return pl.when(left.is_null()).then(right).when(right.is_null()).then(left).when(left > right).then(left).otherwise(right)
+
+        return self._horizontal(exprs, larger)
 
     def concat_str(self, *exprs, separator: str, ignore_nulls: bool):
         raise NotImplementedError("concat_str is not supported for Platelet")

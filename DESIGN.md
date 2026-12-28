@@ -37,7 +37,7 @@ at once. Work happens on `collect()`, and when data leaves the library: `to_dict
 data. `repr` never runs a query: it shows data for a collected frame, and the schema and plan otherwise. So does a notebook,
 as a table. `schema` and `columns` read no data. `shape` reads the column count from the schema and the row count as `len()` does.
 
-**Narwhals.** A plugin in `platelet._narwhals` lets Narwhals wrap a frame. Narwhals is not a dependency, and `import platelet` does not import it: the plugin loads when Narwhals calls `__narwhals_lazyframe__` or the `narwhals.plugins` entry point. Every Platelet frame is a lazy Narwhals frame, because there is one class and it is a plan until `collect()`. `collect()` through Narwhals hands the result over as Arrow.
+**Narwhals.** A plugin in `platelet._narwhals` lets Narwhals wrap a frame. Narwhals is not a dependency, and `import platelet` does not import it: the plugin loads when Narwhals calls `__narwhals_lazyframe__` or the `narwhals.plugins` entry point. Every Platelet frame is a lazy Narwhals frame, because there is one class and it is a plan until `collect()`. `collect()` through Narwhals hands the result over as Arrow, which needs PyArrow in that environment. Platelet itself still does not depend on Narwhals or PyArrow.
 
 **Arrow.** Frames speak the PyCapsule interface, so any library that does too can read them, and nobody needs pyarrow for it.
 `__arrow_c_schema__` answers without running the query. `__arrow_c_stream__` hands over the frame's memory in the types it has: a
@@ -72,7 +72,7 @@ because expressions say the same. The decisions:
 - Every row is on one side. DQX gives rows with warnings to both, so nobody can add the parts up again. Good rows are exactly the input's columns, ready for the next table, and warnings are counted.
 - The reasons are one text with the names of the rules, or null. We have no lists, and text can be searched and written to CSV.
 - `split` returns both halves and the counts from one run. Two lazy frames would read the data twice, since each is a plan of its own. Paths take the place of memory in the same method, and their ending says the format.
-- Nothing raises because of bad rows. When to stop a job is a comparison of two counts, and it differs from job to job. A torn CSV, a ragged row or text that isn't UTF-8 still stops the file.
+- Nothing raises because of bad rows. When to stop a job is a comparison of two counts, and it differs from job to job. A torn CSV, a row with more fields than the header, a broken quote or text that isn't UTF-8 still stops the file. A short row is nulls.
 
 **Input.** `read_parquet`, `read_csv`, `from_arrow` (any object with an Arrow PyCapsule method),
 `DataFrame(dict)` and `DataFrame([row dicts])`. A constructed frame holds its data. Row dicts become columns in the order the keys first appear; a missing key is null. `schema=` still names types that aren't to be inferred, and a schema name that isn't among the data is an error, as for `DataFrame(dict)`. Empty row dicts with no keys make a frame of that many rows and no columns, unless `schema=` gives the columns. `read_*` is lazy: it reads the footer or a CSV sample for the schema, and pushes
@@ -528,9 +528,10 @@ A word finds its range in a list of 16,384 pieces of the span between the first 
 piece, it goes down a tree instead.
 
 If only the first rows are asked for, up to 16,384 and a sixty-fourth of all, only rows that may be among them are sorted (`engine/rows/front.blood`). So many rows of a sample
-taken over the whole input give a bound to begin with, and each worker lowers its own as it finds better rows. Numeric keys are packed into one word from the sample's range, as a
-sort packs them; a row whose word comes too late is left out. Ties on that word stay in, unless the word is the whole order and enough rows come before. A value outside the sample
-is clamped, so too many rows may be kept and never too few. The bound changes how many rows are sorted, and never which come out.
+taken over the whole input give a bound to begin with, and each worker lowers its own as it finds better rows. Numeric keys are packed into one word from the sample's range.
+Nulls, a value below that range and a value above it each have a code of their own, so a later key cannot hide a missed smaller value or mix a null with a number. If a key
+does not fit, the word takes its high prefix, as a sort does, and later keys stay ties. A row whose word comes too late is left out. Ties on that word stay in, because a
+value the sample missed shares a code with others outside the range. Too many rows may be kept and never too few. The bound changes how many rows are sorted, and never which come out.
 If the rows are still to be read, a few runs of units from the beginning, the end and in between give the bound, which becomes a test of the scan. So `sort(..).head(10)` of a file reads
 the key twice in a few places, and holds next to nothing.
 

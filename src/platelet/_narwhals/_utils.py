@@ -18,16 +18,18 @@ def native_to_narwhals_dtype(dtype, version):
 
 def narwhals_to_native_dtype(dtype, version):
     import platelet as pl
-    from narwhals._utils import isinstance_or_issubclass
+
+    def is_dtype(given, wanted):
+        return given is wanted or isinstance(given, wanted) or (isinstance(given, type) and issubclass(given, wanted))
 
     dtypes = version.dtypes
     if dtype is None:
         return None
-    if isinstance_or_issubclass(dtype, dtypes.Datetime):
+    if is_dtype(dtype, dtypes.Datetime):
         unit = getattr(dtype, "time_unit", "us")
         zone = getattr(dtype, "time_zone", None)
         return pl.Datetime(unit, zone) if not isinstance(dtype, type) else pl.Datetime
-    if isinstance_or_issubclass(dtype, dtypes.Duration):
+    if is_dtype(dtype, dtypes.Duration):
         unit = getattr(dtype, "time_unit", "us")
         return pl.Duration(unit) if not isinstance(dtype, type) else pl.Duration
     name = dtype.__name__ if isinstance(dtype, type) else type(dtype).__name__
@@ -53,10 +55,7 @@ def evaluate_exprs(frame, *exprs):
 def ensure_path_source(source):
     if isinstance(source, str):
         return source
-    raise TypeError(
-        "Platelet reads a path, the bytes of a file, or an open file; "
-        "Narwhals passed a file-like object this plugin does not take"
-    )
+    raise TypeError("this Narwhals path takes a filesystem path only")
 
 
 def window_args(partition_by, order_by):

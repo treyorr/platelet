@@ -5,7 +5,7 @@ from __future__ import annotations
 import operator
 from typing import Any
 
-from narwhals._utils import Implementation
+from narwhals import Implementation
 
 from ._utils import narwhals_to_native_dtype, window_args
 
@@ -20,6 +20,7 @@ class PlateletExpr:
         self._version = version
         self._window = window
         self._opt_metadata = None
+        self._literal = None
 
     def __call__(self, frame):
         return self._call(frame)
@@ -294,6 +295,12 @@ class PlateletExpr:
 
         return self._with(call)
 
+    def clip_lower(self, lower_bound):
+        return self.clip(lower_bound, None)
+
+    def clip_upper(self, upper_bound):
+        return self.clip(None, upper_bound)
+
     def round(self, decimals: int = 0):
         return self._unary(lambda expr: expr.round(decimals))
 
@@ -399,9 +406,11 @@ class _String:
         return self._expr._unary(fn)
 
     def _pattern(self, pattern):
-        if not isinstance(pattern, str):
-            raise NotImplementedError("Platelet string patterns must be text")
-        return pattern
+        if isinstance(pattern, str):
+            return pattern
+        if hasattr(pattern, "__narwhals_expr__") and isinstance(getattr(pattern, "_literal", None), str):
+            return pattern._literal
+        raise TypeError("Platelet string patterns must be a literal text")
 
     def contains(self, pattern, *, literal: bool = False):
         pattern = self._pattern(pattern)
@@ -415,13 +424,13 @@ class _String:
         suffix = self._pattern(suffix)
         return self._text(lambda expr: expr.str.ends_with(suffix))
 
-    def replace(self, pattern, value, *, literal: bool = False, n: int = 1):
+    def replace(self, value, *, pattern, literal: bool = False, n: int = 1):
         if n != 1:
             raise NotImplementedError("str.replace replaces the first match only")
         pattern, value = self._pattern(pattern), self._pattern(value)
         return self._text(lambda expr: expr.str.replace(pattern, value, literal=literal))
 
-    def replace_all(self, pattern, value, *, literal: bool = False):
+    def replace_all(self, value, *, pattern, literal: bool = False):
         pattern, value = self._pattern(pattern), self._pattern(value)
         return self._text(lambda expr: expr.str.replace_all(pattern, value, literal=literal))
 

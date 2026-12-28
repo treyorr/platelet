@@ -229,21 +229,51 @@ def test_the_same_for_any_number_of_threads(tmp_path):
     assert json.loads(seen.pop())[0]["rows"] == 200_000
 
 
+def _sample_windows(size, start):
+    """The CSV sampler reads 64 KiB from the start, then eight 16 KiB places."""
+    windows = [(0, min(65536, size))]
+    for i in range(1, 9):
+        at = size - 16384 if i == 8 else start + (size - start) // 8 * i
+        windows.append((at, min(at + 16384, size)))
+    return windows
+
+
+def _csv_with_unsampled_dirty_extra():
+    """Integers in every sample window, and N/A only in a gap the sampler does not read."""
+    header = b"id,price,qty\n"
+    rows = [f"{i},1.0,{i}\n".encode() for i in range(1, 20_001)]
+    data = header + b"".join(rows)
+    windows = _sample_windows(len(data), len(header))
+    dirty = None
+    at = len(header)
+    for i, row in enumerate(rows):
+        end = at + len(row)
+        if all(end <= lo or at >= hi for lo, hi in windows):
+            dirty = i
+            break
+        at = end
+    assert dirty is not None, "the fixture never left a sample window"
+    rows[dirty] = f"{dirty + 1},1.0,N/A\n".encode()
+    return header + b"".join(rows), dirty + 1
+
+
 def test_an_undeclared_column_does_not_stop_the_job():
     """A later value that the sample didn't show is text, not a ParseError, unless the column is declared."""
-    data = b"id,price,qty\n" + b"".join(f"{i},1.0,{i}\n".encode() for i in range(1, 201)) + b"201,1.0,N/A\n"
+    data, dirty = _csv_with_unsampled_dirty_extra()
     c = pl.Contract({"id": pl.Int64, "price": pl.Float64})
     good, rejected, counts = pl.scan_csv(data).split(c)
-    assert counts == {"rows": 201, "good": 201, "rejected": 0, "errors": {
-        "id must be Int64": 0, "price must be Float64": 0, "id must not be null": 0, "price must not be null": 0}, "warnings": {}}
-    assert good.schema == {"id": pl.Int64, "price": pl.Float64, "qty": pl.String} and good.rows()[-1] == (201, 1.0, "N/A")
+    assert counts["rejected"] == 0 and counts["good"] == 20_000
+    assert good.schema == {"id": pl.Int64, "price": pl.Float64, "qty": pl.String}
+    assert good.rows()[dirty - 1] == (dirty, 1.0, "N/A")
     assert rejected.rows() == []
+    checked = pl.scan_csv(data).check(c).collect()
+    assert checked.schema["qty"] == pl.String and checked.rows()[dirty - 1][2] == "N/A"
     declared = pl.Contract({"id": pl.Int64, "price": pl.Float64, "qty": pl.Int64.nullable()})
     _, bad, told = pl.scan_csv(data).split(declared)
-    assert told["rejected"] == 1 and bad.rows() == [("201", "1.0", "N/A", "qty must be Int64", None)]
+    assert told["rejected"] == 1 and bad.rows() == [(str(dirty), "1.0", "N/A", "qty must be Int64", None)]
 
 
-def test_messy_csv_under_a_contract(tmp_path):
+def test_messy_csv_under_a_contract():
     bom = b"\xef\xbb\xbfid,price\n1,9.5\n2,N/A\n"
     good, rejected, counts = pl.scan_csv(bom).split(pl.Contract({"id": pl.Int64, "price": pl.Float64}))
     assert good.rows() == [(1, 9.5)] and rejected.rows() == [("2", "N/A", "price must be Float64", None)] and counts["rejected"] == 1
@@ -267,6 +297,10 @@ def test_messy_csv_under_a_contract(tmp_path):
 
     with pytest.raises(pl.ParseError, match="UTF-8|not UTF-8|utf"):
         pl.scan_csv(b"id,price\n1,9.5\n2,\xff\n").split(pl.Contract({"id": pl.Int64, "price": pl.Float64}))
+    with pytest.raises(pl.ParseError, match="UTF-8|not UTF-8|utf"):
+        pl.scan_csv(b"id,price\n1,9.5\n2,\xff\n").check(pl.Contract({"id": pl.Int64, "price": pl.Float64})).collect()
+    with pytest.raises(pl.ParseError, match="UTF-8|not UTF-8|utf"):
+        pl.scan_csv(b"id,price\n1,9.5\n2,\xff\n").check(pl.Contract({"id": pl.Int64, "price": pl.Float64.nullable()})).collect()
     with pytest.raises(pl.ParseError):
         pl.scan_csv(b"id,price\n1,9.5\n2,1.0,extra\n").split(pl.Contract({"id": pl.Int64, "price": pl.Float64}))
 

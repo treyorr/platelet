@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from narwhals._utils import Implementation
+from narwhals import Implementation
 
 from ._expr import PlateletExpr
 from ._group_by import PlateletGroupBy
@@ -96,7 +96,9 @@ class PlateletLazyFrame:
     def drop(self, columns, *, strict: bool = True):
         missing = [name for name in columns if name not in self.columns]
         if strict and missing:
-            raise KeyError(f"no column {missing[0]!r}")
+            from narwhals.exceptions import ColumnNotFoundError
+
+            raise ColumnNotFoundError(f"no column {missing[0]!r}")
         keep = [name for name in columns if name in self.columns]
         return self._with_native(self._native_frame.drop(*keep) if keep else self._native_frame)
 
@@ -114,6 +116,9 @@ class PlateletLazyFrame:
 
     def head(self, n: int):
         return self._with_native(self._native_frame.head(n))
+
+    def tail(self, n: int):
+        return self._with_native(self._native_frame.tail(n))
 
     def sort(self, *by: str, descending: bool | list[bool], nulls_last: bool):
         if not by:
@@ -151,24 +156,27 @@ class PlateletLazyFrame:
 
             return ArrowDataFrame(pa.table(collected), version=self._version, validate_column_names=True, validate_backend_version=True)
         if name == "pandas" or impl is Implementation.PANDAS:
-            import pandas as pd
+            import pyarrow as pa
             from narwhals._pandas_like.dataframe import PandasLikeDataFrame
 
             return PandasLikeDataFrame(
-                pd.DataFrame(collected.to_dict()),
+                pa.table(collected).to_pandas(),
                 implementation=Implementation.PANDAS,
                 validate_backend_version=True,
                 version=self._version,
                 validate_column_names=True,
             )
         if name == "polars" or impl is Implementation.POLARS:
+            import pyarrow as pa
             import polars as pl
             from narwhals._polars.dataframe import PolarsDataFrame
 
-            return PolarsDataFrame(pl.from_arrow(collected), validate_backend_version=True, version=self._version)
+            return PolarsDataFrame(pl.from_arrow(pa.table(collected)), validate_backend_version=True, version=self._version)
         raise ValueError(f"Unsupported backend value: {backend}")
 
     def sink_parquet(self, file):
+        if not isinstance(file, (str, bytes)):
+            raise TypeError("Narwhals sink_parquet for Platelet takes a filesystem path")
         self._native_frame.sink_parquet(file)
 
     def explode(self, columns):
