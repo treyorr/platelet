@@ -312,7 +312,7 @@ the query.
 DataFrame.__arrow_c_stream__(requested_schema: object = None) -> object
 ```
 
-The data as an Arrow C stream, for `pa.table(frame)`, `polars.from_arrow(frame)` and others. It has the types of the frame,
+The data as an Arrow C stream, for `pa.table(frame)`, `polars.DataFrame(frame)` and others. It has the types of the frame,
 whatever `requested_schema` asks for, and shares the frame's memory.
 
 ### `DataFrame.__arrow_c_schema__`

@@ -159,11 +159,11 @@ For other databases, see the list of drivers in the ADBC documentation.
 `pl.from_arrow` takes anything with the method `__arrow_c_stream__`, such as a table of pyarrow or a Polars frame. A pandas 2.2 or later
 frame has it too, and needs pyarrow for it.
 
-The other way round, `pyarrow.table(frame)` and `polars.from_arrow(frame)` read a Platelet frame. pandas 3 and scikit-learn are in [pandas and scikit-learn](interop.md).
+The other way round, `pyarrow.table(frame)` and `polars.DataFrame(frame)` read a Platelet frame. pandas 3 and scikit-learn are in [pandas and scikit-learn](interop.md).
 
 ## Narwhals
 
-Narwhals can wrap a Platelet frame. Platelet does not depend on Narwhals, and importing Platelet does not import it. Install Narwhals beside Platelet (`uv add narwhals pyarrow`, or `pip install narwhals pyarrow`). Default `collect()` returns Arrow and needs PyArrow. `collect(backend="pandas")` and `collect(backend="polars")` need those libraries. Then:
+Narwhals can wrap a Platelet frame. Platelet does not depend on Narwhals, and importing Platelet does not import it. `uv add "platelet[narwhals]"` installs Narwhals 2.28 or later and PyArrow, which `collect()` needs since it returns a PyArrow table. `collect(backend="pandas")` needs pandas and PyArrow, and `collect(backend="polars")` only Polars. Then:
 
 ```python
 import narwhals as nw
@@ -185,3 +185,5 @@ print(
 ```
 
 The wrapper is lazy, as a Platelet frame is. `collect()` runs the query and returns a Narwhals DataFrame of Arrow. `nw.to_native` of the lazy wrapper is the Platelet frame again. `nw.scan_parquet(path, backend="narwhals-platelet")` uses the plugin by name.
+
+The plugin has the common part of Narwhals: `select`, `filter`, `with_columns`, `sort`, `unique`, `join`, `group_by`, `unpivot`, `concat`, and most arithmetic, text, date and window expressions. Among what it lacks are selectors, `with_row_index`, `top_k`, `join_asof`, `concat_str` and `**`. Those raise an error when the query is built.

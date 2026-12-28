@@ -30,7 +30,7 @@ Homepage = "https://github.com/treyorr/platelet"
 Repository = "https://github.com/treyorr/platelet"
 
 [project.optional-dependencies]
-narwhals = ["narwhals>=2.12"]
+narwhals = ["narwhals>=2.28", "pyarrow"]
 
 [project.entry-points."narwhals.plugins"]
 narwhals-platelet = "platelet._narwhals"

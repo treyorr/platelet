@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import narwhals
 from narwhals import Implementation
 
 from ._expr import PlateletExpr
@@ -147,32 +148,27 @@ class PlateletLazyFrame:
         return self._with_native(self._native_frame.unpivot(on, index=index, variable_name=variable_name, value_name=value_name))
 
     def collect(self, backend, **kwargs):
-        collected = self._native_frame.collect()
-        impl = getattr(backend, "value", backend)
-        name = None if backend is None else str(getattr(backend, "name", backend)).lower()
-        if backend is None or name in {None, "pyarrow", "arrow"} or impl is Implementation.PYARROW:
-            import pyarrow as pa
-            from narwhals._arrow.dataframe import ArrowDataFrame
+        """The result as a frame of PyArrow, pandas or Polars. Platelet has no eager Narwhals frame of its own."""
+        if backend not in (None, Implementation.PYARROW, Implementation.PANDAS, Implementation.POLARS):
+            raise ValueError(f"Unsupported backend value: {backend}")
+        if backend is Implementation.POLARS:
+            import polars
 
-            return ArrowDataFrame(pa.table(collected), version=self._version, validate_column_names=True, validate_backend_version=True)
-        if name == "pandas" or impl is Implementation.PANDAS:
-            import pyarrow as pa
-            from narwhals._pandas_like.dataframe import PandasLikeDataFrame
+            return self._eager(polars.DataFrame(self._native_frame.collect()))
+        try:
+            import pyarrow
+        except ModuleNotFoundError as e:
+            raise ModuleNotFoundError('collect() of Platelet through Narwhals returns a PyArrow table, and PyArrow is not installed\n  install pyarrow, '
+                                      'or use collect(backend="polars"), or nw.to_native(frame).collect() for a Platelet frame', name=e.name) from None
+        if backend is Implementation.PANDAS:
+            import pandas  # noqa: F401  before the query runs
 
-            return PandasLikeDataFrame(
-                pa.table(collected).to_pandas(),
-                implementation=Implementation.PANDAS,
-                validate_backend_version=True,
-                version=self._version,
-                validate_column_names=True,
-            )
-        if name == "polars" or impl is Implementation.POLARS:
-            import pyarrow as pa
-            import polars as pl
-            from narwhals._polars.dataframe import PolarsDataFrame
+            return self._eager(pyarrow.table(self._native_frame.collect()).to_pandas())
+        return self._eager(pyarrow.table(self._native_frame.collect()))
 
-            return PolarsDataFrame(pl.from_arrow(pa.table(collected)), validate_backend_version=True, version=self._version)
-        raise ValueError(f"Unsupported backend value: {backend}")
+    def _eager(self, native):
+        """Narwhals' own wrapper of an eager frame, without its private modules."""
+        return narwhals.from_native(native, eager_only=True).__narwhals_namespace__().from_native(native)._with_version(self._version)
 
     def sink_parquet(self, file):
         if not isinstance(file, (str, bytes)):

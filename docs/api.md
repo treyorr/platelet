@@ -14,7 +14,7 @@ pyarrow, Polars and DuckDB). A missing key in a row dict is null. Keys become co
 read one after another as if they were one, a piece at a time, and need the same columns.
 
 `scan_csv` infers the types from samples of the files. `schema_overrides={"zip": pl.String, "price": pl.Float64}` gives some columns their types instead, and then a value that
-isn't of the type is a `ParseError` with its file, row and column. A contract right on that scan re-reads declared columns by the contract and undeclared columns as text. Every type but `Duration` can be read. A date is `2024-01-02`; a time is `2024-01-02 03:04:05.000000`, with a space
+isn't of the type is a `ParseError` with its file, row and column. A contract right on that scan re-reads declared columns by the contract and undeclared columns as text, whatever `schema_overrides` says. Every type but `Duration` can be read. A date is `2024-01-02`; a time is `2024-01-02 03:04:05.000000`, with a space
 or a `T`, and may stop after the minutes or be the date alone. In a `Datetime` in UTC it ends in `Z` or an offset such as `+00:00`, and in one without a zone it doesn't.
 
 Folders such as `sales/year=2026/month=1` become the columns `year` and `month` of `scan_parquet("sales")`, and a filter on them leaves files out without opening them. `explain()` shows it: `4 of 84 files`. `hive_schema={"month": pl.String}` sets types that would be inferred, and `hive_partitioning=True` does the
@@ -30,7 +30,7 @@ same for a path with wildcards, a file or a list. There is no function that writ
 ## Frames are plans
 
 There is one kind of frame. It is a plan until its data is needed: by `collect()`, by `rows()`, `to_dict()` or `to_dicts()`, by `height`, `shape` or `len()`, by writing a file, or by any library that
-reads Arrow streams, such as `pyarrow.table(frame)`, `polars.from_arrow(frame)` and `duckdb.sql("select * from frame")`. They share the memory of the frame, and
+reads Arrow streams, such as `pyarrow.table(frame)`, `polars.DataFrame(frame)` and `duckdb.sql("select * from frame")`. They share the memory of the frame, and
 none of them needs pyarrow for it. Files are read in pieces, and only the columns and row groups that a query needs. `schema` and `columns` read no data.
 Narwhals can wrap a frame if it is installed; see [Narwhals](databases.md#narwhals). Importing Platelet does not import Narwhals.
 

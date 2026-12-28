@@ -1,6 +1,6 @@
 # pandas and scikit-learn
 
-Platelet has no dependencies. pandas, PyArrow, NumPy and scikit-learn stay in the environment that needs them. Tables move through Apache Arrow, so Platelet never imports those libraries.
+Platelet has no dependencies. pandas, PyArrow, NumPy and scikit-learn stay in the environment that needs them. Tables move through Apache Arrow, and `import platelet` imports none of those libraries. Only `to_numpy()` imports NumPy.
 
 ## Install
 

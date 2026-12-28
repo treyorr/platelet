@@ -119,8 +119,9 @@ class PlateletExpr:
     def __sub__(self, other):
         return self._binary(operator.sub, other)
 
+    # `10 - x` has the name of its left side, as in every other backend. Without it with_columns would replace x.
     def __rsub__(self, other):
-        return self._binary(lambda left, right: right - left, other)
+        return self._binary(lambda left, right: right - left, other).alias("literal")
 
     def __mul__(self, other):
         return self._binary(operator.mul, other)
@@ -132,19 +133,19 @@ class PlateletExpr:
         return self._binary(operator.truediv, other)
 
     def __rtruediv__(self, other):
-        return self._binary(lambda left, right: right / left, other)
+        return self._binary(lambda left, right: right / left, other).alias("literal")
 
     def __floordiv__(self, other):
         return self._binary(operator.floordiv, other)
 
     def __rfloordiv__(self, other):
-        return self._binary(lambda left, right: right // left, other)
+        return self._binary(lambda left, right: right // left, other).alias("literal")
 
     def __mod__(self, other):
         return self._binary(operator.mod, other)
 
     def __rmod__(self, other):
-        return self._binary(lambda left, right: right % left, other)
+        return self._binary(lambda left, right: right % left, other).alias("literal")
 
     def __eq__(self, other):
         return self._binary(operator.eq, other)

@@ -2,6 +2,7 @@
 
 import importlib.metadata
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -153,3 +154,54 @@ def test_nulls_sort_and_collect_backends(pl):
     assert list(arrow["n"]) == list(polars_backend["n"]) == [1, 2, 3]
     pandas_backend = frame.collect(backend="pandas")
     assert list(pandas_backend["n"]) == [1, 2, 3]
+
+
+def test_a_number_on_the_left_gives_the_name(pl):
+    """`10 - n` is called "literal" in every backend, so that with_columns adds a column and doesn't replace n."""
+    data = {"n": [1, 2, 4]}
+    for expr in (10 - nw.col("n"), 1 / nw.col("n"), 7 // nw.col("n"), 7 % nw.col("n"), 1 + nw.col("n"), 2 * nw.col("n")):
+        ours = nw.from_native(pl.DataFrame(data)).with_columns(expr).collect().to_dict(as_series=False)
+        assert ours == nw.from_native(pytest.importorskip("polars").LazyFrame(data)).with_columns(expr).collect().to_dict(as_series=False)
+
+
+def test_collect_without_pyarrow():
+    """It says what to install. Polars takes the frame without PyArrow."""
+    code = """
+import sys
+class Absent:
+    def find_spec(self, name, path=None, target=None):
+        if name.split(".")[0] == "pyarrow":
+            raise ModuleNotFoundError(f"No module named {name!r}", name=name)
+sys.meta_path.insert(0, Absent())
+sys.path.append(sys.argv[1])
+import platelet as pl, narwhals as nw
+frame = nw.from_native(pl.DataFrame({"n": [1, 2]})).filter(nw.col("n") > 1)
+for backend in (None, "pyarrow", "pandas"):
+    try:
+        frame.collect(backend)
+    except ModuleNotFoundError as e:
+        assert "install pyarrow" in str(e) and e.name == "pyarrow", e
+    else:
+        raise AssertionError(backend)
+print(frame.collect("polars").to_dict(as_series=False), nw.to_native(frame).collect().rows())
+"""
+    done = subprocess.run([sys.executable, "-c", code, str(ROOT / "src")], cwd=ROOT / "tests", capture_output=True, text=True)
+    assert done.stdout.strip() == "{'n': [2]} [(2,)]", done.stderr
+
+
+def test_the_plugin_uses_no_private_module_of_narwhals():
+    import platelet
+
+    for path in Path(platelet.__file__).parent.rglob("*.py"):
+        assert not re.search(r"(from|import) narwhals\._|narwhals import _", path.read_text()), path
+
+
+def test_stable_versions_and_what_is_missing(pl, sales):
+    import narwhals.stable.v1 as v1
+    import narwhals.stable.v2 as v2
+
+    for stable in (v1, v2):
+        for backend in (None, "polars", "pandas"):
+            assert type(stable.from_native(sales).select("units").collect(backend)) is stable.DataFrame
+    with pytest.raises(NotImplementedError, match="selectors"):
+        nw.from_native(sales).select(nw.selectors.numeric())

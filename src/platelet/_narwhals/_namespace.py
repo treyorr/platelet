@@ -26,6 +26,10 @@ class PlateletNamespace(CompliantNamespace[PlateletLazyFrame, PlateletExpr]):
     def _lazyframe(self):
         return PlateletLazyFrame
 
+    @property
+    def selectors(self):
+        raise NotImplementedError("selectors are not supported for Platelet")
+
     def is_native(self, obj) -> bool:
         import platelet
 

@@ -228,7 +228,7 @@ class DataFrame:
 
     def __narwhals_lazyframe__(self):
         """The Narwhals wrapper. Loaded only when Narwhals asks for it. Narwhals then calls `_with_version` for stable.v1 and v2."""
-        from narwhals._utils import Version
+        from narwhals.utils import Version
 
         from ._narwhals._dataframe import PlateletLazyFrame
 
@@ -246,7 +246,7 @@ class DataFrame:
         return describe(self, percentiles)
 
     def __arrow_c_stream__(self, requested_schema: object = None) -> object:
-        """The data as an Arrow C stream, for `pa.table(frame)`, `polars.from_arrow(frame)` and others. It has the types of the frame,
+        """The data as an Arrow C stream, for `pa.table(frame)`, `polars.DataFrame(frame)` and others. It has the types of the frame,
         whatever `requested_schema` asks for, and shares the frame's memory."""
         if requested_schema is not None and (n := _engine.width(requested_schema)) != len(self.schema):
             raise ValueError(f"the requested schema has {max(n, 0)} columns, and the frame {len(self.schema)}")
