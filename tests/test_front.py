@@ -1,6 +1,7 @@
 """Packed multi-key Front: sort().head() must match a full sort, including sample misses, nulls and spill."""
 
 import os
+import random
 import subprocess
 import sys
 
@@ -109,3 +110,56 @@ def test_packed_top_n_does_not_depend_on_threads(pl, tmp_path):
         seen.add(done.stdout)
     assert len(seen) == 1
     both(pl, lambda lib, t: t.sort("few", "i").head(10), pq.read_table(path))
+
+
+def test_values_that_the_sample_missed_keep_their_order(pl):
+    """The sample is every 16th row. All values below its range share a code, so the next key must not order them, or it drops the least ones."""
+    n = 20_000
+    seen = [i % 16 == 0 for i in range(n)]
+    below = [1000 if s else -i for i, s in enumerate(seen)]
+    above = [0 if s else i for i, s in enumerate(seen)]
+    table = pa.table({"below": below, "above": above, "up": list(range(n)), "down": [-i for i in range(n)], "one": [7] * n,
+                      "holes": [None if s else -i for i, s in enumerate(seen)]})
+    for last in (False, True):
+        both(pl, lambda lib, t: t.sort("below", "up", nulls_last=last).head(10), table)
+        both(pl, lambda lib, t: t.sort("above", "down", descending=[True, False], nulls_last=last).head(10), table)
+        # and the same for a key in the middle
+        both(pl, lambda lib, t: t.sort("one", "below", "up", nulls_last=last).head(10), table)
+        both(pl, lambda lib, t: t.sort("one", "above", "down", descending=[False, True, False], nulls_last=last).head(10), table)
+        both(pl, lambda lib, t: t.sort("holes", "up", nulls_last=last).head(10), table)
+
+
+def test_a_key_that_does_not_fit_leaves_the_keys_before_it_alone(pl):
+    """`a` takes 3 bits and `b` 62, one too many. The rows with the least `a` have a high `b`: its low bits must not spill into `a`."""
+    n = 20_000
+    a, b = [1] * n, list(range(n))
+    b[0] = 2**62 - 8
+    a[16], b[16] = 0, 2**61 + 2**60 + 100  # the sample must see both values of `a`, or 0 has no code of its own
+    for k in range(5):
+        a[1000 * k + 17], b[1000 * k + 17] = 0, 2**61 + 2**60 + k
+    both(pl, lambda lib, t: t.sort("a", "b").head(10), pa.table({"a": a, "b": b}))
+
+
+def test_many_ties_over_several_units(pl):
+    """So many rows are kept that what the workers hand over rests. With PLATELET_STRICT_REST=1, a write to it after that ends the process."""
+    n = 400_000
+    table = pa.table({"a": [0] * n, "s": ["k"] * n, "i": [n - i for i in range(n)], "one": [1] * n})
+    for by in (["a", "one"], ["s", "one"], ["a", "i"], ["s", "i"], ["a"], ["s"]):
+        for down in (False, True):
+            both(pl, lambda lib, t: t.sort(by, descending=down).head(10), table)
+
+
+def test_packed_top_n_of_random_keys(pl):
+    """Keys whose values at the places of the sample come from another range than the rest, with nulls, in all directions."""
+    for seed in range(60):
+        r = random.Random(seed)
+        n = r.choice([4096, 20_000])
+        columns = {"row": list(range(n))}
+        for name in ("a", "b", "c"):
+            wide, apart, holes = r.choice([2, 60, 10**6, 2**62]), r.random() < 0.6, r.choice([0, 0, 0.01, 0.5])
+            fixed = r.choice([-wide, 0, wide])
+            values = [fixed if apart and i % 16 == 0 else r.randint(-wide, wide) for i in range(n)]
+            columns[name] = [None if holes and r.random() < holes else float(v) if name == "b" else v for v in values]
+        by, down, last = r.sample(["a", "b", "c"], r.choice([2, 3])), [r.random() < 0.5 for _ in range(3)], r.random() < 0.5
+        most = r.choice([1, 10, 60])
+        both(pl, lambda lib, t: t.sort(by, descending=down[:len(by)], nulls_last=last).head(most), pa.table(columns))

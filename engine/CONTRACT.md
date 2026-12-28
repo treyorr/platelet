@@ -289,9 +289,9 @@ struct Grouping { ids: [u32], starts: [u32], rows: u64 }                       w
 struct Front { by: By, only: bool, most: u64, bound: u64 }                     implements Sink<FrontWorker, Ahead>: rows among the first `most` of a sort
 struct Ahead { rows: Vec<u32>, best: Vec<u64> }
 struct Pack { low: u64, high: u64, at: u64, bits: u64, null: u64, flag: bool, last: bool }
-struct Packed { by: Vec<By>, pack: Vec<Pack>, only: bool, most: u64, bound: u64 } implements Sink<PackedWorker, PackedAhead>: the same, with numeric keys packed into one word
+struct Packed { by: Vec<By>, pack: Vec<Pack>, most: u64, bound: u64 } implements Sink<PackedWorker, PackedAhead>: the same, with numeric keys packed into one word
 struct PackedAhead { rows: Vec<u32>, best: Vec<u64>, low: Vec<u64>, high: Vec<u64> }
-pack_plan(by: [By], low: [u64], high: [u64]) -> (Vec<Pack>, bool)         bits of each numeric key from the sample's range, and whether that word is the whole order
+pack_plan(by: [By], low: [u64], high: [u64]) -> Vec<Pack>                 bits of each numeric key from the sample's range
 mark_ahead(lane, by: By, bound, n, mut w: Seeker, mut out: Vec<u64>)      which rows of a batch come no later than bound
 struct Middle { low: u64, high: u64 }                   implements Sink<ZoneWorker, Zones>: how many quantiles are below, at and between two words
 struct Zones                                            opaque

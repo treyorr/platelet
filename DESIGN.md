@@ -37,7 +37,7 @@ at once. Work happens on `collect()`, and when data leaves the library: `to_dict
 data. `repr` never runs a query: it shows data for a collected frame, and the schema and plan otherwise. So does a notebook,
 as a table. `schema` and `columns` read no data. `shape` reads the column count from the schema and the row count as `len()` does.
 
-**Narwhals.** A plugin in `platelet._narwhals` lets Narwhals wrap a frame. Narwhals is not a dependency, and `import platelet` does not import it: the plugin loads when Narwhals calls `__narwhals_lazyframe__` or the `narwhals.plugins` entry point. Every Platelet frame is a lazy Narwhals frame, because there is one class and it is a plan until `collect()`. `collect()` through Narwhals hands the result over as Arrow, which needs PyArrow in that environment. Platelet itself still does not depend on Narwhals or PyArrow.
+**Narwhals.** A plugin in `platelet._narwhals` lets Narwhals wrap a frame. Narwhals is not a dependency, and `import platelet` does not import it: the plugin loads when Narwhals calls `__narwhals_lazyframe__` or the `narwhals.plugins` entry point. Every Platelet frame is a lazy Narwhals frame, because there is one class and it is a plan until `collect()`. `collect()` through Narwhals hands the result over as Arrow, which needs PyArrow in that environment, or as Polars or pandas. The plugin uses Narwhals' public modules only; Narwhals before 2.28 can't find it by name. Platelet itself still does not depend on Narwhals or PyArrow.
 
 **Arrow.** Frames speak the PyCapsule interface, so any library that does too can read them, and nobody needs pyarrow for it.
 `__arrow_c_schema__` answers without running the query. `__arrow_c_stream__` hands over the frame's memory in the types it has: a
@@ -529,9 +529,8 @@ piece, it goes down a tree instead.
 
 If only the first rows are asked for, up to 16,384 and a sixty-fourth of all, only rows that may be among them are sorted (`engine/rows/front.blood`). So many rows of a sample
 taken over the whole input give a bound to begin with, and each worker lowers its own as it finds better rows. Numeric keys are packed into one word from the sample's range.
-Nulls, a value below that range and a value above it each have a code of their own, so a later key cannot hide a missed smaller value or mix a null with a number. If a key
-does not fit, the word takes its high prefix, as a sort does, and later keys stay ties. A row whose word comes too late is left out. Ties on that word stay in, because a
-value the sample missed shares a code with others outside the range. Too many rows may be kept and never too few. The bound changes how many rows are sorted, and never which come out.
+Nulls have a code of their own. All values below that range share one, and so do all above it, so nothing follows such a code in the word: a later key would order rows that this one orders
+otherwise. If a key does not fit, the word takes its high prefix, as a sort does, and later keys stay ties. A row whose word comes too late is left out, and ties on that word stay in. Too many rows may be kept and never too few. The bound changes how many rows are sorted, and never which come out.
 If the rows are still to be read, a few runs of units from the beginning, the end and in between give the bound, which becomes a test of the scan. So `sort(..).head(10)` of a file reads
 the key twice in a few places, and holds next to nothing.
 

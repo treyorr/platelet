@@ -364,7 +364,8 @@ fn front_rows(f: Flow, st: Store, sink: rows.Front, keys: [Emit]) -> Vec<rows.Ah
         let out = run<rows.FrontWorker, rows.Ahead, rows.Front>(g, s, sink, 0, s.units())?
         let from: u32 = 0
         for u in 0..out.len() {
-            for r in mut out[u].rows { r += from }
+            // What a worker handed over rests, so the numbers go to a list of their own.
+            if from > 0 { out[u].rows = [r + from for r in out[u].rows] }
             from += s.rows(u).to_u32()
         }
         out
@@ -379,7 +380,7 @@ fn packed_front(mut f: Flow, mut st: Store, by: [rows.By], keys: [Emit], most: u
     let low = Vec.filled(by.len(), std.u64.MAX)
     let high = Vec.filled(by.len(), 0u64)
     let probed = with_input<Vec<rows.PackedAhead>>(f, st, keys, .Coarse) { g, s => try {
-        let sink = rows.Packed { by: by.to_vec(), pack: [], only: false, most, bound: std.u64.MAX }
+        let sink = rows.Packed { by: by.to_vec(), pack: [], most, bound: std.u64.MAX }
         packed_run(g, s, sink)?
     } }?
     for p in probed {
@@ -388,14 +389,13 @@ fn packed_front(mut f: Flow, mut st: Store, by: [rows.By], keys: [Emit], most: u
             high[k] = std.num.max(high[k], p.high[k])
         }
     }
-    let (pack, _) = rows.pack_plan(by, low, high)
+    let pack = rows.pack_plan(by, low, high)
     let bound = std.u64.MAX
     let best: Vec<u64> = []
     let sampled = with_input<Vec<rows.PackedAhead>>(f, st, keys, .Coarse) { g, s => try {
         let packed: Vec<rows.Pack> = []
         for x in pack { packed.push(x) }
-        // Ties stay: a value the sample missed shares a code with others outside the range, so the word is not the whole order.
-        let sink = rows.Packed { by: by.to_vec(), pack: packed, only: false, most, bound }
+        let sink = rows.Packed { by: by.to_vec(), pack: packed, most, bound }
         packed_run(g, s, sink)?
     } }?
     for p in sampled { base.append<u64>(mut best, p.best) }
@@ -408,7 +408,7 @@ fn packed_front(mut f: Flow, mut st: Store, by: [rows.By], keys: [Emit], most: u
     let kept = with_input<Vec<rows.PackedAhead>>(f, st, keys, .Coarse) { g, s => try {
         let packed: Vec<rows.Pack> = []
         for x in pack { packed.push(x) }
-        let sink = rows.Packed { by: by.to_vec(), pack: packed, only: false, most, bound }
+        let sink = rows.Packed { by: by.to_vec(), pack: packed, most, bound }
         packed_run(g, s, sink)?
     } }?
     for p in kept { base.append<u32>(mut left, p.rows) }
@@ -419,7 +419,7 @@ fn packed_run(g: Stage, s: Input, sink: rows.Packed) -> Vec<rows.PackedAhead> ne
     let out = run<rows.PackedWorker, rows.PackedAhead, rows.Packed>(g, s, sink, 0, s.units())?
     let from: u32 = 0
     for u in 0..out.len() {
-        for r in mut out[u].rows { r += from }
+        if from > 0 { out[u].rows = [r + from for r in out[u].rows] }
         from += s.rows(u).to_u32()
     }
     out
