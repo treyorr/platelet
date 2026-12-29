@@ -48,18 +48,22 @@ class DataFrame:
 
     __slots__ = ("_steps", "_schema", "_data", "_holds", "_csv")
 
-    def __init__(self, data: Mapping[str, Iterable[Any]] | Any = None, schema: Mapping[str, DataType] | None = None) -> None:
-        """A frame of `{"name": values}`, or of anything that speaks Arrow. `schema` gives types that aren't to be inferred."""
+    def __init__(self, data: Mapping[str, Iterable[Any]] | Iterable[Mapping[str, Any]] | Any = None, schema: Mapping[str, DataType] | None = None) -> None:
+        """A frame of `{"name": values}`, of row dicts `[{"name": value}]`, or of anything that speaks Arrow. `schema` gives types that aren't to be inferred.
+        A missing key in a row is null. Keys become columns in the order they first appear. `[{}, {}]` is two rows and no columns, unless `schema=` names columns."""
         if schema is None and (hasattr(data, "__arrow_c_stream__") or hasattr(data, "__arrow_c_array__")):
             made = from_capsule(data)
         else:
-            if data is not None and not hasattr(data, "items"):
-                raise refuse("DataFrame", 'a dict such as {"name": [1, 2]}', data, polars=hasattr(type(data), "__iter__"))
             if schema is not None and not hasattr(schema, "items"):
                 raise refuse("schema", 'a dict such as {"name": pl.Int64}', schema, polars=hasattr(type(schema), "__iter__"))
-            from ._values import frame
+            from ._values import frame, from_rows
 
-            made = frame(dict.fromkeys(schema or (), ()) if data is None else dict(data), schema and dict(schema))
+            if data is None or hasattr(data, "items"):
+                made = frame(dict.fromkeys(schema or (), ()) if data is None else dict(data), schema and dict(schema))
+            elif isinstance(data, (str, bytes)) or not hasattr(type(data), "__iter__"):
+                raise refuse("DataFrame", 'a dict such as {"name": [1, 2]} or row dicts such as [{"name": 1}]', data)
+            else:
+                made = from_rows(data, schema and dict(schema))
         self._steps, self._schema, self._data, self._holds, self._csv = (_plan.call("frame", options=[made.handle]),), made.schema(), made, (made,), None
 
     @classmethod
@@ -98,6 +102,11 @@ class DataFrame:
     def height(self) -> int:
         """The number of rows. Runs the query unless the frame is collected."""
         return len(self)
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        """The number of rows and of columns. The rows run the query unless the frame is collected."""
+        return len(self), len(self.schema)
 
     def __len__(self) -> int:
         return len(self.collect()._data)
@@ -165,7 +174,8 @@ class DataFrame:
 
     def check(self, contract: Contract) -> DataFrame:
         """All rows, with two more columns that say what is wrong with them: the names of the rules that a row breaks, as text with "; " in between, or null. Errors are
-        in `_errors` and warnings in `_warnings`. The frame is as lazy as before. Only a missing column or a wrong type raises, and at once."""
+        in `_errors` and warnings in `_warnings`. The frame is as lazy as before. Only a missing column or a wrong type raises, and at once. Right on `scan_csv`, a
+        value that doesn't fit a declared type rejects its row, and columns that the contract doesn't name are read as text."""
         return _a_contract("check", contract)._mark(self)
 
     @overload
@@ -175,7 +185,7 @@ class DataFrame:
     def split(self, contract: Contract, *, good: str | os.PathLike[str] | None = None, rejected: str | os.PathLike[str] | None = None) -> Split:
         """Run the query, once, and return the rows without errors, the rejected ones with their reasons as in `check`, and a dict of counts: "rows", "good", "rejected", and in
         "errors" and "warnings" how many rows break each rule. Given two paths that end in .parquet or .csv, it writes the rows there without holding them in memory, and the two
-        frames read the files."""
+        frames read the files. Right on `scan_csv`, a value that doesn't fit a declared type rejects its row, and columns that the contract doesn't name are read as text."""
         return _a_contract("split", contract)._divide(self, good, rejected)
 
     # --- Several rows at once, and several frames
@@ -216,6 +226,14 @@ class DataFrame:
         """The frame itself, which is lazy already."""
         return self
 
+    def __narwhals_lazyframe__(self):
+        """The Narwhals wrapper. Loaded only when Narwhals asks for it. Narwhals then calls `_with_version` for stable.v1 and v2."""
+        from narwhals.utils import Version
+
+        from ._narwhals._dataframe import PlateletLazyFrame
+
+        return PlateletLazyFrame(self, version=Version.MAIN)
+
     def collect(self) -> DataFrame:
         """Run the query. The result holds its data, in memory."""
         return self if self._data is not None else DataFrame._of(_engine.collect(_plan.many(self._steps)))
@@ -228,7 +246,7 @@ class DataFrame:
         return describe(self, percentiles)
 
     def __arrow_c_stream__(self, requested_schema: object = None) -> object:
-        """The data as an Arrow C stream, for `pa.table(frame)`, `polars.from_arrow(frame)` and others. It has the types of the frame,
+        """The data as an Arrow C stream, for `pa.table(frame)`, `polars.DataFrame(frame)` and others. It has the types of the frame,
         whatever `requested_schema` asks for, and shares the frame's memory."""
         if requested_schema is not None and (n := _engine.width(requested_schema)) != len(self.schema):
             raise ValueError(f"the requested schema has {max(n, 0)} columns, and the frame {len(self.schema)}")
@@ -252,6 +270,10 @@ class DataFrame:
     def to_dict(self) -> dict[str, list]:
         """The data as a list of Python values for each column."""
         return dict(zip(self.columns, self._values(0, 2**62)))
+
+    def to_dicts(self) -> list[dict[str, Any]]:
+        """The data as a dict for each row. Null is `None`, and NaN stays NaN."""
+        return self.rows(named=True)
 
     def rows(self, *, named: bool = False) -> list:
         """The data as a tuple for each row, or as a dict if `named`."""

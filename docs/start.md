@@ -62,7 +62,7 @@ plan:
   select "city", "km"
 ```
 
-The query runs when the data is needed: by `collect()`, by `rows()` or `to_dict()`, by writing a file, or by a library that reads Arrow streams.
+The query runs when the data is needed: by `collect()`, by `rows()`, `to_dict()` or `to_dicts()`, by `height` or `shape`, by writing a file, or by a library that reads Arrow streams.
 `collect()` returns a frame that holds its data.
 
 ## Read files
@@ -200,7 +200,25 @@ String  Float64  String
 Rome       null  km must not be null
 ```
 
-On a CSV file, a value that doesn't parse, such as `N/A` in a column of prices, rejects its row too. The job goes on, and the rejected file has the original text.
+On a CSV file, call `split` right on `scan_csv`. A value that doesn't parse, such as `N/A` in a declared price column, rejects its row. Columns that the contract doesn't name are read as text, so they cannot stop the job. Transform the good rows after `split`.
+
+```python
+with open("orders.csv", "w") as f:
+    f.write("id,item,price\n1,lamp,9.5\n2,kite,N/A\n")
+good, rejected, counts = pl.scan_csv("orders.csv").split(pl.Contract({"id": pl.Int64, "price": pl.Float64}))
+print(counts["rejected"], rejected.select("id", "price", "_errors").rows())
+print(good.rows())
+```
+
+```
+1 [('2', 'N/A', 'price must be Float64')]
+[(1, 'lamp', 9.5)]
+```
+
+<!-- not run: a CI job stops here when any row is rejected -->
+```python
+if counts["rejected"] > 0: raise SystemExit(f"{counts['rejected']} of {counts['rows']} rejected")
+```
 
 [Data contracts](contracts.md) has the rest: warnings, nulls, types, CSV files and counts.
 
@@ -211,17 +229,19 @@ result = trips.group_by("city").len().collect()
 
 print(result.rows())
 print(result.to_dict())
-print(result.rows(named=True)[0])
+print(result.to_dicts()[0])
+print(result.shape)
 ```
 
 ```
 [('Oslo', 2), ('Lima', 1), ('Rome', 1)]
 {'city': ['Oslo', 'Lima', 'Rome'], 'len': [2, 1, 1]}
 {'city': 'Oslo', 'len': 2}
+(3, 2)
 ```
 
 `item()` gives a single value, and `to_numpy()` gives a Fortran-order array if NumPy is installed, with a column for each column and NaN for nulls. A frame also speaks the Arrow PyCapsule interface, so pyarrow,
-Polars and DuckDB can read it. See [databases](databases.md).
+Polars and DuckDB can read it. See [databases](databases.md) and [pandas and scikit-learn](interop.md).
 
 ## Errors
 
@@ -270,4 +290,5 @@ The [full list](api.md#not-there-yet) has the rest.
 - [Coding agents](agents.md): what an agent needs to write Platelet code.
 - [AWS Lambda](lambda.md): query objects in S3.
 - [Data contracts](contracts.md): rules for rows, and what becomes of the rows that break them.
-- [Databases](databases.md): DuckDB, `sqlite3` and ADBC.
+- [Databases](databases.md): DuckDB, `sqlite3`, ADBC and Narwhals.
+- [pandas and scikit-learn](interop.md): Arrow in and out, without adding dependencies to Platelet.

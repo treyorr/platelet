@@ -366,6 +366,17 @@ pub fn Cursor.load(mut c: Cursor, s: Scan, src: base.Source, i: u64) needs { std
     let bad: Option<u64> = .None
     let nulls: u64 = 0
     if copy && !s.valued[i] {
+        // `check` asks only which copies are null, so the text is not loaded. Invalid UTF-8 still stops the file.
+        if c.utf8 is .Unknown { c.utf8 = if c.bytes.view_of()[c.from..c.next].is_valid_utf8() { .Valid } else { .Invalid } }
+        if c.utf8 is .Invalid {
+            for row in 0..c.rows {
+                let v = f.value(c.bytes, row, s.how)
+                if !v.null && v.from != v.to && !c.bytes.view_of()[v.from..v.to].is_valid_utf8() {
+                    let place = ", row ${s.row_of(src, c.base + v.from)?}, column \"${s.fields[column].name}\": "
+                    fail s.broken("${place}the text is not UTF-8")
+                }
+            }
+        }
         base.grow(mut c.parts[i].views, base.ROOM, base.NO_VIEW)
         null_texts(c.bytes, f, s.how, mut c.parts[i].valid.view_of_mut(), mut nulls)
     } else if field.ty is .String {

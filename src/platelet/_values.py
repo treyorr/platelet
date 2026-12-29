@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta, timezone
 
 from . import _engine, _plan
-from ._args import kind
+from ._args import kind, refuse
 from ._errors import OverflowError, TypeMismatchError, UnsupportedError
 from ._plan import _DAY, _EPOCH, _US
 from ._types import (Boolean, DataType, Date, Datetime, Duration, Float32, Float64, Int64, String, UInt64, by_name, encode_schema)
@@ -40,7 +40,7 @@ def _zone(name: str):
     return ZoneInfo(name)
 
 
-def frame(data: dict, schema: dict | None):
+def frame(data: dict, schema: dict | None, height: int | None = None):
     """An engine frame of `{name: values}`. `schema` gives types that aren't to be inferred."""
     schema = schema or {}
     for name in schema:
@@ -61,9 +61,36 @@ def frame(data: dict, schema: dict | None):
     if len(lengths) > 1:
         shown = ", ".join(f"{n!r}: {rows}" for n, (_, rows) in zip(names, columns))
         raise ValueError(f"the columns have different lengths ({shown})")
-    height = lengths.pop()
+    inferred = lengths.pop()
+    if height is None:
+        height = inferred
+    elif columns and inferred != height:
+        shown = ", ".join(f"{n!r}: {rows}" for n, (_, rows) in zip(names, columns))
+        raise ValueError(f"the columns have different lengths ({shown})")
     lists = [column * height if i in alone else column for i, (column, _) in enumerate(columns)]
     return _engine.from_lists(encode_schema(dict(zip(names, types))), lists, height)
+
+
+def from_rows(rows, schema: dict | None):
+    """An engine frame of row dicts. A missing key is null. Columns come out in the order they first appear."""
+    schema, columns, height = schema or {}, {}, 0
+    for row in rows:
+        if isinstance(row, (str, bytes)) or not hasattr(row, "items"):
+            raise refuse("DataFrame", 'a dict such as {"name": [1, 2]} or row dicts such as [{"name": 1}]', row, polars=True)
+        seen = set()
+        for name, value in row.items():
+            if name not in columns:
+                columns[name] = [None] * height
+            columns[name].append(value)
+            seen.add(name)
+        for name in columns:
+            if name not in seen:
+                columns[name].append(None)
+        height += 1
+    if not columns:
+        columns = {name: [None] * height for name in schema}
+        return frame(columns, schema or None, height)
+    return frame(columns, schema or None)
 
 
 def _column(name, values, ty):

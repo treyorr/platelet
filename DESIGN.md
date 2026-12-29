@@ -29,13 +29,15 @@ What is still open in Polars 2.2.0, and what we do instead:
 
 ## 2. The Python surface
 
-About 60 names. One spelling each, using the Polars name where Polars has one.
+About 60 names. One spelling each, using the Polars name where Polars has one. `height`, `shape`, `to_dict`, `to_dicts` and `rows` are the inspect names: `shape` is `(height, columns)`, `to_dicts` is `rows(named=True)`, and the older names stay because they already shipped.
 
 **Frames.** `pl.DataFrame` is the only frame class. `pl.LazyFrame` is another name for it, since code written for Polars has it in annotations. Methods return a new frame and check names and types
-at once. Work happens on `collect()`, and when data leaves the library: `to_dict`, `rows`, `item`,
-`to_numpy` (Fortran order, one memcpy per numeric column), `len()`, `__arrow_c_stream__`, `write_*`. `collect()` returns a `DataFrame` that holds its
+at once. Work happens on `collect()`, and when data leaves the library: `to_dict`, `to_dicts`, `rows`, `item`,
+`to_numpy` (Fortran order, one memcpy per numeric column), `len()`, `height`, `shape`, `__arrow_c_stream__`, `write_*`. `collect()` returns a `DataFrame` that holds its
 data. `repr` never runs a query: it shows data for a collected frame, and the schema and plan otherwise. So does a notebook,
-as a table.
+as a table. `schema` and `columns` read no data. `shape` reads the column count from the schema and the row count as `len()` does.
+
+**Narwhals.** A plugin in `platelet._narwhals` lets Narwhals wrap a frame. Narwhals is not a dependency, and `import platelet` does not import it: the plugin loads when Narwhals calls `__narwhals_lazyframe__` or the `narwhals.plugins` entry point. Every Platelet frame is a lazy Narwhals frame, because there is one class and it is a plan until `collect()`. `collect()` through Narwhals hands the result over as Arrow, which needs PyArrow in that environment, or as Polars or pandas. The plugin uses Narwhals' public modules only; Narwhals before 2.28 can't find it by name. Platelet itself still does not depend on Narwhals or PyArrow.
 
 **Arrow.** Frames speak the PyCapsule interface, so any library that does too can read them, and nobody needs pyarrow for it.
 `__arrow_c_schema__` answers without running the query. `__arrow_c_stream__` hands over the frame's memory in the types it has: a
@@ -43,7 +45,7 @@ as a table.
 
 ```
 select  with_columns  filter  group_by(...).agg  group_by(...).len  join  sort  unique  head  tail  slice
-drop  rename  collect  explain  schema  columns  to_dict  rows  item  to_numpy
+drop  rename  collect  explain  schema  columns  height  shape  to_dict  to_dicts  rows  item  to_numpy
 unpivot  describe
 write_parquet  write_csv  sink_parquet  sink_csv
 check(contract)  split(contract)
@@ -63,16 +65,17 @@ because expressions say the same. The decisions:
   any data is read, with everything that is wrong. More columns than declared are fine, and nothing is cast.
 - The exception is a frame that is a `scan_csv` and nothing else. A CSV file holds text, so the types that the frame has are a guess from samples, and one `N/A` in a price would stop the job or make the
   column text. There the contract is the truth: its columns are read by its types, and a value that doesn't fit rejects its row, under a rule `<column> must be <Type>`. That row breaks no other rule on
-  account of the value. The rejected rows keep these columns as text, as in the file, so their types are the same every day. A frame with other steps is judged by the types that it has, since an earlier
-  step may already have used the guessed ones.
+  account of the value. The rejected rows keep these columns as text, as in the file, so their types are the same every day. Columns that the contract doesn't name are read as text as well: a later value
+  that the sample didn't show must not stop the job, and turning it into a silent null would hide it. Declare a column to give it a type. A frame with other steps is judged by the types that it has, since
+  an earlier step may already have used the guessed ones. The ingest order is `scan_csv`, then `check` or `split`, then transform the good rows.
 - `counts` lists the type rules only where a value can break them, on CSV: a rule in there means that rows were judged by it. Their names are taken in every contract, so that it is the same contract on both.
 - Every row is on one side. DQX gives rows with warnings to both, so nobody can add the parts up again. Good rows are exactly the input's columns, ready for the next table, and warnings are counted.
 - The reasons are one text with the names of the rules, or null. We have no lists, and text can be searched and written to CSV.
 - `split` returns both halves and the counts from one run. Two lazy frames would read the data twice, since each is a plan of its own. Paths take the place of memory in the same method, and their ending says the format.
-- Nothing raises because of bad rows. When to stop a job is a comparison of two counts, and it differs from job to job.
+- Nothing raises because of bad rows. When to stop a job is a comparison of two counts, and it differs from job to job. A torn CSV, a row with more fields than the header, a broken quote or text that isn't UTF-8 still stops the file. A short row is nulls.
 
-**Input.** `read_parquet`, `read_csv`, `from_arrow` (any object with an Arrow PyCapsule method) and
-`DataFrame(dict)`. `read_*` is lazy: it reads the footer or a CSV sample for the schema, and pushes
+**Input.** `read_parquet`, `read_csv`, `from_arrow` (any object with an Arrow PyCapsule method),
+`DataFrame(dict)` and `DataFrame([row dicts])`. A constructed frame holds its data. Row dicts become columns in the order the keys first appear; a missing key is null. `schema=` still names types that aren't to be inferred, and a schema name that isn't among the data is an error, as for `DataFrame(dict)`. Empty row dicts with no keys make a frame of that many rows and no columns, unless `schema=` gives the columns. `read_*` is lazy: it reads the footer or a CSV sample for the schema, and pushes
 projections, filters and limits into the scan. `scan_parquet` and `scan_csv` are the same functions
 under their Polars names, so Polars lazy code runs unchanged. `lazy()` returns the frame itself.
 
@@ -525,8 +528,9 @@ A word finds its range in a list of 16,384 pieces of the span between the first 
 piece, it goes down a tree instead.
 
 If only the first rows are asked for, up to 16,384 and a sixty-fourth of all, only rows that may be among them are sorted (`engine/rows/front.blood`). So many rows of a sample
-taken over the whole input give a bound to begin with, and each worker lowers its own as it finds better rows. Only the first key is looked at; ties stay in, unless there is
-no other key and enough rows come before. The bound changes how many rows are sorted, and never which come out.
+taken over the whole input give a bound to begin with, and each worker lowers its own as it finds better rows. Numeric keys are packed into one word from the sample's range.
+Nulls have a code of their own. All values below that range share one, and so do all above it, so nothing follows such a code in the word: a later key would order rows that this one orders
+otherwise. If a key does not fit, the word takes its high prefix, as a sort does, and later keys stay ties. A row whose word comes too late is left out, and ties on that word stay in. Too many rows may be kept and never too few. The bound changes how many rows are sorted, and never which come out.
 If the rows are still to be read, a few runs of units from the beginning, the end and in between give the bound, which becomes a test of the scan. So `sort(..).head(10)` of a file reads
 the key twice in a few places, and holds next to nothing.
 

@@ -146,13 +146,18 @@ A value that isn't of its column's type rejects its row, under a rule of its own
 - The rejected rows have the declared columns as text, exactly as in the file, so the rejected file has the same types for them every day.
 - `check` returns all rows in one frame, so there the columns have the declared types, and are null where a value didn't fit.
 - A column declared as `pl.String` is read as text: `007` stays `007`.
-- Columns that the contract doesn't name keep their inferred types, and a bad value in one of those can still stop the job. Declare it, or give `scan_csv` its type in `schema_overrides`.
+- Columns that the contract doesn't name are read as text, so a later value that the sample didn't show cannot stop the job. That is so even if `schema_overrides` gives such a column a type: declare it in the contract instead. Before 0.6.0 these columns kept their inferred types. A torn row, a broken quote or text that isn't UTF-8 still stops the file.
 
-The types are read as by [`schema_overrides`](api.md). This works only if nothing stands between `scan_csv` and the contract. After a `filter` or `with_columns`, the frame has the types that `scan_csv` gave it, so give it `schema_overrides` then, and a value that doesn't fit raises a `ParseError`.
+The types are read as by [`schema_overrides`](api.md). This works only if nothing stands between `scan_csv` and the contract. Transform the good rows after `split`. After a `filter` or `with_columns`, `check` and `split` judge the types the frame already has: wrong types raise at once, and a later CSV value that doesn't fit those types is a `ParseError`. `schema_overrides` is for a scan that will be transformed before a contract, or that has no contract.
 
 ## Recipes
 
 **Stop a job when too much is wrong:**
+
+<!-- not run: the example above has rejected rows -->
+```python
+if counts["rejected"] > 0: raise SystemExit(f"{counts['rejected']} of {counts['rows']} rejected")
+```
 
 ```python
 if counts["rejected"] > 0.8 * counts["rows"]:

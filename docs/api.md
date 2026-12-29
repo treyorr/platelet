@@ -2,19 +2,19 @@
 
 It is the parts of the Polars API that analytical queries are made of, under the same names. `help(pl.scan_parquet)` and the like describe each function.
 
-**Frames** `select` `with_columns` `filter` `group_by().agg` `group_by().len` `join` `sort` `unique` `head` `tail` `slice` `drop` `rename` `collect` `explain` `schema` `columns` `height` `unpivot` `describe`
-`to_dict` `rows` `item` `to_numpy` `write_parquet` `write_csv` `sink_parquet` `sink_csv`
+**Frames** `select` `with_columns` `filter` `group_by().agg` `group_by().len` `join` `sort` `unique` `head` `tail` `slice` `drop` `rename` `collect` `explain` `schema` `columns` `height` `shape` `unpivot` `describe`
+`to_dict` `to_dicts` `rows` `item` `to_numpy` `write_parquet` `write_csv` `sink_parquet` `sink_csv`
 
 **[Data contracts](contracts.md)** `Contract` `check` `split` `DataType.nullable`
 
-**Input** `DataFrame(dict)` `scan_parquet` `scan_csv` `read_parquet` `read_csv` `from_arrow` (a table of any library that hands out Arrow streams, such as
-pyarrow, Polars and DuckDB)
+**Input** `DataFrame(dict)` `DataFrame([row dicts])` `scan_parquet` `scan_csv` `read_parquet` `read_csv` `from_arrow` (a table of any library that hands out Arrow streams, such as
+pyarrow, Polars and DuckDB). A missing key in a row dict is null. Keys become columns in the order they first appear. `[{}, {}]` is two rows and no columns, unless `schema=` names columns. `schema=` gives types that aren't to be inferred; extra columns stay, and a name that isn't among the data is an error.
 
 `scan_parquet` and `scan_csv` take a path, a path with wildcards (`"logs/**/*.parquet"`), for Parquet a folder, the bytes of a file, an open file, or a list of these. Many files are
 read one after another as if they were one, a piece at a time, and need the same columns.
 
 `scan_csv` infers the types from samples of the files. `schema_overrides={"zip": pl.String, "price": pl.Float64}` gives some columns their types instead, and then a value that
-isn't of the type is a `ParseError` with its file, row and column. Every type but `Duration` can be read. A date is `2024-01-02`; a time is `2024-01-02 03:04:05.000000`, with a space
+isn't of the type is a `ParseError` with its file, row and column. A contract right on that scan re-reads declared columns by the contract and undeclared columns as text, whatever `schema_overrides` says. Every type but `Duration` can be read. A date is `2024-01-02`; a time is `2024-01-02 03:04:05.000000`, with a space
 or a `T`, and may stop after the minutes or be the date alone. In a `Datetime` in UTC it ends in `Z` or an offset such as `+00:00`, and in one without a zone it doesn't.
 
 Folders such as `sales/year=2026/month=1` become the columns `year` and `month` of `scan_parquet("sales")`, and a filter on them leaves files out without opening them. `explain()` shows it: `4 of 84 files`. `hive_schema={"month": pl.String}` sets types that would be inferred, and `hive_partitioning=True` does the
@@ -29,9 +29,10 @@ same for a path with wildcards, a file or a list. There is no function that writ
 
 ## Frames are plans
 
-There is one kind of frame. It is a plan until its data is needed: by `collect()`, by `rows()` or `to_dict()`, by writing a file, or by any library that
-reads Arrow streams, such as `pyarrow.table(frame)`, `polars.from_arrow(frame)` and `duckdb.sql("select * from frame")`. They share the memory of the frame, and
-none of them needs pyarrow for it. Files are read in pieces, and only the columns and row groups that a query needs.
+There is one kind of frame. It is a plan until its data is needed: by `collect()`, by `rows()`, `to_dict()` or `to_dicts()`, by `height`, `shape` or `len()`, by writing a file, or by any library that
+reads Arrow streams, such as `pyarrow.table(frame)`, `polars.DataFrame(frame)` and `duckdb.sql("select * from frame")`. They share the memory of the frame, and
+none of them needs pyarrow for it. Files are read in pieces, and only the columns and row groups that a query needs. `schema` and `columns` read no data.
+Narwhals can wrap a frame if it is installed; see [Narwhals](databases.md#narwhals). Importing Platelet does not import Narwhals.
 
 ```python
 import platelet as pl
@@ -119,7 +120,7 @@ Where Platelet gives another answer than Polars 2.2.0, it is on purpose:
 
 [tests/divergences.py](../tests/divergences.py) has the whole list with the reasons.
 
-Data contracts (`Contract`, `check`, `split` and `nullable`) are Platelet's own. Polars has nothing like them. Called right on `scan_csv`, they read the declared columns by their types, and a value that doesn't fit [rejects its row](contracts.md#csv-files).
+Data contracts (`Contract`, `check`, `split` and `nullable`) are Platelet's own. Polars has nothing like them. Called right on `scan_csv`, they read the declared columns by their types, a value that doesn't fit [rejects its row](contracts.md#csv-files), and columns that the contract doesn't name are read as text.
 
 ## Not there yet
 

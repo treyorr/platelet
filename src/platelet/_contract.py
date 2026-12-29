@@ -58,7 +58,7 @@ class Contract:
     A column holds no nulls unless its type says `.nullable()`. The rules are conditions that good rows meet, as for `filter`, each under its name. One in `errors` rejects
     the rows that break it, and one in `warnings` only marks them. A rule passes where one of its own columns is null. `reasons` names the two columns that `check` adds.
 
-    Used right on `scan_csv`, the declared columns are read by their types, and a value that doesn't fit breaks the rule `<column> must be <Type>`."""
+    Used right on `scan_csv`, the declared columns are read by their types, a value that doesn't fit breaks the rule `<column> must be <Type>`, and columns that the contract doesn't name are read as text."""
 
     __slots__ = ("columns", "errors", "warnings", "reasons", "_rules", "_split")
 
@@ -122,7 +122,7 @@ class Contract:
                 wrong.append(f'column "{name}" is {have[name]}, not {ty}')
         if gone or wrong:
             if wrong and _plan.is_call(frame._steps[0], "scan_csv"):
-                wrong.append("a CSV file's types are a guess from samples: call check or split right on scan_csv, or give scan_csv schema_overrides")
+                wrong.append("a CSV file's types are a guess from samples: call check or split right on scan_csv, then transform the good rows")
             raise (ColumnNotFoundError if gone else TypeMismatchError)("the frame breaks the contract\n  " + "\n  ".join(gone + wrong))
         for name in self.reasons:
             if name in have:
@@ -132,7 +132,8 @@ class Contract:
         """The frame to judge and the rules for it, how many of them are errors, and for each column that is read from CSV its name and that of its text.
 
         The types of a frame that is a `scan_csv` and nothing else are a guess from samples, and the declared types are the truth: it is read again,
-        with these. A value that isn't of its column's type is null, and breaks the rule that says so."""
+        with these. A value that isn't of its column's type is null, and breaks the rule that says so. Columns that the contract doesn't name are
+        read as text, so a later value that the sample didn't show cannot stop the job."""
         if frame._csv is None:
             self._fits(frame)
             return frame, self._rules, self._split, {}
@@ -141,10 +142,11 @@ class Contract:
         files, separator, has_header, nulls, overrides = frame._csv
         declared = {n: t.dtype if isinstance(t, Nullable) else t for n, t in self.columns.items() if n in frame.schema}
         judged = {n: t for n, t in declared.items() if t != String}
+        extra = dict.fromkeys((n for n in frame.schema if n not in declared), String)
         mark = "_"
         while any(n.startswith(mark) for n in (*frame.columns, *self.reasons)):
             mark += "_"
-        frame = _csv(files, frame._holds, separator, has_header, nulls, {**overrides, **declared}, judged, mark)
+        frame = _csv(files, frame._holds, separator, has_header, nulls, {**overrides, **extra, **declared}, judged, mark)
         self._fits(frame)
         texts = {n: f"{mark}t{k}" for k, n in enumerate(judged)}
         typed, absent = [], {}

@@ -86,9 +86,9 @@ print(counts["rejected"], counts["errors"], counts["warnings"])
 ## Rules
 
 - There is one frame class, `pl.DataFrame`, and it is always lazy. `read_parquet` and `scan_parquet` are the same function, and `lazy()` does nothing.
-- Names and types are checked when a method is called. The work happens in `collect()`, `rows()`, `to_dict()`, `item()`, `height` and the `write_` methods.
+- Names and types are checked when a method is called. The work happens in `collect()`, `rows()`, `to_dict()`, `to_dicts()`, `item()`, `height`, `shape` and the `write_` methods.
 - Call `collect()` once and keep the result if you use it more than once. A frame that isn't collected runs its query each time.
-- For files, start with `scan_parquet` or `scan_csv` and filter early. Only the columns and row groups that are needed get read.
+- For files, start with `scan_parquet` or `scan_csv` and filter early. Only the columns and row groups that are needed get read. On a CSV that a contract will judge, `split` first, then filter the good rows.
 - For folders such as `sales/year=2026/month=1`, scan the outermost one: `pl.scan_parquet("sales")`. `year` and `month` are columns, and a filter on them leaves files out unopened. `explain()` shows how many are read. With wildcards or a list of files, add `hive_partitioning=True`. A key that should stay text, such as `zip=01234`, needs `hive_schema={"zip": pl.String}`.
 - `write_parquet` has no `partition_by`. For each key, filter, drop the key's column, and write `sales/year=2026/part.parquet` yourself, after `os.makedirs`.
 - For a result larger than memory, end with `write_parquet` or `write_csv`, without `collect()`. Queries use the memory that is free, and sorts, joins, group-bys and windows that don't fit go to disk by themselves. Don't split a job into chunks by hand. No setting is needed; `pl.set_memory_limit(bytes)` keeps a process below a limit.
@@ -101,11 +101,12 @@ print(counts["rejected"], counts["errors"], counts["warnings"])
 - Rows keep their order, and groups come out in the order in which they first appear. Sort only if you need another one.
 - To validate data, make a `pl.Contract(columns, errors={...}, warnings={...})` once and use it with two methods. `frame.check(contract)` returns all rows, still lazy, with the reasons in `_errors` and `_warnings`. `frame.split(contract)` runs the query and returns `(good, rejected, counts)`. With `good="a.parquet", rejected="b.parquet"` it writes files of any size instead of holding the rows.
 - In a contract, columns hold no nulls unless declared so, as in `pl.Float64.nullable()`. Don't write `is_not_null()` rules. Rules are dicts from a name to a condition that good rows meet, and lists of rules don't work. All columns that rules use must be declared.
-- To validate a CSV file, call `split` or `check` right on `pl.scan_csv(path)`, with no step in between. The declared columns are then read by the declared types, and a value that doesn't fit rejects its row. The rejected rows have those columns as text. Don't cast with `strict=False` first.
-- `check` doesn't raise for bad rows. To stop a job, test `counts["rejected"]`. A missing column or a wrong type raises at once.
+- To validate a CSV file, call `split` or `check` right on `pl.scan_csv(path)`, with no step in between. The declared columns are then read by the declared types, and a value that doesn't fit rejects its row. The rejected rows have those columns as text. Columns that the contract doesn't name are read as text. Transform the good rows after `split`. Don't cast with `strict=False` first.
+- `check` doesn't raise for bad rows. To stop a job: `if counts["rejected"] > 0: raise SystemExit(...)`. A missing column or a wrong type raises at once.
 - Python functions can't run on rows. Use expressions.
 - There is no network access. Fetch the file, and pass its bytes to `scan_parquet`.
 - An error says how to fix the query. Read the whole message. All errors about data or a query are a `pl.PlateletError`.
+- Narwhals can wrap a frame if it is installed; see [Databases](databases.md#narwhals). pandas 3 and scikit-learn are on [pandas and scikit-learn](interop.md).
 
 ## What to write instead
 
@@ -114,8 +115,8 @@ These are in Polars but not in Platelet:
 | Polars | Platelet |
 |---|---|
 | `df["a"]`, `pl.Series` | `df.select("a").to_dict()["a"]` |
-| `df.to_dicts()`, `df.iter_rows()` | `df.rows(named=True)`, `df.rows()` |
-| `df.shape`, `df.width` | `df.height`, `len(df.columns)` |
+| `df.iter_rows()` | `df.rows()` |
+| `df.width` | `len(df.columns)` |
 | `df.collect_schema()`, `df.dtypes` | `df.schema` |
 | `df.limit(n)` | `df.head(n)` |
 | `df.drop_nulls("a")` | `df.filter(pl.col("a").is_not_null())` |
@@ -130,7 +131,7 @@ These are in Polars but not in Platelet:
 | `expr.map_elements(f)` | expressions |
 | `pl.from_pandas(df)` | `pl.from_arrow(df)` |
 | `df.to_pandas()`, `df.to_arrow()` | `pyarrow.table(df).to_pandas()`, `pyarrow.table(df)` |
-| `pl.from_dicts(rows)` | `pl.DataFrame({"a": [row["a"] for row in rows]})` |
+| `pl.from_dicts(rows)` | `pl.DataFrame(rows)` |
 
 There are also no lists, structs, `Decimal` or `Categorical`, no `pivot` or `explode`, no SQL, and no JSON files. If a query needs one of these, use Polars or DuckDB for that step. Both read a Platelet frame as Arrow, as [Databases](databases.md) shows.
 

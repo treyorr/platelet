@@ -1,7 +1,15 @@
 # Performance log
 
-How 0.2.0 got faster, on the branch `perf-next-gen`. The newest state comes first, and the log of what was tried is at the end.
+How Platelet got faster. The newest state comes first, and the log of what was tried is at the end.
 Ratios are platelet / Polars unless a line says otherwise, so above 1 is worse. Apple M4 (4 fast and 6 slow cores, 16 GB), Polars 2.2.0 streaming.
+
+## perf-research-sprint: packed multi-key Front
+
+On `perf-research-sprint`, against the v0.5.1 engine snap, three rounds of five runs (`bench/operators.py`, 20 million rows).
+
+- **`sort(few, i).head(10)`** was 25.6 ms and **1.40× Polars** (18.4 ms) in the published table. On this machine it is **7.3 ms and 0.42×** (Polars 17.4 ms). Against v0.5.1 that is **0.29**.
+- The first key took only a few values, so Front kept about four million ties and the radix sort did the rest. Numeric keys are now packed into one word from the sample's range (`engine/rows/front.blood` `Packed`). A value below the sample takes the reserved low code, a value above it the high code, and a null its own code. Later keys leave their bits empty after a low or high code, as many values share it: with them, a later key dropped rows that sort earlier. Ties on that word stay; the sort of what remains is the same.
+- **`sort(i).head(10)`** is unchanged (2.3 ms, 0.29–0.30). Core queries vs v0.5.1 are 0.995 in the geometric mean; PDS-H SF 1 is 0.992.
 
 ## 0.5.0: memory and spilling
 

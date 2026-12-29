@@ -306,6 +306,10 @@ fn sort(mut f: Flow, mut st: Store, args: [Node], options: [base.Literal], found
 /// Leaves out rows that can't be among the first `most` of the sort.
 @inline(never)
 fn front(mut f: Flow, mut st: Store, by: [rows.By], keys: [Emit], most: u64) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if by.len() > 1 && !(by[0].ty.kind() is .Text) && f.settled() {
+        packed_front(mut f, mut st, by, keys, most)?
+        return
+    }
     let sink = rows.Front { by: by[0], only: by.len() == 1, most: std.num.max(most, 1), bound: std.u64.MAX }
     // Rows from everywhere first. Else each row of a log would be better than those before it, when the latest are asked for.
     let all = f.rel.clone()
@@ -360,11 +364,65 @@ fn front_rows(f: Flow, st: Store, sink: rows.Front, keys: [Emit]) -> Vec<rows.Ah
         let out = run<rows.FrontWorker, rows.Ahead, rows.Front>(g, s, sink, 0, s.units())?
         let from: u32 = 0
         for u in 0..out.len() {
-            for r in mut out[u].rows { r += from }
+            // What a worker handed over rests, so the numbers go to a list of their own.
+            if from > 0 { out[u].rows = [r + from for r in out[u].rows] }
             from += s.rows(u).to_u32()
         }
         out
     } }?
+}
+/// Like `front`, but several numeric keys are packed into one word from the sample's range.
+fn packed_front(mut f: Flow, mut st: Store, by: [rows.By], keys: [Emit], most: u64) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let most = std.num.max(most, 1)
+    let all = f.rel.clone()
+    let step = std.num.max(all.rows / FRONT_SAMPLE, 16)
+    f.rel.pick(mut st, [(i * step).to_u32() for i in 0..all.rows / step])
+    let low = Vec.filled(by.len(), std.u64.MAX)
+    let high = Vec.filled(by.len(), 0u64)
+    let probed = with_input<Vec<rows.PackedAhead>>(f, st, keys, .Coarse) { g, s => try {
+        let sink = rows.Packed { by: by.to_vec(), pack: [], most, bound: std.u64.MAX }
+        packed_run(g, s, sink)?
+    } }?
+    for p in probed {
+        for k in 0..p.low.len() {
+            low[k] = std.num.min(low[k], p.low[k])
+            high[k] = std.num.max(high[k], p.high[k])
+        }
+    }
+    let pack = rows.pack_plan(by, low, high)
+    let bound = std.u64.MAX
+    let best: Vec<u64> = []
+    let sampled = with_input<Vec<rows.PackedAhead>>(f, st, keys, .Coarse) { g, s => try {
+        let packed: Vec<rows.Pack> = []
+        for x in pack { packed.push(x) }
+        let sink = rows.Packed { by: by.to_vec(), pack: packed, most, bound }
+        packed_run(g, s, sink)?
+    } }?
+    for p in sampled { base.append<u64>(mut best, p.best) }
+    if best.len() >= most {
+        best.sort()
+        bound = best[most - 1]
+    }
+    f.rel = move all
+    let left: Vec<u32> = []
+    let kept = with_input<Vec<rows.PackedAhead>>(f, st, keys, .Coarse) { g, s => try {
+        let packed: Vec<rows.Pack> = []
+        for x in pack { packed.push(x) }
+        let sink = rows.Packed { by: by.to_vec(), pack: packed, most, bound }
+        packed_run(g, s, sink)?
+    } }?
+    for p in kept { base.append<u32>(mut left, p.rows) }
+    f.rel.pick(mut st, move left)
+    f.numbers = []
+}
+fn packed_run(g: Stage, s: Input, sink: rows.Packed) -> Vec<rows.PackedAhead> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let out = run<rows.PackedWorker, rows.PackedAhead, rows.Packed>(g, s, sink, 0, s.units())?
+    let from: u32 = 0
+    for u in 0..out.len() {
+        if from > 0 { out[u].rows = [r + from for r in out[u].rows] }
+        from += s.rows(u).to_u32()
+    }
+    out
 }
 /// More than this are sorted for their own sake.
 const MOST_FRONT: u64 = 16384

@@ -95,11 +95,11 @@ def test_other_rules_see_a_null():
 def test_text_is_read_as_text_and_other_columns_as_they_are():
     data = b"zip,price,other\n007,5,1\n1e5,6,2\n"
     good, rejected, _ = pl.scan_csv(data).split(pl.Contract({"zip": pl.String, "price": pl.Float64}))
-    assert good.schema == {"zip": pl.String, "price": pl.Float64, "other": pl.Int64} and good.rows() == [("007", 5.0, 1), ("1e5", 6.0, 2)]
-    assert rejected.schema == {"zip": pl.String, "price": pl.String, "other": pl.Int64, "_errors": pl.String, "_warnings": pl.String}
+    assert good.schema == {"zip": pl.String, "price": pl.Float64, "other": pl.String} and good.rows() == [("007", 5.0, "1"), ("1e5", 6.0, "2")]
+    assert rejected.schema == {"zip": pl.String, "price": pl.String, "other": pl.String, "_errors": pl.String, "_warnings": pl.String}
     # The contract is the truth, whatever scan_csv was told.
     given = pl.scan_csv(data, schema_overrides={"price": pl.String, "other": pl.Float64})
-    assert given.split(pl.Contract({"price": pl.Int64})).good.schema == {"zip": pl.String, "price": pl.Int64, "other": pl.Float64}
+    assert given.split(pl.Contract({"price": pl.Int64})).good.schema == {"zip": pl.String, "price": pl.Int64, "other": pl.String}
 
 
 def test_columns_of_the_contract_must_be_there():
@@ -124,7 +124,7 @@ def test_a_frame_that_is_more_than_a_scan_has_the_types_it_has(tmp_path):
     c = pl.Contract({"a": pl.Float64})
     f = pl.scan_csv(b"a\n1\n2\n")
     for more in (f.filter(pl.col("a") > 1), f.head(), f.select("a")):
-        with pytest.raises(pl.TypeMismatchError, match="right on scan_csv, or give scan_csv schema_overrides"):
+        with pytest.raises(pl.TypeMismatchError, match="right on scan_csv, then transform the good rows"):
             more.check(c)
     assert f.lazy().split(c).counts["good"] == 2
     assert pl.scan_csv(b"a\n1\nx\n", schema_overrides={"a": pl.String}).filter(pl.col("a") == "1").check(pl.Contract({"a": pl.String})).rows() == [("1", None, None)]
@@ -227,3 +227,109 @@ def test_the_same_for_any_number_of_threads(tmp_path):
         seen.add(done.stdout)
     assert len(seen) == 1
     assert json.loads(seen.pop())[0]["rows"] == 200_000
+
+
+def _sample_windows(size, start):
+    """The CSV sampler reads 64 KiB from the start, then eight 16 KiB places."""
+    windows = [(0, min(65536, size))]
+    for i in range(1, 9):
+        at = size - 16384 if i == 8 else start + (size - start) // 8 * i
+        windows.append((at, min(at + 16384, size)))
+    return windows
+
+
+def _csv_with_unsampled_dirty_extra():
+    """Integers in every sample window, and N/A only in a gap the sampler does not read."""
+    header = b"id,price,qty\n"
+    rows = [f"{i},1.0,{i}\n".encode() for i in range(1, 20_001)]
+    data = header + b"".join(rows)
+    windows = _sample_windows(len(data), len(header))
+    dirty = None
+    at = len(header)
+    for i, row in enumerate(rows):
+        end = at + len(row)
+        if all(end <= lo or at >= hi for lo, hi in windows):
+            dirty = i
+            break
+        at = end
+    assert dirty is not None, "the fixture never left a sample window"
+    rows[dirty] = f"{dirty + 1},1.0,N/A\n".encode()
+    return header + b"".join(rows), dirty + 1
+
+
+def test_an_undeclared_column_does_not_stop_the_job():
+    """A later value that the sample didn't show is text, not a ParseError, unless the column is declared."""
+    data, dirty = _csv_with_unsampled_dirty_extra()
+    c = pl.Contract({"id": pl.Int64, "price": pl.Float64})
+    good, rejected, counts = pl.scan_csv(data).split(c)
+    assert counts["rejected"] == 0 and counts["good"] == 20_000
+    assert good.schema == {"id": pl.Int64, "price": pl.Float64, "qty": pl.String}
+    assert good.rows()[dirty - 1] == (dirty, 1.0, "N/A")
+    assert rejected.rows() == []
+    checked = pl.scan_csv(data).check(c).collect()
+    assert checked.schema["qty"] == pl.String and checked.rows()[dirty - 1][2] == "N/A"
+    declared = pl.Contract({"id": pl.Int64, "price": pl.Float64, "qty": pl.Int64.nullable()})
+    _, bad, told = pl.scan_csv(data).split(declared)
+    assert told["rejected"] == 1 and bad.rows() == [(str(dirty), "1.0", "N/A", "qty must be Int64", None)]
+
+
+def test_messy_csv_under_a_contract():
+    bom = b"\xef\xbb\xbfid,price\n1,9.5\n2,N/A\n"
+    good, rejected, counts = pl.scan_csv(bom).split(pl.Contract({"id": pl.Int64, "price": pl.Float64}))
+    assert good.rows() == [(1, 9.5)] and rejected.rows() == [("2", "N/A", "price must be Float64", None)] and counts["rejected"] == 1
+
+    quoted = b'id,price,note\n1,9.5,"a,b"\n2,"12,5",\n3,,"c,d"\n'
+    c = pl.Contract({"id": pl.Int64, "price": pl.Float64, "note": pl.String.nullable()})
+    good, rejected, _ = pl.scan_csv(quoted).split(c)
+    assert good.rows() == [(1, 9.5, "a,b")]
+    assert rejected.rows() == [("2", "12,5", None, "price must be Float64", None), ("3", None, "c,d", "price must not be null", None)]
+
+    good, rejected, _ = pl.scan_csv(b"id,price\n 1, 2.5\n2,1.5 \n3, \n").split(pl.Contract({"id": pl.Int64, "price": pl.Float64}))
+    assert good.rows() == [(1, 2.5)]
+    assert rejected.rows() == [("2", "1.5 ", "price must be Float64", None), ("3", " ", "price must be Float64", None)]
+
+    good, rejected, _ = pl.scan_csv(b"a,b\n1,2\n3\n").split(pl.Contract({"a": pl.Int64, "b": pl.Int64}))
+    assert good.rows() == [(1, 2)] and rejected.rows() == [("3", None, "b must not be null", None)]
+
+    good, rejected, _ = pl.scan_csv(b"1;9.5\n2;N/A\n", separator=";", has_header=False).split(
+        pl.Contract({"column_0": pl.Int64, "column_1": pl.Float64}))
+    assert good.rows() == [(1, 9.5)] and rejected.rows() == [("2", "N/A", "column_1 must be Float64", None)]
+
+    with pytest.raises(pl.ParseError, match="UTF-8|not UTF-8|utf"):
+        pl.scan_csv(b"id,price\n1,9.5\n2,\xff\n").split(pl.Contract({"id": pl.Int64, "price": pl.Float64}))
+    with pytest.raises(pl.ParseError, match="UTF-8|not UTF-8|utf"):
+        pl.scan_csv(b"id,price\n1,9.5\n2,\xff\n").check(pl.Contract({"id": pl.Int64, "price": pl.Float64})).collect()
+    with pytest.raises(pl.ParseError, match="UTF-8|not UTF-8|utf"):
+        pl.scan_csv(b"id,price\n1,9.5\n2,\xff\n").check(pl.Contract({"id": pl.Int64, "price": pl.Float64.nullable()})).collect()
+    with pytest.raises(pl.ParseError):
+        pl.scan_csv(b"id,price\n1,9.5\n2,1.0,extra\n").split(pl.Contract({"id": pl.Int64, "price": pl.Float64}))
+
+
+def test_quarantine_files_keep_the_original_text(tmp_path):
+    c = pl.Contract({"id": pl.Int64, "price": pl.Float64})
+    data = b'id,price,note\n1,9.5,ok\n2,N/A,"a,b"\n3,,\n'
+    done = pl.scan_csv(data).split(c, good=tmp_path / "good.csv", rejected=tmp_path / "rejected.csv")
+    assert done.counts["rejected"] == 2
+    assert (tmp_path / "rejected.csv").read_text() == (
+        "id,price,note,_errors,_warnings\n2,N/A,\"a,b\",price must be Float64,\n3,,,price must not be null,\n")
+    assert done.rejected.schema == {"id": pl.String, "price": pl.String, "note": pl.String, "_errors": pl.String, "_warnings": pl.String}
+    assert done.good.rows() == [(1, 9.5, "ok")]
+    # A later reader of the CSV guesses types again; the frames that split returns already have them.
+    guessed = pl.scan_csv(tmp_path / "rejected.csv")
+    assert guessed.schema["price"] == pl.String
+
+    empty = pl.scan_csv(b"id,price\n1,9.5\n").split(c, good=tmp_path / "all.csv", rejected=tmp_path / "none.csv")
+    assert empty.counts["rejected"] == 0 and (tmp_path / "none.csv").read_text() == "id,price,_errors,_warnings\n"
+    parquet = pl.scan_csv(data).split(c, good=tmp_path / "good.parquet", rejected=tmp_path / "rejected.parquet")
+    assert parquet.rejected.schema["price"] == pl.String and parquet.rejected.rows()[0][:2] == ("2", "N/A")
+
+
+def test_more_steps_than_a_scan_are_judged_by_the_types_they_have(tmp_path):
+    c = pl.Contract({"a": pl.Float64})
+    f = pl.scan_csv(b"a\n1\n2\n")
+    for more in (f.with_columns(b=pl.lit(1)), f.drop("a"), f.rename({"a": "b"}), f.sort("a"), f.collect()):
+        with pytest.raises((pl.TypeMismatchError, pl.ColumnNotFoundError)):
+            more.check(c)
+    with pytest.raises(pl.ParseError, match="N/A"):
+        pl.scan_csv(b"a\n1.5\nN/A\n", schema_overrides={"a": pl.Float64}).filter(pl.col("a") > 0).split(c)
+    assert not os.listdir(tmp_path)

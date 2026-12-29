@@ -158,6 +158,10 @@ Three tasks that 0.5.0 does better than 0.4.0, or that 0.4.0 couldn't do. The re
 
 When memory runs out, a query goes on from disk, and then the disk sets the pace. No time is given for that, as it varied by a factor of two between runs on this machine.
 
+## New in 0.6.0
+
+Packed multi-key Front keeps fewer ties when only the first rows of a sort are asked for. On 20 million rows in memory, `sort(few, i).head(10)` takes 7.3 ms, against 17.4 ms in Polars and 25.6 ms in 0.5.1. Single-key `sort(i).head(10)` is unchanged. Core queries and PDS-H at SF 1 stay within 1% of 0.5.1.
+
 ## New in 0.5.1
 
 `to_numpy()` writes Fortran-order columns directly: one copy per numeric column. 7 ms for 10 million rows of four floats, against 8 ms in Polars and 39 ms in 0.5.0. Peak memory is unchanged.
@@ -191,7 +195,7 @@ files go to a RAM disk, as the SSD of this machine is slower than either library
 ## Single operators in memory
 
 The time of a query is mostly that of a few operators, which hides the others. These are 84 of them alone, on 20 million rows that are in memory already, medians of 15 warm runs.
-Platelet takes 0.75 times as long as Polars in the geometric mean, but **Polars is faster in 38**. In 17 of those it is by 10% at most. It is
+Platelet takes 0.74 times as long as Polars in the geometric mean, but **Polars is faster in 37**. In 17 of those it is by 10% at most. It is
 furthest ahead in rolling extremes (3.3 times), medians and standard deviations of all rows (up to 2.6 and 2.1 times) and rounding (1.6 times), and in `first` and `last`, which take Platelet 0.2 ms: that is the
 start of its threads.
 
@@ -279,9 +283,9 @@ start of its threads.
 | sort, first 10 | 8.1 ms | 2.2 ms | 0.28 |
 | sort, first 1,000 | 9.4 ms | 4.1 ms | 0.44 |
 | newest 10 of a log | 60.2 ms | 2.7 ms | 0.05 |
-| sort by 2 keys, first 10 | 18.4 ms | 25.6 ms | **1.40** |
+| sort by 2 keys, first 10 | 17.4 ms | 7.3 ms | 0.42 |
 | unique | 112.9 ms | 96.2 ms | 0.85 |
-| all, geometric mean | | | 0.75 |
+| all, geometric mean | | | 0.74 |
 
 ## Size and import
 

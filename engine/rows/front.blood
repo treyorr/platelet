@@ -1,4 +1,5 @@
-/// The rows that may be among the first of a sort. Only the first key is looked at, so rows that are equal in it stay unless it is known that they come too late.
+/// The rows that may be among the first of a sort. Numeric keys can be packed into one word from a sample's range;
+/// otherwise only the first key is looked at, and ties stay unless it is known that they come too late.
 namespace rows
 
 /// The sink that finds them. `most` rows are asked for, `only` says that there is no other key, and so many rows are known to have `bound` at most.
@@ -51,6 +52,10 @@ impl base.Sink<FrontWorker, Ahead> for Front {
         w.row += n
     }
     fn close(s: Front, mut w: FrontWorker) -> Ahead fails { base.Error } { Ahead { rows: std.mem.take(mut w.rows), best: std.mem.take(mut w.best) } }
+    fn finished(s: Front, p: Ahead, tell: (base.Buffer) -> ()) {
+        tell(.Rows(p.rows))
+        tell(.Words(p.best))
+    }
 }
 /// Loads a sort key as words whose unsigned order is the one asked for. Of a text it is the first eight bytes, and a null ties with the first or the last word.
 fn load_ranks(lane: base.Lane, by: By, n: u64, mut to: base.Register) {
@@ -85,4 +90,206 @@ fn some_within(xs: [u64], limit: u64) -> bool {
     let some: u64 = 0
     for x in xs { some |= if x <= limit { 1 } else { 0 } }
     some != 0
+}
+
+/// Where one key's bits sit in a packed word. Nulls, values below the sample and values above it each have a code of their own.
+@derive(Copy)
+pub struct Pack { pub low: u64, pub high: u64, pub at: u64, pub bits: u64, pub null: u64, pub flag: bool, pub last: bool }
+/// Like `Front`, but several numeric keys are packed into one word. Built inside the worker, as `Pile` is.
+/// Rows that tie with the bound always stay: the word is not the whole order, as values outside the sample share a code.
+pub struct Packed { pub by: Vec<By>, pub pack: Vec<Pack>, pub most: u64, pub bound: u64 }
+pub struct PackedAhead { pub rows: Vec<u32>, pub best: Vec<u64>, pub low: Vec<u64>, pub high: Vec<u64> }
+pub struct PackedWorker {
+    loaded: base.Register
+    other: base.Register
+    open: Vec<u64>      // all bits of a row whose keys so far were in the sample's range, else none. Filled only for a batch that has such a row
+    bound: u64
+    best: Vec<u64>
+    row: u64
+    rows: Vec<u32>
+    low: Vec<u64>
+    high: Vec<u64>
+}
+
+impl base.Sink<PackedWorker, PackedAhead> for Packed {
+    fn start(s: Packed) -> PackedWorker {
+        PackedWorker {
+            loaded: base.Register.new(), other: base.Register.new(), open: [], bound: s.bound, best: [], row: 0, rows: [],
+            low: Vec.filled(s.by.len(), std.u64.MAX), high: Vec.filled(s.by.len(), 0u64)
+        }
+    }
+    fn open(s: Packed, mut w: PackedWorker, unit: u64) {
+        w.row = 0
+        w.best.clear()
+    }
+    fn take(s: Packed, mut w: PackedWorker, lanes: [base.Lane], n: u64, expected: u64) fails { base.Error } {
+        if lanes.len() == 0 || s.by.len() == 0 { fail base.broken("packed Front without keys") }
+        while w.low.len() < s.by.len() {
+            w.low.push(std.u64.MAX)
+            w.high.push(0)
+        }
+        load_ranks(lanes[0], s.by[0], n, mut w.loaded)
+        if w.loaded.words.len() < n { fail base.broken("packed Front loaded too few words") }
+        if s.pack.len() > 0 {
+            let flags = w.loaded.flags().to_vec()
+            base.grow(mut w.open, n, 0)
+            let closed = false
+            if s.pack.len() > 1 { closed = close_strays(s.pack[0], flags.view_of(), w.loaded.words.view_of()[0..n], mut w.open.slice_mut(0, n), false) }
+            place_pack(s.pack, flags.view_of(), mut w.loaded.words.slice_mut(0, n))
+            // Later keys of a later Pack sit on other lanes. A flag Pack shares the lane of the value Pack after it.
+            let lane: u64 = 0
+            for k in 1..s.pack.len() {
+                if !s.pack[k - 1].flag { lane += 1 }
+                if lane >= lanes.len() || lane >= s.by.len() { fail base.broken("packed Front is missing a key") }
+                load_ranks(lanes[lane], s.by[lane], n, mut w.other)
+                if w.other.words.len() < n { fail base.broken("packed Front loaded too few words") }
+                let more = w.other.flags().to_vec()
+                let words = w.other.words.view_of()[0..n].to_vec()
+                if closed { mask_pack(s.pack[k], more.view_of(), words.view_of(), w.open.view_of()[0..n], mut w.loaded.words.slice_mut(0, n)) }
+                else { add_pack(s.pack[k], more.view_of(), words.view_of(), mut w.loaded.words.slice_mut(0, n)) }
+                if k + 1 < s.pack.len() { closed = close_strays(s.pack[k], more.view_of(), words.view_of(), mut w.open.slice_mut(0, n), closed) }
+            }
+        } else if w.low.len() > 0 {
+            let (lo, hi) = note_extent(w.loaded.words.view_of()[0..n], w.loaded.flags())
+            w.low[0] = std.num.min(w.low[0], lo)
+            w.high[0] = std.num.max(w.high[0], hi)
+            for k in 1..s.by.len() {
+                if k >= lanes.len() || k >= w.low.len() || lanes[k].ty.kind() is .Text { break }
+                load_ranks(lanes[k], s.by[k], n, mut w.other)
+                if w.other.words.len() < n { fail base.broken("packed Front loaded too few words") }
+                let (a, b) = note_extent(w.other.words.view_of()[0..n], w.other.flags())
+                w.low[k] = std.num.min(w.low[k], a)
+                w.high[k] = std.num.max(w.high[k], b)
+            }
+        }
+        let i: u64 = 0
+        while i < n {
+            let to = std.num.min(i + 64, n)
+            if some_within(w.loaded.words.view_of()[i..to], w.bound) {
+                for k in i..to {
+                    let x = w.loaded.words[k]
+                    if x > w.bound { continue }
+                    w.rows.push((w.row + k).to_u32())
+                    w.best.push(x)
+                }
+                if w.best.len() >= s.most * 2 + 256 {
+                    w.best.sort()
+                    w.best.truncate(s.most)
+                    w.bound = w.best[s.most - 1]
+                }
+            }
+            i = to
+        }
+        w.row += n
+    }
+    fn close(s: Packed, mut w: PackedWorker) -> PackedAhead fails { base.Error } {
+        PackedAhead { rows: std.mem.take(mut w.rows), best: std.mem.take(mut w.best), low: std.mem.take(mut w.low), high: std.mem.take(mut w.high) }
+    }
+    fn finished(s: Packed, p: PackedAhead, tell: (base.Buffer) -> ()) {
+        tell(.Rows(p.rows))
+        tell(.Words(p.best))
+        tell(.Words(p.low))
+        tell(.Words(p.high))
+    }
+}
+/// Bits of each numeric key, from the sample's range, laid in order in one word.
+/// A key whose sample is all nulls stops the packing: later keys would invent an order. A key that does not fit keeps its full width,
+/// and the word takes the high prefix, as a sort does.
+@overflow(wrap)
+pub fn pack_plan(by: [By], low: [u64], high: [u64]) -> Vec<Pack> {
+    let pack: Vec<Pack> = []
+    let at: u64 = 0
+    for k in 0..by.len() {
+        if by[k].ty.kind() is .Text { break }
+        let lo = if k < low.len() { low[k] } else { 0 }
+        let hi = if k < high.len() { high[k] } else { 0 }
+        if lo > hi { break }
+        let last = by[k].last
+        // span + 3 is the last code: below the sample, the sample, above it, and a null.
+        // A range that needs 64 bits cannot also hold a null code, so a flag comes first.
+        let wide = hi - lo > std.u64.MAX - 3 || 64 - (hi - lo + 3).leading_zeros() >= 64
+        if wide {
+            pack.push(Pack { low: lo, high: hi, at, bits: 1, null: 0, flag: true, last })
+            at += 1
+            if at >= 64 { break }
+            pack.push(Pack { low: lo, high: hi, at, bits: 64, null: 0, flag: false, last })
+            break
+        }
+        let bits = 64 - (hi - lo + 3).leading_zeros()
+        let null = if last { hi - lo + 3 } else { 0 }
+        pack.push(Pack { low: lo, high: hi, at, bits, null, flag: false, last })
+        at += bits
+        if at > 64 { break }
+    }
+    pack
+}
+fn note_extent(xs: [u64], flags: [u64]) -> (u64, u64) {
+    let low = std.u64.MAX
+    let high: u64 = 0
+    for i in 0..xs.len() {
+        if !base.has(flags, i) { continue }
+        low = std.num.min(low, xs[i])
+        high = std.num.max(high, xs[i])
+    }
+    (low, high)
+}
+@overflow(wrap)
+fn pack_code(f: Pack, x: u64, valid: bool) -> u64 {
+    if f.flag { return if valid != f.last { 1 } else { 0 } }
+    if f.bits == 64 { return if valid { x } else { 0 } }
+    if !valid { return f.null }
+    let span = f.high - f.low
+    if x < f.low { return if f.last { 0 } else { 1 } }
+    if x > f.high { return if f.last { span + 2 } else { span + 3 } }
+    if f.last { x - f.low + 1 } else { x - f.low + 2 }
+}
+/// Notes the rows whose value is outside the sample's range, as its code is shared with other values. Nothing may follow such a code: a later key would order
+/// rows that this one orders otherwise. Returns whether any row of the batch is closed.
+@inline(never)
+fn close_strays(f: Pack, flags: [u64], xs: [u64], mut open: [u64], closed: bool) -> bool {
+    if f.flag || f.bits >= 64 || !some_outside(xs, f.low, f.high) { return closed }
+    if !closed { for o in mut open { o = std.u64.MAX } }
+    for i in 0..xs.len() { if (xs[i] < f.low || xs[i] > f.high) && base.has(flags, i) { open[i] = 0 } }
+    true
+}
+@inline(always)
+fn some_outside(xs: [u64], low: u64, high: u64) -> bool {
+    let some: u64 = 0
+    for x in xs { some |= if x < low || x > high { 1 } else { 0 } }
+    some != 0
+}
+@inline(never)
+@overflow(wrap)
+fn place_pack(pack: [Pack], flags: [u64], mut xs: [u64]) {
+    let f = pack[0]
+    if f.bits == 0 || f.at >= 64 {
+        for x in mut xs { x = 0 }
+        return
+    }
+    let up = 64 - std.num.min(f.at + f.bits, 64u64)
+    let down = std.num.max(f.at + f.bits, 64u64) - 64
+    for i in 0..xs.len() {
+        xs[i] = (pack_code(f, xs[i], base.has(flags, i)) >> down) << up
+    }
+}
+@inline(never)
+@overflow(wrap)
+fn add_pack(f: Pack, flags: [u64], ys: [u64], mut xs: [u64]) {
+    if f.bits == 0 || f.at >= 64 { return }
+    let up = 64 - std.num.min(f.at + f.bits, 64u64)
+    let down = std.num.max(f.at + f.bits, 64u64) - 64
+    for i in 0..xs.len() {
+        xs[i] |= (pack_code(f, ys[i], base.has(flags, i)) >> down) << up
+    }
+}
+/// Like `add_pack`, but leaves closed rows as they are.
+@inline(never)
+@overflow(wrap)
+fn mask_pack(f: Pack, flags: [u64], ys: [u64], open: [u64], mut xs: [u64]) {
+    if f.bits == 0 || f.at >= 64 { return }
+    let up = 64 - std.num.min(f.at + f.bits, 64u64)
+    let down = std.num.max(f.at + f.bits, 64u64) - 64
+    for i in 0..xs.len() {
+        xs[i] |= ((pack_code(f, ys[i], base.has(flags, i)) >> down) << up) & open[i]
+    }
 }
