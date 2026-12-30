@@ -124,6 +124,35 @@ fn read(text: str, array: bool, unit: u64) -> str needs { std.sys.Fs, base.Calle
     try { read_all(std.bytes.of_str(text), array, unit)? } catch { base.Error { text: why, .. } => why.clone() }
 }
 
+/// Every row without sampling, so a short truncated file is not refused by `open` before the units run.
+fn read_given(text: [u8], array: bool, unit: u64) -> str needs { std.sys.Fs, base.Caller } fails { base.Error } {
+    let src = base.Source.of(text)
+    let files: Vec<Scan> = [Scan.assume(src, std.bytes.of_str("t"), Options { array, infer: .None })?]
+    let fields: Vec<base.Field> = [base.Field.of("a", .Int64), base.Field.of("x", .Int64)]
+    files[0].adopt(fields, [])
+    files[0].unit = unit
+    files[0].project([i for i in 0..fields.len()])
+    let c = Cursor.new()
+    c.enter(files[0])
+    let out = ""
+    for u in 0..files[0].units() {
+        c.open(files[0], u)
+        loop {
+            let n = c.next(files[0], src)?
+            if n == 0 { break }
+            for i in 0..fields.len() { c.load(files[0], src, i)? }
+            for row in 0..n {
+                for i in 0..fields.len() { out.push("${fields[i].name}=${cell(c.lane(files[0], i), row)} ") }
+                out.push(";")
+            }
+        }
+    }
+    out
+}
+fn read_assumed(text: str, array: bool, unit: u64) -> str needs { std.sys.Fs, base.Caller } {
+    try { read_given(std.bytes.of_str(text), array, unit)? } catch { base.Error { text: why, .. } => why.clone() }
+}
+
 test "a unit of lines may be cut anywhere" {
     let text = "{\"a\":1,\"b\":\"x\\ny\"}\n\n   \r\n{ \"b\" : \"\\\\\" , \"a\" : -2 }\r\n{}\n{\"a\":3,\"c\":[{\"d\":\"]}\"}],\"b\":null}"
     provide { std.sys.MemFs, base.Alone(1) } {
@@ -252,6 +281,32 @@ test "any bytes give rows or an error" {
             // Units of any size answer the same rows, and fail if the whole does.
             let whole = read(text, array, UNIT)
             let cut = read(text, array, 1 + mix(seed + 3) % 17)
+            if whole.ends_with(";") || whole.is_empty() { assert cut == whole } else { assert !(cut.ends_with(";") || cut.is_empty()) }
+        }
+    }
+}
+
+test "a truncated array that ends on a unit is an error" {
+    provide { std.sys.MemFs, base.Alone(1) } {
+        for text in ["[{\"x\":1},", "[", "[{\"x\":1},{\"x\":2},"] {
+            for unit in [1u64, text.len(), UNIT] {
+                assert read_assumed(text, true, unit).contains("not closed")
+            }
+        }
+        assert read_assumed("[{\"x\":1}]", true, 1) == "a=null x=1 ;"
+        assert read_assumed("[{\"x\":1}]", true, UNIT) == "a=null x=1 ;"
+    }
+}
+
+test "any bytes without samples give rows or an error" {
+    let pieces: [str; 24] = ["{", "}", "[", "]", ":", ",", "\n", " ", "\"", "\"a\"", "\"b\"", "1", "-2.5", "true", "null", "\\", "x", "{\"a\":", "{\"a\":1}", "\"a\":", "\u{FEFF}", "[{", "}]", "\t"]
+    provide { std.sys.MemFs, base.Alone(1) } {
+        for seed in 0..2000u64 {
+            let text = if seed % 2 == 0 { "" } else if seed % 4 == 1 { "[{\"a\":1}," } else { "{\"a\":1}\n" }
+            for k in 0..mix(seed) % 30 { text.push(pieces[mix(seed * 1000 + k) % 24]) }
+            let array = seed % 4 < 2
+            let whole = read_assumed(text, array, UNIT)
+            let cut = read_assumed(text, array, 1 + mix(seed + 3) % 17)
             if whole.ends_with(";") || whole.is_empty() { assert cut == whole } else { assert !(cut.ends_with(";") || cut.is_empty()) }
         }
     }

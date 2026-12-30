@@ -1079,6 +1079,64 @@ def test_one_row_of_five_megabytes(tmp_path, kind):
     assert got.rows() == [(content,)]
 
 
+def _truncated_array(size):
+    """`[` and seven spaces, then `{"x":1},` until `size` bytes, so the last byte is a comma."""
+    data = bytearray(b"[" + b" " * 7)
+    chunk = b'{"x":1},'
+    while len(data) < size:
+        data.extend(chunk)
+    return bytes(data[:size])
+
+
+@pytest.mark.parametrize("size", [UNIT, 2 * UNIT])
+@pytest.mark.parametrize("infer", [100, None])
+def test_a_truncated_json_array_at_a_unit_boundary_is_an_error(tmp_path, size, infer):
+    data = _truncated_array(size)
+    assert data[-1:] == b"," and len(data) == size
+    path = tmp_path / "cut.json"
+    path.write_bytes(data)
+    with pytest.raises(pl.ParseError, match="not closed"):
+        pl.scan_json(path, infer_schema_length=infer).select(pl.col("x").sum(), pl.len()).collect()
+
+
+@pytest.mark.parametrize("infer", [100, None])
+def test_a_json_file_whose_last_byte_is_an_opening_bracket_is_an_error(tmp_path, infer):
+    path = tmp_path / "bracket.json"
+    path.write_bytes(b" " * (UNIT - 1) + b"[")
+    with pytest.raises(pl.ParseError, match="not closed"):
+        pl.scan_json(path, infer_schema_length=infer).collect()
+
+
+def test_a_json_array_that_ends_on_a_unit_is_read(tmp_path):
+    obj = b'{"x":1}'
+    data = bytearray(b"[")
+    data.extend(b" " * (UNIT - 1 - len(obj) - 1))
+    data.extend(obj)
+    data.append(ord("]"))
+    assert len(data) == UNIT
+    path = tmp_path / "exact.json"
+    path.write_bytes(data)
+    assert pl.scan_json(path).select(pl.col("x").sum(), pl.len()).collect().rows() == [(1, 1)]
+
+
+def test_a_large_json_object_with_a_trailing_newline(tmp_path):
+    content = "x" * 9_000_000
+    path = tmp_path / "geo.json"
+    path.write_text('{"a":"' + content + '"}\n', encoding="utf-8")
+    got = pl.scan_json(path).collect()
+    assert got.rows() == [(content,)]
+    path.write_text('{"a":"' + content + '"}', encoding="utf-8")
+    assert pl.scan_json(path).collect().rows() == [(content,)]
+
+
+def test_a_json_array_whose_sample_crosses_eight_mebibytes(tmp_path):
+    row = '{"a":"' + "y" * 200_000 + '"}'
+    path = tmp_path / "wide.json"
+    path.write_text("[" + ",".join([row] * 42) + "]\n", encoding="utf-8")
+    got = pl.scan_json(path).collect()
+    assert got.height == 42 and got.schema == {"a": pl.String}
+
+
 def test_the_same_result_for_any_number_of_threads(tmp_path):
     objects = []
     for i in range(120_000):

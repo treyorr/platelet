@@ -231,7 +231,7 @@ copy_texts(mut files: Vec<Scan>, judged: [Field], mark: str) needs C
                                                         appends the text of these columns as `{mark}t0`, ..; a value of one of
                                                         them that doesn't fit its type is then null and not an error
 Scan.fields(s) -> Vec<Field>   Scan.units(s) -> u64   Scan.rows(s, unit) -> u64
-agree(mut files: Vec<Scan>, to: [Vec<u64>])             gives files the same columns the types that hold what any shows; column i of the
+agree(mut files: Vec<Scan>, to: [Vec<u64>])             gives files the same columns, of the types that hold what any of them shows; column i of the
                                                         result is to[k][i] in file k, which lacks it if that is none of its columns
 Scan.seen(s) -> Vec<Field>                              the columns as this file alone shows them; Other "Null" if all sampled values are empty
 struct Cursor                                            opaque; Cursor as above, but next/load take only c, s, src (and i); lane is from { c }

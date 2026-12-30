@@ -175,8 +175,9 @@ fn Scan.sample(mut s: Scan, src: base.Source, n: u64) needs { std.sys.Fs, base.C
         if got == 0 { break }
         rows += got
         learn.before = rows
-        // Many rows were asked for: what has been looked at needn't stay.
-        if r.pos >= UNIT * 4 { r.reset(r.base + r.pos) }
+        // Many rows were asked for: what has been looked at needn't stay. After the array or the object
+        // is closed, `reset` would clear that and the next batch would read what follows as a row.
+        if !r.done && r.pos >= UNIT * 4 { r.reset(r.base + r.pos) }
     }
     s.any = rows > 0
     if s.form is .Lines && !r.done && r.base + r.pos < s.size { s.sample_places(src, mut r, mut keys, mut learn)? }
@@ -464,9 +465,11 @@ fn Reader.start(mut r: Reader, s: Scan, src: base.Source, unit: u64) needs { std
     }
     s.tell(unit, summary(r.bytes, 0, n, s.escaped(src, from)?))
     if s.first > from {
-        // The `[` comes before the first row.
+        // The `[` comes before the first row. If it is the last byte of the file, the next row belongs
+        // to a unit that was never cut, and `done` would otherwise look like the array had ended.
         r.pos = s.first - from
         r.done = r.pos > n
+        if r.done && r.base + r.pos >= s.size { fail s.fault(src, s.size, "the array is not closed")? }
         return
     }
     let at = s.state(src, unit)?
@@ -480,7 +483,12 @@ fn Reader.start(mut r: Reader, s: Scan, src: base.Source, unit: u64) needs { std
 /// there are none. With `learn` keys that the table lacks are added, else they are errors.
 fn Reader.batch<T: Takes>(mut r: Reader, s: Scan, src: base.Source, mut keys: Keys, mut t: T, most: u64, learn: bool) -> u64 needs { std.sys.Fs } fails { base.Error } {
     loop {
-        if r.done || r.pos >= r.stop { return 0 }
+        if r.done { return 0 }
+        if r.pos >= r.stop {
+            // The next row begins in a unit that was not cut, because the file ended on the separator.
+            if s.form is .Array && r.base + r.pos >= s.size { fail s.fault(src, s.size, "the array is not closed")? }
+            return 0
+        }
         if r.marked == NONE {
             // A unit's last window needn't reach far past it, unless a row does.
             let upto = r.pos + r.window

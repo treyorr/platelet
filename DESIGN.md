@@ -74,9 +74,9 @@ because expressions say the same. The decisions:
 - `split` returns both halves and the counts from one run. Two lazy frames would read the data twice, since each is a plan of its own. Paths take the place of memory in the same method, and their ending says the format.
 - Nothing raises because of bad rows. When to stop a job is a comparison of two counts, and it differs from job to job. A torn CSV, a row with more fields than the header, a broken quote or text that isn't UTF-8 still stops the file. A short row is nulls.
 
-**Input.** `read_parquet`, `read_csv`, `from_arrow` (any object with an Arrow PyCapsule method),
-`DataFrame(dict)` and `DataFrame([row dicts])`. A constructed frame holds its data. Row dicts become columns in the order the keys first appear; a missing key is null. `schema=` still names types that aren't to be inferred, and a schema name that isn't among the data is an error, as for `DataFrame(dict)`. Empty row dicts with no keys make a frame of that many rows and no columns, unless `schema=` gives the columns. `read_*` is lazy: it reads the footer or a CSV sample for the schema, and pushes
-projections, filters and limits into the scan. `scan_parquet` and `scan_csv` are the same functions
+**Input.** `read_parquet`, `read_csv`, `read_ndjson`, `read_json`, `from_arrow` (any object with an Arrow PyCapsule method),
+`DataFrame(dict)` and `DataFrame([row dicts])`. A constructed frame holds its data. Row dicts become columns in the order the keys first appear; a missing key is null. `schema=` still names types that aren't to be inferred, and a schema name that isn't among the data is an error, as for `DataFrame(dict)`. Empty row dicts with no keys make a frame of that many rows and no columns, unless `schema=` gives the columns. `read_*` is lazy: it reads the footer or a CSV or JSON sample for the schema, and pushes
+projections, filters and limits into the scan. `scan_parquet`, `scan_csv`, `scan_ndjson` and `scan_json` are the same functions
 under their Polars names, so Polars lazy code runs unchanged. `lazy()` returns the frame itself.
 
 A source is a path, a path with wildcards, a folder of Parquet files, the bytes of a file, an open file, or a list of these. Many files are one table: they must have
@@ -91,7 +91,8 @@ gives them. The decisions:
   are too many, and neither finds a type for both files; Spark merges only if asked. A new or a missing column is as often a mistake as a new version, so the default stays an error, whose text names both files,
   the switch and `schema_diff`.
 - The set of columns and their types don't depend on the order of the files, only the order of the columns does: those of the first file, then what each further one adds. Types widen as a set, since pairs
-  taken in the order of the files don't always give the same: `UInt64` and `Int64` have no common type, and with a float beside them they do.
+  taken in the order of the files don't always give the same: `UInt64` and `Int64` have no common type, and with a float beside them they do. Types that platelet can't read keep the first file's, since nobody
+  reads them.
 - Numbers widen, and nothing else does. Text beside a number is a `ParseError` that names every such column, up to five, with two files for each. Turning numbers into text would let one bad file change the type
   of a column for all. In CSV, where every value is text to begin with, a column has the type that holds what all files show, as without a union. A Parquet column of the type Null has no say.
 - `schema_diff` answers the question that comes before and after: which files differ, and in what. It is a frame, with a row for each column and type that isn't the same everywhere, so it can be filtered, written
@@ -107,7 +108,7 @@ all over, the second can't. Both are lazy, take what `scan_csv` takes, and have 
 - We have no nested types, so an object or a list is a `String` with its JSON text, as it is in the file. So is a mixture, such as a number beside a text. Nothing is lost that way, and nothing fails for a column
   that nobody reads. Lists and structs would change what a few of these columns are, which is one reason to call this alpha.
 - `1` beside `1.5` is a float, but `1.0` doesn't fit an integer column and `"1"` doesn't fit any number: JSON says which it is.
-- Integers beyond 64 bits are text, since a float would round them.
+- Integers beyond 64 bits are text, since a float would round them. Beside a float they become one, as in CSV.
 
 **Folders that name columns**, as in `sales/year=2026/month=1/a.parquet`, which Hive began and most tools write. `scan_parquet("sales")` has the columns `year`
 and `month`, and a filter on them leaves files out before they are opened. Names in the folder that aren't `_` or `.` and aren't `.parquet` files are a
@@ -728,7 +729,8 @@ reads a unit says what it does to both, a count of the quotes and the change of 
 DuckDB 2.0 don't do.
 
 The samples are the first 256 KiB, or `infer_schema_length` rows if they are longer, and 16 KiB at eight more places; of an array only the first MiB, because no one knows what lies around a place in its middle. A query takes the columns from the plan and doesn't sample again.
-What breaks an object's structure is an error in whatever column it is. What is wrong within a value, such as a bad escape or `01`, shows only if it is read, as in the other formats.
+What breaks an object's structure is an error in whatever column it is. What is wrong within a value, such as a bad escape or `01`, shows only if it is read, as in the other formats, except in the samples,
+where it fails the scan. A row, and so a file that is one object, may be 256 MiB.
 
 **Many files.** Units go on from one file to the next, so nothing after the scan knows how many files there are. All footers and samples are
 read before the query runs, side by side. Up to 64 files stay open; if there are more, each worker opens the one it reads and closes it when it goes

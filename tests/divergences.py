@@ -128,7 +128,7 @@ DIVERGENCES = {
     ),
     "json-big-integers": Divergence(
         "whole numbers beyond Int64 give Int128",
-        "UInt64 if they all fit and none is negative, else String",
+        "UInt64 if they all fit and none is negative, else String, or Float64 if a float is in the same column",
         "platelet has no Int128",
     ),
     "json-byte-order-mark": Divergence(

@@ -180,7 +180,8 @@ def scan_ndjson(source: Source | Sequence[Source], *, schema_overrides: Mapping[
 
     The samples are the beginning of each file, `infer_schema_length` rows at least, and places further on; `None` looks at every row. A later row with another
     key, or a value that isn't of its column's type, is a `ParseError`. `schema_overrides` gives types that aren't to be inferred, and adds keys that no sample
-    shows: `{"zip": pl.String, "note": pl.String}`. All types but `Duration` can be read, dates and times from ISO text.
+    shows: `{"zip": pl.String, "note": pl.String}`. All types but `Duration` can be read, dates and times from ISO text. A row, and so a file that is one object,
+    may be 256 MiB.
     """
     return _json("scan_ndjson", source, schema_overrides, infer_schema_length)
 
