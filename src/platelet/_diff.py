@@ -9,7 +9,7 @@ from struct import unpack_from
 from . import _engine, _plan
 from ._args import a_text
 from ._frame import DataFrame, path_of, texts_of
-from ._io import _csv_args, _csv_node, _files, _paths
+from ._io import _csv_args, _csv_node, _files, _json_node, _paths
 from ._types import Int64, String
 
 TYPE_CHECKING = False
@@ -19,6 +19,10 @@ if TYPE_CHECKING:
     from ._io import Source
 
 _CSV = ("separator", "has_header", "null_values", "schema_overrides")
+_JSON = ("schema_overrides", "infer_schema_length")
+# The endings of each format, and the options of its scan.
+_FORMATS = {"parquet": ((b"parquet",), ()), "csv": ((b"csv",), _CSV), "ndjson": ((b"ndjson", b"jsonl"), _JSON), "json": ((b"json",), _JSON)}
+_ASK = "pass format='parquet', 'csv', 'ndjson' or 'json'"
 _COLUMNS = {"column": String, "type": String, "union_type": String, "count": Int64, "files": String}
 
 
@@ -29,15 +33,16 @@ def schema_diff(source: Source | Sequence[Source], *, format: str | None = None,
     that it would refuse), `count` of files, and their names in `files`. Without a difference the frame has no rows. The order of columns
     doesn't count. Columns of folders such as `year=2026` are not looked at.
 
-    `source` is as for `scan_parquet`. `format` is `"parquet"` or `"csv"`, told by the endings `.parquet` and `.csv` if not given; a folder
-    is Parquet. `options` are those of `scan_csv`: `separator`, `has_header`, `null_values` and `schema_overrides`. CSV types are those that
-    samples of each file show, and `Null` where all values of a sample are empty.
+    `source` is as for `scan_parquet`. `format` is `"parquet"`, `"csv"`, `"ndjson"` or `"json"`, told by the endings `.parquet`, `.csv`, `.ndjson` or
+    `.jsonl`, and `.json` if not given; a folder is Parquet. `options` are those of the format's scan: `separator`, `has_header`, `null_values` and
+    `schema_overrides` for CSV, `schema_overrides` and `infer_schema_length` for JSON. CSV and JSON types are those that samples of each file show,
+    and `Null` where all values of a sample are empty or null.
     """
     kind = _format(source, format)
     for name in options:
-        if kind != "csv" or name not in _CSV:
+        if name not in _FORMATS[kind][1]:
             raise TypeError(f"schema_diff got {name!r}, which is not an option of scan_{kind}")
-    node = _csv_node(*_csv_args(**options)) if kind == "csv" else []
+    node = _csv_node(*_csv_args(**options)) if kind == "csv" else [] if kind == "parquet" else _json_node(**options)
     files, _, holds, _ = _files(f"scan_{kind}", source)
     union, *each = _sections(_engine.scan(_plan.call(f"scan_{kind}", files, [*node, None])))
     rows = []
@@ -52,29 +57,29 @@ def schema_diff(source: Source | Sequence[Source], *, format: str | None = None,
 
 def _format(source, given):
     if given is not None:
-        if a_text("format", given) not in ("parquet", "csv"):
-            raise ValueError(f"format must be 'parquet' or 'csv', not {given!r}")
+        if a_text("format", given) not in _FORMATS:
+            raise ValueError(f"format must be 'parquet', 'csv', 'ndjson' or 'json', not {given!r}")
         return given
     found = set()
     for one in source if isinstance(source, (list, tuple)) else (source,):
         if not isinstance(one, (str, PathLike)):
-            raise ValueError("schema_diff can't tell the format of a file in memory; pass format='parquet' or format='csv'")
+            raise ValueError(f"schema_diff can't tell the format of a file in memory; {_ASK}")
         path = path_of("schema_diff", one)
         ends = {"parquet"} if isdir(path) else {_ending(path)}
         if ends == {None}:  # as in `data/*`
             ends = {_ending(p) for p in _paths("schema_diff", path)[0]}
         if None in ends:
-            raise ValueError(f"schema_diff can't tell the format of {fsdecode(path)!r}; pass format='parquet' or format='csv'")
+            raise ValueError(f"schema_diff can't tell the format of {fsdecode(path)!r}; {_ASK}")
         found |= ends
     if len(found) > 1:
-        raise ValueError("schema_diff compares files of one format, not Parquet and CSV files")
+        raise ValueError(f"schema_diff compares files of one format, not {' and '.join(sorted(found))} files")
     # An empty list is for `_files` to refuse.
     return found.pop() if found else "parquet"
 
 
 def _ending(path: bytes) -> str | None:
     end = path.rpartition(b".")[2].lower()
-    return end.decode() if end in (b"parquet", b"csv") else None
+    return next((kind for kind, (ends, _) in _FORMATS.items() if end in ends), None)
 
 
 def _sections(answer: bytes):

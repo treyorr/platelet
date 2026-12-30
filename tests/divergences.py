@@ -111,6 +111,41 @@ DIVERGENCES = {
         "a ParseError: a date is 2024-01-02, a time in UTC has Z or an offset, and one without a zone has none",
         "a guess about the order of a date's numbers or about a time zone reads one moment as another",
     ),
+    "json-nested-is-text": Divergence(
+        "objects and arrays in JSON become Struct and List",
+        "they are String, with their text as it is written",
+        "platelet has no nested types, and the text keeps all of them",
+    ),
+    "json-mixed-is-text": Divergence(
+        "a column of JSON values of several kinds fails, becomes Int64, or is text in which numbers are written again",
+        "it is String, and what isn't a string keeps its text: 1.50 stays 1.50",
+        "no value changes without being asked, whatever the order of the rows",
+    ),
+    "json-null-columns": Divergence(
+        "a key whose values are all null gives a column of type Null",
+        "String",
+        "platelet has no Null type",
+    ),
+    "json-big-integers": Divergence(
+        "whole numbers beyond Int64 give Int128",
+        "UInt64 if they all fit and none is negative, else String",
+        "platelet has no Int128",
+    ),
+    "json-byte-order-mark": Divergence(
+        "scan_ndjson fails on a byte order mark",
+        "it is skipped, as in CSV files",
+        "editors on Windows write one",
+    ),
+    "json-overrides-add-columns": Divergence(
+        "schema_overrides with a key that no looked-at row has fails",
+        "it adds the column",
+        "a key that only later rows have is otherwise an error without a way out short of reading every row",
+    ),
+    "json-late-keys": Divergence(
+        "scan_ndjson drops the values of a key that the first 100 rows don't have",
+        "ParseError, whichever columns are read",
+        "data must not be lost without a word",
+    ),
     "overrides-name-columns": Divergence(
         "schema_overrides ignores a name that no column has",
         "ColumnNotFoundError",

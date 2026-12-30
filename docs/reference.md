@@ -37,6 +37,46 @@ the columns go by their places.
 
 `pl.read_csv` is the same function.
 
+### `scan_json`
+
+```python
+pl.scan_json(
+    source: Source | Sequence[Source],
+    *,
+    schema_overrides: Mapping[str, DataType] | None = None,
+    infer_schema_length: int | None = 100,
+) -> DataFrame
+```
+
+A frame over JSON files: each one array of objects, or one object, which is one row. Only the beginning is read until the query runs.
+
+`source`, the columns and their types, `schema_overrides` and `infer_schema_length` are as for `scan_ndjson`; the samples are of the beginning only.
+
+`pl.read_json` is the same function.
+
+### `scan_ndjson`
+
+```python
+pl.scan_ndjson(
+    source: Source | Sequence[Source],
+    *,
+    schema_overrides: Mapping[str, DataType] | None = None,
+    infer_schema_length: int | None = 100,
+) -> DataFrame
+```
+
+A frame over NDJSON files: one object on each line. Only samples are read, to find the columns and their types, until the query runs.
+
+`source` is as for `scan_parquet`, but not a folder. Each key of the objects is a column, in the order in which keys first appear; a row without it is null
+there. True and false are `Boolean`, whole numbers `Int64` or `UInt64`, numbers with a point or exponent `Float64`, and strings `String`: dates stay text.
+Objects and arrays are `String` with their JSON text, as is a column whose values mix these. Many files are read as one, with the columns of all.
+
+The samples are the beginning of each file, `infer_schema_length` rows at least, and places further on; `None` looks at every row. A later row with another
+key, or a value that isn't of its column's type, is a `ParseError`. `schema_overrides` gives types that aren't to be inferred, and adds keys that no sample
+shows: `{"zip": pl.String, "note": pl.String}`. All types but `Duration` can be read, dates and times from ISO text.
+
+`pl.read_ndjson` is the same function.
+
 ### `scan_parquet`
 
 ```python
@@ -83,9 +123,10 @@ The columns that aren't the same in all files: a row for each such column and ea
 that it would refuse), `count` of files, and their names in `files`. Without a difference the frame has no rows. The order of columns
 doesn't count. Columns of folders such as `year=2026` are not looked at.
 
-`source` is as for `scan_parquet`. `format` is `"parquet"` or `"csv"`, told by the endings `.parquet` and `.csv` if not given; a folder
-is Parquet. `options` are those of `scan_csv`: `separator`, `has_header`, `null_values` and `schema_overrides`. CSV types are those that
-samples of each file show, and `Null` where all values of a sample are empty.
+`source` is as for `scan_parquet`. `format` is `"parquet"`, `"csv"`, `"ndjson"` or `"json"`, told by the endings `.parquet`, `.csv`, `.ndjson` or
+`.jsonl`, and `.json` if not given; a folder is Parquet. `options` are those of the format's scan: `separator`, `has_header`, `null_values` and
+`schema_overrides` for CSV, `schema_overrides` and `infer_schema_length` for JSON. CSV and JSON types are those that samples of each file show,
+and `Null` where all values of a sample are empty or null.
 
 ## Frames
 

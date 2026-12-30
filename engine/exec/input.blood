@@ -3,14 +3,23 @@ namespace exec
 
 /// `Nothing` is for plans that are only checked.
 @derive(Copy, Eq)
-enum Kind { Nothing, Parquet, Csv, Table }
+enum Kind { Nothing, Parquet, Csv, Json, Table }
+/// Whether the rows are read from files.
+fn Kind.of_files(k: Kind) -> bool { !(k is .Nothing || k is .Table) }
+/// Whether a source by this name reads files.
+fn is_file(name: str) -> bool {
+    match name {
+        "scan_parquet" | "scan_csv" | "scan_ndjson" | "scan_json" => true,
+        _ => false,
+    }
+}
 
 /// Only what `kind` names is in use; the other is empty and costs nothing.
 /// `beside` are the parts that joins look rows up in, `files` is one, and `opened` has the pages of it that were opened before, if any were.
 struct Input { indexes: [Index], beside: [base.Shelf], kind: Kind, files: [Files], opened: [parquet.Opened], table: base.TableScan, meter: [Meter] }
 /// Where a worker is. `file` is the one that it reads, and `own` its number if the worker has opened it by itself, or `CLOSED`.
 /// `rows` are those of the batch, and `wide` has buffers by lane for files of a union.
-struct Cursor { file: u64, own: i32, rows: u64, parquet: parquet.Cursor, csv: platelet.csv.Cursor, table: base.TableCursor, wide: Vec<Widened> }
+struct Cursor { file: u64, own: i32, rows: u64, parquet: parquet.Cursor, csv: platelet.csv.Cursor, json: platelet.json.Cursor, table: base.TableCursor, wide: Vec<Widened> }
 
 /// The same with pages that are open.
 fn Input.with(s: Input, opened: [parquet.Opened]) -> Input from { s, opened } { Input { indexes: s.indexes, beside: s.beside, kind: s.kind, files: s.files, opened, table: s.table, meter: s.meter } }
@@ -19,7 +28,12 @@ fn Input.units(s: Input) -> u64 { if s.kind is .Table { s.table.units() } else {
 fn Input.rows(s: Input, unit: u64) -> u64 {
     if s.kind is .Table { return s.table.rows(unit) }
     let k = s.files[0].at(unit)
-    if s.kind is .Parquet { s.files[0].parquet[k].rows(unit - s.files[0].starts[k]) } else { s.files[0].csv[k].rows(unit - s.files[0].starts[k]) }
+    let own = unit - s.files[0].starts[k]
+    match s.kind {
+        .Parquet => s.files[0].parquet[k].rows(own),
+        .Csv => s.files[0].csv[k].rows(own),
+        _ => s.files[0].json[k].rows(own),
+    }
 }
 /// About how many rows there are.
 fn Input.total(s: Input) -> u64 {
@@ -27,7 +41,7 @@ fn Input.total(s: Input) -> u64 {
     for u in 0..s.units() { n += s.rows(u) }
     n
 }
-fn Input.cursor(s: Input) -> Cursor { Cursor { file: DEAD, own: base.CLOSED, rows: 0, parquet: parquet.Cursor.new(), csv: platelet.csv.Cursor.new(), table: s.table.cursor(), wide: [] } }
+fn Input.cursor(s: Input) -> Cursor { Cursor { file: DEAD, own: base.CLOSED, rows: 0, parquet: parquet.Cursor.new(), csv: platelet.csv.Cursor.new(), json: platelet.json.Cursor.new(), table: s.table.cursor(), wide: [] } }
 fn Input.source(s: Input, file: u64, own: i32) -> base.Source from { s } { if own == base.CLOSED { s.files[0].sources[file] } else { base.Source { fd: own, bytes: [] } } }
 fn Cursor.open(mut c: Cursor, s: Input, unit: u64) needs { std.sys.Fs } fails { base.Error } {
     if s.kind is .Table { return c.table.open(s.table, unit) }
@@ -40,9 +54,18 @@ fn Cursor.open(mut c: Cursor, s: Input, unit: u64) needs { std.sys.Fs } fails { 
             if size != s.files[0].sizes[k] { fail base.Error { class: "ParseError", text: "${base.show_path(s.files[0].names[k])} changed while it was read" } }
         }
         c.file = k
-        if s.kind is .Parquet { c.parquet.enter(s.files[0].parquet[k]) } else { c.csv.enter(s.files[0].csv[k]) }
+        match s.kind {
+            .Parquet => c.parquet.enter(s.files[0].parquet[k]),
+            .Csv => c.csv.enter(s.files[0].csv[k]),
+            _ => c.json.enter(s.files[0].json[k]),
+        }
     }
-    if s.kind is .Parquet { c.parquet.open(s.files[0].parquet[k], unit - s.files[0].starts[k]) } else { c.csv.open(s.files[0].csv[k], unit - s.files[0].starts[k]) }
+    let own = unit - s.files[0].starts[k]
+    match s.kind {
+        .Parquet => c.parquet.open(s.files[0].parquet[k], own),
+        .Csv => c.csv.open(s.files[0].csv[k], own),
+        _ => c.json.open(s.files[0].json[k], own),
+    }
 }
 /// Closes the file that the worker has opened, if there is one.
 fn Cursor.leave(mut c: Cursor) needs { std.sys.Fs } {
@@ -53,20 +76,28 @@ fn Cursor.leave(mut c: Cursor) needs { std.sys.Fs } {
 fn Cursor.next(mut c: Cursor, s: Input) -> u64 needs { std.sys.Fs } fails { base.Error } {
     if s.kind is .Table { return c.table.next(s.table) }
     let src = s.source(c.file, c.own)
-    c.rows = if s.kind is .Parquet { c.parquet.next(s.files[0].parquet[c.file], src, s.opened)? } else { c.csv.next(s.files[0].csv[c.file], src)? }
+    c.rows = match s.kind {
+        .Parquet => c.parquet.next(s.files[0].parquet[c.file], src, s.opened)?,
+        .Csv => c.csv.next(s.files[0].csv[c.file], src)?,
+        _ => c.json.next(s.files[0].json[c.file], src)?,
+    }
     c.rows
 }
 fn Cursor.load(mut c: Cursor, s: Input, i: u64) needs { std.sys.Fs } fails { base.Error } {
     if s.kind is .Table { return c.table.load(s.table, i) }
     let src = s.source(c.file, c.own)
-    if s.kind is .Parquet {
-        let own = s.files[0].told.own(i)
-        if own == DEAD { return }
-        if !s.files[0].fit.plain(c.file) { return c.load_fitted(s, own)? }
-        c.parquet.load(s.files[0].parquet[c.file], src, s.opened, own)?
-    } else {
-        if !s.files[0].fit.plain(c.file) { return c.load_fitted(s, i)? }
-        c.csv.load(s.files[0].csv[c.file], src, i)?
+    match s.kind {
+        .Parquet => {
+            let own = s.files[0].told.own(i)
+            if own == DEAD { return }
+            if !s.files[0].fit.plain(c.file) { return c.load_fitted(s, own)? }
+            c.parquet.load(s.files[0].parquet[c.file], src, s.opened, own)?
+        },
+        .Csv => {
+            if !s.files[0].fit.plain(c.file) { return c.load_fitted(s, i)? }
+            c.csv.load(s.files[0].csv[c.file], src, i)?
+        },
+        _ => c.json.load(s.files[0].json[c.file], src, i)?,
     }
 }
 /// Loads a lane of a file that has some in another way than the union, which a file may lack.
@@ -86,6 +117,7 @@ fn Cursor.lane(c: Cursor, s: Input, i: u64) -> base.Lane from { c, s } {
     match s.kind {
         .Parquet => c.file_lane(s.files[0], s.opened, i),
         .Csv => if s.files[0].fit.plain(c.file) { c.csv.lane(s.files[0].csv[c.file], i) } else { c.fitted_lane(s.files[0], s.opened, i) },
+        .Json => c.json.lane(s.files[0].json[c.file], i),
         _ => c.table.lane(s.table, i),
     }
 }
@@ -110,14 +142,14 @@ fn Cursor.file_lane(c: Cursor, s: Files, opened: [parquet.Opened], i: u64) -> ba
     if own == DEAD { s.told.lane(i, c.file, c.parquet.n) } else if s.fit.plain(c.file) { c.parquet.lane(opened, own) } else { c.fitted_lane(s, opened, own) }
 }
 
-/// Files that a plan names, which are read one after another as if they were one, and the schema that they must have. `csv` says how to read
-/// those, `overrides` the types of columns that aren't to be inferred, and `judged` the columns whose values may be of another type, as contracts have them. `union`
+/// Files that a plan names, which are read one after another as if they were one, and the schema that they must have. `csv` and `json` say how to
+/// read those, `overrides` the types of columns that aren't to be inferred, and `judged` the columns whose values may be of another type, as contracts have them. `union`
 /// allows files whose columns differ, and `diff` asks only for how they do. If folders tell columns, `folders` has their names for `scan`, `frame` is the handle of
 /// the frame that has them, and a flow has them in `paths`, which is one.
-struct File { kind: Kind, names: Vec<Named>, union: bool, diff: bool, folders: Vec<str>, schema: Vec<u8>, csv: platelet.csv.Options, overrides: Vec<base.Field>, judged: Vec<base.Field>, mark: str, frame: Option<u64>, paths: Vec<Paths> }
+struct File { kind: Kind, names: Vec<Named>, union: bool, diff: bool, folders: Vec<str>, schema: Vec<u8>, csv: platelet.csv.Options, json: platelet.json.Options, overrides: Vec<base.Field>, judged: Vec<base.Field>, mark: str, frame: Option<u64>, paths: Vec<Paths> }
 /// A file by its path, or by the handle of a frame whose only column has its bytes. Then `path` is what errors call it.
 struct Named { path: Vec<u8>, held: Option<u64> }
-fn File.none() -> File { File { kind: .Nothing, names: [], union: false, diff: false, folders: [], schema: [], csv: platelet.csv.Options { separator: ",", has_header: true, nulls: [] }, overrides: [], judged: [], mark: "", frame: .None, paths: [] } }
+fn File.none() -> File { File { kind: .Nothing, names: [], union: false, diff: false, folders: [], schema: [], csv: platelet.csv.Options { separator: ",", has_header: true, nulls: [] }, json: platelet.json.Options { array: false, infer: .None }, overrides: [], judged: [], mark: "", frame: .None, paths: [] } }
 fn File.shown(f: File) -> str {
     let first = base.show_path(f.names[0].path)
     if f.names.len() == 1 { first } else { "$first and ${f.names.len() - 1} more" }
@@ -151,6 +183,16 @@ fn file_of(n: Node) -> File fails { base.Error } {
             f.kind = .Csv
             f.csv = platelet.csv.Options { separator: separator.clone(), has_header, nulls: [] }
             rest = 5
+        },
+        "scan_ndjson" | "scan_json" => {
+            if options.len() < 2 { fail garbled() }
+            let infer: Option<u64> = match options[0] { .Int(x) => .Some(x.to_u64()), .Null => .None, _ => fail garbled() }
+            let .Bytes(types) = options[1] else { fail garbled() }
+            let Schema { fields, .. } = Schema.decode(types)?
+            f.overrides = move fields
+            f.kind = .Json
+            f.json = platelet.json.Options { array: name == "scan_json", infer }
+            rest = 2
         },
         _ => fail base.unsupported("platelet has no source \"$name\" yet"),
     }
@@ -199,27 +241,35 @@ fn bytes_of(st: Store, handle: u64) -> [u8] from { st } {
 /// What files have, and once projected, what to read of them. Units go on from one file to the next: `starts` has the first of each, and the
 /// number of all. `to` says where each file has each column of the scan. `united` are the columns of a union, and is empty without one.
 struct Files {
-    names: Vec<Vec<u8>>, sources: [base.Source], sizes: Vec<u64>, to: Vec<Vec<u64>>, parquet: Vec<parquet.Scan>, csv: Vec<platelet.csv.Scan>, starts: Vec<u64>, told: Told
+    names: Vec<Vec<u8>>, sources: [base.Source], sizes: Vec<u64>, to: Vec<Vec<u64>>, parquet: Vec<parquet.Scan>, csv: Vec<platelet.csv.Scan>, json: Vec<platelet.json.Scan>, starts: Vec<u64>, told: Told
     united: Vec<base.Field>, fit: Fit
 }
-struct Head { size: u64, parquet: Option<parquet.Scan>, csv: Option<platelet.csv.Scan> }
+struct Head { size: u64, parquet: Option<parquet.Scan>, csv: Option<platelet.csv.Scan>, json: Option<platelet.json.Scan> }
 
-fn Files.none(sources: [base.Source]) -> Files from { sources } { Files { names: [], sources, sizes: [], to: [], parquet: [], csv: [], starts: [], told: Told.none(), united: [], fit: Fit.none() } }
-/// Reads the footers of Parquet files, or samples of CSV files.
+fn Files.none(sources: [base.Source]) -> Files from { sources } { Files { names: [], sources, sizes: [], to: [], parquet: [], csv: [], json: [], starts: [], told: Told.none(), united: [], fit: Fit.none() } }
+/// Reads the footers of Parquet files, or samples of CSV or JSON files, or all rows of JSON files that want no sample.
 fn Files.heads(f: File, sources: [base.Source]) -> Files from { sources } needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let q = base.Queue.of(sources.len())
     let out = Files { names: [n.path.clone() for n in f.names], ..Files.none(sources) }
     for h in move base.in_order(std.tasks.run_workers(q.width()) { _ => head_worker(f, sources, q) })? {
-        let Head { size, parquet, csv } = move h
+        let Head { size, parquet, csv, json } = move h
         out.sizes.push(size)
         if move parquet is .Some(x) { out.parquet.push(move x) }
         if move csv is .Some(x) { out.csv.push(move x) }
+        if move json is .Some(x) { out.json.push(move x) }
     }
+    // A plan that has its columns needn't look for them again.
+    if f.kind is .Json && f.schema.len() == 0 && f.json.infer is .None { platelet.json.look_all(mut out.json, sources)? }
     out
 }
 /// Reads the files' heads and finds the columns of the scan in each: those of the first file, or of all of them for a union.
 fn Files.read(f: File, sources: [base.Source]) -> Files from { sources } needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let out = Files.heads(f, sources)?
+    if f.kind is .Json {
+        // Nothing to compare with the plan's schema: what doesn't fit it fails when it is read.
+        out.unite_json(f)?
+        return out
+    }
     if f.paths.len() > 0 {
         if f.union { out.fit_into(f.schema, f.paths[0].told)? } else { out.to = places_of(out, f.paths[0], f.schema)? }
         return out
@@ -277,10 +327,17 @@ fn read_head(f: File, src: base.Source, path: [u8]) -> Head needs { std.sys.Fs, 
 }
 fn head_of(f: File, src: base.Source, path: [u8]) -> Head needs { std.sys.Fs, base.Caller } fails { base.Error } {
     let size = base.file_size(src) catch { base.Refused { errno } => fail base.os_error(errno, path) }
-    if f.kind is .Parquet { Head { size, parquet: .Some(parquet.Scan.open(src, path)?), csv: .None } } else { Head { size, parquet: .None, csv: .Some(platelet.csv.Scan.open(src, path, f.csv)?) } }
+    let out = Head { size, parquet: .None, csv: .None, json: .None }
+    match f.kind {
+        .Parquet => out.parquet = .Some(parquet.Scan.open(src, path)?),
+        .Csv => out.csv = .Some(platelet.csv.Scan.open(src, path, f.csv)?),
+        // A query has its columns from the plan.
+        _ => out.json = .Some(if f.schema.len() > 0 { platelet.json.Scan.assume(src, path, f.json)? } else { platelet.json.Scan.open(src, path, f.json)? }),
+    }
+    out
 }
 /// The columns of a file. Without a union, all of them have those of the first, but maybe in another order.
-fn Files.fields(s: Files, k: u64) -> Vec<base.Field> { if s.csv.len() > 0 { s.csv[k].fields() } else { s.parquet[k].fields() } }
+fn Files.fields(s: Files, k: u64) -> Vec<base.Field> { if s.csv.len() > 0 { s.csv[k].fields() } else if s.json.len() > 0 { s.json[k].fields() } else { s.parquet[k].fields() } }
 
 /// Where a file has each column of the first one. It needn't have those that paths tell, and they are read from there if it does.
 fn same_columns(first: [base.Field], told: [bool], a: [u8], fields: [base.Field], b: [u8], typed: bool) -> Vec<u64> needs { base.Caller } fails { base.Error } {
@@ -335,7 +392,11 @@ fn Files.project(mut s: Files, columns: [u64], valued: [bool], bounds: [base.Bou
     let unit = base.unit_rows(total, grain)
     s.starts = [0]
     for k in 0..s.names.len() {
-        let n = if s.csv.len() > 0 {
+        let n = if s.json.len() > 0 {
+            // Every file has all columns under their numbers in the scan.
+            s.json[k].project(columns)
+            s.json[k].units()
+        } else if s.csv.len() > 0 {
             let (own, matter) = s.own_columns(k, columns, valued)
             s.csv[k].project(own, matter)
             s.csv[k].units()

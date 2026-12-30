@@ -16,9 +16,11 @@ fn list_frames(nodes: [Node], mut out: Vec<u64>) {
         if n is .Plan { nodes: inner, .. } { list_frames(inner, mut out) }
         if n is .Call { name, args, options } {
             if name == "frame" && options.len() == 1 { if options[0] is .Int(h) { if !out.contains(h.to_u64()) { out.push(h.to_u64()) } } }
-            if name == "scan_parquet" || name == "scan_csv" {
+            if is_file(name) {
                 for a in args { if a is .Value(.Int(h)) { if !out.contains(h.to_u64()) { out.push(h.to_u64()) } } }
-                for o in options { if o is .Int(h) { if !out.contains(h.to_u64()) { out.push(h.to_u64()) } } }
+                // The first option of a JSON source is a number of rows, not a handle.
+                let first: u64 = if name == "scan_ndjson" || name == "scan_json" { std.num.min(options.len(), 1) } else { 0 }
+                for o in options[first..] { if o is .Int(h) { if !out.contains(h.to_u64()) { out.push(h.to_u64()) } } }
             }
             list_frames(args, mut out)
         }

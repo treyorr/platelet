@@ -1,4 +1,4 @@
-"""Parquet and CSV, in and out. Files are written by pyarrow, by Polars, or as literal text."""
+"""Parquet, CSV and JSON, in and out. Files are written by pyarrow, by Polars, or as literal text."""
 
 import functools
 import operator
@@ -257,6 +257,55 @@ error("csv/overrides, a Duration", lambda pl, f: pl.scan_csv(text("a\n1\n"), sch
       polars="ComputeError")
 error("csv/overrides, no such column", lambda pl, f: pl.scan_csv(text("a\n1\n"), schema_overrides={"zz": pl.Int64}), "ColumnNotFoundError", '"zz"',
       diverges="overrides-name-columns")
+
+
+# --- JSON ------------------------------------------------------------------------------------------
+
+
+def json_case(name, rows, query=lambda pl, t: t, types=None, **case_options):
+    """A case for objects, as a file of lines and as an array, which Polars can only read at once. `types` are names of types for `schema_overrides`."""
+    given = lambda pl: {c: getattr(pl, t) for c, t in (types or {}).items()} or None
+    case(f"json/lines, {name}", lambda pl, f: query(pl, pl.scan_ndjson(text("".join(r + "\n" for r in rows)), schema_overrides=given(pl))), tables={}, **case_options)
+    case(f"json/array, {name}", lambda pl, f: query(pl, pl.read_json(text(f"[{','.join(rows)}]"), schema_overrides=given(pl)).lazy()), tables={}, **case_options)
+
+
+json_case("types", ['{"a":1,"b":"x","c":true,"d":1.5}', '{"a":null,"b":"2024-01-02","c":false,"d":1e3}'])
+json_case("keys in any order, or missing", ['{"b":1,"a":2}', '{"c":3}', '{}', '{ "a" : 4 , "b" : 5 }'])
+json_case("escapes", [r'{"a\u0062":"a\n\"\u00e9\ud83d\ude00\\/"}', '{"ab":"日本"}'])
+json_case("the first of two keys", ['{"a":1,"a":2}', '{"a":3}'])
+json_case("objects without keys", ["{}", "{}"], lambda pl, t: t.select(pl.len().cast(pl.Int64)))
+json_case("overrides", ['{"a":1,"d":"2024-01-02","t":"2024-01-02T03:04:05"}', '{"a":null,"d":null,"t":null}'], types={"a": "Float64", "d": "Date", "t": "Datetime"})
+MANY = ['{"k":%d,"x":%s,"s":"%s"}' % (i % 7, "null" if i % 11 == 0 else i / 4, f"text {i % 20}") for i in range(3000)]
+json_case("filter and group_by", MANY, lambda pl, t: t.filter(pl.col("x") > 3).group_by("s").agg(pl.col("x").sum(), pl.col("k").max()).sort("s"))
+json_case("head", MANY, lambda pl, t: t.head(10))
+case("json/one object", lambda pl, f: pl.read_json(text('{"a":1,"b":"x"}')).lazy(), tables={})
+case("json/lines, blank and with carriage returns", lambda pl, f: pl.scan_ndjson(text('{"a":1}\r\n\r\n{"a":2}')), tables={})
+
+json_case("nested values", ['{"a":{ "x" : 1 },"l":[1, 2]}', '{"a":null,"l":[]}'], diverges="json-nested-is-text",
+          expect=exactly(a=['{ "x" : 1 }', None], l=["[1, 2]", "[]"]))
+json_case("text among numbers", ['{"a":"x"}', '{"a":1.50}', '{"a":true}'], diverges="json-mixed-is-text", expect=exactly(a=["x", "1.50", "true"]))
+case("json/lines, a Boolean beside a number", lambda pl, f: pl.scan_ndjson(text('{"a":true}\n{"a":1}\n')), tables={},
+     polars_raises=("ComputeError",), diverges="json-mixed-is-text", expect=exactly(a=["true", "1"]))
+case("json/array, a Boolean beside a number", lambda pl, f: pl.read_json(text('[{"a":true},{"a":1}]')).lazy(), tables={},
+     diverges="json-mixed-is-text", expect=exactly(a=["true", "1"]))
+# The type is asked for, since a column of Polars' type Null is more than `compare` can look at.
+case("json/lines, only nulls", lambda pl, f: str(pl.scan_ndjson(text('{"a":null}\n')).collect().schema["a"]), tables={},
+     diverges="json-null-columns", expect=lambda _: "String")
+for name, value, expected in [("beyond Int64", 2**64 - 1, pa.array([1, 2**64 - 1], pa.uint64())), ("beyond 64 bits", 2**64, ["1", str(2**64)])]:
+    json_case(f"a whole number {name}", ['{"a":1}', '{"a":%d}' % value], diverges="json-big-integers", expect=exactly(a=expected))
+case("json/lines, a byte order mark", lambda pl, f: pl.scan_ndjson(text(b'\xef\xbb\xbf{"a":1}\n')), tables={},
+     polars_raises=("ComputeError",), diverges="json-byte-order-mark", expect=exactly(a=[1]))
+json_case("an override that no row has", ['{"a":1}'], types={"z": "Int64"}, polars_raises=("SchemaFieldNotFoundError",),
+          diverges="json-overrides-add-columns", expect=exactly(a=[1], z=pa.array([None], pa.int64())))
+error("json/lines, a key after the first rows", lambda pl, f: pl.scan_ndjson(text('{"a":1}\n' * 60_000 + '{"a":2,"b":3}\n' + '{"a":1}\n' * 60_000)), "ParseError",
+      "line 60001", '"b"', at="collect", diverges="json-late-keys")
+case("json/lines, text after numbers", lambda pl, f: pl.scan_ndjson(text('{"a":1}\n' * 200 + '{"a":"x"}\n')), tables={},
+     polars_raises=("ComputeError",), diverges="json-mixed-is-text", expect=exactly(a=["1"] * 200 + ["x"]))
+error("json/lines, a value of the wrong type", lambda pl, f: pl.scan_ndjson(text('{"a":1}\n' * 200 + '{"a":"x"}\n'), schema_overrides={"a": pl.Int64}),
+      "ParseError", "line 201", '"a"', at="collect", polars="ComputeError")
+error("json/lines, not a value", lambda pl, f: pl.scan_ndjson(text('{"a":1}\n{"a":oops}\n')), "ParseError", "line 2", "oops", polars="ComputeError")
+error("json/array, not a value", lambda pl, f: pl.read_json(text('[{"a":1},{"a":oops}]')).lazy(), "ParseError", "object 2", "oops",
+      polars="ComputeError", polars_at="call")
 
 
 def write_csv(pl, f):

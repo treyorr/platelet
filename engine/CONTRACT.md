@@ -255,7 +255,8 @@ Scan.assume(src, path, o) -> Scan needs F, C !          no samples, for a query,
 look_all(mut files: Vec<Scan>, sources: [base.Source]) needs F, T, C !          keys and types from every row; opens a closed source by path
 unite(mut files, overrides: [Field]) -> Vec<Field> needs C !                    one list of columns for all files, which each then has
 Scan.adopt(mut s, fields: [Field], overrides: [Field])  the columns of a plan; overrides: whose types errors say the caller gave
-Scan.fields(s) -> Vec<Field>   Scan.seen(s) -> Vec<Field>   as csv's; seen before unite
+Scan.fields(s) -> Vec<Field>
+Scan.seen(s, overrides: [Field]) -> Vec<Field>          as csv's: what this file alone shows, asked before unite
 Scan.project(mut s, columns: [u64])                     cuts units; nothing to skip rows by
 Scan.units(s) -> u64   Scan.rows(s, unit) -> u64
 struct Cursor                                           opaque; new, enter, open, next, load, lane as csv's
@@ -449,6 +450,7 @@ What Python writes and `exec/functions.blood` answers. Arguments are nodes; what
 ```
 sources   scan_parquet(files..; union, folders.., schema, told)   frame(; handle)
           scan_csv(files..; separator, has_header, types, judged, mark, union, null_texts.., schema, told)
+          scan_ndjson(files..; rows, types, schema)     scan_json the same. rows: how many to look at at least, or null for all
           shared(; place, schema)                       internal, written by shared.blood
           a file is a path as Bytes, or the handle of a frame of one UInt8 column that has its bytes.
           folders: names of the columns that folders tell, for `scan`, which then lets files disagree about them.

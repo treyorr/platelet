@@ -98,6 +98,17 @@ gives them. The decisions:
   and checked for `height == 0` in a test. Files are grouped by type, since a thousand files usually have two or three versions.
 - Below folders, a union reads all footers for the schema, not only the first. The query still opens only the files that filters leave.
 
+**JSON.** `scan_ndjson` reads an object on each line, and `scan_json` one array of objects, or one object. They are two functions, as in Polars, and not one that guesses: the first can be cut anywhere and sampled
+all over, the second can't. Both are lazy, take what `scan_csv` takes, and have `schema_overrides` and `infer_schema_length`. The decisions:
+
+- A key is a column, and an object without the key is null there. So files whose keys differ are one table without `union_by_name`: a line without a key and a file without it are the same thing.
+- Types come from samples, and a later row never changes them, nor is it dropped. A key that no sample showed is a `ParseError`, and so is a value of another type in a column that the query reads. Both say what to
+  add to `schema_overrides`. Polars drops such a key without a word, which is the complaint that we read most often about it. `infer_schema_length=None` looks at every row, in parallel.
+- We have no nested types, so an object or a list is a `String` with its JSON text, as it is in the file. So is a mixture, such as a number beside a text. Nothing is lost that way, and nothing fails for a column
+  that nobody reads. Lists and structs would change what a few of these columns are, which is one reason to call this alpha.
+- `1` beside `1.5` is a float, but `1.0` doesn't fit an integer column and `"1"` doesn't fit any number: JSON says which it is.
+- Integers beyond 64 bits are text, since a float would round them.
+
 **Folders that name columns**, as in `sales/year=2026/month=1/a.parquet`, which Hive began and most tools write. `scan_parquet("sales")` has the columns `year`
 and `month`, and a filter on them leaves files out before they are opened. Names in the folder that aren't `_` or `.` and aren't `.parquet` files are a
 `ParseError`. The two parameters are those of Polars, `hive_partitioning` and `hive_schema`, and so is
@@ -706,6 +717,18 @@ checked, and a value whose quotes hide a separator or a newline is an error.
 
 First a batch's fields are found, then the columns that the query needs are parsed, one after the other. Text isn't copied
 but points into the bytes read.
+
+**JSON** (`engine/json`). A pass over 64 bytes at a time finds the brackets, colons, commas and newlines that aren't within strings, and leaves their places in an array (`marks.blood`). A second pass walks these
+places, not the bytes (`walk.blood`): it checks that they form objects, tells the keys, and notes where the value of each column begins and ends. The key that followed the last time is compared first, eight bytes at a time, so
+objects whose keys come in the same order cost one comparison per key and no hash. Then each column that the query reads is parsed by a loop of its own, as in CSV. A nested value is skipped by its brackets, and
+its inside is only checked if it is read. Text is not copied: views point into the bytes read, in which escapes are undone in place, since the result is never longer.
+
+A line is a row, and JSON allows no newline within a string, so NDJSON is cut at any newline: units need to know nothing of each other. In an array a comma means something only at depth 1 and outside of strings. As in CSV, the worker that
+reads a unit says what it does to both, a count of the quotes and the change of the depth for either way it may begin, and those after it add that up. So one array is read by all threads too, which Polars 2.2 and
+DuckDB 2.0 don't do.
+
+The samples are the first 256 KiB, or `infer_schema_length` rows if they are longer, and 16 KiB at eight more places; of an array only the first MiB, because no one knows what lies around a place in its middle. A query takes the columns from the plan and doesn't sample again.
+What breaks an object's structure is an error in whatever column it is. What is wrong within a value, such as a bad escape or `01`, shows only if it is read, as in the other formats.
 
 **Many files.** Units go on from one file to the next, so nothing after the scan knows how many files there are. All footers and samples are
 read before the query runs, side by side. Up to 64 files stay open; if there are more, each worker opens the one it reads and closes it when it goes

@@ -60,6 +60,7 @@ listed](https://github.com/treyorr/platelet/blob/main/docs/benchmarks.md#22-anal
 ## What you get
 
 - **Lazy by default.** Files are read in pieces, and only the columns and row groups that a query needs.
+- **Parquet, CSV, NDJSON and JSON.** Files whose columns differ are one table with `union_by_name=True`, and `schema_diff` shows what differs. A JSON key that turns up late is an error that says so, not a column that is silently missing. [More](https://github.com/treyorr/platelet/blob/main/docs/start.md#read-files)
 - **Errors where you made them.** Types are checked at the line that builds the query, and the message says how to fix it.
 - **The same answer every time.** Row order and float sums don't depend on the number of threads.
 - **Data contracts.** Say what a table should be, and `split` sends the rows that aren't to a file of their own, with the reasons, in one pass over the data. Call it right on `scan_csv`: `N/A` in a declared price column rejects its row, not the job, and columns the contract doesn't name are read as text. Stop CI with `counts["rejected"]`. [How it works](https://github.com/treyorr/platelet/blob/main/docs/contracts.md)

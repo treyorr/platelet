@@ -88,8 +88,10 @@ print(counts["rejected"], counts["errors"], counts["warnings"])
 - There is one frame class, `pl.DataFrame`, and it is always lazy. `read_parquet` and `scan_parquet` are the same function, and `lazy()` does nothing.
 - Names and types are checked when a method is called. The work happens in `collect()`, `rows()`, `to_dict()`, `to_dicts()`, `item()`, `height`, `shape` and the `write_` methods.
 - Call `collect()` once and keep the result if you use it more than once. A frame that isn't collected runs its query each time.
-- For files, start with `scan_parquet` or `scan_csv` and filter early. Only the columns and row groups that are needed get read. On a CSV that a contract will judge, `split` first, then filter the good rows.
+- For files, start with `scan_parquet`, `scan_csv`, `scan_ndjson` (an object on each line) or `scan_json` (one array) and filter early. Only the columns and row groups that are needed get read. On a CSV that a contract will judge, `split` first, then filter the good rows.
 - For folders such as `sales/year=2026/month=1`, scan the outermost one: `pl.scan_parquet("sales")`. `year` and `month` are columns, and a filter on them leaves files out unopened. `explain()` shows how many are read. With wildcards or a list of files, add `hive_partitioning=True`. A key that should stay text, such as `zip=01234`, needs `hive_schema={"zip": pl.String}`.
+- Files that are read together need the same columns. If they don't have them, add `union_by_name=True` to `scan_parquet` or `scan_csv`: missing columns are null, and numbers get a type that holds all. There is no `missing_columns` or `extra_columns`. `pl.schema_diff("logs/*.parquet")` shows which files differ, and in what. JSON files need no switch.
+- In JSON, lists and objects within a row are `String` columns with JSON text. A `ParseError` about a key that is not among the columns, or a value that isn't of the column's type, means that the samples didn't show it: name it in `schema_overrides`, or pass `infer_schema_length=None`.
 - `write_parquet` has no `partition_by`. For each key, filter, drop the key's column, and write `sales/year=2026/part.parquet` yourself, after `os.makedirs`.
 - For a result larger than memory, end with `write_parquet` or `write_csv`, without `collect()`. Queries use the memory that is free, and sorts, joins, group-bys and windows that don't fit go to disk by themselves. Don't split a job into chunks by hand. No setting is needed; `pl.set_memory_limit(bytes)` keeps a process below a limit.
 - Combine conditions with `&`, `|` and `~`, and put each comparison in parentheses. Or pass several conditions to `filter`.
@@ -133,6 +135,6 @@ These are in Polars but not in Platelet:
 | `df.to_pandas()`, `df.to_arrow()` | `pyarrow.table(df).to_pandas()`, `pyarrow.table(df)` |
 | `pl.from_dicts(rows)` | `pl.DataFrame(rows)` |
 
-There are also no lists, structs, `Decimal` or `Categorical`, no `pivot` or `explode`, no SQL, and no JSON files. If a query needs one of these, use Polars or DuckDB for that step. Both read a Platelet frame as Arrow, as [Databases](databases.md) shows.
+There are also no lists, structs, `Decimal` or `Categorical`, no `pivot` or `explode`, no SQL, and no writing of JSON. If a query needs one of these, use Polars or DuckDB for that step. Both read a Platelet frame as Arrow, as [Databases](databases.md) shows.
 
 If a name isn't in the [API reference](reference.md), it doesn't exist.

@@ -7,16 +7,20 @@ It is the parts of the Polars API that analytical queries are made of, under the
 
 **[Data contracts](contracts.md)** `Contract` `check` `split` `DataType.nullable`
 
-**Input** `DataFrame(dict)` `DataFrame([row dicts])` `scan_parquet` `scan_csv` `read_parquet` `read_csv` `schema_diff` `from_arrow` (a table of any library that hands out Arrow streams, such as
+**Input** `DataFrame(dict)` `DataFrame([row dicts])` `scan_parquet` `scan_csv` `scan_ndjson` `scan_json` `read_parquet` `read_csv` `read_ndjson` `read_json` `schema_diff` `from_arrow` (a table of any library that hands out Arrow streams, such as
 pyarrow, Polars and DuckDB). A missing key in a row dict is null. Keys become columns in the order they first appear. `[{}, {}]` is two rows and no columns, unless `schema=` names columns. `schema=` gives types that aren't to be inferred; extra columns stay, and a name that isn't among the data is an error.
 
-`scan_parquet` and `scan_csv` take a path, a path with wildcards (`"logs/**/*.parquet"`), for Parquet a folder, the bytes of a file, an open file, or a list of these. Many files are
+The `scan_` functions take a path, a path with wildcards (`"logs/**/*.parquet"`), for Parquet a folder, the bytes of a file, an open file, or a list of these. Many files are
 read one after another as if they were one, a piece at a time. They need the same columns, unless [`union_by_name=True`](start.md#files-whose-columns-differ) is given: then a column that a file lacks is null
-there, and numbers of several types get one that holds them. `schema_diff` lists what differs between files.
+there, and numbers of several types get one that holds them. `schema_diff` lists what differs between files. JSON files are always read that way.
 
 `scan_csv` infers the types from samples of the files. `schema_overrides={"zip": pl.String, "price": pl.Float64}` gives some columns their types instead, and then a value that
 isn't of the type is a `ParseError` with its file, row and column. A contract right on that scan re-reads declared columns by the contract and undeclared columns as text, whatever `schema_overrides` says. Every type but `Duration` can be read. A date is `2024-01-02`; a time is `2024-01-02 03:04:05.000000`, with a space
 or a `T`, and may stop after the minutes or be the date alone. In a `Datetime` in UTC it ends in `Z` or an offset such as `+00:00`, and in one without a zone it doesn't.
+
+`scan_ndjson` reads files with a JSON object on each line, and `scan_json` files with one array of objects, or one object. Both infer the columns from samples: 100 rows at least, or `infer_schema_length` rows, and all rows
+for `None`. A key that no sample showed is a `ParseError`, not a column that is silently missing, and `schema_overrides={"key": pl.Int64}` adds it. An object or a list within a row is a `String` with its JSON text, and so is a
+column that mixes types. [More](start.md#json)
 
 Folders such as `sales/year=2026/month=1` become the columns `year` and `month` of `scan_parquet("sales")`, and a filter on them leaves files out without opening them. `explain()` shows it: `4 of 84 files`. `hive_schema={"month": pl.String}` sets types that would be inferred, and `hive_partitioning=True` does the
 same for a path with wildcards, a file or a list. There is no function that writes such folders: write a file for each key, as [here](start.md#folders-that-name-columns).
@@ -126,7 +130,8 @@ Data contracts (`Contract`, `check`, `split` and `nullable`) are Platelet's own.
 ## Not there yet
 
 - Windows, Intel Macs and Linux with musl.
-- Lists, structs, `Decimal` and `Categorical`. A Parquet file may have such columns as long as the query doesn't touch them.
+- Lists, structs, `Decimal` and `Categorical`. A Parquet file may have such columns as long as the query doesn't touch them. In JSON, lists and objects are read as text.
+- Writing JSON, and reading compressed JSON or CSV files.
 - `filter` of an expression outside an aggregate, and `first()` or `last()` of one.
 - `over()` inside `over()`, and joins on conditions other than equality.
 - Files in cloud storage (fetch the bytes and pass those), and Parquet files with brotli compression (reading works, writing doesn't).

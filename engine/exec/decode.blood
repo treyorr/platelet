@@ -17,7 +17,8 @@
 /// Sources are `scan_parquet` (arguments: paths as bytes, or handles of files in memory; options: true if the files may differ in their columns, the names of columns that folders tell, to collect the
 /// schema that `scan` answered, as bytes, and if paths tell columns, the handle of a frame with a row of them for each path), `scan_csv` (the same arguments;
 /// options: separator, has_header, the types that aren't to be inferred and the judged columns as schemas, the mark of their texts, and then as above, with
-/// the texts that mean null) and `frame` (option: handle as i64). A null among the options of a scan asks `scan` how the files differ. Steps are
+/// the texts that mean null), `scan_ndjson` and `scan_json` (the same arguments; options: how many rows to look at or null for all, the types that aren't to be
+/// inferred as a schema, then the schema that `scan` answered) and `frame` (option: handle as i64). A null behind these asks `scan` how the files differ. Steps are
 ///
 ///     filter(predicate, ..)      group_by(key, .., aggregate, ..; number of keys)
 ///

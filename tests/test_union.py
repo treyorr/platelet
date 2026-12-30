@@ -698,7 +698,7 @@ def test_schema_diff_refuses(tmp_path):
         with pytest.raises(ValueError, match="one format"):
             pl.schema_diff(source)
     with pytest.raises(ValueError, match="format must be"):
-        pl.schema_diff(tmp_path / "a.csv", format="json")
+        pl.schema_diff(tmp_path / "a.csv", format="orc")
     with pytest.raises(TypeError, match="'separator'"):
         pl.schema_diff(tmp_path / "a.parquet", separator=",")
     with pytest.raises(TypeError, match="'sep'"):

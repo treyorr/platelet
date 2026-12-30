@@ -18,7 +18,7 @@ from ._errors import (
 from ._expr import Expr
 from ._frame import DataFrame, LazyFrame
 from ._functions import coalesce, col, concat, len, lit, max, mean, min, sum, when
-from ._io import from_arrow, read_csv, read_parquet, scan_csv, scan_parquet
+from ._io import from_arrow, read_csv, read_json, read_ndjson, read_parquet, scan_csv, scan_json, scan_ndjson, scan_parquet
 from ._types import (
     Boolean,
     DataType,
@@ -44,8 +44,8 @@ __all__ = [
     "Boolean", "CastError", "ColumnNotFoundError", "Contract", "DataFrame", "DataType", "Date", "Datetime", "DuplicateColumnError", "Duration",
     "EngineError", "Expr", "Float32", "Float64", "Int16", "Int32", "Int64", "Int8", "LazyFrame", "MemoryLimitError", "OverflowError", "ParseError",
     "PlateletError", "String", "TypeMismatchError", "UInt16", "UInt32", "UInt64", "UInt8", "UnsupportedError", "coalesce", "col", "concat", "from_arrow",
-    "len", "lit", "max", "mean", "min", "read_csv", "read_parquet", "scan_csv", "scan_parquet", "schema_diff", "set_memory_limit",
-    "sum", "when",
+    "len", "lit", "max", "mean", "min", "read_csv", "read_json", "read_ndjson", "read_parquet", "scan_csv", "scan_json", "scan_ndjson", "scan_parquet",
+    "schema_diff", "set_memory_limit", "sum", "when",
 ]
 
 

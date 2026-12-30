@@ -118,6 +118,10 @@ fn Files.unite(mut s: Files, f: File) -> Vec<bool> needs { base.Caller } fails {
         s.to = std.mem.take(mut p.to)
         return clash
     }
+    if f.kind is .Json {
+        s.unite_json(f)?
+        return Vec.filled(s.schema().len(), false)
+    }
     let p = places_in([x.fields() for x in s.csv], s.names)?
     s.to = std.mem.take(mut p.to)
     if s.csv.len() > 1 { platelet.csv.agree(mut s.csv, s.to) }
@@ -131,6 +135,20 @@ fn Files.unite(mut s: Files, f: File) -> Vec<bool> needs { base.Caller } fails {
         }
     }
     Vec.filled(p.names.len(), false)
+}
+
+/// JSON files are always united, by their keys: every file gets all columns, so none has to be fitted. A plan's schema is the union already.
+@inline(never)
+fn Files.unite_json(mut s: Files, f: File) needs { base.Caller } fails { base.Error } {
+    let fields: Vec<base.Field> = []
+    if f.schema.len() > 0 {
+        let Schema { fields: planned, .. } = Schema.decode(f.schema)?
+        for x in mut s.json { x.adopt(planned, f.overrides) }
+        fields = move planned
+    } else {
+        fields = platelet.json.unite(mut s.json, f.overrides)?
+    }
+    for _ in 0..s.names.len() { s.to.push([i for i in 0..fields.len()]) }
 }
 
 /// Refuses a union with columns that no type holds.
@@ -259,15 +277,17 @@ fn widen_lane(l: base.Lane, to: base.Type, mut w: Widened) {
     }
 }
 /// Which column is in which type in which file, for `schema_diff`: the union, then each file, each as a name and a schema. A column of the
-/// union that no type holds is an `Other` without a note, and so shows as nothing. A column of CSV files of whose values a sample has seen
+/// union that no type holds is an `Other` without a note, and so shows as nothing. A column of CSV or JSON files of whose values a sample has seen
 /// none is `Null` in that file.
 @inline(never)
 fn differences(f: File, sources: [base.Source]) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let s = Files.heads(f, sources)?
+    // The union gives every JSON file all columns, so what each one shows is asked for before.
+    let shown: Vec<Vec<base.Field>> = [x.seen(f.overrides) for x in s.json]
     let _ = s.unite(f)?
     let out = std.bytes.Bytes.new()
-    section(mut out, "", s.united)
-    for k in 0..s.names.len() { section(mut out, base.show_path(s.names[k]), if s.csv.len() > 0 { s.csv[k].seen() } else { s.parquet[k].fields() }) }
+    section(mut out, "", s.schema())
+    for k in 0..s.names.len() { section(mut out, base.show_path(s.names[k]), if s.json.len() > 0 { shown[k].clone() } else if s.csv.len() > 0 { s.csv[k].seen() } else { s.parquet[k].fields() }) }
     std.bytes.Bytes.into_vec(move out)
 }
 fn section(mut out: std.bytes.Bytes, name: str, fields: [base.Field]) {

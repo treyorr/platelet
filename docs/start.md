@@ -67,7 +67,7 @@ The query runs when the data is needed: by `collect()`, by `rows()`, `to_dict()`
 
 ## Read files
 
-`scan_parquet` and `scan_csv` take:
+`scan_parquet`, `scan_csv`, [`scan_ndjson` and `scan_json`](#json) take:
 
 - a path,
 - a path with wildcards, such as `"logs/**/*.parquet"`,
@@ -76,7 +76,7 @@ The query runs when the data is needed: by `collect()`, by `rows()`, `to_dict()`
 - an open file,
 - or a list of these.
 
-`read_parquet` and `read_csv` are the same functions. All are lazy: they read the Parquet footers or a CSV sample for the schema, and then only the columns and row groups that the query needs.
+`read_parquet`, `read_csv`, `read_ndjson` and `read_json` are the same functions. All are lazy: they read the Parquet footers or samples of a text file for the schema, and then only the columns and row groups that the query needs.
 
 If `scan_csv` would guess a type wrong, give it: `pl.scan_csv("a.csv", schema_overrides={"zip": pl.String})`.
 
@@ -160,6 +160,45 @@ Lima        2.5  Ana
 ```
 
 `scan_csv` has it too. In Parquet files, types that nothing holds stay an error, such as text in one file and numbers in another. CSV columns become text then.
+
+### JSON
+
+`scan_ndjson` reads files with an object on each line, such as logs and exports. `scan_json` reads a file that is one array of objects, as APIs return it, or a single object.
+
+```python
+with open("events.ndjson", "w") as f:
+    f.write('{"id": 1, "city": "Oslo", "km": 7, "tags": ["night", "rain"]}\n')
+    f.write('{"id": 2, "city": "Lima", "km": 2.5, "driver": {"name": "Ana"}}\n')
+
+pl.scan_ndjson("events.ndjson").collect()
+```
+
+```
+platelet.DataFrame: 2 rows x 5 columns
+   id  city         km  tags               driver
+Int64  String  Float64  String             String
+-----  ------  -------  -----------------  ---------------
+    1  Oslo        7.0  ["night", "rain"]  null
+    2  Lima        2.5  null               {"name": "Ana"}
+```
+
+Each key is a column. A row without the key is null there, so files with different keys can be read together. There are no nested types yet: an object or a list is text, as it is in the file, and so is a column that mixes types.
+
+The columns come from samples of each file. If a later row has a key or a type that they didn't show, the query stops and says so, instead of leaving data out:
+
+```python
+with open("late.ndjson", "w") as f:
+    f.write('{"id": 1}\n' * 50_000 + '{"id": 2, "coupon": "MAY"}\n' + '{"id": 3}\n' * 50_000)
+
+pl.scan_ndjson("late.ndjson").collect()
+```
+
+```
+platelet.ParseError: late.ndjson, line 50001: the key "coupon" is not among the columns, which samples of the file gave
+  schema_overrides={"coupon": ..} adds it, and infer_schema_length=None looks at every row
+```
+
+`schema_overrides={"coupon": pl.String}` adds the column, and `infer_schema_length=None` looks at every row first. The bytes of a response work as well: `pl.scan_json(response.read())`.
 
 ### Folders that name columns
 

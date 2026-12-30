@@ -7,7 +7,7 @@ from os import PathLike, fsdecode
 from os.path import exists, isdir
 
 from . import _engine, _plan
-from ._args import a_flag, a_separator, a_text, flat, refuse
+from ._args import a_flag, a_separator, a_text, an_int, flat, refuse
 from ._errors import UnsupportedError
 from ._frame import DataFrame, from_capsule, path_of
 from ._types import DataType, UInt8, encode_schema
@@ -74,6 +74,26 @@ def _csv_args(separator=",", has_header=True, null_values=None, schema_overrides
     return a_separator(separator), a_flag("has_header", has_header), nulls, _overrides(schema_overrides)
 
 
+def _json_node(schema_overrides=None, infer_schema_length=100):
+    """The options of a `scan_ndjson` or `scan_json` node, checked."""
+    rows = infer_schema_length
+    if rows is not None:
+        if isinstance(rows, bool):
+            raise refuse("infer_schema_length", "a whole number or None", rows)
+        if (rows := an_int("infer_schema_length", rows)) < 1:
+            raise ValueError(f"infer_schema_length must be at least 1, or None for every row, not {rows}")
+        rows = min(rows, 2**62)  # more than any file has, and as large as a plan can say
+    return [rows, encode_schema(_overrides(schema_overrides))]
+
+
+def _json(name, source, schema_overrides, infer_schema_length):
+    """A frame over NDJSON or JSON files, which `name` says."""
+    options = _json_node(schema_overrides, infer_schema_length)
+    files, _, holds, _ = _files(name, source)
+    schema = _engine.scan(_plan.call(name, files, options))
+    return DataFrame._make((_plan.call(name, files, [*options, schema]),), schema, None, tuple(holds))
+
+
 def _paths(name, source):
     """The files that a path names, and if that is a folder, where in their paths what is below it begins."""
     path = path_of(name, source)
@@ -99,10 +119,10 @@ def _in_memory(name, source):
     """A frame of one column that has the bytes of a file."""
     if hasattr(source, "read"):
         source = source.read()
-        if isinstance(source, str) and name == "scan_csv":
-            source = source.encode()
         if isinstance(source, str):
-            raise TypeError(f"{name} got a file that is open as text; open it with mode 'rb'")
+            if name == "scan_parquet":
+                raise TypeError(f"{name} got a file that is open as text; open it with mode 'rb'")
+            source = source.encode()
     if isinstance(source, (bytearray, memoryview)):
         source = bytes(source)
     if not isinstance(source, bytes):
@@ -150,6 +170,30 @@ def scan_csv(source: Source | Sequence[Source], *, separator: str = ",", has_hea
     return _csv(files, tuple(holds), separator, has_header, nulls, types, union)
 
 
+def scan_ndjson(source: Source | Sequence[Source], *, schema_overrides: Mapping[str, DataType] | None = None,
+                infer_schema_length: int | None = 100) -> DataFrame:
+    """A frame over NDJSON files: one object on each line. Only samples are read, to find the columns and their types, until the query runs.
+
+    `source` is as for `scan_parquet`, but not a folder. Each key of the objects is a column, in the order in which keys first appear; a row without it is null
+    there. True and false are `Boolean`, whole numbers `Int64` or `UInt64`, numbers with a point or exponent `Float64`, and strings `String`: dates stay text.
+    Objects and arrays are `String` with their JSON text, as is a column whose values mix these. Many files are read as one, with the columns of all.
+
+    The samples are the beginning of each file, `infer_schema_length` rows at least, and places further on; `None` looks at every row. A later row with another
+    key, or a value that isn't of its column's type, is a `ParseError`. `schema_overrides` gives types that aren't to be inferred, and adds keys that no sample
+    shows: `{"zip": pl.String, "note": pl.String}`. All types but `Duration` can be read, dates and times from ISO text.
+    """
+    return _json("scan_ndjson", source, schema_overrides, infer_schema_length)
+
+
+def scan_json(source: Source | Sequence[Source], *, schema_overrides: Mapping[str, DataType] | None = None,
+              infer_schema_length: int | None = 100) -> DataFrame:
+    """A frame over JSON files: each one array of objects, or one object, which is one row. Only the beginning is read until the query runs.
+
+    `source`, the columns and their types, `schema_overrides` and `infer_schema_length` are as for `scan_ndjson`; the samples are of the beginning only.
+    """
+    return _json("scan_json", source, schema_overrides, infer_schema_length)
+
+
 def _overrides(given):
     """The types of `schema_overrides`, checked."""
     if given is None:
@@ -164,6 +208,7 @@ def _overrides(given):
 
 
 read_parquet, read_csv = scan_parquet, scan_csv
+read_ndjson, read_json = scan_ndjson, scan_json
 
 
 def from_arrow(data: Any) -> DataFrame:

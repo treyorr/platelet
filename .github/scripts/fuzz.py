@@ -18,6 +18,7 @@ sys.path.insert(0, str(TESTS))
 
 import pyarrow.parquet as pq  # noqa: E402
 from test_csv import FUZZ  # noqa: E402
+from test_json import FUZZ as JSON_FUZZ  # noqa: E402
 from test_parquet import DAMAGE, SMALL, TABLE  # noqa: E402
 
 
@@ -32,6 +33,7 @@ def run(what, command):
 def one_round(seed, tmp):
     print(f"seed {seed}  (again: python .github/scripts/fuzz.py --seed {seed} --rounds 1)", flush=True)
     run("CSV from random bytes", [sys.executable, "-c", FUZZ, str(TESTS), str(seed), str(tmp / "f.csv"), "3000"])
+    run("JSON from random bytes", [sys.executable, "-c", JSON_FUZZ, str(TESTS), str(seed), str(tmp / "f.json"), "3000"])
     damage = DAMAGE.format(tests=str(TESTS))
     for name, (columns, options) in SMALL.items():
         good = tmp / "good.parquet"

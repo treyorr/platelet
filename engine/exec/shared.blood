@@ -118,7 +118,7 @@ fn Seen.passed(mut s: Seen, nodes: [Node], i: u64, id: u64, marks: bool, mut out
 fn is_filtered_file(nodes: [Node]) -> bool {
     for i in 0..nodes.len() {
         if nodes[i] is .Call { name, .. } {
-            if i == 0 && name != "scan_parquet" && name != "scan_csv" { return false }
+            if i == 0 && !is_file(name) { return false }
             if name == "filter" { return true }
         }
     }
@@ -203,7 +203,7 @@ const MOST_KEPT: f64 = 4000000.0
 fn share(mut f: Flow, mut st: Store, options: [base.Literal]) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     if st.dry { return }
     let .Int(place) = options[0] else { fail garbled() }
-    let from_file = f.kind is .Parquet || f.kind is .Csv
+    let from_file = f.kind.of_files()
     // What it looks up is only looked up once.
     if !from_file || f.beside.len() > 0 || f.guess(st)?.rows * f.live().len().to_f64() <= MOST_KEPT { settle(mut f, mut st, ALL)? }
     st.shared.push(Shared { place: place.to_u64(), flow: f.clone() })

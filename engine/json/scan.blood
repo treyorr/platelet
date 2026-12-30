@@ -45,9 +45,15 @@ pub struct Scan {
 }
 
 pub fn Scan.fields(s: Scan) -> Vec<base.Field> { s.fields.clone() }
-/// The columns as what was looked at in this file alone shows them, before `unite`. One that had no value but null is `Null`.
-pub fn Scan.seen(s: Scan) -> Vec<base.Field> {
-    [if s.kinds[i] == 0 { base.Field { name: s.keys.text(i), ty: .Other, note: "Null" } } else { base.Field.of(s.keys.text(i), type_for(s.kinds[i])) } for i in 0..s.keys.len()]
+/// The columns as what was looked at in this file alone shows them, before `unite`, and as `overrides` give them. One that had no value
+/// but null is `Null`.
+pub fn Scan.seen(s: Scan, overrides: [base.Field]) -> Vec<base.Field> {
+    let out: Vec<base.Field> = [if s.kinds[i] == 0 { base.Field { name: s.keys.text(i), ty: .Other, note: "Null" } } else { base.Field.of(s.keys.text(i), type_for(s.kinds[i])) } for i in 0..s.keys.len()]
+    for x in overrides {
+        let i = s.keys.find(std.bytes.of_str(x.name))
+        if i != UNKNOWN { out[i] = x.clone() }
+    }
+    out
 }
 
 fn Scan.broken(s: Scan, text: str) -> base.Error { base.Error { class: "ParseError", text: "${base.show_path(s.path)}$text" } }
