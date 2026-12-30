@@ -16,7 +16,7 @@ const PROMPT = `Use Platelet for DataFrames in this project. It is a small, fast
 3. Import it with: import platelet as pl
 
 Use only functions that the docs list.`;
-const WHAT = "Filter, join and summarize large CSV and Parquet files. The code reads like Polars, and there is nothing else to install.";
+const WHAT = "Filter, join and summarize large CSV, Parquet, NDJSON and JSON files. The code reads like Polars, and there is nothing else to install.";
 const DESCRIPTION = `DataFrames for Python. ${WHAT}`;
 
 // ---- Cells

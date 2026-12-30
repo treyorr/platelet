@@ -170,7 +170,7 @@ Packed multi-key Front keeps fewer ties when only the first rows of a sort are a
 |---|--:|--:|--:|--:|--:|--:|
 | `to_numpy()`, 10 million rows of 4 floats | 8 ms | 39 ms | 7 ms | 901 MiB | 952 MiB | 952 MiB |
 
-## JSON, and files whose columns differ
+## New in 0.7.0
 
 Three million events with eight columns: 464 MB as NDJSON. The JSON array has the first million of them (154 MB), and the NDJSON file with nested columns has the same million (250 MB). The sets of 200 files hold all
 three million, a third of the files without one column and a third with integers where the others have floats. Medians of 25 warm runs, five in each of five fresh processes, on the machine above, against Polars 2.2.0 with its streaming engine
@@ -352,7 +352,7 @@ These run the same queries on DuckDB and pandas, and stop a process at 8 GB. The
 python bench/readers.py --rounds 5 --runs 5
 ```
 
-This one reads [JSON, and files whose columns differ](#json-and-files-whose-columns-differ). It writes 1.5 GB of files the first time. The numbers above are from [bench/readers.json](../bench/readers.json).
+This one reads [New in 0.7.0](#new-in-070). It writes 1.5 GB of files the first time. The numbers above are from [bench/readers.json](../bench/readers.json).
 
 ```
 python bench/tasks.py
