@@ -19,7 +19,7 @@ from files import kept
 from harness import CASES, Library, import_platelet, judge, reference
 
 SURFACE = {
-    "module": """DataFrame read_parquet read_csv scan_parquet scan_csv from_arrow col lit when len sum mean min max concat coalesce
+    "module": """DataFrame read_parquet read_csv scan_parquet scan_csv schema_diff from_arrow col lit when len sum mean min max concat coalesce
         Boolean Int8 Int16 Int32 Int64 UInt8 UInt16 UInt32 UInt64 Float32 Float64 String Date Datetime Duration
         PlateletError ColumnNotFoundError TypeMismatchError DuplicateColumnError OverflowError CastError ParseError EngineError Contract""",
     "frame": """select with_columns filter group_by join sort unique head tail slice drop rename collect explain schema

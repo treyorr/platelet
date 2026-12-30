@@ -59,11 +59,11 @@ test "whole numbers of every length" {
     for n in 1..=19u64 {
         x = x * 10 + n % 10
         let b = std.bytes.of_str("$x,")
-        assert (natural(b, 0, b.len() - 1) catch { Unfit {} => 0 }) == x
+        assert (base.natural(b, 0, b.len() - 1) catch { base.Unfit {} => 0 }) == x
     }
     for bad in ["", "1x", "x1", "12345678x", "18446744073709551616"] {
         let b = std.bytes.of_str(bad)
-        assert (try natural(b, 0, b.len())).is_err()
+        assert (try base.natural(b, 0, b.len())).is_err()
     }
 }
 

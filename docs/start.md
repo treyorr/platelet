@@ -80,7 +80,7 @@ The query runs when the data is needed: by `collect()`, by `rows()`, `to_dict()`
 
 If `scan_csv` would guess a type wrong, give it: `pl.scan_csv("a.csv", schema_overrides={"zip": pl.String})`.
 
-Many files are read one after another as one table, and need the same columns. Paths that a wildcard matches are sorted by name.
+Many files are read one after another as one table. Their columns must be the same, unless you [say otherwise](#files-whose-columns-differ). Paths that a wildcard matches are sorted by name.
 
 ```python
 trips.filter(pl.col("city") == "Oslo").write_parquet("day-01.parquet")
@@ -121,6 +121,45 @@ pl.scan_parquet(data).select(pl.len()).collect().item()
 ```
 2
 ```
+
+### Files whose columns differ
+
+Files that are written over months gain a column, or a count becomes a decimal number. By default that is an error, and it names the files. `schema_diff` lists everything that differs:
+
+```python
+pl.DataFrame({"city": ["Oslo"], "km": [7]}).write_parquet("log-1.parquet")
+pl.DataFrame({"city": ["Lima"], "km": [2.5], "driver": ["Ana"]}).write_parquet("log-2.parquet")
+
+pl.schema_diff("log-*.parquet")
+```
+
+```
+platelet.DataFrame: 4 rows x 5 columns
+column  type     union_type  count  files
+String  String   String      Int64  String
+------  -------  ----------  -----  -------------
+km      Int64    Float64         1  log-1.parquet
+km      Float64  Float64         1  log-2.parquet
+driver  null     String          1  log-1.parquet
+driver  String   String          1  log-2.parquet
+```
+
+`union_by_name=True` reads such files as one table. A column that a file lacks is null there, and numbers of several types get one that holds them all:
+
+```python
+pl.scan_parquet("log-*.parquet", union_by_name=True).collect()
+```
+
+```
+platelet.DataFrame: 2 rows x 3 columns
+city         km  driver
+String  Float64  String
+------  -------  ------
+Oslo        7.0  null
+Lima        2.5  Ana
+```
+
+`scan_csv` has it too. In Parquet files, types that nothing holds stay an error, such as text in one file and numbers in another. CSV columns become text then.
 
 ### Folders that name columns
 

@@ -56,7 +56,7 @@ fn refuse(to: u64, e: base.Error) -> i32 needs { C } {
     FAILED
 }
 
-/// The schema of the files that a source node names.
+/// The schema of the files that a source node names, see `exec.scan`.
 @export("pl_scan")
 pub fn scan(source: [u8], to: u64) -> i32 {
     provide { C, Calling(0), std.Unsafe, std.sys.SystemFs, std.tasks.PoolTasks } {
@@ -68,7 +68,7 @@ pub fn scan(source: [u8], to: u64) -> i32 {
             let made = try exec.scan(source, given, cols)
             Vec.drain_with(move held) { move f => drop_frame(move f) }
             let s = (move made)?
-            C.reply(to, s.encode())
+            C.reply(to, s)
             OK
         } catch { e => refuse(to, e) }
     }

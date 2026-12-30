@@ -81,8 +81,22 @@ under their Polars names, so Polars lazy code runs unchanged. `lazy()` returns t
 
 A source is a path, a path with wildcards, a folder of Parquet files, the bytes of a file, an open file, or a list of these. Many files are one table: they must have
 the same columns, though not in the same order, and a column of CSV files gets the type that holds what any of them shows. Files that
-don't fit are a `ParseError` that names both. Paths with wildcards are sorted as text. There is no network: `boto3` and the like fetch
+don't fit are a `ParseError` that names both, and that says how to go on. Paths with wildcards are sorted as text. There is no network: `boto3` and the like fetch
 bytes, and we read them where they are.
+
+**Files whose columns differ** are read with `union_by_name=True`, DuckDB's name for it, on `scan_parquet` and `scan_csv`. A file without a column gives nulls, and numbers of several types get the one that `concat`
+gives them. The decisions:
+
+- It has to be asked for. Every engine we looked at differs here: DuckDB drops the columns that only later files have, unless asked; Polars has one switch for columns that are missing and another for those that
+  are too many, and neither finds a type for both files; Spark merges only if asked. A new or a missing column is as often a mistake as a new version, so the default stays an error, whose text names both files,
+  the switch and `schema_diff`.
+- The set of columns and their types don't depend on the order of the files, only the order of the columns does: those of the first file, then what each further one adds. Types widen as a set, since pairs
+  taken in the order of the files don't always give the same: `UInt64` and `Int64` have no common type, and with a float beside them they do.
+- Numbers widen, and nothing else does. Text beside a number is a `ParseError` that names every such column, up to five, with two files for each. Turning numbers into text would let one bad file change the type
+  of a column for all. In CSV, where every value is text to begin with, a column has the type that holds what all files show, as without a union. A Parquet column of the type Null has no say.
+- `schema_diff` answers the question that comes before and after: which files differ, and in what. It is a frame, with a row for each column and type that isn't the same everywhere, so it can be filtered, written
+  and checked for `height == 0` in a test. Files are grouped by type, since a thousand files usually have two or three versions.
+- Below folders, a union reads all footers for the schema, not only the first. The query still opens only the files that filters leave.
 
 **Folders that name columns**, as in `sales/year=2026/month=1/a.parquet`, which Hive began and most tools write. `scan_parquet("sales")` has the columns `year`
 and `month`, and a filter on them leaves files out before they are opened. Names in the folder that aren't `_` or `.` and aren't `.parquet` files are a
@@ -697,6 +711,12 @@ but points into the bytes read.
 read before the query runs, side by side. Up to 64 files stay open; if there are more, each worker opens the one it reads and closes it when it goes
 on, since a process may have only 256 files open on macOS. A worker that goes on keeps its buffers, and numbers dictionaries on, because
 a filter remembers what it found in one. A file in memory is a frame with one `UInt8` column, which holds on to Python's object; the plan has its handle.
+
+**Files whose columns differ** (`engine/exec/unite.blood`). The plan and its steps see the union's types only. What a file has in another way is settled where the cursor hands out its lanes (`Fit`), so kernels, sinks
+and the optimizer know nothing of it, and a file that has all columns with their types is read as if there were no union. A lane that a file lacks is a shared block of zeros and an empty bitmap: nothing is read or
+allocated for it. Integers of all widths are the same in flight, and so are floats, so only an integer that becomes a float is converted: once per dictionary for codes, and else per batch. A filter that no null can pass skips a file that lacks its
+column, and statistics are compared in the file's own type, except that a 64-bit integer beside a float may be rounded, and then they aren't asked. Workers number dictionaries across files with one counter, because the lane that a dictionary belonged
+to may be another column's in the next file. The files are compared again when the query runs. Below folders, where only the files that are left are opened, each has to fit the columns that the scan found.
 
 **Files that aren't opened** (`src/platelet/_hive.py`, `engine/exec/paths.blood`). Python lists the paths, finds what the folders say and infers the types, because that is work on a few
 texts, once per scan. The engine gets it as a frame with one row per file. Before a scan runs, those of its tests that read only these columns run on that frame, by the code that tests any

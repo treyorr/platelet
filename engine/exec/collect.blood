@@ -25,16 +25,20 @@ fn list_frames(nodes: [Node], mut out: Vec<u64>) {
     }
 }
 
-/// The schema of the files that a source names, which is one node. `given` and `cols` have those that are in memory.
-pub fn scan(source: [u8], given: [Given], cols: [base.ColumnView]) -> Schema needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+/// The schema of the files that a source names, which is one node, or how theirs differ if it asks for that. `given` and `cols` have those
+/// that are in memory.
+pub fn scan(source: [u8], given: [Given], cols: [base.ColumnView]) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let st = Store.new(false, given, cols)
     let file = file_of(take_one(source)?)?
     let sources = file.open(st)?
-    let read = try { Files.read(file, sources)?.fields(0) }
+    let read = try { if file.diff { differences(file, sources)? } else { schema_of(file, sources)? } }
     close_all(sources)
-    let fields = (move read)?
+    (move read)?
+}
+fn schema_of(file: File, sources: [base.Source]) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let fields = Files.read(file, sources)?.schema()
     base.check_names(fields, base.show_path(file.names[0].path))?
-    Schema { grouped: false, fields }
+    (Schema { grouped: false, fields }).encode()
 }
 /// The handles of the files in memory that a source names.
 pub fn frames_of(source: [u8]) -> Vec<u64> fails { base.Error } {

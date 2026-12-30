@@ -37,6 +37,8 @@ pub fn Scan.project(mut s: Scan, columns: [u64], valued: [bool], bounds: [base.B
     for n in s.rows { total += n }
     total
 }
+/// Skips every row group, when whoever calls knows that no row of the file can pass.
+pub fn Scan.skip_all(mut s: Scan) { for n in mut s.rows { n = 0 } }
 /// Whether `cut` has to read the file for units of so many rows.
 pub fn Scan.looks(s: Scan, unit: u64) -> bool {
     for n in s.rows { if n > unit { return true } }
@@ -111,17 +113,20 @@ pub fn Scan.rows(s: Scan, unit: u64) -> u64 { s.units[unit].rows }
 /// Where one worker is in the scan.
 pub struct Cursor {
     readers: Vec<Reader>
+    dicts: u64   // the highest number of a dictionary in the files before this one
     group: u64
     at: u64      // the batch's first row in the row group
     pub n: u64   // rows of the batch
     left: u64    // rows of the unit after the batch
     fresh: bool  // the unit's first row group isn't open yet
 }
-pub fn Cursor.new() -> Cursor { Cursor { readers: [], group: 0, at: 0, n: 0, left: 0, fresh: true } }
+pub fn Cursor.new() -> Cursor { Cursor { readers: [], dicts: 0, group: 0, at: 0, n: 0, left: 0, fresh: true } }
 /// Goes on with another file. Its dictionaries get numbers that those before didn't have, because someone may remember what he found in one.
 pub fn Cursor.enter(mut c: Cursor, s: Scan) {
+    // Files of a union have other columns at the same lane, and may have none at all.
+    for r in c.readers { c.dicts = std.num.max(c.dicts, r.dicts) }
     let readers = [Reader.new(s.footer.columns[k]) for k in s.columns]
-    for i in 0..std.num.min(readers.len(), c.readers.len()) { readers[i].dicts = c.readers[i].dicts }
+    for r in mut readers { r.dicts = c.dicts }
     c.readers = move readers
 }
 

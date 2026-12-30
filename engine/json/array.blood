@@ -1,0 +1,74 @@
+/// Where a unit of a JSON array begins: whether within a string and how deep, which the units before it add up to.
+namespace platelet.json
+
+/// What a stretch of the file does, in a word: whether it has an odd number of quotes, and how much the depth changes if it
+/// begins outside of a string, or within one. The top bit tells that the word is filled in.
+const KNOWN: u64 = 1u64 << 63
+const ODD: u64 = 1u64 << 62
+const HALF: u64 = 0x7FFFFFFF
+
+/// The state at a place of the file.
+@derive(Copy)
+struct Depth { carry: Carry, depth: i64, commas: u64 }     // commas: between the elements of the array, so far
+
+/// The word for `d[from..to]`, less than 1 GiB, whose first byte is escaped if `escaped` is 1.
+@inline(never)
+@overflow(wrap)
+fn summary(d: [u8], from: u64, to: u64, escaped: u64) -> u64 requires to + TAIL <= d.len {
+    let carry = Carry { escaped, inside: 0 }
+    let all: u64 = 0
+    let outside: u64 = 0
+    let block = from
+    while block < to {
+        let v = std.simd.u8x64.load(d, block)
+        let known = base.low_bits(to - block)
+        let inside = carry.strings(v, known)
+        let low = v | std.simd.u8x64.splat(0x20)
+        let opens = (low == '{').bitmask() & known
+        let closes = (low == '}').bitmask() & known
+        all += opens.popcount() - closes.popcount()
+        outside += (opens & ~inside).popcount() - (closes & ~inside).popcount()
+        block += 64
+    }
+    KNOWN | (carry.inside & ODD) | ((outside & HALF) << 31) | ((all - outside) & HALF)
+}
+/// The number in the low 31 bits, with its sign.
+fn signed(x: u64) -> i64 { (x << 33).to_i64() >> 33 }
+/// The state after a stretch with the word `w`. Whether a byte is escaped is not part of it.
+@overflow(wrap)
+fn Depth.after(s: Depth, w: u64) -> Depth {
+    let inside = s.carry.inside != 0
+    Depth {
+        carry: Carry { escaped: 0, inside: if inside != ((w & ODD) != 0) { std.u64.MAX } else { 0 } }
+        depth: s.depth + signed(if inside { w } else { w >> 31 })
+        commas: s.commas
+    }
+}
+
+/// Goes over `d[from..to]`, counting the commas between the elements of the array. With `first` it stops at the first and
+/// answers where the element after it begins, or `NONE`.
+@inline(never)
+@overflow(wrap)
+fn follow(d: [u8], from: u64, to: u64, mut s: Depth, first: bool) -> u64 requires to + TAIL <= d.len {
+    let block = from
+    while block < to {
+        let v = std.simd.u8x64.load(d, block)
+        let known = base.low_bits(to - block)
+        let inside = s.carry.strings(v, known)
+        let low = v | std.simd.u8x64.splat(0x20)
+        let m = ((low == '{') | (low == '}') | (v == ',')).bitmask() & known & ~inside
+        while m != 0 {
+            let p = block + m.trailing_zeros()
+            let c = d[p]
+            if c == ',' {
+                if s.depth == 1 {
+                    s.commas += 1
+                    if first { return p + 1 }
+                }
+            } else { s.depth += if c == '{' || c == '[' { 1 } else { -1 } }
+            m &= m - 1
+        }
+        block += 64
+    }
+    NONE
+}

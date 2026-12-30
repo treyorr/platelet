@@ -1,0 +1,437 @@
+/// Values from their text: JSON's grammar, and the types that columns have.
+namespace platelet.json
+
+@inline(always)
+fn is_ws(c: u8) -> bool { c <= 32 && (c == ' ' || c == '\n' || c == '\r' || c == '\t') }
+/// The first byte from `p` on that isn't white space, of which there is one.
+@inline(always)
+@overflow(wrap)
+fn skip_ws(d: [u8], from: u64) -> u64 {
+    let p = from
+    while is_ws(d[p]) { p += 1 }
+    p
+}
+/// Where the text before `to` ends without white space, which something else comes before.
+@inline(always)
+@overflow(wrap)
+fn trim_back(d: [u8], to: u64) -> u64 {
+    let p = to
+    while p > 0 && is_ws(d[p - 1]) { p -= 1 }
+    p
+}
+@inline(always)
+@overflow(wrap)
+fn blank(d: [u8], from: u64, to: u64) -> bool {
+    let p = from
+    while p < to && is_ws(d[p]) { p += 1 }
+    p >= to
+}
+@inline(always)
+@overflow(wrap)
+fn is_digit(c: u8) -> bool { c - '0' <= 9 }
+@inline(always)
+@overflow(wrap)
+fn is_null(d: [u8], from: u64, to: u64) -> bool { to - from == 4 && std.bytes.load_u32_le(d, from) == 0x6c6c756e }
+/// 1 for `true`, 0 for `false`, and 2 for other text.
+@inline(always)
+@overflow(wrap)
+fn boolean(d: [u8], from: u64, to: u64) -> u64 {
+    let n = to - from
+    if n == 4 && std.bytes.load_u32_le(d, from) == 0x65757274 { return 1 }
+    if n == 5 && std.bytes.load_u32_le(d, from) == 0x736c6166 && d[from + 4] == 'e' { return 0 }
+    2
+}
+
+/// Where the digits from `p` on end. A zero follows the data.
+@overflow(wrap)
+fn digits_end(d: [u8], from: u64) -> u64 {
+    let p = from
+    while is_digit(d[p]) { p += 1 }
+    p
+}
+/// Where the number that begins at `p` ends, and whether it has a point or an exponent, or `NONE` if JSON has no such
+/// number. A byte that can't go on with a number follows the data.
+@overflow(wrap)
+fn number(d: [u8], from: u64) -> (u64, bool) {
+    let p = if d[from] == '-' { from + 1 } else { from }
+    if !is_digit(d[p]) { return (NONE, false) }
+    p = if d[p] == '0' { p + 1 } else { digits_end(d, p) }
+    let fraction = false
+    if d[p] == '.' {
+        let q = digits_end(d, p + 1)
+        if q == p + 1 { return (NONE, false) }
+        fraction = true
+        p = q
+    }
+    if (d[p] | 32) == 'e' {
+        p += 1
+        if d[p] == '+' || d[p] == '-' { p += 1 }
+        let q = digits_end(d, p)
+        if q == p { return (NONE, false) }
+        fraction = true
+        p = q
+    }
+    (p, fraction)
+}
+
+/// The first `"` or `\` in `d[from..to]`, or `to`. 16 bytes must be readable from `to` on.
+@inline(always)
+@overflow(wrap)
+fn special(d: [u8], from: u64, to: u64) -> u64 {
+    let p = from
+    while p < to {
+        let v = std.simd.u8x16.load(d, p)
+        let m = ((v == '"') | (v == '\\')).bitmask()
+        if m != 0 { return std.num.min(p + m.trailing_zeros().to_u64(), to) }
+        p += 16
+    }
+    to
+}
+
+/// The number of the four hex digits at `p`.
+fn hex4(d: [u8], p: u64, to: u64) -> Option<u32> {
+    if p + 4 > to { return .None }
+    let x: u32 = 0
+    for i in p..p + 4 {
+        let c = d[i]
+        let v: u8 = if c >= '0' && c <= '9' { c - '0' } else if (c | 32) >= 'a' && (c | 32) <= 'f' { (c | 32) - 'a' + 10 } else { return .None }
+        x = x * 16 + v.to_u32()
+    }
+    .Some(x)
+}
+/// The character that the escape at `p`, a backslash, stands for, and where it ends.
+fn escape(d: [u8], p: u64, to: u64) -> Option<(u32, u64)> {
+    if p + 2 > to { return .None }
+    let c: u32 = match d[p + 1] {
+        '"' => 34, '\\' => 92, '/' => 47, 'b' => 8, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9,
+        'u' => {
+            let .Some(x) = hex4(d, p + 2, to) else { return .None }
+            if x < 0xD800 || x > 0xDFFF { return .Some((x, p + 6)) }
+            // Half of a surrogate pair needs the other half right after it.
+            if x > 0xDBFF || p + 8 > to || d[p + 6] != '\\' || d[p + 7] != 'u' { return .None }
+            let .Some(y) = hex4(d, p + 8, to) else { return .None }
+            if y < 0xDC00 || y > 0xDFFF { return .None }
+            return .Some((0x10000 + (x - 0xD800) * 1024 + (y - 0xDC00), p + 12))
+        },
+        _ => return .None,
+    }
+    .Some((c, p + 2))
+}
+/// Undoes the escapes of the text within a string that ends at `to`, in place, from `from` on, where the first is. The
+/// result is never longer. Nothing for a bad escape or a quote.
+@inline(never)
+fn unescape(mut d: [u8], from: u64, to: u64) -> Option<u64> {
+    let out = from
+    let p = from
+    while p < to {
+        let c = d[p]
+        if c == '"' { return .None }
+        if c != '\\' {
+            d[out] = c
+            out += 1
+            p += 1
+            continue
+        }
+        let .Some((x, next)) = escape(d, p, to) else { return .None }
+        out += std.bytes.encode_utf8_at(mut d, out, x) catch { std.Malformed { .. } => return .None }
+        p = next
+    }
+    .Some(out)
+}
+
+/// Where the string whose quote is at `p` ends, after its other quote, or `NONE`. Control characters within strings were
+/// refused when the marks were made.
+fn string_end(d: [u8], p: u64, to: u64) -> u64 {
+    let q = p + 1
+    loop {
+        q = special(d, q, to)
+        if q >= to { return NONE }
+        if d[q] == '"' { return q + 1 }
+        let .Some((_, next)) = escape(d, q, to) else { return NONE }
+        q = next
+    }
+}
+/// Where the value begins that follows the key at `p`, or `NONE`.
+fn member(d: [u8], p: u64, to: u64) -> u64 {
+    if d[p] != '"' { return NONE }
+    let q = string_end(d, p, to)
+    if q == NONE { return NONE }
+    q = skip_ws(d, q)
+    if d[q] == ':' { q + 1 } else { NONE }
+}
+/// Whether `d[from..to]`, which `TAIL` bytes follow, is one JSON value. Without recursion, to any depth.
+@inline(never)
+fn well_formed(d: [u8], from: u64, to: u64, mut stack: Stack) -> bool {
+    stack.clear()
+    let p = from
+    loop {
+        p = skip_ws(d, p)
+        if p >= to { return false }
+        let c = d[p]
+        if c == '{' {
+            p = skip_ws(d, p + 1)
+            if d[p] != '}' {
+                stack.push(true)
+                p = member(d, p, to)
+                if p == NONE { return false }
+                continue
+            }
+            p += 1
+        } else if c == '[' {
+            p = skip_ws(d, p + 1)
+            if d[p] != ']' {
+                stack.push(false)
+                continue
+            }
+            p += 1
+        } else if c == '"' {
+            p = string_end(d, p, to)
+        } else if c == 't' || c == 'f' || c == 'n' {
+            let n: u64 = if c == 'f' { 5 } else { 4 }
+            if p + n > to || (!is_null(d, p, p + n) && boolean(d, p, p + n) == 2) { return false }
+            p += n
+        } else {
+            p = number(d, p).0
+        }
+        // After a value: what closes, and where the next one is.
+        loop {
+            if p > to { return false }
+            if stack.depth == 0 { return p == to }
+            p = skip_ws(d, p)
+            let x = d[p]
+            if x == ',' {
+                p += 1
+                if stack.object() {
+                    p = member(d, skip_ws(d, p), to)
+                    if p == NONE { return false }
+                }
+                break
+            }
+            if x != (if stack.object() { '}' } else { ']' }) { return false }
+            stack.pop()
+            p += 1
+        }
+    }
+}
+
+/// Reads values of one type, in flight.
+trait Reads { fn read(r: Self, d: [u8], from: u64, to: u64) -> u64 fails { base.Unfit }; }
+@derive(Copy) struct Ints {}
+@derive(Copy) struct UInts {}
+@derive(Copy) struct Floats {}
+/// The types that samples never show, which `schema_overrides` names. `utc`: a Datetime in that zone.
+@derive(Copy) struct Others { ty: base.Type, utc: bool }
+
+/// The whole number in `d[from..to]` without its sign, and whether it is negative.
+@inline(always)
+@overflow(wrap)
+fn magnitude(d: [u8], from: u64, to: u64) -> (u64, bool) fails { base.Unfit } {
+    let negative = d[from] == '-'
+    let p = if negative { from + 1 } else { from }
+    if d[p] == '0' && to - p > 1 { fail base.Unfit {} }
+    (base.natural(d, p, to)?, negative)
+}
+impl Reads for Ints {
+    @inline(always)
+    @overflow(wrap)
+    fn read(r: Ints, d: [u8], from: u64, to: u64) -> u64 fails { base.Unfit } {
+        let (x, negative) = magnitude(d, from, to)?
+        if negative {
+            if x > 0x8000000000000000 { fail base.Unfit {} }
+            return 0 - x
+        }
+        if x > 0x7FFFFFFFFFFFFFFF { fail base.Unfit {} }
+        x
+    }
+}
+impl Reads for UInts {
+    @inline(always)
+    fn read(r: UInts, d: [u8], from: u64, to: u64) -> u64 fails { base.Unfit } {
+        let (x, negative) = magnitude(d, from, to)?
+        if negative && x != 0 { fail base.Unfit {} }
+        x
+    }
+}
+const TENS: [f64; 23] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22]
+impl Reads for Floats {
+    /// One pass that checks the grammar and gathers the digits. Where they and the power of ten are exact in a float, one
+    /// multiplication or division rounds right; other numbers are parsed again.
+    @inline(always)
+    @overflow(wrap)
+    fn read(r: Floats, d: [u8], from: u64, to: u64) -> u64 fails { base.Unfit } {
+        let negative = d[from] == '-'
+        let p = if negative { from + 1 } else { from }
+        if !is_digit(d[p]) { fail base.Unfit {} }
+        let x: u64 = 0
+        let digits: u64 = 0
+        if d[p] == '0' { p += 1 } else {
+            while is_digit(d[p]) {
+                x = x * 10 + (d[p] - '0').to_u64()
+                p += 1
+                digits += 1
+            }
+        }
+        let places: u64 = 0
+        if d[p] == '.' {
+            p += 1
+            let start = p
+            while is_digit(d[p]) {
+                x = x * 10 + (d[p] - '0').to_u64()
+                p += 1
+            }
+            places = p - start
+            if places == 0 { fail base.Unfit {} }
+        }
+        if p != to || digits + places > 19 || x >= 0x20000000000000 || places > 22 { return rare_float(d, from, to)? }
+        let v = x.to_f64() / TENS[places]
+        (if negative { -v } else { v }).to_bits()
+    }
+}
+/// A float with an exponent or too many digits, or text that is no number.
+@inline(never)
+fn rare_float(d: [u8], from: u64, to: u64) -> u64 fails { base.Unfit } {
+    if number(d, from).0 != to { fail base.Unfit {} }
+    (std.num.parse_f64_bytes(d[from..to]) catch { _ => fail base.Unfit {} }).to_bits()
+}
+
+impl Reads for Others {
+    @overflow(wrap)
+    fn read(r: Others, d: [u8], from: u64, to: u64) -> u64 fails { base.Unfit } {
+        match r.ty {
+            .Int8 | .Int16 | .Int32 => {
+                let x = Reads.read<Ints>(Ints {}, d, from, to)?
+                let half = 1u64 << (r.ty.width() * 8 - 1)
+                if x + half >= half * 2 { fail base.Unfit {} }
+                x
+            },
+            .UInt8 | .UInt16 | .UInt32 => {
+                let x = Reads.read<UInts>(UInts {}, d, from, to)?
+                if (x >> (r.ty.width() * 8)) != 0 { fail base.Unfit {} }
+                x
+            },
+            // Parsed as what it is, since going through Float64 would round twice.
+            .Float32 => {
+                if number(d, from).0 != to { fail base.Unfit {} }
+                (std.num.parse_f32_bytes(d[from..to]) catch { _ => fail base.Unfit {} }).to_f64().to_bits()
+            },
+            _ => time(r, d, from, to)?,
+        }
+    }
+}
+/// A Date or Datetime, which JSON writes as a string.
+fn time(r: Others, d: [u8], from: u64, to: u64) -> u64 fails { base.Unfit } {
+    if to - from < 2 || d[from] != '"' || d[to - 1] != '"' { fail base.Unfit {} }
+    let text = d[from + 1..to - 1].to_vec()
+    let n = text.len()
+    for _ in 0..TAIL { text.push(0) }
+    let first = special(text, 0, n)
+    if first < n {
+        let .Some(end) = unescape(mut text.view_of_mut(), first, n) else { fail base.Unfit {} }
+        n = end
+    }
+    let t = text.view_of()[0..n]
+    if r.ty is .Date {
+        let .Some(day) = base.iso_date(t) else { fail base.Unfit {} }
+        if day > std.i32.MAX.to_i64() || day < std.i32.MIN.to_i64() { fail base.Unfit {} }
+        return day.to_u64()
+    }
+    // A time in UTC has to say its offset, and one without a zone must not have one: neither is guessed.
+    let .Some(m) = base.iso_time(t) else { fail base.Unfit {} }
+    if m.zoned != r.utc { fail base.Unfit {} }
+    (m.us - m.offset).to_u64()
+}
+
+/// Reads a column of numbers or times. A row without the key and `null` are null, which `nulls` counts. Answers the first
+/// row that doesn't fit the type, if one does not.
+@inline(never)
+@overflow(wrap)
+fn read_values<R: Reads + std.Copy>(r: R, d: [u8], spans: [u64], mut out: [u64], mut valid: [u64], mut nulls: u64) -> Option<u64> {
+    let bits: u64 = 0
+    for row in 0..spans.len() {
+        let s = spans[row]
+        let from = s & 0xffffffff
+        let to = s >> 32
+        if s == 0 || is_null(d, from, to) {
+            out[row] = 0
+            nulls += 1
+        } else {
+            match try Reads.read<R>(r, d, from, to) {
+                .Ok(x) => {
+                    out[row] = x
+                    bits |= 1u64 << (row & 63)
+                },
+                .Err(_) => return .Some(row),
+            }
+        }
+        if (row & 63) == 63 || row + 1 == spans.len() {
+            valid[row >> 6] = bits
+            bits = 0
+        }
+    }
+    .None
+}
+/// The same for Booleans, which go to `out` as a bitmap.
+@inline(never)
+@overflow(wrap)
+fn read_bools(d: [u8], spans: [u64], mut out: [u64], mut valid: [u64], mut nulls: u64) -> Option<u64> {
+    let bits: u64 = 0
+    let ones: u64 = 0
+    for row in 0..spans.len() {
+        let s = spans[row]
+        let from = s & 0xffffffff
+        let to = s >> 32
+        if s == 0 || is_null(d, from, to) { nulls += 1 } else {
+            let x = boolean(d, from, to)
+            if x == 2 { return .Some(row) }
+            bits |= 1u64 << (row & 63)
+            ones |= x << (row & 63)
+        }
+        if (row & 63) == 63 || row + 1 == spans.len() {
+            valid[row >> 6] = bits
+            out[row >> 6] = ones
+            bits = 0
+            ones = 0
+        }
+    }
+    .None
+}
+
+/// Why a value can't be text.
+@derive(Copy, Eq)
+enum Flaw { Utf8, Quotes, Json }
+
+/// Reads a column of text, as views into `d`: strings without their quotes, with escapes undone in place, and other values
+/// as they are written. `checked`: all of the batch is UTF-8. Answers the first row that can't be read, and why.
+@inline(never)
+@overflow(wrap)
+fn read_texts(mut d: [u8], spans: [u64], checked: bool, mut out: [base.View], mut valid: [u64], mut nulls: u64, mut stack: Stack) -> Option<(u64, Flaw)> {
+    let bits: u64 = 0
+    for row in 0..spans.len() {
+        let s = spans[row]
+        let from = s & 0xffffffff
+        let to = s >> 32
+        if s == 0 || is_null(d, from, to) {
+            out[row] = base.NO_VIEW
+            nulls += 1
+        } else {
+            if !checked && !d[from..to].is_valid_utf8() { return .Some((row, .Utf8)) }
+            if d[from] == '"' {
+                if to - from < 2 || d[to - 1] != '"' { return .Some((row, .Quotes)) }
+                from += 1
+                to -= 1
+                let first = special(d, from, to)
+                if first < to {
+                    let .Some(end) = unescape(mut d, first, to) else { return .Some((row, .Quotes)) }
+                    to = end
+                }
+            } else if !well_formed(d, from, to, mut stack) { return .Some((row, .Json)) }
+            out[row] = base.view_at(d, from, to - from)
+            bits |= 1u64 << (row & 63)
+        }
+        if (row & 63) == 63 || row + 1 == spans.len() {
+            valid[row >> 6] = bits
+            bits = 0
+        }
+    }
+    .None
+}

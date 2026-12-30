@@ -7,11 +7,12 @@ It is the parts of the Polars API that analytical queries are made of, under the
 
 **[Data contracts](contracts.md)** `Contract` `check` `split` `DataType.nullable`
 
-**Input** `DataFrame(dict)` `DataFrame([row dicts])` `scan_parquet` `scan_csv` `read_parquet` `read_csv` `from_arrow` (a table of any library that hands out Arrow streams, such as
+**Input** `DataFrame(dict)` `DataFrame([row dicts])` `scan_parquet` `scan_csv` `read_parquet` `read_csv` `schema_diff` `from_arrow` (a table of any library that hands out Arrow streams, such as
 pyarrow, Polars and DuckDB). A missing key in a row dict is null. Keys become columns in the order they first appear. `[{}, {}]` is two rows and no columns, unless `schema=` names columns. `schema=` gives types that aren't to be inferred; extra columns stay, and a name that isn't among the data is an error.
 
 `scan_parquet` and `scan_csv` take a path, a path with wildcards (`"logs/**/*.parquet"`), for Parquet a folder, the bytes of a file, an open file, or a list of these. Many files are
-read one after another as if they were one, a piece at a time, and need the same columns.
+read one after another as if they were one, a piece at a time. They need the same columns, unless [`union_by_name=True`](start.md#files-whose-columns-differ) is given: then a column that a file lacks is null
+there, and numbers of several types get one that holds them. `schema_diff` lists what differs between files.
 
 `scan_csv` infers the types from samples of the files. `schema_overrides={"zip": pl.String, "price": pl.Float64}` gives some columns their types instead, and then a value that
 isn't of the type is a `ParseError` with its file, row and column. A contract right on that scan re-reads declared columns by the contract and undeclared columns as text, whatever `schema_overrides` says. Every type but `Duration` can be read. A date is `2024-01-02`; a time is `2024-01-02 03:04:05.000000`, with a space
@@ -128,5 +129,5 @@ Data contracts (`Contract`, `check`, `split` and `nullable`) are Platelet's own.
 - Lists, structs, `Decimal` and `Categorical`. A Parquet file may have such columns as long as the query doesn't touch them.
 - `filter` of an expression outside an aggregate, and `first()` or `last()` of one.
 - `over()` inside `over()`, and joins on conditions other than equality.
-- Files in cloud storage (fetch the bytes and pass those), files that lack some of the columns, JSON, and Parquet files with brotli compression (reading works, writing doesn't).
+- Files in cloud storage (fetch the bytes and pass those), and Parquet files with brotli compression (reading works, writing doesn't).
 - `Series`, SQL and Python functions on rows aren't planned.

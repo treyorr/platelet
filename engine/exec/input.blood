@@ -9,7 +9,8 @@ enum Kind { Nothing, Parquet, Csv, Table }
 /// `beside` are the parts that joins look rows up in, `files` is one, and `opened` has the pages of it that were opened before, if any were.
 struct Input { indexes: [Index], beside: [base.Shelf], kind: Kind, files: [Files], opened: [parquet.Opened], table: base.TableScan, meter: [Meter] }
 /// Where a worker is. `file` is the one that it reads, and `own` its number if the worker has opened it by itself, or `CLOSED`.
-struct Cursor { file: u64, own: i32, parquet: parquet.Cursor, csv: platelet.csv.Cursor, table: base.TableCursor }
+/// `rows` are those of the batch, and `wide` has buffers by lane for files of a union.
+struct Cursor { file: u64, own: i32, rows: u64, parquet: parquet.Cursor, csv: platelet.csv.Cursor, table: base.TableCursor, wide: Vec<Widened> }
 
 /// The same with pages that are open.
 fn Input.with(s: Input, opened: [parquet.Opened]) -> Input from { s, opened } { Input { indexes: s.indexes, beside: s.beside, kind: s.kind, files: s.files, opened, table: s.table, meter: s.meter } }
@@ -26,7 +27,7 @@ fn Input.total(s: Input) -> u64 {
     for u in 0..s.units() { n += s.rows(u) }
     n
 }
-fn Input.cursor(s: Input) -> Cursor { Cursor { file: DEAD, own: base.CLOSED, parquet: parquet.Cursor.new(), csv: platelet.csv.Cursor.new(), table: s.table.cursor() } }
+fn Input.cursor(s: Input) -> Cursor { Cursor { file: DEAD, own: base.CLOSED, rows: 0, parquet: parquet.Cursor.new(), csv: platelet.csv.Cursor.new(), table: s.table.cursor(), wide: [] } }
 fn Input.source(s: Input, file: u64, own: i32) -> base.Source from { s } { if own == base.CLOSED { s.files[0].sources[file] } else { base.Source { fd: own, bytes: [] } } }
 fn Cursor.open(mut c: Cursor, s: Input, unit: u64) needs { std.sys.Fs } fails { base.Error } {
     if s.kind is .Table { return c.table.open(s.table, unit) }
@@ -52,29 +53,71 @@ fn Cursor.leave(mut c: Cursor) needs { std.sys.Fs } {
 fn Cursor.next(mut c: Cursor, s: Input) -> u64 needs { std.sys.Fs } fails { base.Error } {
     if s.kind is .Table { return c.table.next(s.table) }
     let src = s.source(c.file, c.own)
-    if s.kind is .Parquet { c.parquet.next(s.files[0].parquet[c.file], src, s.opened)? } else { c.csv.next(s.files[0].csv[c.file], src)? }
+    c.rows = if s.kind is .Parquet { c.parquet.next(s.files[0].parquet[c.file], src, s.opened)? } else { c.csv.next(s.files[0].csv[c.file], src)? }
+    c.rows
 }
 fn Cursor.load(mut c: Cursor, s: Input, i: u64) needs { std.sys.Fs } fails { base.Error } {
     if s.kind is .Table { return c.table.load(s.table, i) }
     let src = s.source(c.file, c.own)
     if s.kind is .Parquet {
         let own = s.files[0].told.own(i)
-        if own != DEAD { c.parquet.load(s.files[0].parquet[c.file], src, s.opened, own)? }
-    } else { c.csv.load(s.files[0].csv[c.file], src, i)? }
+        if own == DEAD { return }
+        if !s.files[0].fit.plain(c.file) { return c.load_fitted(s, own)? }
+        c.parquet.load(s.files[0].parquet[c.file], src, s.opened, own)?
+    } else {
+        if !s.files[0].fit.plain(c.file) { return c.load_fitted(s, i)? }
+        c.csv.load(s.files[0].csv[c.file], src, i)?
+    }
 }
-fn Cursor.lane(c: Cursor, s: Input, i: u64) -> base.Lane from { c, s } { match s.kind { .Parquet => c.file_lane(s.files[0], s.opened, i), .Csv => c.csv.lane(s.files[0].csv[c.file], i), _ => c.table.lane(s.table, i) } }
+/// Loads a lane of a file that has some in another way than the union, which a file may lack.
+@inline(never)
+fn Cursor.load_fitted(mut c: Cursor, s: Input, lane: u64) needs { std.sys.Fs } fails { base.Error } {
+    let t = s.files[0].fit.of[c.file][lane]
+    if t.at == DEAD { return }
+    let src = s.source(c.file, c.own)
+    let to = s.files[0].fit.types[lane]
+    if s.kind is .Csv { return c.csv.load(s.files[0].csv[c.file], src, t.at)? }
+    c.parquet.load(s.files[0].parquet[c.file], src, s.opened, t.at)?
+    if t.from == to { return }
+    while c.wide.len() <= lane { c.wide.push(Widened.new()) }
+    widen_lane(c.parquet.lane(s.opened, t.at), to, mut c.wide[lane])
+}
+fn Cursor.lane(c: Cursor, s: Input, i: u64) -> base.Lane from { c, s } {
+    match s.kind {
+        .Parquet => c.file_lane(s.files[0], s.opened, i),
+        .Csv => if s.files[0].fit.plain(c.file) { c.csv.lane(s.files[0].csv[c.file], i) } else { c.fitted_lane(s.files[0], s.opened, i) },
+        _ => c.table.lane(s.table, i),
+    }
+}
+fn Cursor.fitted_lane(c: Cursor, s: Files, opened: [parquet.Opened], lane: u64) -> base.Lane from { c, s, opened } {
+    let t = s.fit.of[c.file][lane]
+    if t.at == DEAD { return s.fit.nothing(lane, c.rows) }
+    if s.csv.len() > 0 { return c.csv.lane(s.csv[c.file], t.at) }
+    let l = c.parquet.lane(opened, t.at)
+    let to = s.fit.types[lane]
+    if t.from == to { return l }
+    // What `widen_lane` has made takes the place of what the file holds.
+    let convert = to_float(t.from, to)
+    match l.held {
+        .Codes => if convert { base.Lane { ty: to, words: c.wide[lane].words.view_of(), ..l } } else { base.Lane { ty: to, ..l } },
+        .Plain => c.wide[lane].r.lane(to),
+        _ => if convert { c.wide[lane].r.lane(to) } else { base.Lane { ty: to, ..l } },
+    }
+}
 
 fn Cursor.file_lane(c: Cursor, s: Files, opened: [parquet.Opened], i: u64) -> base.Lane from { c, s, opened } {
     let own = s.told.own(i)
-    if own == DEAD { s.told.lane(i, c.file, c.parquet.n) } else { c.parquet.lane(opened, own) }
+    if own == DEAD { s.told.lane(i, c.file, c.parquet.n) } else if s.fit.plain(c.file) { c.parquet.lane(opened, own) } else { c.fitted_lane(s, opened, own) }
 }
 
 /// Files that a plan names, which are read one after another as if they were one, and the schema that they must have. `csv` says how to read
-/// those, `overrides` the types of columns that aren't to be inferred, and `judged` the columns whose values may be of another type, as contracts have them. If folders tell columns, `frame` is the handle of the frame that has them, and a flow has them in `paths`, which is one.
-struct File { kind: Kind, names: Vec<Named>, schema: Vec<u8>, csv: platelet.csv.Options, overrides: Vec<base.Field>, judged: Vec<base.Field>, mark: str, frame: Option<u64>, paths: Vec<Paths> }
+/// those, `overrides` the types of columns that aren't to be inferred, and `judged` the columns whose values may be of another type, as contracts have them. `union`
+/// allows files whose columns differ, and `diff` asks only for how they do. If folders tell columns, `folders` has their names for `scan`, `frame` is the handle of
+/// the frame that has them, and a flow has them in `paths`, which is one.
+struct File { kind: Kind, names: Vec<Named>, union: bool, diff: bool, folders: Vec<str>, schema: Vec<u8>, csv: platelet.csv.Options, overrides: Vec<base.Field>, judged: Vec<base.Field>, mark: str, frame: Option<u64>, paths: Vec<Paths> }
 /// A file by its path, or by the handle of a frame whose only column has its bytes. Then `path` is what errors call it.
 struct Named { path: Vec<u8>, held: Option<u64> }
-fn File.none() -> File { File { kind: .Nothing, names: [], schema: [], csv: platelet.csv.Options { separator: ",", has_header: true, nulls: [] }, overrides: [], judged: [], mark: "", frame: .None, paths: [] } }
+fn File.none() -> File { File { kind: .Nothing, names: [], union: false, diff: false, folders: [], schema: [], csv: platelet.csv.Options { separator: ",", has_header: true, nulls: [] }, overrides: [], judged: [], mark: "", frame: .None, paths: [] } }
 fn File.shown(f: File) -> str {
     let first = base.show_path(f.names[0].path)
     if f.names.len() == 1 { first } else { "$first and ${f.names.len() - 1} more" }
@@ -113,9 +156,11 @@ fn file_of(n: Node) -> File fails { base.Error } {
     }
     for i in rest..options.len() {
         match options[i] {
-            .Text(t) => f.csv.nulls.push(t.clone()),
+            .Text(t) => if f.kind is .Parquet { f.folders.push(t.clone()) } else { f.csv.nulls.push(t.clone()) },
             .Bytes(s) => f.schema = s.clone(),
             .Int(h) => f.frame = .Some(h.to_u64()),
+            .Bool(union) => f.union = union,
+            .Null => f.diff = true,
             _ => fail garbled(),
         }
     }
@@ -152,13 +197,16 @@ fn bytes_of(st: Store, handle: u64) -> [u8] from { st } {
 }
 
 /// What files have, and once projected, what to read of them. Units go on from one file to the next: `starts` has the first of each, and the
-/// number of all.
-struct Files { names: Vec<Vec<u8>>, sources: [base.Source], sizes: Vec<u64>, to: Vec<Vec<u64>>, parquet: Vec<parquet.Scan>, csv: Vec<platelet.csv.Scan>, starts: Vec<u64>, told: Told }
+/// number of all. `to` says where each file has each column of the scan. `united` are the columns of a union, and is empty without one.
+struct Files {
+    names: Vec<Vec<u8>>, sources: [base.Source], sizes: Vec<u64>, to: Vec<Vec<u64>>, parquet: Vec<parquet.Scan>, csv: Vec<platelet.csv.Scan>, starts: Vec<u64>, told: Told
+    united: Vec<base.Field>, fit: Fit
+}
 struct Head { size: u64, parquet: Option<parquet.Scan>, csv: Option<platelet.csv.Scan> }
 
-fn Files.none(sources: [base.Source]) -> Files from { sources } { Files { names: [], sources, sizes: [], to: [], parquet: [], csv: [], starts: [], told: Told.none() } }
-/// Reads the footers of Parquet files, or samples of CSV files, and finds the columns of the first file in the others.
-fn Files.read(f: File, sources: [base.Source]) -> Files from { sources } needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+fn Files.none(sources: [base.Source]) -> Files from { sources } { Files { names: [], sources, sizes: [], to: [], parquet: [], csv: [], starts: [], told: Told.none(), united: [], fit: Fit.none() } }
+/// Reads the footers of Parquet files, or samples of CSV files.
+fn Files.heads(f: File, sources: [base.Source]) -> Files from { sources } needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let q = base.Queue.of(sources.len())
     let out = Files { names: [n.path.clone() for n in f.names], ..Files.none(sources) }
     for h in move base.in_order(std.tasks.run_workers(q.width()) { _ => head_worker(f, sources, q) })? {
@@ -167,21 +215,41 @@ fn Files.read(f: File, sources: [base.Source]) -> Files from { sources } needs {
         if move parquet is .Some(x) { out.parquet.push(move x) }
         if move csv is .Some(x) { out.csv.push(move x) }
     }
-    if f.paths.len() > 0 {
-        out.to = places_of(out, f.paths[0], f.schema)?
-        return out
-    }
-    let first = out.fields(0)
-    for k in 0..out.names.len() { out.to.push(if k == 0 { [i for i in 0..first.len()] } else { same_columns(first, [], out.names[0], out.fields(k), out.names[k], f.kind is .Parquet)? }) }
-    if out.csv.len() > 1 { platelet.csv.agree(mut out.csv, out.to) }
-    platelet.csv.declare(mut out.csv, f.overrides)?
-    if f.judged.len() > 0 {
-        platelet.csv.copy_texts(mut out.csv, f.judged, f.mark)
-        // All files have them, behind their own columns.
-        for k in 0..out.names.len() { for j in 0..f.judged.len() { out.to[k].push(first.len() + j) } }
-    }
     out
 }
+/// Reads the files' heads and finds the columns of the scan in each: those of the first file, or of all of them for a union.
+fn Files.read(f: File, sources: [base.Source]) -> Files from { sources } needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let out = Files.heads(f, sources)?
+    if f.paths.len() > 0 {
+        if f.union { out.fit_into(f.schema, f.paths[0].told)? } else { out.to = places_of(out, f.paths[0], f.schema)? }
+        return out
+    }
+    if f.union {
+        let clash = out.unite(f)?
+        out.no_clash(clash)?
+    } else {
+        let first = out.fields(0)
+        for k in 0..out.names.len() { out.to.push(if k == 0 { [i for i in 0..first.len()] } else { same_columns(first, [], out.names[0], out.fields(k), out.names[k], f.kind is .Parquet)? }) }
+        if out.csv.len() > 1 { platelet.csv.agree(mut out.csv, out.to) }
+        platelet.csv.declare(mut out.csv, f.overrides)?
+    }
+    if f.judged.len() > 0 { out.add_texts(f) }
+    out
+}
+/// The texts of the judged columns come behind those of the files, and behind those of a union. A file that lacks a column lacks its text.
+@inline(never)
+fn Files.add_texts(mut s: Files, f: File) needs { base.Caller } {
+    platelet.csv.copy_texts(mut s.csv, f.judged, f.mark)
+    for k in 0..s.names.len() {
+        let at: std.SecureMap<str, u64> = std.SecureMap.with_key(base.Caller.seed().key())
+        let own = s.fields(k)
+        for i in 0..own.len() { at.insert(own[i].name.clone(), i) }
+        for j in 0..f.judged.len() { s.to[k].push(at.get_cloned_str("${f.mark}t$j") ?? DEAD) }
+    }
+    if s.united.len() > 0 { for j in 0..f.judged.len() { s.united.push(base.Field.of("${f.mark}t$j", .String)) } }
+}
+/// The columns of the scan.
+fn Files.schema(s: Files) -> Vec<base.Field> { if s.united.len() > 0 { s.united.clone() } else { s.fields(0) } }
 /// Finds the columns of the scan in each file. The file that they are from may be among those that were left out.
 @inline(never)
 fn places_of(s: Files, p: Paths, schema: [u8]) -> Vec<Vec<u64>> needs { base.Caller } fails { base.Error } {
@@ -211,13 +279,14 @@ fn head_of(f: File, src: base.Source, path: [u8]) -> Head needs { std.sys.Fs, ba
     let size = base.file_size(src) catch { base.Refused { errno } => fail base.os_error(errno, path) }
     if f.kind is .Parquet { Head { size, parquet: .Some(parquet.Scan.open(src, path)?), csv: .None } } else { Head { size, parquet: .None, csv: .Some(platelet.csv.Scan.open(src, path, f.csv)?) } }
 }
-/// The columns of a file. All of them have those of the first, but maybe in another order.
+/// The columns of a file. Without a union, all of them have those of the first, but maybe in another order.
 fn Files.fields(s: Files, k: u64) -> Vec<base.Field> { if s.csv.len() > 0 { s.csv[k].fields() } else { s.parquet[k].fields() } }
 
 /// Where a file has each column of the first one. It needn't have those that paths tell, and they are read from there if it does.
 fn same_columns(first: [base.Field], told: [bool], a: [u8], fields: [base.Field], b: [u8], typed: bool) -> Vec<u64> needs { base.Caller } fails { base.Error } {
     let (one, other) = (base.show_path(a), base.show_path(b))
     let hint = "\n  files that are read together need the same columns"
+    let more = "$hint\n  union_by_name=True fills what a file lacks with nulls, and pl.schema_diff(..) lists what differs"
     let places: std.SecureMap<str, u64> = std.SecureMap.with_key(base.Caller.seed().key())
     let out: Vec<u64> = []
     let least: u64 = 0
@@ -230,11 +299,11 @@ fn same_columns(first: [base.Field], told: [bool], a: [u8], fields: [base.Field]
         let at = i
         if i >= fields.len() || fields[i].name != first[i].name {
             if places.len() == 0 { for k in 0..fields.len() { places.insert(fields[k].name.clone(), k) } }
-            let .Some(k) = places.get_cloned_str(first[i].name) else { fail base.Error { class: "ParseError", text: "$other has no column \"${first[i].name}\", which $one has$hint" } }
+            let .Some(k) = places.get_cloned_str(first[i].name) else { fail base.Error { class: "ParseError", text: "$other has no column \"${first[i].name}\", which $one has$more" } }
             at = k
         }
         if typed && (fields[at].ty != first[i].ty || fields[at].note != first[i].note) {
-            fail base.Error { class: "ParseError", text: "column \"${first[i].name}\" is ${fields[at].shown()} in $other and ${first[i].shown()} in $one$hint" }
+            fail base.Error { class: "ParseError", text: "column \"${first[i].name}\" is ${fields[at].shown()} in $other and ${first[i].shown()} in $one$more" }
         }
         out.push(at)
     }
@@ -243,7 +312,7 @@ fn same_columns(first: [base.Field], told: [bool], a: [u8], fields: [base.Field]
         for i in 0..first.len() { known.insert(first[i].name.clone(), if told.len() == 0 { 1 } else if told[i] { 0 } else { 1 }) }
         let own: u64 = 0
         for x in fields {
-            let .Some(n) = known.get_cloned_str(x.name) else { fail base.Error { class: "ParseError", text: "$other has a column \"${x.name}\", which $one doesn't have$hint" } }
+            let .Some(n) = known.get_cloned_str(x.name) else { fail base.Error { class: "ParseError", text: "$other has a column \"${x.name}\", which $one doesn't have$more" } }
             own += n
         }
         if own > least { fail base.Error { class: "ParseError", text: "$other has a column twice$hint" } }
@@ -251,15 +320,24 @@ fn same_columns(first: [base.Field], told: [bool], a: [u8], fields: [base.Field]
     out
 }
 
-/// Chooses the columns to read, by their places in the first file, and cuts units. `valued` says for which the values matter.
+/// Chooses the columns to read, by their numbers in the scan, and cuts units. `valued` says for which the values matter.
 fn Files.project(mut s: Files, columns: [u64], valued: [bool], bounds: [base.Bound], grain: base.Grain) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    if s.united.len() > 0 { s.fit = Fit.over(s, columns) }
     let total: u64 = 0
-    for k in 0..s.parquet.len() { total += s.parquet[k].project([s.to[k][c] for c in columns], valued, bounds) }
+    for k in 0..s.parquet.len() {
+        let (own, matter) = s.own_columns(k, columns, valued)
+        if s.bounds_in(k, bounds) is .Some(some) { total += s.parquet[k].project(own, matter, some) }
+        else {
+            let _ = s.parquet[k].project(own, matter, [])
+            s.parquet[k].skip_all()
+        }
+    }
     let unit = base.unit_rows(total, grain)
     s.starts = [0]
     for k in 0..s.names.len() {
         let n = if s.csv.len() > 0 {
-            s.csv[k].project([s.to[k][c] for c in columns], valued)
+            let (own, matter) = s.own_columns(k, columns, valued)
+            s.csv[k].project(own, matter)
             s.csv[k].units()
         } else {
             if s.sources[k].fd == base.CLOSED && s.parquet[k].looks(unit) {
@@ -267,11 +345,32 @@ fn Files.project(mut s: Files, columns: [u64], valued: [bool], bounds: [base.Bou
                 let done = try s.parquet[k].cut(base.Source { fd, bytes: [] }, unit, false)
                 base.close_file(fd)
                 done?
-            } else { s.parquet[k].cut(s.sources[k], unit, !(grain is .Full) && s.names.len() == 1)? }
+            // Pages that are opened ahead are asked for by lane, which a file that is fitted numbers in its own way.
+            } else { s.parquet[k].cut(s.sources[k], unit, !(grain is .Full) && s.names.len() == 1 && s.fit.plain(k))? }
             s.parquet[k].units()
         }
         s.starts.push(s.starts[k] + n)
     }
+}
+/// The columns that file `k` has of these, in its own numbers, and for which of them the values matter.
+fn Files.own_columns(s: Files, k: u64, columns: [u64], valued: [bool]) -> (Vec<u64>, Vec<bool>) {
+    let here: Vec<u64> = [j for j in 0..columns.len() if s.to[k][columns[j]] != DEAD]
+    ([s.to[k][columns[here[j]]] for j in 0..here.len()], [valued[here[j]] for j in 0..here.len()])
+}
+/// The bounds that the statistics of file `k` can be asked about, by its own lanes. Nothing if none of its rows can pass, because a
+/// column that it lacks is null there.
+@inline(never)
+fn Files.bounds_in(s: Files, k: u64, bounds: [base.Bound]) -> Option<Vec<base.Bound>> {
+    if s.fit.plain(k) { return .Some(bounds.to_vec()) }
+    let out: Vec<base.Bound> = []
+    for b in bounds {
+        let t = s.fit.of[k][b.column]
+        if t.at == DEAD { return .None }
+        // A 64-bit integer may be rounded to a float that passes, though the integer in the statistics doesn't.
+        if (t.from is .Int64 || t.from is .UInt64) && s.fit.types[b.column].kind() is .Float { continue }
+        out.push(base.Bound { column: t.at, ..b.clone() })
+    }
+    .Some(move out)
 }
 /// The file that has a unit.
 fn Files.at(s: Files, unit: u64) -> u64 {

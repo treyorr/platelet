@@ -14,8 +14,10 @@
 ///     8 duration (i64 microseconds)    9 bytes    10 anything else, as the text name of its Python type
 ///
 /// Numbers are little-endian. Text and bytes are a u32 length and that many bytes, text in UTF-8.
-/// Sources are `scan_parquet` (arguments: paths as bytes, or handles of files in memory; options: to collect, the schema that `scan` answered, as bytes, and if
-/// paths tell columns, the handle of a frame with a row of them for each path) and `frame` (option: handle as i64). Steps are
+/// Sources are `scan_parquet` (arguments: paths as bytes, or handles of files in memory; options: true if the files may differ in their columns, the names of columns that folders tell, to collect the
+/// schema that `scan` answered, as bytes, and if paths tell columns, the handle of a frame with a row of them for each path), `scan_csv` (the same arguments;
+/// options: separator, has_header, the types that aren't to be inferred and the judged columns as schemas, the mark of their texts, and then as above, with
+/// the texts that mean null) and `frame` (option: handle as i64). A null among the options of a scan asks `scan` how the files differ. Steps are
 ///
 ///     filter(predicate, ..)      group_by(key, .., aggregate, ..; number of keys)
 ///

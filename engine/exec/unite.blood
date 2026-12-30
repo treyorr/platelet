@@ -1,0 +1,279 @@
+/// Files whose columns differ, read as one table. The plan and its steps see only the union's types: what differs in a file is settled
+/// where the cursor hands out its lanes, and a file that has all columns with their types is read as if there were no union.
+namespace exec
+
+/// Every name once, in the order in which files first show them: `to[k][i]` is the number of name `i` in file `k`, or `DEAD` if it lacks it.
+struct Places { names: Vec<str>, to: Vec<Vec<u64>> }
+
+@inline(never)
+fn places_in(files: [Vec<base.Field>], paths: [Vec<u8>]) -> Places needs { base.Caller } fails { base.Error } {
+    let at: std.SecureMap<str, u64> = std.SecureMap.with_key(base.Caller.seed().key())
+    let names: Vec<str> = []
+    for k in 0..files.len() {
+        base.check_names(files[k], base.show_path(paths[k]))?
+        for x in files[k] {
+            if at.contains_str(x.name) { continue }
+            at.insert(x.name.clone(), names.len())
+            names.push(x.name.clone())
+        }
+    }
+    let to: Vec<Vec<u64>> = []
+    for fields in files {
+        let own: Vec<u64> = Vec.filled(names.len(), DEAD)
+        for c in 0..fields.len() { if at.get_cloned_str(fields[c].name) is .Some(i) { own[i] = c } }
+        to.push(move own)
+    }
+    Places { names: move names, to: move to }
+}
+
+/// A Parquet column that holds nothing but nulls, which takes no part in the type of a union.
+fn is_null_only(x: base.Field) -> bool { x.ty is .Other && x.note == "Null" }
+
+/// The type that holds both, if there is one.
+fn both_hold(a: base.Field, b: base.Field) -> Option<base.Field> {
+    if a.ty == b.ty { return if a.note == b.note { .Some(a.clone()) } else { .None } }
+    if wider(a.ty, b.ty) is .Some(ty) { .Some(base.Field.of(a.name, ty)) } else { .None }
+}
+/// Whether a column of the union can give the values of a file's column. Nobody reads an `Other`, so any of them will do.
+fn holds(to: base.Field, from: base.Field) -> bool {
+    if to.ty is .Other { return from.ty is .Other }
+    if both_hold(to, from) is .Some(x) { x.ty == to.ty && x.note == to.note } else { false }
+}
+
+/// Types are joined in this order, whatever the order of the files: how they widen depends on which meet first.
+const WIDEST_FIRST: [base.Type; 16] = [.Float64, .Float32, .Boolean, .Int8, .Int16, .Int32, .Int64, .UInt8, .UInt16, .UInt32, .UInt64, .String, .Date, .Datetime, .Duration, .Other]
+
+/// The column that holds what the files have under a name, or an `Other` without a note if nothing holds all of it. A file in which it is
+/// null only is from then on one that lacks it.
+fn united_column(files: [Vec<base.Field>], mut p: Places, i: u64) -> base.Field {
+    let others = true
+    let first: Option<base.Field> = .None
+    for k in 0..files.len() {
+        let c = p.to[k][i]
+        if c == DEAD { continue }
+        if is_null_only(files[k][c]) {
+            p.to[k][i] = DEAD
+            continue
+        }
+        others = others && files[k][c].ty is .Other
+        if first is .None { first = .Some(files[k][c].clone()) }
+    }
+    let .Some(out) = first else { return base.Field { name: p.names[i].clone(), ty: .Other, note: "Null" } }
+    if others { return move out }
+    let so_far: Option<base.Field> = .None
+    for ty in WIDEST_FIRST {
+        for k in 0..files.len() {
+            let c = p.to[k][i]
+            if c == DEAD || files[k][c].ty != ty { continue }
+            if so_far is .Some(x) {
+                let .Some(y) = both_hold(x, files[k][c]) else { return base.Field.of(p.names[i], .Other) }
+                so_far = .Some(move y)
+            } else { so_far = .Some(files[k][c].clone()) }
+        }
+    }
+    so_far ?? move out
+}
+
+/// Two files whose types for a column no type holds: the first that doesn't go with one before it, and that one.
+fn clash_of(files: [Vec<base.Field>], p: Places, paths: [Vec<u8>], i: u64) -> str {
+    for k in 0..files.len() {
+        if p.to[k][i] == DEAD { continue }
+        let b = files[k][p.to[k][i]].clone()
+        for j in 0..k {
+            if p.to[j][i] == DEAD { continue }
+            let a = files[j][p.to[j][i]].clone()
+            if (a.ty is .Other && b.ty is .Other) || both_hold(a, b) is .Some(_) { continue }
+            return "column \"${p.names[i]}\" is ${b.shown()} in ${base.show_path(paths[k])} and ${a.shown()} in ${base.show_path(paths[j])}"
+        }
+    }
+    "column \"${p.names[i]}\" has types that no type holds"
+}
+
+/// So many columns that no type holds are named.
+const NAMED: u64 = 5
+
+/// Finds the columns of all files. `clash` marks those that no type holds, which only Parquet files have: CSV values get the type that holds
+/// what any file shows, and `overrides` give theirs.
+@inline(never)
+fn Files.unite(mut s: Files, f: File) -> Vec<bool> needs { base.Caller } fails { base.Error } {
+    if f.kind is .Parquet {
+        let fields: Vec<Vec<base.Field>> = [x.fields() for x in s.parquet]
+        let p = places_in(fields, s.names)?
+        let clash: Vec<bool> = []
+        for i in 0..p.names.len() {
+            let x = united_column(fields, mut p, i)
+            let clashes = x.ty is .Other && x.note == ""
+            if clashes && f.folders.contains(p.names[i]) {
+                // Nobody reads it from the files. The first one gives its type, as it does without a union.
+                for k in 0..fields.len() {
+                    if p.to[k][i] == DEAD { continue }
+                    x = fields[k][p.to[k][i]].clone()
+                    break
+                }
+                clashes = false
+            }
+            clash.push(clashes)
+            s.united.push(move x)
+        }
+        s.to = std.mem.take(mut p.to)
+        return clash
+    }
+    let p = places_in([x.fields() for x in s.csv], s.names)?
+    s.to = std.mem.take(mut p.to)
+    if s.csv.len() > 1 { platelet.csv.agree(mut s.csv, s.to) }
+    platelet.csv.declare(mut s.csv, f.overrides)?
+    let fields: Vec<Vec<base.Field>> = [x.fields() for x in s.csv]
+    for i in 0..p.names.len() {
+        for k in 0..s.names.len() {
+            if s.to[k][i] == DEAD { continue }
+            s.united.push(fields[k][s.to[k][i]].clone())
+            break
+        }
+    }
+    Vec.filled(p.names.len(), false)
+}
+
+/// Refuses a union with columns that no type holds.
+@inline(never)
+fn Files.no_clash(s: Files, clash: [bool]) fails { base.Error } {
+    let bad: Vec<u64> = [i for i in 0..clash.len() if clash[i]]
+    if bad.len() == 0 { return }
+    let fields: Vec<Vec<base.Field>> = [x.fields() for x in s.parquet]
+    // `to` has lost the columns that are null only, which don't clash.
+    let p = Places { names: [x.name.clone() for x in s.united], to: s.to.clone() }
+    let lines: Vec<str> = [clash_of(fields, p, s.names, bad[n]) for n in 0..std.num.min(bad.len(), NAMED)]
+    if bad.len() > NAMED { lines.push("and ${bad.len() - NAMED} more columns") }
+    lines.push("  no type holds both; pl.schema_diff(..) lists what differs between the files")
+    fail base.Error { class: "ParseError", text: std.text.join(lines, "\n") }
+}
+
+/// Fits the files that a filter on folders has left into the columns that the scan found in all of them.
+@inline(never)
+fn Files.fit_into(mut s: Files, schema: [u8], told: [bool]) needs { base.Caller } fails { base.Error } {
+    let Schema { fields, .. } = Schema.decode(schema)?
+    let at: std.SecureMap<str, u64> = std.SecureMap.with_key(base.Caller.seed().key())
+    for i in 0..fields.len() { at.insert(fields[i].name.clone(), i) }
+    for k in 0..s.names.len() {
+        let own = s.parquet[k].fields()
+        base.check_names(own, base.show_path(s.names[k]))?
+        let to: Vec<u64> = Vec.filled(fields.len(), DEAD)
+        for c in 0..own.len() {
+            let .Some(i) = at.get_cloned_str(own[c].name) else { fail changed(base.show_path(s.names[k]), "it was", "it") }
+            if told[i] || is_null_only(own[c]) { continue }
+            if !holds(fields[i], own[c]) { fail changed(base.show_path(s.names[k]), "it was", "it") }
+            to[i] = c
+        }
+        s.to.push(move to)
+    }
+    s.united = move fields
+}
+
+/// What a union's files have to be made into for the lanes that are read of them. `of` has for each file how it gives each lane, or nothing
+/// if it has them all with their types, and is empty if every file does. `types` are the union's, `zeros` and `blanks` make up the lanes
+/// that a file lacks.
+struct Fit { of: Vec<Vec<Take>>, types: Vec<base.Type>, zeros: Vec<u64>, blanks: Vec<base.View>, heap: Vec<u8>, codes: Vec<u32> }
+/// The number of a lane among those of a file, or `DEAD`, and the type that the file has it in.
+@derive(Copy)
+struct Take { at: u64, from: base.Type }
+
+fn Fit.none() -> Fit { Fit { of: [], types: [], zeros: [], blanks: [], heap: [], codes: [] } }
+
+/// Looks at which of `columns` each file lacks or has in another type.
+@inline(never)
+fn Fit.over(s: Files, columns: [u64]) -> Fit {
+    let types: Vec<base.Type> = [s.united[c].ty for c in columns]
+    let of: Vec<Vec<Take>> = []
+    let some = false
+    for k in 0..s.names.len() {
+        let own = s.fields(k)
+        let takes: Vec<Take> = []
+        let as_is = true
+        let n: u64 = 0
+        for j in 0..columns.len() {
+            let c = s.to[k][columns[j]]
+            if c == DEAD {
+                takes.push(Take { at: DEAD, from: types[j] })
+                as_is = false
+                continue
+            }
+            takes.push(Take { at: n, from: own[c].ty })
+            as_is = as_is && own[c].ty == types[j]
+            n += 1
+        }
+        if as_is { takes.clear() } else { some = true }
+        of.push(move takes)
+    }
+    if !some { return Fit.none() }
+    Fit { of: move of, types: move types, zeros: Vec.filled(base.ROOM, 0), blanks: Vec.filled(base.ROOM, base.NO_VIEW), heap: [], codes: [] }
+}
+
+/// Whether file `k` gives its lanes as they are.
+@inline(always)
+fn Fit.plain(x: Fit, k: u64) -> bool { x.of.len() == 0 || x.of[k].len() == 0 }
+
+/// So many nulls, without a dictionary: whoever remembers something by a dictionary's number has nothing to mix up.
+fn Fit.nothing(x: Fit, lane: u64, rows: u64) -> base.Lane from { x } {
+    let ty = x.types[lane]
+    let text = ty.kind() is .Text
+    let held: base.Held = if ty is .Boolean { .Bits } else if text { .Views } else { .Words }
+    let words: u64 = if ty is .Boolean { base.words(rows) } else if text { 0 } else { rows }
+    base.Lane {
+        ty, rows, kept: rows, held, sel: x.zeros.view_of()[0..0], valid: x.zeros.view_of()[0..base.words(rows)], width: 0, bytes: []
+        words: x.zeros.view_of()[0..words], views: x.blanks.view_of()[0..if text { rows } else { 0 }], heap: x.heap, codes: x.codes.view_of(), dict: 0
+    }
+}
+
+/// A worker's buffers for a lane that some file has in another type: values in the union's type, or those of the dictionary `dict`.
+struct Widened { dict: u64, words: Vec<u64>, r: base.Register }
+fn Widened.new() -> Widened { Widened { dict: 0, words: [], r: base.Register.new() } }
+
+/// Whether the values have to change. Integers of all widths are the same in flight, and so are floats.
+fn to_float(from: base.Type, to: base.Type) -> bool { to.kind() is .Float && !(from.kind() is .Float) }
+
+/// The same numbers that `concat` makes of them.
+@inline(never)
+fn floats(signed: bool, mut words: [u64]) {
+    if signed { for i in 0..words.len() { words[i] = words[i].to_i64().to_f64().to_bits() } }
+    else { for i in 0..words.len() { words[i] = words[i].to_f64().to_bits() } }
+}
+
+/// Makes what `widened` can't get out of the lane as the file holds it: dense values for bytes at rest, and floats for integers.
+@inline(never)
+fn widen_lane(l: base.Lane, to: base.Type, mut w: Widened) {
+    let convert = to_float(l.ty, to)
+    let signed = l.ty.kind() is .Int
+    match l.held {
+        .Codes => if convert && w.dict != l.dict {
+            w.words = l.words.to_vec()
+            floats(signed, mut w.words.view_of_mut())
+            w.dict = l.dict
+        },
+        .Plain => {
+            l.load(mut w.r)
+            if convert { floats(signed, mut w.r.words.slice_mut(0, l.rows)) }
+        },
+        _ => if convert {
+            l.load(mut w.r)
+            floats(signed, mut w.r.words.slice_mut(0, l.rows))
+        },
+    }
+}
+/// Which column is in which type in which file, for `schema_diff`: the union, then each file, each as a name and a schema. A column of the
+/// union that no type holds is an `Other` without a note, and so shows as nothing. A column of CSV files of whose values a sample has seen
+/// none is `Null` in that file.
+@inline(never)
+fn differences(f: File, sources: [base.Source]) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let s = Files.heads(f, sources)?
+    let _ = s.unite(f)?
+    let out = std.bytes.Bytes.new()
+    section(mut out, "", s.united)
+    for k in 0..s.names.len() { section(mut out, base.show_path(s.names[k]), if s.csv.len() > 0 { s.csv[k].seen() } else { s.parquet[k].fields() }) }
+    std.bytes.Bytes.into_vec(move out)
+}
+fn section(mut out: std.bytes.Bytes, name: str, fields: [base.Field]) {
+    let schema = (Schema { grouped: false, fields: fields.to_vec() }).encode()
+    out.push_u32_le(name.len().to_u32())
+    out.push_str(name)
+    out.push_u32_le(schema.len().to_u32())
+    out.push_bytes(schema)
+}

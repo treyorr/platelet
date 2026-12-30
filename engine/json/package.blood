@@ -1,0 +1,2 @@
+/// Reads JSON and NDJSON files. The namespace isn't `json`, since that could be taken for Blood's own.
+Package { name: "platelet.json", deps: [Dep { name: "base" }] }

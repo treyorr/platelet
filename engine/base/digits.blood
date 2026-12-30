@@ -1,0 +1,48 @@
+/// Whole numbers from their digits, eight at a time, as the text formats read them.
+namespace base
+
+/// The text isn't a value of the type.
+@derive(Copy)
+pub struct Unfit {}
+
+/// Eight ASCII digits, the first in the lowest byte.
+@inline(always)
+@overflow(wrap)
+pub fn eight(w: u64) -> u64 {
+    let v = w - 0x3030303030303030
+    v = v * 10 + (v >> 8)
+    ((v & 0x000000FF000000FF) * 0x000F424000000064 + ((v >> 16) & 0x000000FF000000FF) * 0x0000271000000001) >> 32
+}
+@inline(always)
+@overflow(wrap)
+pub fn all_digits(w: u64) -> bool { ((w & 0xF0F0F0F0F0F0F0F0) | (((w + 0x0606060606060606) & 0xF0F0F0F0F0F0F0F0) >> 4)) == 0x3333333333333333 }
+
+/// The whole number in `d[from..to]`, which has digits only.
+@inline(always)
+@overflow(wrap)
+pub fn natural(d: [u8], from: u64, to: u64) -> u64 fails { Unfit } {
+    let n = to - from
+    if n - 1 < 8 && from + 8 <= d.len() {
+        // Filled up with zeros in front, so that up to 8 digits take one path.
+        let w = std.bytes.load_u64_le(d, from)
+        if n < 8 { w = (w << (64 - n * 8)) | (0x3030303030303030u64 >> (n * 8)) }
+        if !all_digits(w) { fail Unfit {} }
+        return eight(w)
+    }
+    long_natural(d, from, to)?
+}
+@inline(never)
+pub fn long_natural(d: [u8], from: u64, to: u64) -> u64 fails { Unfit } {
+    if from == to { fail Unfit {} }
+    let x: u64 = 0
+    let p = from
+    while p < to {
+        let b = d[p]
+        if b < '0' || b > '9' { fail Unfit {} }
+        let digit = (b - '0').to_u64()
+        if x > 1844674407370955161 || (x == 1844674407370955161 && digit > 5) { fail Unfit {} }
+        x = x * 10 + digit
+        p += 1
+    }
+    x
+}

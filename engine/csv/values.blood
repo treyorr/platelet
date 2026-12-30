@@ -31,59 +31,13 @@ fn Format.is_null(how: Format, b: [u8]) -> bool {
     false
 }
 
-/// The text isn't a value of the type.
-@derive(Copy)
-struct Unfit {}
-
-/// Eight ASCII digits, the first in the lowest byte.
-@inline(always)
-@overflow(wrap)
-fn eight(w: u64) -> u64 {
-    let v = w - 0x3030303030303030
-    v = v * 10 + (v >> 8)
-    ((v & 0x000000FF000000FF) * 0x000F424000000064 + ((v >> 16) & 0x000000FF000000FF) * 0x0000271000000001) >> 32
-}
-@inline(always)
-@overflow(wrap)
-fn all_digits(w: u64) -> bool { ((w & 0xF0F0F0F0F0F0F0F0) | (((w + 0x0606060606060606) & 0xF0F0F0F0F0F0F0F0) >> 4)) == 0x3333333333333333 }
-
 /// Whether zeros lead, as in the postcode 01234, which as a number would lose them.
 @inline(always)
 @overflow(wrap)
 fn padded(b: [u8], from: u64) -> bool { b[from] == '0' && from + 1 < b.len() && b[from + 1] >= '0' && b[from + 1] <= '9' }
 
-/// The whole number in `d[from..to]`, which has digits only.
-@inline(always)
-@overflow(wrap)
-fn natural(d: [u8], from: u64, to: u64) -> u64 fails { Unfit } {
-    let n = to - from
-    if n - 1 < 8 && from + 8 <= d.len() {
-        // Filled up with zeros in front, so that up to 8 digits take one path.
-        let w = std.bytes.load_u64_le(d, from)
-        if n < 8 { w = (w << (64 - n * 8)) | (0x3030303030303030u64 >> (n * 8)) }
-        if !all_digits(w) { fail Unfit {} }
-        return eight(w)
-    }
-    long_natural(d, from, to)?
-}
-@inline(never)
-fn long_natural(d: [u8], from: u64, to: u64) -> u64 fails { Unfit } {
-    if from == to { fail Unfit {} }
-    let x: u64 = 0
-    let p = from
-    while p < to {
-        let b = d[p]
-        if b < '0' || b > '9' { fail Unfit {} }
-        let digit = (b - '0').to_u64()
-        if x > 1844674407370955161 || (x == 1844674407370955161 && digit > 5) { fail Unfit {} }
-        x = x * 10 + digit
-        p += 1
-    }
-    x
-}
-
 /// Reads values of one type, in flight.
-trait Reads { fn read(r: Self, d: [u8], from: u64, to: u64) -> u64 fails { Unfit }; }
+trait Reads { fn read(r: Self, d: [u8], from: u64, to: u64) -> u64 fails { base.Unfit }; }
 @derive(Copy) struct Ints {}
 @derive(Copy) struct UInts {}
 @derive(Copy) struct Floats {}
@@ -98,56 +52,56 @@ fn number_from(d: [u8], from: u64, to: u64) -> u64 {
     if p + 1 < to && d[p] == '+' && d[p + 1] != '-' { p + 1 } else { p }
 }
 /// Refuses what `padded` finds in a whole number.
-fn check_padding(d: [u8], from: u64, to: u64) fails { Unfit } {
+fn check_padding(d: [u8], from: u64, to: u64) fails { base.Unfit } {
     let b = d[from..to]
     let p: u64 = if b.len() > 0 && b[0] == '-' { 1 } else { 0 }
-    if p < b.len() && padded(b, p) && digits_from(b, p) == b.len() { fail Unfit {} }
+    if p < b.len() && padded(b, p) && digits_from(b, p) == b.len() { fail base.Unfit {} }
 }
 
 impl Reads for Ints {
     @inline(always)
     @overflow(wrap)
-    fn read(r: Ints, d: [u8], from: u64, to: u64) -> u64 fails { Unfit } {
-        if to - from <= 8 && (d[from] - '1' < 9 || to - from == 1) { return natural(d, from, to) catch { _ => any_int(d, from, to)? } }
+    fn read(r: Ints, d: [u8], from: u64, to: u64) -> u64 fails { base.Unfit } {
+        if to - from <= 8 && (d[from] - '1' < 9 || to - from == 1) { return base.natural(d, from, to) catch { _ => any_int(d, from, to)? } }
         any_int(d, from, to)?
     }
 }
 @inline(never)
-fn any_int(d: [u8], from: u64, to: u64) -> u64 fails { Unfit } {
+fn any_int(d: [u8], from: u64, to: u64) -> u64 fails { base.Unfit } {
     let p = number_from(d, from, to)
     check_padding(d, p, to)?
-    (std.num.parse_i64_bytes(d[p..to]) catch { _ => fail Unfit {} }).to_u64()
+    (std.num.parse_i64_bytes(d[p..to]) catch { _ => fail base.Unfit {} }).to_u64()
 }
 impl Reads for UInts {
     @inline(always)
-    fn read(r: UInts, d: [u8], from: u64, to: u64) -> u64 fails { Unfit } {
+    fn read(r: UInts, d: [u8], from: u64, to: u64) -> u64 fails { base.Unfit } {
         let p = number_from(d, from, to)
         check_padding(d, p, to)?
-        natural(d, p, to)?
+        base.natural(d, p, to)?
     }
 }
 impl Reads for Floats {
     @inline(always)
     @overflow(wrap)
-    fn read(r: Floats, d: [u8], from: u64, to: u64) -> u64 fails { Unfit } {
+    fn read(r: Floats, d: [u8], from: u64, to: u64) -> u64 fails { base.Unfit } {
         // What begins like this has no zeros that `check_padding` refuses.
         if d[from] - '1' < 9 || (d[from] == '0' && d[from + 1] == '.') { return (std.num.parse_f64_bytes(d[from..to]) catch { _ => return any_float(d, from, to)? }).to_bits() }
         any_float(d, from, to)?
     }
 }
 @inline(never)
-fn any_float(d: [u8], from: u64, to: u64) -> u64 fails { Unfit } {
+fn any_float(d: [u8], from: u64, to: u64) -> u64 fails { base.Unfit } {
     let p = number_from(d, from, to)
     check_padding(d, p, to)?
-    (std.num.parse_f64_bytes(d[p..to]) catch { _ => fail Unfit {} }).to_bits()
+    (std.num.parse_f64_bytes(d[p..to]) catch { _ => fail base.Unfit {} }).to_bits()
 }
 impl Reads for Bools {
     @inline(always)
-    fn read(r: Bools, d: [u8], from: u64, to: u64) -> u64 fails { Unfit } {
+    fn read(r: Bools, d: [u8], from: u64, to: u64) -> u64 fails { base.Unfit } {
         let b = d[from..to]
         if b.len() == 4 && lower(b, 0) == 0x65757274 { return 1 }
         if b.len() == 5 && lower(b, 0) == 0x736c6166 && (b[4] | 32) == 'e' { return 0 }
-        fail Unfit {}
+        fail base.Unfit {}
     }
 }
 /// Four letters in lower case.
@@ -156,34 +110,34 @@ fn lower(b: [u8], at: u64) -> u32 { std.bytes.load_u32_le(b, at) | 0x20202020 }
 
 impl Reads for Others {
     @overflow(wrap)
-    fn read(r: Others, d: [u8], from: u64, to: u64) -> u64 fails { Unfit } {
+    fn read(r: Others, d: [u8], from: u64, to: u64) -> u64 fails { base.Unfit } {
         match r.ty {
             .Int8 | .Int16 | .Int32 => {
                 let x = any_int(d, from, to)?
                 let half = 1u64 << (r.ty.width() * 8 - 1)
-                if x + half >= half * 2 { fail Unfit {} }
+                if x + half >= half * 2 { fail base.Unfit {} }
                 x
             },
             .UInt8 | .UInt16 | .UInt32 => {
                 let x = Reads.read<UInts>(UInts {}, d, from, to)?
-                if (x >> (r.ty.width() * 8)) != 0 { fail Unfit {} }
+                if (x >> (r.ty.width() * 8)) != 0 { fail base.Unfit {} }
                 x
             },
             // Parsed as what it is, since going through Float64 would round twice.
             .Float32 => {
                 let p = number_from(d, from, to)
                 check_padding(d, p, to)?
-                (std.num.parse_f32_bytes(d[p..to]) catch { _ => fail Unfit {} }).to_f64().to_bits()
+                (std.num.parse_f32_bytes(d[p..to]) catch { _ => fail base.Unfit {} }).to_f64().to_bits()
             },
             .Date => {
-                let .Some(day) = base.iso_date(d[from..to]) else { fail Unfit {} }
-                if day > std.i32.MAX.to_i64() || day < std.i32.MIN.to_i64() { fail Unfit {} }
+                let .Some(day) = base.iso_date(d[from..to]) else { fail base.Unfit {} }
+                if day > std.i32.MAX.to_i64() || day < std.i32.MIN.to_i64() { fail base.Unfit {} }
                 day.to_u64()
             },
             // A time in UTC has to say its offset, and one without a zone must not have one: neither is guessed.
             _ => {
-                let .Some(m) = base.iso_time(d[from..to]) else { fail Unfit {} }
-                if m.zoned != r.utc { fail Unfit {} }
+                let .Some(m) = base.iso_time(d[from..to]) else { fail base.Unfit {} }
+                if m.zoned != r.utc { fail base.Unfit {} }
                 (m.us - m.offset).to_u64()
             },
         }

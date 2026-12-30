@@ -1,0 +1,69 @@
+/// The types of columns, from what their values look like.
+namespace platelet.json
+
+/// What values of a column looked like, as bits.
+const TEXT: u64 = 1
+const BOOL: u64 = 2
+const INT: u64 = 4       // fits Int64
+const NEG: u64 = 8       // and is negative
+const BIG: u64 = 16      // fits only UInt64
+const HUGE: u64 = 32
+const FLOAT: u64 = 64
+const NESTED: u64 = 128
+
+/// What the value in `d[from..to]` looks like, or nothing for text that JSON doesn't have. Strings and nested values are
+/// checked when they are read.
+fn looks(d: [u8], from: u64, to: u64) -> Option<u64> {
+    let c = d[from]
+    if c == '"' { return .Some(TEXT) }
+    if c == '{' || c == '[' { return .Some(NESTED) }
+    if c == 't' || c == 'f' { return if boolean(d, from, to) == 2 { .None } else { .Some(BOOL) } }
+    if c == 'n' { return if is_null(d, from, to) { .Some(0) } else { .None } }
+    let (end, fraction) = number(d, from)
+    if end != to { return .None }
+    if fraction { return .Some(FLOAT) }
+    let negative = c == '-'
+    let .Ok(x) = try base.natural(d, if negative { from + 1 } else { from }, to) else { return .Some(HUGE) }
+    let most = std.i64.MAX.to_u64()
+    if negative { return .Some(if x == 0 { INT } else if x - 1 > most { HUGE } else { INT | NEG }) }
+    .Some(if x > most { BIG } else { INT })
+}
+
+/// The narrowest type that holds all values seen.
+fn type_for(seen: u64) -> base.Type {
+    if seen == 0 || (seen & (TEXT | NESTED)) != 0 { return .String }
+    if (seen & BOOL) != 0 { return if seen == BOOL { .Boolean } else { .String } }
+    if (seen & FLOAT) != 0 { return .Float64 }
+    if (seen & (BIG | HUGE)) == 0 { return .Int64 }
+    if (seen & (HUGE | NEG)) == 0 { .UInt64 } else { .String }
+}
+
+/// What the rows that were walked have shown, by the number of the key.
+struct Learn {
+    kinds: Vec<u64>
+    last: Vec<u64>      // the number of the last row that had each, since only the first one in a row counts
+    before: u64         // the rows before those of this walk
+    bad: u64            // where the first value is that JSON doesn't have, or `NONE`
+    bad_to: u64
+    bad_key: u64
+}
+fn Learn.new() -> Learn { Learn { kinds: [], last: [], before: 0, bad: NONE, bad_to: 0, bad_key: 0 } }
+impl Takes for Learn {
+    fn take(mut t: Learn, d: [u8], key: u64, row: u64, from: u64, to: u64) {
+        while t.kinds.len() <= key {
+            t.kinds.push(0)
+            t.last.push(0)
+        }
+        let serial = t.before + row + 1
+        if t.last[key] == serial { return }
+        t.last[key] = serial
+        match looks(d, from, to) {
+            .Some(k) => t.kinds[key] |= k,
+            .None => if t.bad == NONE {
+                t.bad = from
+                t.bad_to = to
+                t.bad_key = key
+            },
+        }
+    }
+}

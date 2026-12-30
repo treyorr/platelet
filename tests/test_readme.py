@@ -13,7 +13,7 @@ from harness import import_platelet
 
 ROOT = Path(__file__).parent.parent
 # and how many outputs each shows
-PAGES = {"README.md": 1, "docs/api.md": 2, "docs/start.md": 12, "docs/contracts.md": 9, "docs/lambda.md": 0, "docs/databases.md": 7, "docs/agents.md": 3, "docs/interop.md": 4}
+PAGES = {"README.md": 1, "docs/api.md": 2, "docs/start.md": 14, "docs/contracts.md": 9, "docs/lambda.md": 0, "docs/databases.md": 7, "docs/agents.md": 3, "docs/interop.md": 4}
 # A block after such a comment needs something that the tests don't have.
 NOT_RUN = r"<!-- not run\b[^>]*-->\n```python\n.*?```"
 

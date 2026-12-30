@@ -47,7 +47,7 @@ fn digits_from(b: [u8], from: u64) -> u64 {
 /// Which of the integer types a whole number needs.
 fn size_of(b: [u8]) -> u64 {
     if b[0] == '-' { return try { let _ = std.num.parse_i64_bytes(b)?; INT | NEG } catch { std.Malformed { .. } => HUGE, std.Overflow {} => HUGE } }
-    let .Ok(x) = try natural(b, 0, b.len()) else { return HUGE }
+    let .Ok(x) = try base.natural(b, 0, b.len()) else { return HUGE }
     if x > std.i64.MAX.to_u64() { BIG } else { INT }
 }
 
