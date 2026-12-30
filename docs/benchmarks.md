@@ -170,6 +170,32 @@ Packed multi-key Front keeps fewer ties when only the first rows of a sort are a
 |---|--:|--:|--:|--:|--:|--:|
 | `to_numpy()`, 10 million rows of 4 floats | 8 ms | 39 ms | 7 ms | 901 MiB | 952 MiB | 952 MiB |
 
+## JSON, and files whose columns differ
+
+Three million events with eight columns: 464 MB as NDJSON. The JSON array has the first million of them (154 MB), and the NDJSON file with nested columns has the same million (250 MB). The sets of 200 files hold all
+three million, a third of the files without one column and a third with integers where the others have floats. Medians of 25 warm runs, five in each of five fresh processes, on the machine above, against Polars 2.2.0 with its streaming engine
+and DuckDB 2.0.1.
+
+| | Polars | DuckDB | Platelet | vs. Polars | vs. DuckDB | Polars, peak | DuckDB, peak | Platelet, peak |
+|---|--:|--:|--:|--:|--:|--:|--:|--:|
+| NDJSON: filter, group by a string | 162.2 ms | 89.5 ms | 46.6 ms | 3.48x | 1.92x | 654 MiB | 306 MiB | 69 MiB |
+| … all columns, collected | 185.7 ms | 121.9 ms | 65.2 ms | 2.85x | 1.87x | 1,281 MiB | 687 MiB | 492 MiB |
+| … filter for few rows | 176.9 ms | 89.6 ms | 38.3 ms | 4.62x | 2.34x | 670 MiB | 298 MiB | 68 MiB |
+| … group by, beside nested columns that it doesn't read | 91.1 ms | 48.6 ms | 22.9 ms | 3.98x | 2.12x | 454 MiB | 305 MiB | 68 MiB |
+| JSON array: filter, group by a string | 445.3 ms | 227.6 ms | 18.9 ms | 23.55x | 12.04x | 1,816 MiB | 116 MiB | 71 MiB |
+| … all columns, collected | 439.0 ms | 280.6 ms | 25.4 ms | 17.26x | 11.03x | 1,780 MiB | 242 MiB | 222 MiB |
+| 200 NDJSON files that differ, group by | 160.7 ms | 93.0 ms | 59.7 ms | 2.69x | 1.56x | 979 MiB | 163 MiB | 82 MiB |
+| 200 Parquet files that differ, group by | 30.5 ms | 20.7 ms | 10.6 ms | 2.88x | 1.96x | 322 MiB | 128 MiB | 49 MiB |
+| 200 CSV files that differ, group by | 72.3 ms | 1,995.6 ms | 30.6 ms | 2.36x | 65.27x | 886 MiB | 633 MiB | 64 MiB |
+| 200 Parquet files that are alike, group by | 14.7 ms | 17.0 ms | 11.6 ms | 1.26x | 1.46x | 142 MiB | 129 MiB | 50 MiB |
+
+- The arrays are where the lead is largest, because the others read an array on one thread. Polars' `read_json` isn't lazy either, and reads all columns.
+- Polars reads files that differ through `concat(.., how="diagonal_relaxed")` of a scan for each file, as a single scan has no setting for a column whose type differs. DuckDB has `union_by_name`.
+- DuckDB is told the columns and types of the JSON files, so that it has nothing to infer. With CSV files that isn't possible when they differ, and it looks at each of the 200 files on its own first.
+- Nested values are text in Platelet, and structs and lists in the other two. The query beside nested columns doesn't read them, so nobody makes any.
+- It is generated data with one order of keys. Objects whose keys come in ever new orders take longer.
+- Queries on Parquet and CSV files whose columns are alike take as long as in 0.6.0: 0.99 times in the geometric mean of the file queries at the top, and 1.00 in that of the 22 at the small size.
+
 ## Writing files
 
 Six million sales rows with 16 columns, the largest table of the small size above, read from Parquet and written by `sink_parquet` or `sink_csv` as it is, or after a filter, a join or a group-by. The
@@ -321,6 +347,12 @@ python bench/others.py --sf 10 --libraries pandas --rounds 1 --runs 3
 
 These run the same queries on DuckDB and pandas, and stop a process at 8 GB. The numbers above are from [bench/others-sf1.json](../bench/others-sf1.json) and
 [bench/others-sf10.json](../bench/others-sf10.json).
+
+```
+python bench/readers.py --rounds 5 --runs 5
+```
+
+This one reads [JSON, and files whose columns differ](#json-and-files-whose-columns-differ). It writes 1.5 GB of files the first time. The numbers above are from [bench/readers.json](../bench/readers.json).
 
 ```
 python bench/tasks.py

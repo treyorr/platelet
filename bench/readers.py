@@ -2,7 +2,7 @@
 
     lockf -k .cache/bench.lock .venv/bin/python bench/readers.py [--rounds N] [--runs N] [--only "ndjson: group by;.."] [--json OUT]
 
-The files are generated once, about 1.3 GB. Each library gets a fresh process per query and round, in turns, and the first run of a process isn't counted, so
+The files are generated once, about 1.5 GB. Each library gets a fresh process per query and round, in turns, and the first run of a process isn't counted, so
 the files come from the cache of the system. Memory is the most that the process ever held. Before a query is timed, all results are compared.
 
 Every library gets the spelling that suits it best. Polars and DuckDB are told that the times in the JSON files are text, as platelet reads them, which spares DuckDB the
