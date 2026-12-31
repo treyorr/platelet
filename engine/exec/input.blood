@@ -149,7 +149,7 @@ fn Cursor.file_lane(c: Cursor, s: Files, opened: [parquet.Opened], i: u64) -> ba
 struct File { kind: Kind, names: Vec<Named>, union: bool, diff: bool, folders: Vec<str>, schema: Vec<u8>, csv: platelet.csv.Options, json: platelet.json.Options, overrides: Vec<base.Field>, judged: Vec<base.Field>, mark: str, frame: Option<u64>, paths: Vec<Paths> }
 /// A file by its path, or by the handle of a frame whose only column has its bytes. Then `path` is what errors call it.
 struct Named { path: Vec<u8>, held: Option<u64> }
-fn File.none() -> File { File { kind: .Nothing, names: [], union: false, diff: false, folders: [], schema: [], csv: platelet.csv.Options { separator: ",", has_header: true, nulls: [] }, json: platelet.json.Options { array: false, infer: .None }, overrides: [], judged: [], mark: "", frame: .None, paths: [] } }
+fn File.none() -> File { File { kind: .Nothing, names: [], union: false, diff: false, folders: [], schema: [], csv: platelet.csv.Options { separator: ",", quote: "\"", has_header: true, skip_rows: 0, decimal_comma: false, cut: false, nulls: [] }, json: platelet.json.Options { array: false, infer: .None }, overrides: [], judged: [], mark: "", frame: .None, paths: [] } }
 fn File.shown(f: File) -> str {
     let first = base.show_path(f.names[0].path)
     if f.names.len() == 1 { first } else { "$first and ${f.names.len() - 1} more" }
@@ -162,6 +162,13 @@ fn file_of(n: Node) -> File fails { base.Error } {
         match args[i] {
             .Value(.Bytes(path)) => f.names.push(Named { path: path.clone(), held: .None }),
             .Value(.Int(h)) => f.names.push(Named { path: std.bytes.of_str(if args.len() == 1 { "the file in memory" } else { "file ${i + 1} (in memory)" }), held: .Some(h.to_u64()) }),
+            // A file that was read and decoded, which keeps its name.
+            .Call { name: of, args: pair, .. } => {
+                if of != "named" || pair.len() != 2 { fail garbled() }
+                let .Value(.Int(h)) = pair[0] else { fail garbled() }
+                let .Value(.Bytes(path)) = pair[1] else { fail garbled() }
+                f.names.push(Named { path: path.clone(), held: .Some(h.to_u64()) })
+            },
             _ => fail garbled(),
         }
     }
@@ -169,7 +176,7 @@ fn file_of(n: Node) -> File fails { base.Error } {
     match name {
         "scan_parquet" => f.kind = .Parquet,
         "scan_csv" => {
-            if options.len() < 5 { fail garbled() }
+            if options.len() < 9 { fail garbled() }
             let .Text(separator) = options[0] else { fail garbled() }
             let .Bool(has_header) = options[1] else { fail garbled() }
             let .Bytes(types) = options[2] else { fail garbled() }
@@ -181,8 +188,12 @@ fn file_of(n: Node) -> File fails { base.Error } {
             let .Text(mark) = options[4] else { fail garbled() }
             f.mark = mark.clone()
             f.kind = .Csv
-            f.csv = platelet.csv.Options { separator: separator.clone(), has_header, nulls: [] }
-            rest = 5
+            let .Text(quote) = options[5] else { fail garbled() }
+            let .Int(skip_rows) = options[6] else { fail garbled() }
+            let .Bool(decimal_comma) = options[7] else { fail garbled() }
+            let .Bool(cut) = options[8] else { fail garbled() }
+            f.csv = platelet.csv.Options { separator: separator.clone(), quote: quote.clone(), has_header, skip_rows: skip_rows.to_u64(), decimal_comma, cut, nulls: [] }
+            rest = 9
         },
         "scan_ndjson" | "scan_json" => {
             if options.len() < 2 { fail garbled() }

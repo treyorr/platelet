@@ -51,6 +51,14 @@ fn size_of(b: [u8]) -> u64 {
     if x > std.i64.MAX.to_u64() { BIG } else { INT }
 }
 
+/// What a value looks like in a file with decimal commas, where a number has no dot.
+fn looks_comma(b: [u8]) -> u64 {
+    let text = dotted(b, 0, b.len()) catch { base.Unfit {} => return TEXT }
+    let kind = looks(text)
+    // Only a fraction has a comma.
+    if kind != FLOAT && has(b, ',') { TEXT } else { kind }
+}
+
 /// The narrowest type that holds all values seen. Polars has Int128 for the numbers beyond 64 bits; we keep their text.
 fn type_for(seen: u64) -> base.Type {
     let whole = INT | NEG | BIG | HUGE
@@ -70,16 +78,17 @@ fn look(d: [u8], from: u64, to: u64, how: Format, width: Option<u64>) -> Option<
     let s = Seen { kinds: Vec.filled(width ?? 0, 0), rows: 0, next: from, lines: false }
     let at: Vec<u64> = []
     while s.rows < ROWS && s.next < to {
-        let .Some(next) = row_at(d, s.next, to, how.sep, mut at) else { break }
+        let .Some(next) = row_at(d, s.next, to, how.sep, how.quote, mut at) else { break }
         let n = at.len() - 1
+        if how.cut && width.is_some() { n = std.num.min(n, s.kinds.len()) }
         if width.is_none() && n > s.kinds.len() { Vec.append_move(mut s.kinds, Vec.filled(n - s.kinds.len(), 0u64)) }
         if n > s.kinds.len() { return .None }
         for k in 0..n {
-            if !sound(d, at[k], at[k + 1] - 1, how.sep) { return .None }
+            if !sound(d, at[k], at[k + 1] - 1, how.sep, how.quote) { return .None }
             let v = value(d, at[k], at[k + 1], how, true)
             if v.null { continue }
             if v.quoted { for p in v.from..v.to { s.lines = s.lines || d[p] == '\n' } }
-            s.kinds[k] |= if v.from == v.to { TEXT } else { looks(d[v.from..v.to]) }
+            s.kinds[k] |= if v.from == v.to { TEXT } else if how.comma { looks_comma(d[v.from..v.to]) } else { looks(d[v.from..v.to]) }
         }
         s.next = next
         s.rows += 1

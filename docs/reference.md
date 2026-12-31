@@ -23,6 +23,11 @@ pl.scan_csv(
     has_header: bool = True,
     null_values: str | Iterable[str] | None = None,
     schema_overrides: Mapping[str, DataType] | None = None,
+    quote_char: str | None = '"',
+    skip_rows: int = 0,
+    decimal_comma: bool = False,
+    truncate_ragged_lines: bool = False,
+    encoding: str = 'utf8',
     union_by_name: bool = False,
 ) -> DataFrame
 ```
@@ -31,6 +36,14 @@ A frame over CSV files. Only samples are read, to infer the types, until the que
 
 `schema_overrides` gives columns types that aren't to be inferred: `{"zip": pl.String, "price": pl.Float64}`. All types but `Duration` can be
 read, dates and times as `write_csv` writes them: `2024-01-02` and `2024-01-02 03:04:05.000000`. A value that isn't of its column's type is a `ParseError`.
+
+For files that are written differently: `quote_char` is another ASCII character that goes around values, or None if quotes are text like any other,
+as in `5" pipe`. `skip_rows` leaves out that many lines at the start, such as the title of a report, before the header. `decimal_comma` reads `1,5`
+as a number. `truncate_ragged_lines` drops the fields of a row beyond the columns, which are an error otherwise.
+
+`encoding` is `"utf8"`, `"utf8-lossy"`, which reads bad bytes as `U+FFFD`, or any text encoding of Python, such as `"cp1252"` for files from Excel
+on Windows or `"utf-16"`. But for `"utf8"`, each file is read and decoded as a whole when it is scanned, and held in memory. Compressed files
+aren't read: pass an open one, `scan_csv(gzip.open(path))`.
 
 Many files must have the same columns, unless `union_by_name` is given: a column that some file has and others don't is null in those. Without a header,
 the columns go by their places.
@@ -125,8 +138,7 @@ that it would refuse), `count` of files, and their names in `files`. Without a d
 doesn't count. Columns of folders such as `year=2026` are not looked at.
 
 `source` is as for `scan_parquet`. `format` is `"parquet"`, `"csv"`, `"ndjson"` or `"json"`, told by the endings `.parquet`, `.csv`, `.ndjson` or
-`.jsonl`, and `.json` if not given; a folder is Parquet. `options` are those of the format's scan: `separator`, `has_header`, `null_values` and
-`schema_overrides` for CSV, `schema_overrides` and `infer_schema_length` for JSON. CSV and JSON types are those that samples of each file show,
+`.jsonl`, and `.json` if not given; a folder is Parquet. `options` are those of the format's scan: all but `union_by_name` of `scan_csv`, `schema_overrides` and `infer_schema_length` for JSON. CSV and JSON types are those that samples of each file show,
 and `Null` where all values of a sample are empty or null.
 
 ## Frames

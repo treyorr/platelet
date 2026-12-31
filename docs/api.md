@@ -15,7 +15,7 @@ read one after another as if they were one, a piece at a time. They need the sam
 there, and numbers of several types get one that holds them. `schema_diff` lists what differs between files. JSON files are always read that way.
 
 `scan_csv` infers the types from samples of the files. `schema_overrides={"zip": pl.String, "price": pl.Float64}` gives some columns their types instead, and then a value that
-isn't of the type is a `ParseError` with its file, row and column. A contract right on that scan re-reads declared columns by the contract and undeclared columns as text, whatever `schema_overrides` says. Every type but `Duration` can be read. A date is `2024-01-02`; a time is `2024-01-02 03:04:05.000000`, with a space
+isn't of the type is a `ParseError` with its file, row and column. `separator`, `quote_char`, `skip_rows`, `decimal_comma`, `truncate_ragged_lines` and `encoding` read [files that are written differently](start.md#messy-csv-files). A contract right on that scan re-reads declared columns by the contract and undeclared columns as text, whatever `schema_overrides` says. Every type but `Duration` can be read. A date is `2024-01-02`; a time is `2024-01-02 03:04:05.000000`, with a space
 or a `T`, and may stop after the minutes or be the date alone. In a `Datetime` in UTC it ends in `Z` or an offset such as `+00:00`, and in one without a zone it doesn't.
 
 `scan_ndjson` reads files with a JSON object on each line, and `scan_json` files with one array of objects, or one object. Both infer the columns from samples: 100 rows at least, or `infer_schema_length` rows, and all rows
@@ -122,6 +122,9 @@ Where Platelet gives another answer than Polars 2.2.0, it is on purpose:
 - A plain string is a column only where columns are selected. In `then("big")` it is text.
 - CSV values with leading zeros, such as postcodes, stay text.
 - In CSV, a carriage return after a closing quote must be followed by a newline. Polars reads `"x"\r,y`; Platelet refuses it.
+- A compressed CSV file, UTF-16 without `encoding=`, a header that isn't UTF-8 and lines that end in a carriage return alone are errors that say what to do.
+  Polars decompresses gzip and zstd, and reads the others as garbled tables.
+- With `decimal_comma=True`, a number with a dot is never read, whatever its type is said to be.
 
 [tests/divergences.py](../tests/divergences.py) has the whole list with the reasons.
 
@@ -131,7 +134,7 @@ Data contracts (`Contract`, `check`, `split` and `nullable`) are Platelet's own.
 
 - Windows, Intel Macs and Linux with musl.
 - Lists, structs, `Decimal` and `Categorical`. A Parquet file may have such columns as long as the query doesn't touch them. In JSON, lists and objects are read as text.
-- Writing JSON, and reading compressed JSON or CSV files.
+- Writing JSON, and reading compressed JSON or CSV files by their path. Pass an open file instead, such as `gzip.open(path)`.
 - `filter` of an expression outside an aggregate, and `first()` or `last()` of one.
 - `over()` inside `over()`, and joins on conditions other than equality.
 - Files in cloud storage (fetch the bytes and pass those), and Parquet files with brotli compression (reading works, writing doesn't).

@@ -719,6 +719,26 @@ checked, and a value whose quotes hide a separator or a newline is an error.
 First a batch's fields are found, then the columns that the query needs are parsed, one after the other. Text isn't copied
 but points into the bytes read.
 
+**Other ways to write a CSV file** are named by the caller, with Polars' names, meaning and defaults: `separator`, `quote_char`, `skip_rows`, `decimal_comma`,
+`truncate_ragged_lines` and `encoding`. What the defaults read is what Polars reads with them. The decisions:
+
+- Another quote byte, or none, goes through every place that looks for quotes. Without quotes no unit has to know anything of the others.
+- `skip_rows` counts lines as Polars does: blank ones before the header are passed first, then that many lines, blank or not, though a quoted text may go over
+  several. A quote in a skipped line counts like any other, or the rule that cuts the file wouldn't hold.
+- Only files with `decimal_comma` pay for it: they have parsers of their own. A dot makes a value text, and is an error where the type is given, since there it
+  groups thousands. Polars reads `1.234` as 1.234 in a column of which `schema_overrides` says that it is a float.
+- A row with fields beyond the columns is laid out with one field more, which holds them. Their quotes count, and if they hide a newline, they must be sound:
+  otherwise rows would be lost among dropped fields.
+- UTF-8 is what the engine reads. Another `encoding` is decoded by Python, which has the codecs, when the file is scanned, and the result is held in memory
+  like the bytes of a file that the caller passes. So such a file costs its size in memory, and isn't read again by `collect()`. ASCII needs none of this.
+
+**Not a table.** Some files would be read without an error, as a table of garbage: a compressed file or a zip archive such as an `.xlsx`, UTF-16, a header that
+isn't UTF-8, and lines that end in a carriage return alone, which give one long header and no rows. Each is a `ParseError` that says what the file is and how to
+read it. Compressed files aren't decompressed here, unlike in Polars, because an open file of Python's does it: `scan_csv(gzip.open(path))`.
+
+Left out on purpose: `comment_prefix` and backslash escapes, since a quote in a comment or after a backslash breaks the rule by which a file is cut in units;
+guessing the dialect or the encoding, which is right most of the time and silently wrong otherwise; and dates by inference.
+
 **JSON** (`engine/json`). A pass over 64 bytes at a time finds the brackets, colons, commas and newlines that aren't within strings, and leaves their places in an array (`marks.blood`). A second pass walks these
 places, not the bytes (`walk.blood`): it checks that they form objects, tells the keys, and notes where the value of each column begins and ends. The key that followed the last time is compared first, eight bytes at a time, so
 objects whose keys come in the same order cost one comparison per key and no hash. Then each column that the query reads is parsed by a loop of its own, as in CSV. A nested value is skipped by its brackets, and

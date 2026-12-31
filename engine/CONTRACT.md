@@ -222,7 +222,8 @@ Scan.skip_all(mut s)                                    skips every row group, a
 ## platelet.csv
 
 ```
-struct Options { separator: str, has_header: bool, nulls: Vec<str> }             separator: one byte, no quote or newline
+struct Options { separator: str, quote: str, has_header: bool, skip_rows: u64, decimal_comma: bool, cut: bool, nulls: Vec<str> }
+                                                        separator: one byte, not the quote or a newline; quote: one byte or empty
 struct Scan                                              opaque
 Scan.open(src: base.Source, path: [u8], o: Options) -> Scan needs F, C !        infers the types from samples
 Scan.project(mut s, columns: [u64], valued: [bool])     nothing to skip rows by
@@ -449,10 +450,11 @@ What Python writes and `exec/functions.blood` answers. Arguments are nodes; what
 
 ```
 sources   scan_parquet(files..; union, folders.., schema, told)   frame(; handle)
-          scan_csv(files..; separator, has_header, types, judged, mark, union, null_texts.., schema, told)
+          scan_csv(files..; separator, has_header, types, judged, mark, quote, skip_rows, decimal_comma, cut, union, null_texts.., schema, told)
           scan_ndjson(files..; rows, types, schema)     scan_json the same. rows: how many to look at at least, or null for all
           shared(; place, schema)                       internal, written by shared.blood
-          a file is a path as Bytes, or the handle of a frame of one UInt8 column that has its bytes.
+          a file is a path as Bytes, or the handle of a frame of one UInt8 column that has its bytes. For CSV it may be
+          named(handle, path): bytes that Python read and decoded, which errors call by the path.
           folders: names of the columns that folders tell, for `scan`, which then lets files disagree about them.
           union is true, or left out: the files may differ in their columns. A null in its place asks `scan` how they differ.
           schema is Bytes; told is the handle of a frame with a row for each file, whose columns the scan has too.

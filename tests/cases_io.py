@@ -1,6 +1,8 @@
 """Parquet, CSV and JSON, in and out. Files are written by pyarrow, by Polars, or as literal text."""
 
 import functools
+import gzip
+import lzma
 import operator
 from pathlib import Path
 
@@ -10,7 +12,7 @@ import pyarrow.parquet as pq
 
 from frames import FEW_SHAPES, SHAPES, shaped
 from files import ROOT, text
-from harness import case, error, exactly, retyped
+from harness import Raises, case, error, exactly, retyped
 
 MIN = -(2**63)
 
@@ -209,8 +211,8 @@ error("csv/value of the wrong type", lambda pl, f: pl.scan_csv(text(BAD_ROW)), "
       at="collect", polars="ComputeError")
 error("csv/long row", lambda pl, f: pl.scan_csv(text("a,b\n" + "1,2\n" * 200 + "1,2,3\n")), "ParseError", ".csv", "202",
       at="collect", polars="ComputeError")
-def csv_error(name, content, *says, at="collect", **options):
-    error(f"csv/{name}", lambda pl, f: pl.scan_csv(text(content)), "ParseError", ".csv", *says, at=at, **options)
+def csv_error(name, content, *says, at="collect", read={}, **options):
+    error(f"csv/{name}", lambda pl, f: pl.scan_csv(text(content), **read), "ParseError", ".csv", *says, at=at, **options)
 
 
 ONES = "a,b\n" + "1,x\n" * 200
@@ -257,6 +259,78 @@ error("csv/overrides, a Duration", lambda pl, f: pl.scan_csv(text("a\n1\n"), sch
       polars="ComputeError")
 error("csv/overrides, no such column", lambda pl, f: pl.scan_csv(text("a\n1\n"), schema_overrides={"zz": pl.Int64}), "ColumnNotFoundError", '"zz"',
       diverges="overrides-name-columns")
+
+
+# Other dialects.
+csv("another quote", "a,b\n1,'x''y'\n2,'p\nq'\n3,\"z\"\n4,''\n", quote_char="'")
+csv("another quote in names", "'a','b,c'\n1,2\n", quote_char="'")
+csv("no quotes", 'a,b\n1,5" pipe\n2,"y"\n3,""\n', quote_char=None)
+csv("no quotes in names", '"a",b\n1,2\n', quote_char=None)
+csv("an empty quote is none", 'a,b\n1,5" pipe\n', quote_char="")
+csv("no quotes, null_values", 'a\n"NA"\nNA\n', quote_char=None, null_values="NA")
+csv("a quote as the separator", 'a"b\n1"2\n', separator='"', quote_char=None)
+csv("no quotes, many rows", "a,b\n" + "".join(f'{i},{i % 9}" x\n' for i in range(50_000)), quote_char=None)
+TITLE = "Report\nGenerated today\n\na,b\n1,x\n2,y\n"
+for rows in (3, 4, 5):
+    csv(f"skip_rows of {rows}", TITLE, skip_rows=rows)
+csv("skip_rows over a quoted text of two lines", '"ti\ntle",z\na,b\n1,x\n', skip_rows=1)
+csv("skip_rows, CRLF", "T\r\nU\r\na,b\r\n1,x\r\n", skip_rows=2)
+csv("skip_rows after a byte order mark", b"\xef\xbb\xbfT\na,b\n1,x\n", skip_rows=1)
+csv("skip_rows past blank lines", "\n\nT\na,b\n1,x\n", skip_rows=1)
+csv("skip_rows without a header counts blank lines", "\n\nT\n1,x\n", skip_rows=1, has_header=False)
+csv("skip_rows up to the header", "T\na,b\n", skip_rows=1)
+csv("skip_rows before a blank header", "T\n\n1\n", skip_rows=1)
+for name, content in {"more than there are": "a,b\n1,x\n", "all": "a\nb\n"}.items():
+    csv_error(f"skip_rows of {name}", content, "nothing left", "skip_rows=9", at="call", polars="NoDataError", read={"skip_rows": 9})
+csv_error("a row after skipped ones", "T\nU\na,b\n1,x\n2,y,z\n", "row 5", "truncate_ragged_lines", polars="ComputeError", read={"skip_rows": 2})
+csv("truncated rows", "a,b\n1,x,y,z\n2,y\n3\n", truncate_ragged_lines=True)
+csv("truncated trailing separator", "a,b\n1,x,\n2,y,\n", truncate_ragged_lines=True)
+csv("truncated, a dropped text of two lines", 'a,b\n1,x,"p\nq,r"\n2,y\n', truncate_ragged_lines=True)
+csv("truncated, CRLF", "a,b\r\n1,x,z\r\n2,y\r\n", truncate_ragged_lines=True)
+csv("truncated, no header", "1,x\n2,y,z\n", truncate_ragged_lines=True, has_header=False)
+csv("truncated to one column", "a\n1,2,3\n4\n", truncate_ragged_lines=True)
+csv("truncated after the samples", "a,b\n" + "1,x\n" * 30_000 + "2,y,z\n" + "3,w\n" * 30_000, truncate_ragged_lines=True)
+csv("truncated, a late short and long row", "a,b,c\n" + "1,x,2\n" * 20_000 + "2,y\n3,z,4,5\n" + "1,x,2\n" * 20_000, truncate_ragged_lines=True)
+csv_error("a quote in a dropped field hides rows", 'a,b\n1,x,5" p\n2,y\n3,z,6" x\n', "row 2", "quote", diverges="csv-dropped-quotes",
+          read={"truncate_ragged_lines": True})
+DECIMALS = "a;b\n1,5;x\n-,5;y\n5,;z\n+1,5;w\n\"2,5E-3\";v\nNaN;u\ninf;t\n7;s\n;r\n"
+csv("decimal commas", DECIMALS, separator=";", decimal_comma=True)
+csv("decimal commas in quotes", 'a,b\n"1,5",x\n', decimal_comma=True)
+csv("what isn't a decimal comma", "a;b;c;d;e\n1.5;1.234,5;1,5,5; 1,5;1.\n2,5;1,0;1;2;3\n", separator=";", decimal_comma=True)
+csv("decimal commas in a late row", "a;b\n" + "1;x\n" * 90 + "2,5;y\n", separator=";", decimal_comma=True)
+for ty in ("Float64", "Float32"):
+    case(f"csv/decimal commas, {ty} given", lambda pl, f, ty=ty: pl.scan_csv(text("a\n 1,5\n+2,5\n3\n\"\"\n"), decimal_comma=True, separator=";",
+                                                                     schema_overrides={"a": getattr(pl, ty)}), tables={})
+    case(f"csv/decimal commas, a dot, {ty} given", lambda pl, f, ty=ty: pl.scan_csv(text("a\n1.234\n"), decimal_comma=True,
+                                                                            schema_overrides={"a": getattr(pl, ty)}), tables={},
+         raises=Raises("ParseError", ("row 2", "no dots"), "collect"), diverges="csv-decimal-dots")
+error("csv/leading zeros with a decimal comma", lambda pl, f: pl.scan_csv(text("a\n007\n"), decimal_comma=True, schema_overrides={"a": pl.Int64}),
+      "ParseError", ".csv", "row 2", "007", at="collect", diverges="csv-leading-zeros")
+for encoding, content in {"cp1252": "a,né\n1,“x”\n".encode("cp1252"), "latin-1": "a,né\n1,x\n".encode("latin-1"),
+                          "utf-16": "a,né\n1,x\n".encode("utf-16"), "utf-16-be": "a,né\n1,x\n".encode("utf-16-be"),
+                          "utf-8": "a,né\n1,x\n".encode("utf-8-sig")}.items():
+    # Only read_csv of Polars takes the codecs of Python.
+    case(f"csv/encoding {encoding}", lambda pl, f, c=content, e=encoding: pl.read_csv(text(c), encoding=e).lazy(), tables={})
+csv("utf8-lossy", b"a,n\xe9\n1,\xff\xfex\n2,\xc3\n", encoding="utf8-lossy")
+
+# What platelet doesn't take for a table. Polars decompresses the first two, and refuses the others.
+def zstd(data):
+    out = pa.BufferOutputStream()
+    with pa.CompressedOutputStream(out, "zstd") as stream:
+        stream.write(data)
+    return out.getvalue().to_pybytes()
+
+
+for name, content, says, polars_says in [
+    ("gzip", gzip.compress(b"a,b\n1,x\n", mtime=0), "gzip.open", ()), ("zstd", zstd(b"a,b\n1,x\n"), "zstd", ()),
+    ("xz", lzma.compress(b"a\n1\n"), "lzma.open", "ComputeError"),
+]:
+    csv_error(name, content, says, at="call", diverges="csv-compressed", polars=polars_says)
+csv_error("a name that isn't UTF-8", "a,né\n1,x\n".encode("latin-1"), "row 1", "column 2", 'encoding="cp1252"', at="call", diverges="csv-not-text")
+csv_error("lines that end in a carriage return", "a,b\r1,x\r2,y\r", "carriage return", at="call", diverges="csv-cr-line-ends")
+csv_error("a hint for text from Excel", b"a,b\n1,\x93x\x94\n", 'encoding="cp1252"', polars="ComputeError")
+csv_error("a hint for a late value", ONES + "N/A,x\n", "schema_overrides", "null_values", "`N/A`", polars="ComputeError")
+error("csv/a quote that separates", lambda pl, f: pl.scan_csv(text("a,b\n1,2\n"), quote_char=","), "ValueError", "separator", diverges="csv-quote-char")
 
 
 # --- JSON ------------------------------------------------------------------------------------------

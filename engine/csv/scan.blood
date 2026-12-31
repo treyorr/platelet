@@ -5,6 +5,8 @@ namespace platelet.csv
 const UNIT: u64 = 2097152
 /// Bytes read after a unit, in which its last row most likely ends.
 const AHEAD: u64 = 16384
+/// The way out for text in another encoding.
+const ENCODING: str = "\n  a file from Excel or Windows needs encoding=\"cp1252\""
 /// A row longer than this is taken for a quote that is missing.
 const LONGEST: u64 = 268435456
 /// How many places of a file are sampled besides its beginning, and the bytes read there.
@@ -15,8 +17,9 @@ const SAMPLE: u64 = 16384
 const MOST: u64 = 4096
 const FIELDS: u64 = 1048576
 
-/// `nulls` are texts that mean null, besides empty ones.
-pub struct Options { pub separator: str, pub has_header: bool, pub nulls: Vec<str> }
+/// `quote` is empty for a file in which quotes are text. The first `skip_rows` rows are no part of the table. `cut`: fields beyond
+/// the columns are dropped. `nulls` are texts that mean null, besides empty ones.
+pub struct Options { pub separator: str, pub quote: str, pub has_header: bool, pub skip_rows: u64, pub decimal_comma: bool, pub cut: bool, pub nulls: Vec<str> }
 
 /// What a file has, and once projected, what to read of it. Whoever calls has the source of its bytes.
 pub struct Scan {
@@ -40,11 +43,13 @@ pub fn Scan.fields(s: Scan) -> Vec<base.Field> { s.fields.clone() }
 
 /// Opens a file and infers the types of its columns from samples.
 pub fn Scan.open(src: base.Source, path: [u8], o: Options) -> Scan needs { std.sys.Fs, base.Caller } fails { base.Error } {
-    if o.separator.len() != 1 || o.separator == "\"" || o.separator == "\n" { fail base.broken("a CSV file can't be separated by that") }
+    if o.separator.len() != 1 || o.separator == o.quote || o.separator == "\n" { fail base.broken("a CSV file can't be separated by that") }
+    if o.quote.len() > 1 || o.quote == "\n" || o.quote == "\r" { fail base.broken("a CSV file can't be quoted with that") }
     let size = base.file_size(src) catch { base.Refused { errno } => fail base.os_error(errno, path) }
-    let how = Format { sep: o.separator.byte(0), nulls: [std.bytes.of_str(n) for n in o.nulls] }
+    let quote: u8 = if o.quote == "" { NONE } else { o.quote.byte(0) }
+    let how = Format { sep: o.separator.byte(0), quote, comma: o.decimal_comma, cut: o.cut, nulls: [std.bytes.of_str(n) for n in o.nulls] }
     let s = Scan { path: path.to_vec(), size, how, fields: [], kinds: [], given: [], width: 0, copies: [], lenient: [], from: 0, mean: 1.0, columns: [], valued: [], quotes: [] }
-    s.infer(src, o.has_header)?
+    s.infer(src, o.has_header, o.skip_rows)?
     s
 }
 
@@ -125,7 +130,25 @@ fn Scan.read(s: Scan, src: base.Source, at: u64, n: u64, mut to: std.bytes.Bytes
     if at + n == s.size && n > 0 && to.view_of()[to.len() - 1] != '\n' { to.push_byte('\n') }
 }
 
-fn Scan.infer(mut s: Scan, src: base.Source, header: bool) needs { std.sys.Fs, base.Caller } fails { base.Error } {
+/// Refuses a file that only looks like a table of one odd column.
+fn Scan.check_start(s: Scan, b: [u8]) fails { base.Error } {
+    let packed = if begins(b, [0x1F, 0x8B]) { "gzip" }
+        else if begins(b, [0x28, 0xB5, 0x2F, 0xFD]) { "zstd" }
+        else if begins(b, [0xFD, '7', 'z', 'X', 'Z', 0]) { "xz" }
+        else if begins(b, ['B', 'Z', 'h']) && b.len() > 9 && (begins(b[4..b.len()], ['1', 'A', 'Y', '&', 'S', 'Y']) || begins(b[4..b.len()], [0x17, 'r', 'E', '8', 'P', 0x90])) { "bzip2" }
+        else { "" }
+    if packed != "" {
+        let module = match packed { "gzip" => "gzip", "xz" => "lzma", "bzip2" => "bz2", _ => "" }
+        let how = if module != "" { "pass an open file: pl.scan_csv($module.open(path))" } else { "pass an open file that decompresses it" }
+        fail s.broken(" is compressed with $packed\n  $how")
+    }
+    if begins(b, ['P', 'K', 3, 4]) { fail s.broken(" is a zip archive, not CSV\n  an .xlsx is an Excel workbook: save it as CSV") }
+    let wide = if begins(b, [0xFF, 0xFE, 0, 0]) || begins(b, [0, 0, 0xFE, 0xFF]) { "32" } else if begins(b, [0xFF, 0xFE]) || begins(b, [0xFE, 0xFF]) { "16" } else { "" }
+    if wide != "" { fail s.broken(" is UTF-$wide\n  pass encoding=\"utf-$wide\"") }
+}
+fn begins(b: [u8], with: [u8]) -> bool { b.len() >= with.len() && b[0..with.len()] == with }
+
+fn Scan.infer(mut s: Scan, src: base.Source, header: bool, skip: u64) needs { std.sys.Fs, base.Caller } fails { base.Error } {
     let head = std.bytes.Bytes.new()
     let want = SAMPLE * 4
     loop {
@@ -133,19 +156,37 @@ fn Scan.infer(mut s: Scan, src: base.Source, header: bool) needs { std.sys.Fs, b
         s.read(src, 0, std.num.min(want, s.size), mut head)?
         let all = want >= s.size
         let b = head.view_of()
+        s.check_start(b)?
         let from: u64 = if b.starts_with("\u{FEFF}") { 3 } else { 0 }
         let first = from
         if header { while first < b.len() && (b[first] == '\n' || (b[first] == '\r' && first + 1 < b.len() && b[first + 1] == '\n')) { first += 1 } }
-        if all && first == b.len() { fail s.broken(" is empty") }
+        // Lines, blank or not, though a quoted text may go over several of them.
+        let left = skip
+        while left > 0 && first < b.len() {
+            first = next_row(b, first, b.len(), false, s.how.quote)
+            left -= 1
+        }
+        if all && first == b.len() {
+            let why = if skip == 0 { " is empty" } else { " has nothing left after skip_rows=$skip" }
+            fail s.broken(why)
+        }
         let at: Vec<u64> = []
-        let row = row_at(b, first, b.len(), s.how.sep, mut at)
+        let row = row_at(b, first, b.len(), s.how.sep, s.how.quote, mut at)
+        // If the first row goes on to the end, returns where lines should end may be why.
+        let endless = if row is .Some(next) { all && next == b.len() } else { true }
+        if header && endless && lone_cr(b, first, b.len(), s.how.quote) {
+            fail s.broken(": lines end in a carriage return alone\n  rewrite them with newlines, as with data.replace(b\"\\r\", b\"\\n\")")
+        }
         let seen: Option<Seen> = .None
         if row is .Some(next) {
             let names: Vec<str> = []
             if header {
                 for k in 0..at.len() - 1 {
-                    if !sound(b, at[k], at[k + 1] - 1, s.how.sep) { fail s.torn(src, at[k])? }
-                    names.push(name_of(b, at[k], at[k + 1]))
+                    if !sound(b, at[k], at[k + 1] - 1, s.how.sep, s.how.quote) { fail s.torn(src, at[k])? }
+                    if !b[at[k]..at[k + 1] - 1].is_valid_utf8() {
+                        fail s.broken(", row ${s.row_of(src, at[k])?}: the name of column ${k + 1} is not UTF-8$ENCODING")
+                    }
+                    names.push(name_of(b, at[k], at[k + 1], s.how.quote))
                 }
                 first = next
             }
@@ -170,7 +211,7 @@ fn Scan.infer(mut s: Scan, src: base.Source, header: bool) needs { std.sys.Fs, b
             }
         }
         if all { fail s.torn(src, first)? }
-        if want > LONGEST { fail s.broken(": the first row is longer than 256 MiB\n  is a quote missing?") }
+        if want > LONGEST { fail s.broken(": the first row${if skip > 0 { " and those skipped are" } else { " is" }} longer than 256 MiB\n  is a quote missing?") }
         want *= 4
     }
 }
@@ -186,7 +227,8 @@ fn Scan.sample_places(s: Scan, src: base.Source, seen: u64, mut kinds: [u64]) ne
         let b = w.view_of()
         // Whether the place lies within quotes isn't known. Rarely do both guesses make sense.
         for quoted in [false, true] {
-            if look(b, next_row(b, 0, b.len(), quoted), b.len(), s.how, .Some(kinds.len())) is .Some(x) {
+            if quoted && s.how.quote == NONE { break }
+            if look(b, next_row(b, 0, b.len(), quoted, s.how.quote), b.len(), s.how, .Some(kinds.len())) is .Some(x) {
                 if x.rows == 0 { continue }
                 for k in 0..kinds.len() { kinds[k] |= x.kinds[k] }
                 break
@@ -195,12 +237,12 @@ fn Scan.sample_places(s: Scan, src: base.Source, seen: u64, mut kinds: [u64]) ne
     }
 }
 
-fn name_of(d: [u8], from: u64, next: u64) -> str {
+fn name_of(d: [u8], from: u64, next: u64, quote: u8) -> str {
     let to = trimmed(d, from, next - 1)
     let b = d[from..std.num.max(from, to)].to_vec()
-    if b.len() == 0 || b[0] != '"' { return std.text.from_utf8_lossy(b) }
+    if b.len() == 0 || b[0] != quote { return std.text.from_utf8_lossy(b) }
     let n = b.len()
-    let end = undouble(mut b.view_of_mut(), 1, n - 1)
+    let end = undouble(mut b.view_of_mut(), 1, n - 1, quote)
     std.text.from_utf8_lossy(b.view_of()[1..end])
 }
 
@@ -231,6 +273,7 @@ fn Scan.bytes(s: Scan, unit: u64) -> u64 { std.num.min(UNIT, s.size - s.from - u
 /// Whether a unit begins within quotes, for which every unit before it has to be known. Other workers are reading those
 /// that aren't. If one takes too long, or gave up, we read its unit too.
 fn Scan.quoted(s: Scan, src: base.Source, unit: u64) -> bool needs { std.sys.Fs } fails { base.Error } {
+    if s.how.quote == NONE { return false }
     let odd = false
     let known: [Atomic<u64>] = s.quotes.view_of()
     let patience: u64 = 100
@@ -252,7 +295,7 @@ fn Scan.quoted(s: Scan, src: base.Source, unit: u64) -> bool needs { std.sys.Fs 
 }
 /// Counts the quotes of a unit, which begins at `b[at..]`, and tells the others.
 fn Scan.tell(s: Scan, unit: u64, b: [u8], at: u64) -> u64 {
-    let q: u64 = if odd_quotes(b, at, at + s.bytes(unit)) { 2 } else { 1 }
+    let q: u64 = if odd_quotes(b, at, at + s.bytes(unit), s.how.quote) { 2 } else { 1 }
     let known: [Atomic<u64>] = s.quotes.view_of()
     known[unit].store(q, .Release)
     q
@@ -269,7 +312,7 @@ fn Scan.row_of(s: Scan, src: base.Source, at: u64) -> u64 needs { std.sys.Fs } f
         b.clear()
         s.read(src, p, n, mut b)?
         for x in b.view_of()[0..n] {
-            if x == '"' { inside = !inside }
+            if quotes(x, s.how.quote) { inside = !inside }
             if x == '\n' && !inside { row += 1 }
         }
         p += n
@@ -277,7 +320,8 @@ fn Scan.row_of(s: Scan, src: base.Source, at: u64) -> u64 needs { std.sys.Fs } f
     row
 }
 fn Scan.torn(s: Scan, src: base.Source, at: u64) -> base.Error needs { std.sys.Fs } fails { base.Error } {
-    s.broken(", row ${s.row_of(src, at)?}: a quote is out of place\n  quotes go around a whole value, and a quote within them is written twice")
+    let way = if s.how.quote == '"' { "\n  quote_char=None reads quotes as any other text" } else { "" }
+    s.broken(", row ${s.row_of(src, at)?}: a quote is out of place\n  quotes go around a whole value, and a quote within them is written twice$way")
 }
 
 /// Where one worker is in the scan.
@@ -289,6 +333,7 @@ pub struct Cursor {
     next: u64                  // where the next row begins, in `bytes` as all that follow
     stop: u64                  // where the unit ends
     at: Vec<u32>               // where the fields of the batch begin, see `split`
+    width: u64                 // how far apart the rows are in it
     rows: u64
     from: u64                  // the bytes of the batch
     crs: bool
@@ -300,7 +345,7 @@ pub struct Cursor {
 enum Utf8 { Unknown, Valid, Invalid }
 
 pub fn Cursor.new() -> Cursor {
-    Cursor { bytes: std.bytes.Bytes.new(), base: 0, unit: 0, fresh: false, next: 0, stop: 0, at: [], rows: 0, from: 0, crs: false, utf8: .Unknown, parts: [] }
+    Cursor { bytes: std.bytes.Bytes.new(), base: 0, unit: 0, fresh: false, next: 0, stop: 0, at: [], width: 0, rows: 0, from: 0, crs: false, utf8: .Unknown, parts: [] }
 }
 /// Goes on with another file.
 pub fn Cursor.enter(mut c: Cursor, s: Scan) { while c.parts.len() < s.columns.len() { c.parts.push(base.Register.new()) } }
@@ -320,12 +365,12 @@ fn Cursor.start(mut c: Cursor, s: Scan, src: base.Source) needs { std.sys.Fs } f
     c.bytes.clear()
     s.read(src, c.base, std.num.min(before + n + AHEAD, s.size - c.base), mut c.bytes)?
     c.stop = before + n
-    let _ = s.tell(c.unit, c.bytes, before)
+    if s.how.quote != NONE { let _ = s.tell(c.unit, c.bytes, before) }
     c.next = 0
     if c.unit > 0 {
         let quoted = s.quoted(src, c.unit)?
         let b = c.bytes.view_of()
-        c.next = if b[0] == '\n' && !quoted { 1 } else { next_row(b, 1, c.stop, quoted) }
+        c.next = if b[0] == '\n' && !quoted { 1 } else { next_row(b, 1, c.stop, quoted, s.how.quote) }
     }
 }
 /// How far the file is read.
@@ -334,26 +379,31 @@ fn Cursor.end(c: Cursor) -> u64 { c.base + c.bytes.len() }
 pub fn Cursor.next(mut c: Cursor, s: Scan, src: base.Source) -> u64 needs { std.sys.Fs } fails { base.Error } {
     if c.fresh { c.start(s, src)? }
     let width = s.width
-    let most = std.num.max(std.num.min(MOST, FIELDS / width), 1)
-    base.grow(mut c.at, most * width + SPARE, 0)
+    let stride = width + if s.how.cut { 1 } else { 0 }
+    let most = std.num.max(std.num.min(MOST, FIELDS / stride), 1)
+    base.grow(mut c.at, most * stride + SPARE, 0)
     loop {
         if c.next >= c.stop { return 0 }
         let to = c.bytes.len()
         c.bytes.resize(to + TAIL, 0)
-        let b = split(c.bytes, c.next, to, c.stop, s.how.sep, width, most, mut c.at.view_of_mut())
+        let b = split(c.bytes, c.next, to, c.stop, s.how.sep, s.how.quote, width, most, s.how.cut, mut c.at.view_of_mut())
         c.bytes.truncate(to)
         if b.stop is .Long {
-            fail s.broken(", row ${s.row_of(src, c.base + b.next)?} has more fields than the file has columns, $width\n  put a value that contains the separator in quotes")
+            let quoting = if s.how.quote == NONE { "" } else { "put a value that contains the separator in quotes, or " }
+            fail s.broken(", row ${s.row_of(src, c.base + b.next)?} has more fields than the file has columns, $width\n  ${quoting}pass truncate_ragged_lines=True to drop the extra ones")
         }
         if b.odd {
-            for k in 0..b.rows * width {
-                if !sound(c.bytes, c.at[k].to_u64(), c.at[k + 1].to_u64() - 1, s.how.sep) { fail s.torn(src, c.base + c.at[k].to_u64())? }
+            for k in 0..b.rows * b.width {
+                let (from, end) = (c.at[k].to_u64(), c.at[k + 1].to_u64() - 1)
+                let good = if k % b.width == width { sound_rest(c.bytes, from, end, s.how.sep, s.how.quote) } else { sound(c.bytes, from, end, s.how.sep, s.how.quote) }
+                if !good { fail s.torn(src, c.base + from)? }
             }
         }
         if b.rows > 0 {
             c.from = c.next
             c.next = b.next
             c.rows = b.rows
+            c.width = b.width
             c.crs = b.crs
             c.utf8 = .Unknown
             return b.rows
@@ -370,7 +420,7 @@ pub fn Cursor.load(mut c: Cursor, s: Scan, src: base.Source, i: u64) needs { std
     let copy = s.columns[i] >= s.width
     let column = if copy { s.copies[s.columns[i] - s.width] } else { s.columns[i] }
     let lenient = s.lenient[column]
-    let f = Fields { at: c.at, rows: c.rows, width: s.width, column, crs: c.crs }
+    let f = Fields { at: c.at, rows: c.rows, width: c.width, column, crs: c.crs }
     c.parts[i].rows = c.rows
     base.grow(mut c.parts[i].valid, base.words(base.BATCH), 0)
     let bad: Option<u64> = .None
@@ -383,7 +433,7 @@ pub fn Cursor.load(mut c: Cursor, s: Scan, src: base.Source, i: u64) needs { std
                 let v = f.value(c.bytes, row, s.how)
                 if !v.null && v.from != v.to && !c.bytes.view_of()[v.from..v.to].is_valid_utf8() {
                     let place = ", row ${s.row_of(src, c.base + v.from)?}, column \"${s.fields[column].name}\": "
-                    fail s.broken("${place}the text is not UTF-8")
+                    fail s.broken("${place}the text is not UTF-8$ENCODING")
                 }
             }
         }
@@ -402,9 +452,13 @@ pub fn Cursor.load(mut c: Cursor, s: Scan, src: base.Source, i: u64) needs { std
         bad = match field.ty {
             .Int64 => read_values<Ints>(Ints {}, c.bytes, f, s.how, lenient, mut c.parts[i].words.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls),
             .UInt64 => read_values<UInts>(UInts {}, c.bytes, f, s.how, lenient, mut c.parts[i].words.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls),
-            .Float64 => read_values<Floats>(Floats {}, c.bytes, f, s.how, lenient, mut c.parts[i].words.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls),
+            .Float64 => if s.how.comma {
+                read_values<CommaFloats>(CommaFloats {}, c.bytes, f, s.how, lenient, mut c.parts[i].words.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls)
+            } else {
+                read_values<Floats>(Floats {}, c.bytes, f, s.how, lenient, mut c.parts[i].words.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls)
+            },
             .Boolean => read_values<Bools>(Bools {}, c.bytes, f, s.how, lenient, mut c.parts[i].words.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls),
-            _ => read_values<Others>(Others { ty: field.ty, utc: field.note == "UTC" }, c.bytes, f, s.how, lenient, mut c.parts[i].words.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls),
+            _ => read_values<Others>(Others { ty: field.ty, utc: field.note == "UTC", comma: s.how.comma }, c.bytes, f, s.how, lenient, mut c.parts[i].words.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls),
         }
         if field.ty is .Boolean { pack(mut c.parts[i].words, c.rows) }
     }
@@ -412,10 +466,13 @@ pub fn Cursor.load(mut c: Cursor, s: Scan, src: base.Source, i: u64) needs { std
     if bad is .Some(row) {
         let v = f.value(c.bytes, row, s.how)
         let place = ", row ${s.row_of(src, c.base + v.from)?}, column \"${s.fields[column].name}\": "
-        if field.ty is .String { fail s.broken("${place}the text is not UTF-8") }
+        if field.ty is .String { fail s.broken("${place}the text is not UTF-8$ENCODING") }
         let text = std.text.from_utf8_lossy(c.bytes.view_of()[v.from..std.num.min(v.to, v.from + 60)])
         let why = if s.given[column] { "that schema_overrides gives the column" } else { "that samples of the file showed" }
-        let hint = if field.ty is .Datetime { if field.note == "UTC" { "\n  a time in UTC ends in Z or an offset such as +00:00" } else { "\n  a time without a zone has no offset" } } else { "" }
+        let hint = if field.ty is .Datetime { if field.note == "UTC" { "\n  a time in UTC ends in Z or an offset such as +00:00" } else { "\n  a time without a zone has no offset" } }
+            else if s.how.comma && field.ty.kind() is .Float && text.contains(".") { "\n  with decimal_comma=True a number has no dots: 1234,5" }
+            else if !s.given[column] { "\n  give the column's type in schema_overrides, or null_values if `$text` marks a missing value" }
+            else { "" }
         fail s.broken("$place`$text` is not ${article(field.ty)}, the type $why$hint")
     }
 }
