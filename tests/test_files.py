@@ -113,7 +113,7 @@ for read, end in ((pl.scan_parquet, "parquet"), (pl.scan_csv, "csv")):
     for _ in range(3):
         assert f.select(pl.len(), pl.col("a").sum()).rows() == [(900, sum(range(900)))]
         assert f.filter(pl.col("s") == "299").to_dict() == {"a": [897, 898, 899], "s": ["299"] * 3}
-    os.rename(sys.argv[2] + "/200." + end, sys.argv[2] + "/gone")
+    os.replace(sys.argv[2] + "/200." + end, sys.argv[2] + "/gone")  # where the last round left one
     try:
         f.collect()
     except FileNotFoundError as e:
