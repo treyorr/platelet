@@ -25,7 +25,6 @@ To profile platelet, build it with PLATELET_SYMBOLS=1, run one query over and ov
 
 import argparse
 import contextlib
-import fcntl
 import functools
 import importlib
 import importlib.util
@@ -56,6 +55,10 @@ QUERIES = tuple(f"q{i}" for i in range(1, 23))
 UTILS = {f"get_{name}_ds": table for name, table in zip(
     ("region", "nation", "supplier", "customer", "part", "part_supp", "orders", "line_item"), TABLES)}
 
+# `gzip -1` in Python.
+GZIP = """import gzip, shutil, sys
+with gzip.GzipFile(fileobj=sys.stdout.buffer, mode="wb", compresslevel=1) as out:
+    shutil.copyfileobj(sys.stdin.buffer, out, 1 << 20)"""
 # The columns each query sorts by. Rows that are equal in them may come in any order. () is one row.
 KEYS = {
     "q1": ("l_returnflag", "l_linestatus"), "q2": ("s_acctbal", "n_name", "s_name", "p_partkey"), "q3": ("revenue", "o_orderdate"),
@@ -83,7 +86,17 @@ def locked():
     """One process at a time fetches and generates: the suite runs in several."""
     CACHE.mkdir(parents=True, exist_ok=True)
     with open(CACHE / "lock", "w") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
+        if os.name == "nt":
+            import msvcrt
+
+            while True:  # one try gives up after 10 s
+                with contextlib.suppress(OSError):
+                    msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+                    break
+        else:
+            import fcntl
+
+            fcntl.flock(f, fcntl.LOCK_EX)
         yield
 
 
@@ -116,8 +129,8 @@ def tables_of(sf):
 
 
 def generator():
-    beside = Path(sys.executable).with_name("tpchgen-cli")
-    if found := str(beside) if beside.exists() else shutil.which("tpchgen-cli"):
+    # `which` knows the endings that Windows wants.
+    if found := shutil.which("tpchgen-cli", path=str(Path(sys.executable).parent)) or shutil.which("tpchgen-cli"):
         return found
     raise Unavailable("tpchgen-cli isn't installed: uv pip install --python .venv/bin/python tpchgen-cli")
 
@@ -147,7 +160,8 @@ def ensure(sf):
             text = part / f"{table}.tbl.gz"
             with open(text, "wb") as f:
                 make = subprocess.Popen([tool, "-s", f"{sf:g}", "-T", table, "--stdout", "-q"], stdout=subprocess.PIPE)
-                pack = subprocess.run(["gzip", "-1"], stdin=make.stdout, stdout=f)
+                gzip = ["gzip", "-1"] if os.name != "nt" else [sys.executable, "-c", GZIP]  # Windows has none
+                pack = subprocess.run(gzip, stdin=make.stdout, stdout=f)
                 if make.wait() or pack.returncode:
                     raise Unavailable(f"generating {table} at scale factor {sf:g} failed")
             prepare.table_columns = {table: columns[table]}

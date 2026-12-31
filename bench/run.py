@@ -26,13 +26,17 @@ import json
 import os
 import platform
 import re
-import resource
 import statistics
 import subprocess
 import sys
 import time
 import zipfile
 from pathlib import Path
+
+try:
+    import resource
+except ImportError:  # Windows, where only what the tests take from here runs
+    resource = None
 
 ROOT = Path(__file__).parent.parent
 sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "bench")]

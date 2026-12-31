@@ -28,7 +28,8 @@ def main():
         counts = re.findall(r"(\d+) (passed|failed|skipped|errors?)\b", output.splitlines()[-1] if output.strip() else "")
         totals.update({what: int(n) for n, what in counts})
         if shard.returncode not in (0, 1, 5) or shard.returncode == 1 and not counts:
-            crashed.append(f"part {i} of the suite CRASHED or got stuck (exit {shard.returncode}) in {RUNNING.with_suffix(f'.{i}').read_text()}\n"
+            at = RUNNING.with_suffix(f".{i}")  # not there if it died before its first test
+            crashed.append(f"part {i} of the suite CRASHED or got stuck (exit {shard.returncode}) in {at.read_text(encoding='utf-8') if at.exists() else 'no test'}\n"
                            "  its tests don't count above")
         _, _, summary = output.partition("= not implemented in platelet =")
         missing.update({feature: int(n) for n, feature in re.findall(r"^ *(\d+)  (.+)$", summary, re.M)})
