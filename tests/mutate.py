@@ -96,7 +96,7 @@ MUTATIONS = [
     Mutation("csv_quote", "the units of a CSV file don't count its own quote",
              "odd_quotes(b, at, at + s.bytes(unit), s.how.quote)", "odd_quotes(b, at, at + s.bytes(unit), '\"')"),
     Mutation("csv_cut", "a CSV row that is cut keeps a dropped field in its last one",
-             "else if cut { k -= 1 }", "else if cut { at[k] = (p + 1).to_u32()\n k -= 1 }"),
+             "else if cut { k -= 1 }", "else if cut { at[k - 1] = (p + 1).to_u32()\n k -= 1 }"),
     Mutation("csv_rest", "a quote in a dropped CSV field takes rows along unnoticed",
              "if from >= end || !has(d[from..end], '\\n') { return true }", "if from <= end || from > end { return true }"),
     Mutation("csv_dots", "1.234 is a fraction in a CSV file with decimal commas",
