@@ -7,7 +7,7 @@ The [benchmarks from the Mac](benchmarks.md), run again on two kinds of rented L
 | 25 queries on one or two tables | 0.50 | 0.58 | 0.61 |
 | 22 analytics queries, 6 million rows | 0.67 | 0.68 | 0.89 |
 | 22 analytics queries, 60 million rows | 0.60 | 0.60 | 0.78 |
-| 84 single operators in memory | 0.74 | 0.77 | 0.69 |
+| 84 single operators in memory | 0.72 | 0.77 | 0.69 |
 
 **On the Mac Platelet is faster than Polars in every query of the first three rows. On Linux it isn't.** Polars is faster in these:
 
@@ -30,7 +30,7 @@ benchmark had a machine for itself, and the libraries took turns on it. **Compar
 | Single operators | AMD EPYC 9V45 | Arm Neoverse-N2 |
 
 - Python 3.13, Polars 2.2.0 with its streaming engine, DuckDB 2.0.1 and pandas 3.1.2. Platelet is the wheel that a release would have, built in the manylinux container and not for the processor at hand.
-- Medians of warm runs in fresh processes, as [on the Mac](benchmarks.md). The results of all libraries are compared before a time is printed.
+- Medians of warm runs in fresh processes, as [on the Mac](benchmarks.md). Before a time is printed, Platelet's result is compared with that of Polars. For JSON and files that differ DuckDB's is too, and for the 22 queries those of DuckDB and pandas are compared with the published answers at the small size.
 - The tables are from one run, the last one before this page was written. Two earlier runs, on other processors in part, gave 0.61 and 0.54 for the 25 queries on x86-64, 0.89 and 0.87 for the 22 with 6 million rows, and 0.80 and 0.84 for those with 60 million.
   Polars was faster in 3 and 7 of those last 22.
 

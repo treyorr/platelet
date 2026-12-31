@@ -543,6 +543,13 @@ static size_t job_limit(void) {
     return most;
 }
 #endif
+#ifdef _WIN32
+/* What is left of that. Others in the same job take of it too, and Windows doesn't say how much. */
+static size_t job_room(size_t own) {
+    size_t most = job_limit();
+    return most == SIZE_MAX ? SIZE_MAX : own < most ? most - own : 0;
+}
+#endif
 /* What the machine has, or the container that we are in. */
 static size_t all_memory(void) {
     size_t most = phys_mem();
@@ -576,11 +583,7 @@ static int ask_system(size_t *left, size_t *ours) {
     if (!GlobalMemoryStatusEx(&all) || !GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&own, sizeof own)) return 0;
     *left = (size_t)(all.ullAvailPhys < all.ullAvailPageFile ? all.ullAvailPhys : all.ullAvailPageFile);
     *ours = own.PrivateUsage;
-    size_t most = job_limit();
-    if (most != SIZE_MAX) {
-        size_t room = *ours < most ? most - *ours : 0;
-        if (room < *left) *left = room;
-    }
+    if (job_room(*ours) < *left) *left = job_room(*ours);
     return 1;
 #else
     size_t kb = told("/proc/meminfo", "MemAvailable:");
@@ -881,9 +884,8 @@ static size_t commit_room(void) {
     MEMORYSTATUSEX all = {.dwLength = sizeof all};
     PROCESS_MEMORY_COUNTERS_EX own = {.cb = sizeof own};
     if (!GlobalMemoryStatusEx(&all) || !GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&own, sizeof own)) return 0;
-    size_t room = (size_t)all.ullAvailPageFile, most = job_limit();
-    if (most != SIZE_MAX && most - own.PrivateUsage < room) room = own.PrivateUsage < most ? most - own.PrivateUsage : 0;
-    return room;
+    size_t room = (size_t)all.ullAvailPageFile, job = job_room(own.PrivateUsage);
+    return job < room ? job : room;
 }
 /* Windows can't put a file where a block is without a moment in which a reader finds nothing there. So a block that rests stays where it is, and leaves
  * the working set: Windows writes it to its page file when the memory is wanted, and reads it back when somebody does. It stays committed, so this goes

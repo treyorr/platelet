@@ -125,6 +125,7 @@ Where Platelet gives another answer than Polars 2.2.0, it is on purpose:
 - A plain string is a column only where columns are selected. In `then("big")` it is text.
 - CSV values with leading zeros, such as postcodes, stay text.
 - In CSV, a carriage return after a closing quote must be followed by a newline. Polars reads `"x"\r,y`; Platelet refuses it.
+- With `skip_rows`, a quote in the middle of a skipped line, as in `Size 12" report`, hides nothing. Polars skips up to the next quote, header and rows included.
 - A compressed CSV file, UTF-16 without `encoding=`, a header that isn't UTF-8 and lines that end in a carriage return alone are errors that say what to do.
   Polars decompresses gzip and zstd, and reads the others as garbled tables.
 - With `decimal_comma=True`, a number with a dot is never read, whatever its type is said to be.

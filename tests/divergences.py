@@ -171,6 +171,11 @@ DIVERGENCES = {
         "a ParseError that names encoding=",
         "no silent wrong names or values",
     ),
+    "csv-skipped-quotes": Divergence(
+        "a quote in the middle of a line that skip_rows leaves out hides newlines, so the header and rows are left out with it",
+        "only a sound quoted value goes over several lines there",
+        "no row is lost without a word",
+    ),
     "csv-cr-line-ends": Divergence(
         "a file whose lines end in a carriage return alone gives a header of the whole file, and no rows",
         "ParseError",

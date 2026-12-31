@@ -10,6 +10,7 @@ import os
 import random
 import subprocess
 import sys
+import zlib
 
 import polars
 import pytest
@@ -140,6 +141,8 @@ def test_separators_that_cannot_be(tmp_path, separator):
     (b"PK\x03\x04\x14\0\0\0", "save it as CSV"), ("a,b\n1,x\n".encode("utf-16"), 'encoding="utf-16"'),
     (b"\xfe\xff" + "a\n1\n".encode("utf-16-be"), 'encoding="utf-16"'), (bz2.compress(b"a\n1\n"), "bz2.open"), (b"\x1f\x8b\x08\0", "gzip"), ("a\n1\n".encode("utf-32"), 'encoding="utf-32"'),
     (b"\0\0\xfe\xff\0\0\0a", 'encoding="utf-32"'), (b"a,b\r1,x\r2,y", "carriage return"),
+    (zlib.compress(b"a,b\n1,x\n"), "zlib.decompress"), (zlib.compress(b"a,b\n1,x\n", 9), "zlib.decompress"), (zlib.compress(b"a,b\n1,x\n", 1), "zlib.decompress"),
+    ("a,b\n1,x\n".encode("utf-16-le"), 'encoding="utf-16-le"'), ("a,b\n1,x\n".encode("utf-16-be"), 'encoding="utf-16-be"'),
     (b"a,b\r" + b"1,x\r" * 100_000, "carriage return"), (b"a,b\r1,x\r2,y\n", "carriage return"),
 ])
 def test_files_that_are_no_table(tmp_path, content, says):
@@ -153,6 +156,28 @@ def test_files_that_are_no_table(tmp_path, content, says):
 def test_what_only_looks_like_one(content):
     frame = pl.read_csv(content)
     assert len(frame.columns) == 2 and frame.collect().height <= 1
+
+
+def test_carriage_returns_with_other_options():
+    for options in ({"has_header": False}, {"skip_rows": 1}, {"skip_rows": 1, "has_header": False}):
+        with pytest.raises(pl.ParseError, match="carriage return"):
+            pl.scan_csv(b"a,b\r1,2\r3,4\r", **options)
+
+
+def test_skipped_lines_with_quotes():
+    title = b'Size 12" report\n'
+    with pytest.raises(pl.ParseError, match="row 4"):  # not taken for text by the quote in the title
+        pl.read_csv(title + b'a,b\n1,x\n2,"y"z\n', skip_rows=1).collect()
+    assert pl.read_csv(title + b"a\n" + b"1\n" * 50_000, skip_rows=1).collect().height == 50_000
+    assert pl.read_csv(title * 3 + b"a\n1\n", skip_rows=3).rows() == [(1,)]
+    assert pl.read_csv(b'"a ""title""\nof two lines"\na\n1\n', skip_rows=1).rows() == [(1,)]
+    assert pl.read_csv(title + b'1,"p\nq"\n', skip_rows=1, has_header=False).rows() == [(1, "p\nq")]
+
+
+def test_bzip2_is_told_whatever_the_encoding():
+    for encoding in ("cp1252", "utf8-lossy", "utf-16"):
+        with pytest.raises(pl.ParseError, match="bz2.open"):
+            pl.scan_csv(bz2.compress(b"a\n1\n"), encoding=encoding)
 
 
 def test_a_compressed_file_is_read_through_an_open_one(tmp_path):

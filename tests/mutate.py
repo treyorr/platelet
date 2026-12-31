@@ -93,6 +93,8 @@ MUTATIONS = [
              "if b[0] == '\\n' && !quoted { 1 } else", "if false { 1 } else"),
     Mutation("csv_skip", "skip_rows leaves out a row too few",
              "while left > 0 && first < b.len()", "while left > 1 && first < b.len()"),
+    Mutation("csv_title", "a quote in a skipped title takes the header and rows of a CSV file along",
+             "if next == line { return next }", "if next >= line { return next }"),
     Mutation("csv_quote", "the units of a CSV file don't count its own quote",
              "odd_quotes(b, at, at + s.bytes(unit), s.how.quote)", "odd_quotes(b, at, at + s.bytes(unit), '\"')"),
     Mutation("csv_cut", "a CSV row that is cut keeps a dropped field in its last one",

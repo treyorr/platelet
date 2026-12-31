@@ -274,6 +274,8 @@ TITLE = "Report\nGenerated today\n\na,b\n1,x\n2,y\n"
 for rows in (3, 4, 5):
     csv(f"skip_rows of {rows}", TITLE, skip_rows=rows)
 csv("skip_rows over a quoted text of two lines", '"ti\ntle",z\na,b\n1,x\n', skip_rows=1)
+csv("skip_rows, inch marks in the title", 'Sizes 12" to 14"\n12" pipes\n5" pipes\nid,part\n1,a\n2,b\n', skip_rows=3, diverges="csv-skipped-quotes",
+    expect=exactly(id=[1, 2], part=["a", "b"]))
 csv("skip_rows, CRLF", "T\r\nU\r\na,b\r\n1,x\r\n", skip_rows=2)
 csv("skip_rows after a byte order mark", b"\xef\xbb\xbfT\na,b\n1,x\n", skip_rows=1)
 csv("skip_rows past blank lines", "\n\nT\na,b\n1,x\n", skip_rows=1)

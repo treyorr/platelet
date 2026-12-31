@@ -166,7 +166,7 @@ def _decoded(read, encoding, what):
     """The bytes of a file in `encoding`, as UTF-8. It is read and decoded in pieces, so that only the result is held."""
     lossy = encoding == "utf8-lossy"
     piece = read(_PIECE)
-    if piece.startswith(_PACKED) or lossy and piece.startswith(_WIDE):
+    if piece.startswith(_PACKED) or piece[:3] == b"BZh" and piece[4:10] == b"1AY&SY" or lossy and piece.startswith(_WIDE):
         return piece + read()
     decoder = getincrementaldecoder("utf-8" if lossy else encoding)("replace" if lossy else "strict")
     out, done = BytesIO(), 0

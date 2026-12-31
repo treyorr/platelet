@@ -741,7 +741,8 @@ but points into the bytes read.
 
 - Another quote byte, or none, goes through every place that looks for quotes. Without quotes no unit has to know anything of the others.
 - `skip_rows` counts lines as Polars does: blank ones before the header are passed first, then that many lines, blank or not, though a quoted text may go over
-  several. A quote in a skipped line counts like any other, or the rule that cuts the file wouldn't hold.
+  several. A quote in the middle of something hides no newline there, unlike in Polars, where the inch mark in `Size 12" report` takes the header and all rows
+  up to the next quote along. The file is cut from the first row on, so what comes before needn't follow the rule.
 - Only files with `decimal_comma` pay for it: they have parsers of their own. A dot makes a value text, and is an error where the type is given, since there it
   groups thousands. Polars reads `1.234` as 1.234 in a column of which `schema_overrides` says that it is a float.
 - A row with fields beyond the columns is laid out with one field more, which holds them. Their quotes count, and if they hide a newline, they must be sound:
@@ -749,7 +750,7 @@ but points into the bytes read.
 - UTF-8 is what the engine reads. Another `encoding` is decoded by Python, which has the codecs, when the file is scanned, and the result is held in memory
   like the bytes of a file that the caller passes. So such a file costs its size in memory, and isn't read again by `collect()`. ASCII needs none of this.
 
-**Not a table.** Some files would be read without an error, as a table of garbage: a compressed file or a zip archive such as an `.xlsx`, UTF-16, a header that
+**Not a table.** Some files would be read without an error, as a table of garbage: a compressed file or a zip archive such as an `.xlsx`, UTF-16 with a mark or with Latin letters at the start, a header that
 isn't UTF-8, and lines that end in a carriage return alone, which give one long header and no rows. Each is a `ParseError` that says what the file is and how to
 read it. Compressed files aren't decompressed here, unlike in Polars, because an open file of Python's does it: `scan_csv(gzip.open(path))`.
 

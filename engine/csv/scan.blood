@@ -33,6 +33,8 @@ pub struct Scan {
     copies: Vec<u64>             // of which column each of those is the text
     lenient: Vec<bool>           // a value of this column that isn't of its type is null, and its text copy tells
     from: u64                    // where the first row begins
+    body: u64                    // where the header or else the first row begins, behind what was skipped
+    skipped: u64                 // lines before that
     mean: f64                    // bytes of a row, in the sample
     columns: Vec<u64>
     valued: Vec<bool>            // by lane: whether anyone looks at its values, and not only at which rows are null
@@ -48,7 +50,7 @@ pub fn Scan.open(src: base.Source, path: [u8], o: Options) -> Scan needs { std.s
     let size = base.file_size(src) catch { base.Refused { errno } => fail base.os_error(errno, path) }
     let quote: u8 = if o.quote == "" { NONE } else { o.quote.byte(0) }
     let how = Format { sep: o.separator.byte(0), quote, comma: o.decimal_comma, cut: o.cut, nulls: [std.bytes.of_str(n) for n in o.nulls] }
-    let s = Scan { path: path.to_vec(), size, how, fields: [], kinds: [], given: [], width: 0, copies: [], lenient: [], from: 0, mean: 1.0, columns: [], valued: [], quotes: [] }
+    let s = Scan { path: path.to_vec(), size, how, fields: [], kinds: [], given: [], width: 0, copies: [], lenient: [], from: 0, body: 0, skipped: 0, mean: 1.0, columns: [], valued: [], quotes: [] }
     s.infer(src, o.has_header, o.skip_rows)?
     s
 }
@@ -136,15 +138,32 @@ fn Scan.check_start(s: Scan, b: [u8]) fails { base.Error } {
         else if begins(b, [0x28, 0xB5, 0x2F, 0xFD]) { "zstd" }
         else if begins(b, [0xFD, '7', 'z', 'X', 'Z', 0]) { "xz" }
         else if begins(b, ['B', 'Z', 'h']) && b.len() > 9 && (begins(b[4..b.len()], ['1', 'A', 'Y', '&', 'S', 'Y']) || begins(b[4..b.len()], [0x17, 'r', 'E', '8', 'P', 0x90])) { "bzip2" }
+        else if begins(b, ['x', 0x9C]) || begins(b, ['x', 1]) || (begins(b, ['x', 0xDA]) && b.len() > 2 && (b[2] & 0xC0) != 0x80) { "zlib" }
         else { "" }
     if packed != "" {
         let module = match packed { "gzip" => "gzip", "xz" => "lzma", "bzip2" => "bz2", _ => "" }
-        let how = if module != "" { "pass an open file: pl.scan_csv($module.open(path))" } else { "pass an open file that decompresses it" }
+        let how = if packed == "zlib" { "pass the bytes: pl.scan_csv(zlib.decompress(data))" } else if module != "" { "pass an open file: pl.scan_csv($module.open(path))" } else { "pass an open file that decompresses it" }
         fail s.broken(" is compressed with $packed\n  $how")
     }
     if begins(b, ['P', 'K', 3, 4]) { fail s.broken(" is a zip archive, not CSV\n  an .xlsx is an Excel workbook: save it as CSV") }
+    // Without a mark: Latin letters have a zero byte each, before or after the other.
+    if b.len() >= 4 && (b[0] == 0) != (b[1] == 0) && (b[0] == 0) == (b[2] == 0) && (b[1] == 0) == (b[3] == 0) {
+        let order = if b[0] == 0 { "be" } else { "le" }
+        fail s.broken(" is UTF-16\n  pass encoding=\"utf-16-$order\"")
+    }
     let wide = if begins(b, [0xFF, 0xFE, 0, 0]) || begins(b, [0, 0, 0xFE, 0xFF]) { "32" } else if begins(b, [0xFF, 0xFE]) || begins(b, [0xFE, 0xFF]) { "16" } else { "" }
     if wide != "" { fail s.broken(" is UTF-$wide\n  pass encoding=\"utf-$wide\"") }
+}
+/// Where the line after the one at `from` begins. A quoted text may go over several, but a quote in the middle of something, as the inch marks of a
+/// title, hides no newline: it would take the header and rows along.
+fn skip_line(b: [u8], from: u64, how: Format) -> u64 {
+    let next = next_row(b, from, b.len(), false, how.quote)
+    let line = next_row(b, from, b.len(), false, NONE)
+    if next == line { return next }
+    let at: Vec<u64> = []
+    if row_at(b, from, next, how.sep, how.quote, mut at).is_none() { return line }
+    for k in 0..at.len() - 1 { if !sound(b, at[k], at[k + 1] - 1, how.sep, how.quote) { return line } }
+    next
 }
 fn begins(b: [u8], with: [u8]) -> bool { b.len() >= with.len() && b[0..with.len()] == with }
 
@@ -160,13 +179,18 @@ fn Scan.infer(mut s: Scan, src: base.Source, header: bool, skip: u64) needs { st
         let from: u64 = if b.starts_with("\u{FEFF}") { 3 } else { 0 }
         let first = from
         if header { while first < b.len() && (b[first] == '\n' || (b[first] == '\r' && first + 1 < b.len() && b[first + 1] == '\n')) { first += 1 } }
-        // Lines, blank or not, though a quoted text may go over several of them.
+        s.skipped = 0
+        for x in b[from..first] { if x == '\n' { s.skipped += 1 } }
+        // Lines, blank or not.
         let left = skip
         while left > 0 && first < b.len() {
-            first = next_row(b, first, b.len(), false, s.how.quote)
+            first = skip_line(b, first, s.how)
             left -= 1
+            s.skipped += 1
         }
+        s.body = first
         if all && first == b.len() {
+            if skip > 0 && lone_cr(b, from, b.len(), s.how.quote) { fail s.returns() }
             let why = if skip == 0 { " is empty" } else { " has nothing left after skip_rows=$skip" }
             fail s.broken(why)
         }
@@ -174,9 +198,7 @@ fn Scan.infer(mut s: Scan, src: base.Source, header: bool, skip: u64) needs { st
         let row = row_at(b, first, b.len(), s.how.sep, s.how.quote, mut at)
         // If the first row goes on to the end, returns where lines should end may be why.
         let endless = if row is .Some(next) { all && next == b.len() } else { true }
-        if header && endless && lone_cr(b, first, b.len(), s.how.quote) {
-            fail s.broken(": lines end in a carriage return alone\n  rewrite them with newlines, as with data.replace(b\"\\r\", b\"\\n\")")
-        }
+        if endless && lone_cr(b, first, b.len(), s.how.quote) { fail s.returns() }
         let seen: Option<Seen> = .None
         if row is .Some(next) {
             let names: Vec<str> = []
@@ -305,8 +327,8 @@ fn Scan.tell(s: Scan, unit: u64, b: [u8], at: u64) -> u64 {
 fn Scan.row_of(s: Scan, src: base.Source, at: u64) -> u64 needs { std.sys.Fs } fails { base.Error } {
     let b = std.bytes.Bytes.new()
     let inside = false
-    let row: u64 = 1
-    let p: u64 = 0
+    let row = s.skipped + 1
+    let p = s.body
     while p < at {
         let n = std.num.min(at - p, UNIT)
         b.clear()
@@ -318,6 +340,9 @@ fn Scan.row_of(s: Scan, src: base.Source, at: u64) -> u64 needs { std.sys.Fs } f
         p += n
     }
     row
+}
+fn Scan.returns(s: Scan) -> base.Error {
+    s.broken(": lines end in a carriage return alone\n  rewrite them with newlines, as with data.replace(b\"\\r\", b\"\\n\")")
 }
 fn Scan.torn(s: Scan, src: base.Source, at: u64) -> base.Error needs { std.sys.Fs } fails { base.Error } {
     let way = if s.how.quote == '"' { "\n  quote_char=None reads quotes as any other text" } else { "" }
