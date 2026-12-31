@@ -17,8 +17,8 @@
  * The engine and the glue are linked with these functions in place of the C library's. Python and everything else keep theirs. A sanitizer
  * has to see every block, so a build for one has none of this, and no limit.
  *
- * Windows can't put other pages under somebody who reads, so there nothing that rests moves. Only new blocks are pages of files, and all of them, not only
- * the huge ones, once the budget is used. And only Blood's blocks come from here, which it takes with `_aligned_malloc`; the glue has the C library's. */
+ * Windows can't put other pages under somebody who reads, so there a block that rests isn't written to a file of ours. It leaves the working set instead,
+ * and Windows writes it to its page file. And only Blood's blocks come from here, which it takes with `_aligned_malloc`; the glue has the C library's. */
 #define _GNU_SOURCE
 #include "shim.h"
 
@@ -65,11 +65,6 @@ enum {
     LARGE = 1 << 17,   /* bytes; the C library has the rest */
     SOON = 1 << 16,    /* bytes; less isn't worth telling the kernel about ahead */
     HUGE = 1 << 20,    /* from here on a new block may be pages of a file */
-#ifdef _WIN32
-    FILE_FROM = LARGE, /* from here on a new block may be pages of a file: nothing else makes room there */
-#else
-    FILE_FROM = HUGE,
-#endif
     CLASSES = 80,      /* four sizes for every power of two, up to 128 GiB */
     SLOTS = 1 << 16,
     FILES = 8          /* whoever writes to a file locks it, so there are several */
@@ -100,7 +95,8 @@ typedef struct {
     uint64_t freed;    /* when */
 } Slot;
 enum { GONE = 1 };
-enum { BUSY, RESTS, MOVES, FILED };  /* what a block in use is doing. MOVES: a thread is writing it to the file */
+/* What a block in use is doing. MOVES: a thread is writing it to the file. PAGED: Windows has it, out of the working set. */
+enum { BUSY, RESTS, MOVES, FILED, PAGED };
 
 static Slot slots[SLOTS];
 static size_t filled;                 /* slots that aren't free */
@@ -880,6 +876,38 @@ static void drop_file_pages(void *p, size_t n) {
     refused = 0;
     unlock_pool();
 }
+/* What the process may still commit: what the system has, or less if a job says so. */
+static size_t commit_room(void) {
+    MEMORYSTATUSEX all = {.dwLength = sizeof all};
+    PROCESS_MEMORY_COUNTERS_EX own = {.cb = sizeof own};
+    if (!GlobalMemoryStatusEx(&all) || !GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&own, sizeof own)) return 0;
+    size_t room = (size_t)all.ullAvailPageFile, most = job_limit();
+    if (most != SIZE_MAX && most - own.PrivateUsage < room) room = own.PrivateUsage < most ? most - own.PrivateUsage : 0;
+    return room;
+}
+/* Windows can't put a file where a block is without a moment in which a reader finds nothing there. So a block that rests stays where it is, and leaves
+ * the working set: Windows writes it to its page file when the memory is wanted, and reads it back when somebody does. It stays committed, so this goes
+ * only as far as more can be committed. */
+static void spill(size_t more) {
+    static _Atomic size_t keep;
+    if (!keep) keep = all_memory() / 8;
+    size_t most = allowed();
+    lock_pool();
+    while (eldest && live + more > most && !(folder && !*folder) && commit_room() > more + keep) {
+        Slot *s = &slots[eldest - 1];
+        size_t all = bytes_of(s->class);
+        void *p = (void *)s->at;
+        part(s);
+        s->state = PAGED;
+        guard(s, 1);
+        live -= all;
+        written += all;
+        unlock_pool();
+        VirtualUnlock(p, all);  /* says that the pages weren't locked, and takes them out of the working set all the same */
+        lock_pool();
+    }
+    unlock_pool();
+}
 #endif
 /* A new block that is pages of a file, if the memory has no room for it. */
 static void *map_file(size_t n, int c) {
@@ -919,7 +947,14 @@ static void wake(uintptr_t at) {
         lock_pool();
     }
     if (s && s->state == RESTS) part(s);
-#if defined(PLATELET_STRICT_REST) && !defined(_WIN32)
+#ifdef _WIN32
+    if (s && s->state == PAGED) {  /* it is written to, so it is memory again, and counted */
+        guard(s, 0);
+        s->state = BUSY;
+        live += bytes_of(s->class);
+        if (live > peak) peak = live;
+    }
+#elif defined(PLATELET_STRICT_REST)
     if (s && s->state == FILED) mprotect((void *)s->at, s->span, PROT_READ | PROT_WRITE);
 #endif
     unlock_pool();
@@ -946,9 +981,7 @@ void plc_use(const void *p, size_t n, uint64_t width, uint64_t how) {
 void plc_relieve(void) {
     /* Others may have taken memory since. A query that has little needn't know. */
     if (!budget && limit == SIZE_MAX && plc_in_use() > allowed() / 8) look();
-#ifndef _WIN32
     if (over(0)) spill(0);
-#endif
 }
 uint64_t plc_spilled(void) {
     lock_pool();
@@ -983,10 +1016,8 @@ static void *take(size_t n, int zeroed) {
     if (n < LARGE || n > MOST) return NULL;
     int c = class_of(n);
     if (over(n)) {
-#ifndef _WIN32
         spill(n);
-#endif
-        void *p = n >= FILE_FROM ? map_file(n, c) : NULL;
+        void *p = n >= HUGE ? map_file(n, c) : NULL;
         if (p) return p;
     }
     lock_pool();
@@ -1058,6 +1089,14 @@ static int give(void *p) {
 #endif
         return 1;
     }
+#ifdef _WIN32
+    if (s->state == PAGED) {  /* to hand it out again would bring it back from the page file for nothing */
+        s->at = GONE;
+        unlock_pool();
+        drop_pages(p, n);
+        return 1;
+    }
+#endif
     live -= n;
     if (!most_hot) most_hot = phys_mem() / 8;
     if (!forked && hot_bytes + n <= most_hot) {
