@@ -5,7 +5,7 @@ from __future__ import annotations
 from codecs import getincrementaldecoder, lookup
 from errno import ENOENT
 from io import BytesIO, TextIOWrapper
-from os import PathLike, fsdecode
+from os import PathLike, fsdecode, sep
 from os.path import exists, isdir
 
 from . import _engine, _plan
@@ -129,6 +129,12 @@ def _json(name, source, schema_overrides, infer_schema_length):
     return DataFrame._make((_plan.call(name, files, [*options, schema]),), schema, None, tuple(holds))
 
 
+def slashed(path: bytes) -> bytes:
+    """With `/` between the names, which Windows takes beside its own `\\`. That one sorts after digits and capitals and `/` before them, so files are
+    sorted by this, and rows come in the order of Unix everywhere."""
+    return path.replace(sep.encode(), b"/")
+
+
 def _paths(name, source):
     """The files that a path names, and if that is a folder, where in their paths what is below it begins."""
     path = path_of(name, source)
@@ -144,7 +150,7 @@ def _paths(name, source):
         return [path], 0
     from glob import glob
 
-    found = sorted(p for p in glob(path, recursive=True) if not isdir(p))
+    found = sorted((p for p in glob(path, recursive=True) if not isdir(p)), key=slashed)
     if not found:
         raise FileNotFoundError(ENOENT, "No file matches", fsdecode(path))
     return found, 0

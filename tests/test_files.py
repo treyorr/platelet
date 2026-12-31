@@ -314,6 +314,15 @@ def test_a_file_that_another_program_has_to_itself(tmp_path):
     assert f.rows() == [(1,)]
 
 
+def test_files_of_several_folders_come_in_one_order_everywhere(tmp_path):
+    """`/` sorts before digits and letters, and Windows' separator after digits and capitals."""
+    names = ["a-b", "a", "a1", "aB", "ac"]
+    for i, name in enumerate(names):
+        (tmp_path / name).mkdir()
+        pl.DataFrame({"i": [i]}).write_csv(tmp_path / name / "x.csv")
+    assert pl.scan_csv(tmp_path / "*" / "x.csv").to_dict() == {"i": [0, 1, 2, 3, 4]}
+
+
 def test_replacing_a_file_that_is_open(tmp_path):
     path = tmp_path / "x.csv"
     path.write_text("a\n1\n")

@@ -103,6 +103,9 @@ is ever written, and a query that needs more than the limit always stops with th
 The files are where temporary files are, or in the folder that you name with `spill="/data/tmp"`. That should be a disk, and a fast one: on many Linux machines `/tmp` is memory, and Platelet then uses `/var/tmp`. They have no names, are gone when
 the process ends in any way, and aren't encrypted. They may need several times the size of the input, since that is compressed.
 
+On Windows, data that is in memory already goes to the page file of the system, and only new large blocks go to that folder. So a query can grow as far as memory and page file together allow.
+Windows also doesn't let anybody replace a file that another program has open: `write_csv` and the others then raise `PermissionError`, and the old file stays.
+
 A result from `collect()` is in memory too. If it may be large, end with `write_parquet`.
 
 The limit counts what queries work on and every frame that is alive, but not data that a frame shares with NumPy or Arrow. The environment variables

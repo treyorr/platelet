@@ -11,6 +11,7 @@ from . import _engine
 from ._args import refuse
 from ._errors import ColumnNotFoundError, ParseError, UnsupportedError
 from ._frame import fields_of
+from ._io import slashed
 from ._plan import _DAY, _EPOCH, _US
 from ._types import Boolean, Date, Datetime, Float64, Int64, String, UInt64, by_name, encode_schema
 
@@ -18,12 +19,6 @@ NULL = "__HIVE_DEFAULT_PARTITION__"
 _INT, _FLOAT, _TIME = (re.compile(p, re.ASCII).fullmatch for p in (
     r"-?\d+", r"-?\d+|[+-]?((\d+\.\d*|\.\d+)([eE][+-]?\d+)?|\d+[eE][+-]?\d+|inf)|NaN", r"\d{4}-\d\d-\d\d[ T]\d\d:\d\d(:\d\d(\.\d{1,9})?)?"))
 _DATE = re.compile(r"\d{4}-\d\d-\d\d", re.ASCII).fullmatch
-_SEP = os.sep.encode()
-
-
-def _slashed(path: bytes) -> bytes:
-    """With `/` between the names, which Windows takes beside its own `\\`."""
-    return path.replace(_SEP, b"/")
 
 
 def files_in(folder: bytes) -> list[bytes]:
@@ -44,8 +39,7 @@ def files_in(folder: bytes) -> list[bytes]:
             if not n.lower().endswith(b".parquet"):
                 raise ParseError(f"{os.fsdecode(path)} is not a Parquet file\n  a folder that scan_parquet reads holds only .parquet files")
             found.append(path)
-    # `\\` sorts after digits and capitals and `/` before them, and the order of the rows is that of Unix everywhere.
-    return sorted(found, key=_slashed)
+    return sorted(found, key=slashed)
 
 
 def _above(folder: bytes, at: bytes) -> set[bytes]:
@@ -86,7 +80,7 @@ def _shown(path):
 
 def _parts(path: bytes, start: int) -> dict[str, str]:
     out = {}
-    for folder in _slashed(path[start:]).split(b"/")[:-1]:
+    for folder in slashed(path[start:]).split(b"/")[:-1]:
         if folder.count(b"=") != 1:
             continue
         name, _, value = folder.partition(b"=")
