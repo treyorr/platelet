@@ -1,0 +1,2 @@
+# Tests compare bytes, so a checkout on Windows has LF too.
+* text=auto eol=lf
