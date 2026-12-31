@@ -48,7 +48,7 @@ static const struct {
     int width;
 } types[] = {{"b", 0},  {"c", 1}, {"s", 2}, {"i", 4}, {"l", 8},  {"C", 1},   {"S", 2},    {"I", 4},
              {"L", 8},  {"f", 4}, {"g", 8}, {"vu", 16}, {"tdD", 4}, {"tsu:", 8}, {"tDu", 8}};
-enum { BOOLEAN = 0, STRING = 11, DATETIME = 13, OTHER = 15 };
+enum { TY_BOOLEAN = 0, TY_STRING = 11, TY_DATETIME = 13, OTHER = 15 };
 int plc_width(int type) { return types[type].width; }
 
 /* --- Schema: every node owns its name and format, the root owns its children. --- */
@@ -176,7 +176,7 @@ static int build_batch(uint64_t frame, uint64_t block, uint64_t cols, struct Arr
         k->buffers[2] = at.heap_len ? (const void *)(uintptr_t)at.heap : (const void *)empty;
         k->buffers[3] = &k->heap_len;
         k->array = (struct ArrowArray){
-            .length = (int64_t)at.rows, .null_count = (int64_t)at.nulls, .offset = (int64_t)at.shift, .n_buffers = at.ty == STRING ? 4 : 2,
+            .length = (int64_t)at.rows, .null_count = (int64_t)at.nulls, .offset = (int64_t)at.shift, .n_buffers = at.ty == TY_STRING ? 4 : 2,
             .buffers = k->buffers, .release = release_kid, .private_data = b};
         b->alive++;
         b->ptrs[i] = &k->array;
@@ -337,9 +337,9 @@ static int type_of(const struct ArrowSchema *s, const char **note) {
     }
     if (!strncmp(f, "tsu:", 4)) {
         *note = f + 4;
-        return DATETIME;
+        return TY_DATETIME;
     }
-    if (!strcmp(f, "u") || !strcmp(f, "U")) return STRING;
+    if (!strcmp(f, "u") || !strcmp(f, "U")) return TY_STRING;
     for (int i = 0; i < OTHER; i++)
         if (!strcmp(f, types[i].format)) return i;
     static const struct {
@@ -415,7 +415,7 @@ static int flatten(Held *h) {
             uint64_t width = p->kind ? p->kind * 4 : (uint64_t)types[p->type].width;
             p->values = (uint64_t)(uintptr_t)c->buffers[1] + p->shift * width;
             if (p->kind) p->heap = (uint64_t)(uintptr_t)c->buffers[2];
-            else if (p->type == STRING) {
+            else if (p->type == TY_STRING) {
                 uint64_t n = (uint64_t)c->n_buffers - 3;
                 const int64_t *lens = c->buffers[c->n_buffers - 1];
                 if (n == 1) {
