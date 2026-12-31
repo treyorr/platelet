@@ -149,7 +149,7 @@ def test_damage_shows_only_in_files_that_are_read(sales):
         f.filter(YEAR == 2025, MONTH == 2).collect()
     with pytest.raises(pl.PlateletError, match=r"year=2025.month=03.part\.parquet"):
         f.filter(YEAR == 2025, MONTH == 3).collect()
-    with pytest.raises(FileNotFoundError, match=r"year=2026.month=01.part\.parquet"):
+    with pytest.raises(FileNotFoundError, match=r"year=2026[\\/]+month=01[\\/]+part\.parquet"):
         f.filter(YEAR == 2026).collect()
 
 
