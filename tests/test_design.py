@@ -19,7 +19,7 @@ from files import kept
 from harness import CASES, Library, import_platelet, judge, reference
 
 SURFACE = {
-    "module": """DataFrame read_parquet read_csv scan_parquet scan_csv from_arrow col lit when len sum mean min max concat coalesce
+    "module": """DataFrame read_parquet read_csv read_ndjson read_json scan_parquet scan_csv scan_ndjson scan_json schema_diff from_arrow col lit when len sum mean min max concat coalesce
         Boolean Int8 Int16 Int32 Int64 UInt8 UInt16 UInt32 UInt64 Float32 Float64 String Date Datetime Duration
         PlateletError ColumnNotFoundError TypeMismatchError DuplicateColumnError OverflowError CastError ParseError EngineError Contract""",
     "frame": """select with_columns filter group_by join sort unique head tail slice drop rename collect explain schema
@@ -89,7 +89,7 @@ def test_there_is_one_frame(pl):
     f = pl.DataFrame({"a": [1]})
     assert f.lazy() is f and pl.LazyFrame is pl.DataFrame
     assert type(f.select("a")) is type(f.collect()) is pl.DataFrame
-    assert pl.scan_parquet is pl.read_parquet and pl.scan_csv is pl.read_csv
+    assert pl.scan_parquet is pl.read_parquet and pl.scan_csv is pl.read_csv and pl.scan_ndjson is pl.read_ndjson and pl.scan_json is pl.read_json
     assert pl.DataFrame.sink_parquet is pl.DataFrame.write_parquet and pl.DataFrame.sink_csv is pl.DataFrame.write_csv
 
 
@@ -125,7 +125,7 @@ def test_unique_keeps_the_order(pl):
 
 
 def test_a_missing_file_is_reported_at_the_call(pl):
-    for scan in (pl.scan_parquet, pl.scan_csv):
+    for scan in (pl.scan_parquet, pl.scan_csv, pl.scan_ndjson, pl.scan_json):
         with pytest.raises(FileNotFoundError, match="no such file.parquet"):
             scan("no such file.parquet")
 

@@ -29,9 +29,9 @@ def _a_contract(what, given):
     return given
 
 
-def fields_of(schema: bytes) -> dict[str, DataType]:
-    """Column names and types from `Schema.encode` in engine/exec/decode.blood."""
-    fields, at = {}, 5
+def texts_of(schema: bytes):
+    """The number of each column's type and its texts, from `Schema.encode` in engine/exec/decode.blood: the name, the type as shown, and the note."""
+    at = 5
     for _ in range(unpack_from("<I", schema, 1)[0]):
         number, texts = schema[at], []
         at += 1
@@ -39,8 +39,12 @@ def fields_of(schema: bytes) -> dict[str, DataType]:
             n = unpack_from("<I", schema, at)[0]
             texts.append(schema[at + 4 : at + 4 + n].decode())
             at += 4 + n
-        fields[texts[0]] = type_at(number, texts[2])
-    return fields
+        yield number, texts
+
+
+def fields_of(schema: bytes) -> dict[str, DataType]:
+    """Column names and types."""
+    return {name: type_at(number, note) for number, (name, _, note) in texts_of(schema)}
 
 
 class DataFrame:

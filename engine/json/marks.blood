@@ -1,0 +1,89 @@
+/// Where the brackets, colons, commas and line ends outside of strings are, found 64 bytes at a time.
+namespace platelet.json
+
+/// Bytes that must be readable, and zero at the end of the data, after those that are looked at.
+const TAIL: u64 = 64
+/// Elements that `mark` needs besides one for each byte.
+const SPARE: u64 = 72
+const NONE: u64 = 18446744073709551615
+
+/// What one block of 64 bytes leaves to the next. A quote is escaped if an odd number of backslashes comes before it,
+/// inside a string or not, so that whether a place lies within a string depends only on the bytes before it.
+@derive(Copy)
+struct Carry { escaped: u64, inside: u64 }     // 1 if the first byte is escaped; all ones within a string
+
+/// The bytes of a block that a backslash escapes.
+@inline(always)
+@overflow(wrap)
+fn Carry.escapes(mut c: Carry, backslashes: u64) -> u64 {
+    if backslashes == 0 {
+        let e = c.escaped
+        c.escaped = 0
+        return e
+    }
+    let b = backslashes & ~c.escaped
+    let follows = (b << 1) | c.escaped
+    let even: u64 = 0x5555555555555555
+    // Adding a run to its start carries through it, which tells the runs that start at odd places.
+    let odd_starts = b & ~even & ~follows
+    let sum = odd_starts + b
+    c.escaped = if sum < b { 1 } else { 0 }
+    (even ^ (sum << 1)) & follows
+}
+/// The bytes of a block within strings, each from its opening quote up to its closing one.
+@inline(always)
+@overflow(wrap)
+fn Carry.strings(mut c: Carry, v: simd<u8, 64>, known: u64) -> u64 {
+    let q = (v == '"').bitmask() & known
+    let inside = (q & ~c.escapes((v == '\\').bitmask() & known)).prefix_xor() ^ c.inside
+    c.inside = 0 - (inside >> 63)
+    inside
+}
+
+/// Appends to `at` where `{ } [ ] : ,` lie outside of strings in `d[from..to]`, and with `lines` the newlines, and then
+/// `end`, where a zero is. `from` begins a row. Stops at a control character within a string, and answers where that is,
+/// or `NONE`, with the number of marks.
+@inline(never)
+@overflow(wrap)
+fn mark(d: [u8], from: u64, to: u64, lines: bool, end: u64, mut at: [u32]) -> (u64, u64) requires to + TAIL <= d.len {
+    let carry = Carry { escaped: 0, inside: 0 }
+    // Without `lines` a newline is white space, and the colon, which is compared anyway, stands in for it.
+    let eol: u8 = if lines { '\n' } else { ':' }
+    let k: u64 = 0
+    let bad = NONE
+    let block = from
+    while block < to && bad == NONE {
+        let v = std.simd.u8x64.load(d, block)
+        let known = base.low_bits(to - block)
+        let inside = carry.strings(v, known)
+        // `[ ]` differ from `{ }` in one bit.
+        let low = v | std.simd.u8x64.splat(0x20)
+        let m = ((low == '{') | (low == '}') | (v == ':') | (v == ',') | (v == eol)).bitmask() & known & ~inside
+        let control = v.in_range(0, 31).bitmask() & known & inside
+        if control != 0 {
+            bad = block + control.trailing_zeros()
+            m &= base.low_bits(control.trailing_zeros())
+        }
+        // Eight at a time, so that there is no branch for each to guess wrong.
+        let after = k + m.popcount()
+        loop {
+            m = write_eight(mut at[k..k + 8], block, m)
+            k += 8
+            if k >= after { break }
+        }
+        k = after
+        block += 64
+    }
+    at[k] = end.to_u32()
+    (k, bad)
+}
+@inline(always)
+@overflow(wrap)
+fn write_eight(mut at: [u32], block: u64, bits: u64) -> u64 requires at.len == 8 {
+    let m = bits
+    for i in 0..8 {
+        at[i] = (block + m.trailing_zeros()).to_u32()
+        m &= m - 1
+    }
+    m
+}

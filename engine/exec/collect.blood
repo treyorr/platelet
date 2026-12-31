@@ -16,25 +16,31 @@ fn list_frames(nodes: [Node], mut out: Vec<u64>) {
         if n is .Plan { nodes: inner, .. } { list_frames(inner, mut out) }
         if n is .Call { name, args, options } {
             if name == "frame" && options.len() == 1 { if options[0] is .Int(h) { if !out.contains(h.to_u64()) { out.push(h.to_u64()) } } }
-            if name == "scan_parquet" || name == "scan_csv" {
+            if is_file(name) {
                 for a in args { if a is .Value(.Int(h)) { if !out.contains(h.to_u64()) { out.push(h.to_u64()) } } }
-                for o in options { if o is .Int(h) { if !out.contains(h.to_u64()) { out.push(h.to_u64()) } } }
+                // The first option of a JSON source is a number of rows, not a handle.
+                let first: u64 = if name == "scan_ndjson" || name == "scan_json" { std.num.min(options.len(), 1) } else { 0 }
+                for o in options[first..] { if o is .Int(h) { if !out.contains(h.to_u64()) { out.push(h.to_u64()) } } }
             }
             list_frames(args, mut out)
         }
     }
 }
 
-/// The schema of the files that a source names, which is one node. `given` and `cols` have those that are in memory.
-pub fn scan(source: [u8], given: [Given], cols: [base.ColumnView]) -> Schema needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+/// The schema of the files that a source names, which is one node, or how theirs differ if it asks for that. `given` and `cols` have those
+/// that are in memory.
+pub fn scan(source: [u8], given: [Given], cols: [base.ColumnView]) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
     let st = Store.new(false, given, cols)
     let file = file_of(take_one(source)?)?
     let sources = file.open(st)?
-    let read = try { Files.read(file, sources)?.fields(0) }
+    let read = try { if file.diff { differences(file, sources)? } else { schema_of(file, sources)? } }
     close_all(sources)
-    let fields = (move read)?
+    (move read)?
+}
+fn schema_of(file: File, sources: [base.Source]) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let fields = Files.read(file, sources)?.schema()
     base.check_names(fields, base.show_path(file.names[0].path))?
-    Schema { grouped: false, fields }
+    (Schema { grouped: false, fields }).encode()
 }
 /// The handles of the files in memory that a source names.
 pub fn frames_of(source: [u8]) -> Vec<u64> fails { base.Error } {

@@ -48,18 +48,29 @@ pub fn Scan.open(src: base.Source, path: [u8], o: Options) -> Scan needs { std.s
     s
 }
 
-/// Gives each column the type that holds what any of the files shows. Column `to[k][i]` of file `k` is column `i` of the first.
+/// The columns as the samples of this file alone show them, and as `declare` gave them. One whose values are all empty there is `Null`.
+pub fn Scan.seen(s: Scan) -> Vec<base.Field> {
+    let out = s.fields[0..s.width].to_vec()
+    for i in 0..out.len() {
+        if s.given[i] { continue }
+        out[i] = if s.kinds[i] == 0 { base.Field { name: out[i].name.clone(), ty: .Other, note: "Null" } } else { base.Field.of(out[i].name, type_for(s.kinds[i])) }
+    }
+    out
+}
+
+/// Gives each column the type that holds what any of the files shows. Column `to[k][i]` of file `k` is column `i` of the result, which a file
+/// lacks if that is no number of its columns.
 pub fn agree(mut files: Vec<Scan>, to: [Vec<u64>]) {
-    for i in 0..files[0].kinds.len() {
+    for i in 0..to[0].len() {
         let kinds: u64 = 0
-        for k in 0..files.len() { kinds |= files[k].kinds[to[k][i]] }
+        for k in 0..files.len() { if to[k][i] < files[k].kinds.len() { kinds |= files[k].kinds[to[k][i]] } }
         let ty = type_for(kinds)
-        for k in 0..files.len() { files[k].fields[to[k][i]].ty = ty }
+        for k in 0..files.len() { if to[k][i] < files[k].kinds.len() { files[k].fields[to[k][i]].ty = ty } }
     }
 }
 
 /// Appends to each file the text of the columns that `judged` names, in their order, as columns `{mark}t0`, `{mark}t1` and so on. A value of such a
-/// column that isn't of its type is then null and not an error, and null in the text is what was null in the file. Every file has all of them.
+/// column that isn't of its type is then null and not an error, and null in the text is what was null in the file. A file gets no text of a column that it lacks.
 pub fn copy_texts(mut files: Vec<Scan>, judged: [base.Field], mark: str) needs { base.Caller } {
     for k in 0..files.len() {
         let at: std.SecureMap<str, u64> = std.SecureMap.with_key(base.Caller.seed().key())
@@ -73,7 +84,7 @@ pub fn copy_texts(mut files: Vec<Scan>, judged: [base.Field], mark: str) needs {
     }
 }
 
-/// Gives these columns of all files their types instead of the inferred ones. The first file, whose names the scan has, needs all of them.
+/// Gives these columns of all files their types instead of the inferred ones. Some file has to have each of them.
 pub fn declare(mut files: Vec<Scan>, types: [base.Field]) needs { base.Caller } fails { base.Error } {
     if types.len() == 0 { return }
     let named: std.SecureMap<str, u64> = std.SecureMap.with_key(base.Caller.seed().key())
@@ -83,24 +94,23 @@ pub fn declare(mut files: Vec<Scan>, types: [base.Field]) needs { base.Caller } 
         if zone || x.ty is .Duration || x.ty is .Other { fail base.unsupported("column \"${x.name}\" can't be read from CSV as ${x.shown()}\n  read it as pl.String${if x.ty is .Duration { "" } else if zone { ", or as pl.Datetime in UTC" } else { "" }}") }
         named.insert(x.name.clone(), i)
     }
+    let have: std.SecureMap<str, bool> = std.SecureMap.with_key(base.Caller.seed().key())
+    let columns: Vec<str> = []
     for k in 0..files.len() {
-        let found: u64 = 0
         for i in 0..files[k].fields.len() {
+            if !have.contains_str(files[k].fields[i].name) {
+                have.insert(files[k].fields[i].name.clone(), true)
+                columns.push(files[k].fields[i].name.clone())
+            }
             let .Some(t) = named.get_cloned_str(files[k].fields[i].name) else { continue }
             files[k].fields[i].ty = types[t].ty
             files[k].fields[i].note = types[t].note.clone()
             files[k].given[i] = true
-            found += 1
         }
-        if k == 0 && found < types.len() {
-            let have: std.SecureMap<str, bool> = std.SecureMap.with_key(base.Caller.seed().key())
-            for f in files[0].fields { have.insert(f.name.clone(), true) }
-            for x in types {
-                if have.contains_str(x.name) { continue }
-                let columns: Vec<str> = [f.name.clone() for f in files[0].fields]
-                fail base.Error { class: "ColumnNotFoundError", text: "no column \"${x.name}\", which schema_overrides names\n  columns: ${std.text.join(columns, ", ")}" }
-            }
-        }
+    }
+    for x in types {
+        if have.contains_str(x.name) { continue }
+        fail base.Error { class: "ColumnNotFoundError", text: "no column \"${x.name}\", which schema_overrides names\n  columns: ${std.text.join(columns, ", ")}" }
     }
 }
 

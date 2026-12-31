@@ -74,7 +74,7 @@ fn with_source<T>(f: Flow, st: Store, outs: [Emit], grain: base.Grain, work: (St
     let far_layouts = layouts_of(f.beside)
     let far_views = views_of(f.beside, st)
     let beside = shelves_of(f.beside, st.picks, far_layouts, far_views)
-    if f.kind is .Parquet || f.kind is .Csv {
+    if f.kind.of_files() {
         let sources = f.file.open(st)?
         let done = try {
             let all: Vec<Files> = [read_files(f, sources, g, grain)?]
@@ -102,7 +102,7 @@ fn read_files(f: Flow, sources: [base.Source], g: Stage, grain: base.Grain) -> F
         files.project([c for c in g.columns if !p.told[c]], [g.valued[i] for i in 0..g.columns.len() if !p.told[g.columns[i]]], bounds, grain)?
         return files
     }
-    if (Schema { grouped: false, fields: files.fields(0) }).encode() != f.file.schema {
+    if (Schema { grouped: false, fields: files.schema() }).encode() != f.file.schema {
         if sources.len() == 1 { fail changed(f.file.shown(), "it was", "it") }
         fail changed("the files", "they were", "them")
     }

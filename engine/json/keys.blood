@@ -1,0 +1,122 @@
+/// The keys of objects by number, in a table of our own, since a key is looked up for every value.
+namespace platelet.json
+
+/// What `Keys.resolve` answers for a key that isn't in the table, and for text that is no key.
+const UNKNOWN: u64 = 18446744073709551615
+const GARBLED: u64 = 18446744073709551614
+
+/// One key: where it lies in the pool with its quotes, how long that is, and if the file's text can be compared with it,
+/// its first eight bytes.
+@derive(Copy)
+struct Key { at: u64, len: u64, word: u64, mask: u64, direct: u64 }
+
+/// `next` guesses the key that follows each one, and the first of a row, from the row before.
+struct Keys {
+    seed: base.Seed
+    pool: Vec<u8>          // the names in quotes, each followed by eight zeros
+    keys: Vec<Key>
+    slots: Vec<u32>        // a hash table of key numbers plus one, 0 where there is none
+    next: Vec<u32>         // by the number of the key before plus one, 0 at the start of a row
+}
+
+fn Keys.new(seed: base.Seed) -> Keys { Keys { seed, pool: [], keys: [], slots: Vec.filled(16, 0u32), next: [0] } }
+fn Keys.len(k: Keys) -> u64 { k.keys.len() }
+fn Keys.name(k: Keys, i: u64) -> [u8] from { k } {
+    let x = k.keys[i]
+    k.pool.view_of()[x.at + 1..x.at + x.len - 1]
+}
+fn Keys.text(k: Keys, i: u64) -> str { std.text.from_utf8_lossy(k.name(i)) }
+/// A copy of its own for a worker, which guesses and may add.
+fn Keys.duplicate(k: Keys) -> Keys { Keys { seed: k.seed, pool: k.pool.clone(), keys: k.keys.clone(), slots: k.slots.clone(), next: k.next.clone() } }
+
+@overflow(wrap)
+fn Keys.hash(k: Keys, name: [u8]) -> u64 {
+    let h = k.seed.a ^ name.len()
+    let i: u64 = 0
+    while i + 8 <= name.len() {
+        h = std.hash.wymix(h ^ std.bytes.load_u64_le(name, i), k.seed.b)
+        i += 8
+    }
+    let rest: u64 = 0
+    for j in i..name.len() { rest |= name[j].to_u64() << ((j - i) * 8) }
+    std.hash.wymix(h ^ rest, k.seed.b ^ 0x8EBC6AF09C88C6E3)
+}
+/// The slot that has `name`, or the empty one where it would go.
+@overflow(wrap)
+fn Keys.slot(k: Keys, name: [u8]) -> u64 {
+    let mask = k.slots.len() - 1
+    let s = k.hash(name) & mask
+    while k.slots[s] != 0 && k.name(k.slots[s].to_u64() - 1) != name { s = (s + 1) & mask }
+    s
+}
+fn Keys.find(k: Keys, name: [u8]) -> u64 {
+    let n = k.slots[k.slot(name)]
+    if n == 0 { UNKNOWN } else { n.to_u64() - 1 }
+}
+/// The number of `name`, which is added behind the others if it is new.
+fn Keys.add(mut k: Keys, name: [u8]) -> u64 {
+    let s = k.slot(name)
+    if k.slots[s] != 0 { return k.slots[s].to_u64() - 1 }
+    let id = k.keys.len()
+    let at = k.pool.len()
+    k.pool.push('"')
+    k.pool.push_bytes(name)
+    k.pool.push('"')
+    for _ in 0..8 { k.pool.push(0) }
+    let len = name.len() + 2
+    // A name with such bytes is written with backslashes, so the file's text never is the name itself.
+    let plain = true
+    for b in name { plain = plain && b != '"' && b != '\\' && b >= 32 }
+    let mask = base.low_bits(len * 8)
+    k.keys.push(Key { at, len, word: std.bytes.load_u64_le(k.pool.view_of(), at) & mask, mask, direct: if plain { len } else { UNKNOWN } })
+    k.next.push((id + 1).to_u32())
+    k.slots[s] = (id + 1).to_u32()
+    if k.keys.len() * 2 > k.slots.len() { k.widen() }
+    id
+}
+fn Keys.widen(mut k: Keys) {
+    k.slots = Vec.filled(k.slots.len() * 4, 0u32)
+    for i in 0..k.keys.len() {
+        let s = k.slot(k.name(i))
+        k.slots[s] = (i + 1).to_u32()
+    }
+}
+
+/// Whether the file's text from the quote at `q` to the colon at `colon` is key `i`, written plainly. `TAIL` bytes follow.
+@inline(always)
+@overflow(wrap)
+fn Keys.is(k: Keys, i: u64, d: [u8], q: u64, colon: u64) -> bool {
+    let x = k.keys[i]
+    let n = colon - q
+    if n != x.direct { return false }
+    if n <= 8 { return (std.bytes.load_u64_le(d, q) & x.mask) == x.word }
+    let pool: [u8] = k.pool.view_of()
+    let diff: u64 = 0
+    let j: u64 = 0
+    while j + 8 < n {
+        diff |= std.bytes.load_u64_le(d, q + j) ^ std.bytes.load_u64_le(pool, x.at + j)
+        j += 8
+    }
+    (diff | (std.bytes.load_u64_le(d, q + n - 8) ^ std.bytes.load_u64_le(pool, x.at + n - 8))) == 0
+}
+
+/// The number of the key whose text begins at `q`, before the colon at `colon`, however it is written. With `learn` a new
+/// one is added, else it is `UNKNOWN`. `GARBLED` if that is no key.
+@inline(never)
+fn Keys.resolve(mut k: Keys, d: [u8], q: u64, colon: u64, learn: bool, mut scratch: Vec<u8>) -> u64 {
+    let end = trim_back(d, colon)
+    if end < q + 2 || d[q] != '"' || d[end - 1] != '"' { return GARBLED }
+    scratch.clear()
+    scratch.push_bytes(d[q + 1..end - 1])
+    let n = scratch.len()
+    // Room for the 16 bytes that are looked at.
+    for _ in 0..TAIL { scratch.push(0) }
+    let first = special(scratch, 0, n)
+    if first < n {
+        let .Some(to) = unescape(mut scratch.view_of_mut(), first, n) else { return GARBLED }
+        n = to
+    }
+    let name = scratch.view_of()[0..n]
+    if !name.is_valid_utf8() { return GARBLED }
+    if learn { k.add(name) } else { k.find(name) }
+}

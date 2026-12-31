@@ -139,14 +139,14 @@ class Contract:
             return frame, self._rules, self._split, {}
         from ._io import _csv
 
-        files, separator, has_header, nulls, overrides = frame._csv
+        files, separator, has_header, nulls, overrides, union = frame._csv
         declared = {n: t.dtype if isinstance(t, Nullable) else t for n, t in self.columns.items() if n in frame.schema}
         judged = {n: t for n, t in declared.items() if t != String}
         extra = dict.fromkeys((n for n in frame.schema if n not in declared), String)
         mark = "_"
         while any(n.startswith(mark) for n in (*frame.columns, *self.reasons)):
             mark += "_"
-        frame = _csv(files, frame._holds, separator, has_header, nulls, {**overrides, **extra, **declared}, judged, mark)
+        frame = _csv(files, frame._holds, separator, has_header, nulls, {**overrides, **extra, **declared}, union, judged, mark)
         self._fits(frame)
         texts = {n: f"{mark}t{k}" for k, n in enumerate(judged)}
         typed, absent = [], {}

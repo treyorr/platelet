@@ -1,0 +1,687 @@
+/// The source that scans a JSON file: one object on each line, or one array of objects.
+namespace platelet.json
+
+/// Bytes of the file per unit. A row belongs to the unit in which it begins.
+const UNIT: u64 = 2097152
+/// Bytes read after a unit, in which its last row most likely ends.
+const AHEAD: u64 = 16384
+/// Bytes whose marks are made at a time, unless a row is longer.
+const WINDOW: u64 = 262144
+const LONGEST: u64 = 268435456
+/// The beginning of a file that is looked at, for both forms, and how many places besides, with the bytes read there.
+const HEAD: u64 = 262144
+const ARRAY_HEAD: u64 = 1048576
+const PLACES: u64 = 8
+const SAMPLE: u64 = 16384
+/// Bytes that a query looks at to guess how many rows there are.
+const MEASURE: u64 = 65536
+/// The most rows and values in a batch, unless a single row has more.
+const MOST: u64 = 4096
+const VALUES: u64 = 1048576
+
+/// `array`: one array of objects, or one object, as `scan_json` reads. `infer`: how many rows to look at at least; all if none.
+@derive(Copy)
+pub struct Options { pub array: bool, pub infer: Option<u64> }
+
+/// What a file has, and once projected, what to read of it. Whoever calls has the source of its bytes.
+pub struct Scan {
+    path: Vec<u8>
+    size: u64
+    form: Form
+    from: u64                  // behind the byte order mark
+    first: u64                 // where the first row begins: behind the `[` of an array
+    empty: bool                // nothing but white space
+    keys: Keys                 // of the columns, in their order
+    kinds: Vec<u64>            // what the values of each looked like
+    any: bool                  // some row has been seen
+    fields: Vec<base.Field>
+    given: Vec<bool>           // the type of each comes from the caller, not from samples
+    mean: f64                  // bytes of a row, a guess
+    unit: u64                  // bytes per unit
+    units_cut: u64
+    columns: Vec<u64>
+    slot: Vec<u32>             // by key, the lane that reads it
+    states: Vec<Atomic<u64>>   // for each unit of an array its `summary`, 0 while not known
+}
+
+pub fn Scan.fields(s: Scan) -> Vec<base.Field> { s.fields.clone() }
+/// The columns as what was looked at in this file alone shows them, before `unite`, and as `overrides` give them. One that had no value
+/// but null is `Null`.
+pub fn Scan.seen(s: Scan, overrides: [base.Field]) -> Vec<base.Field> {
+    let out: Vec<base.Field> = [if s.kinds[i] == 0 { base.Field { name: s.keys.text(i), ty: .Other, note: "Null" } } else { base.Field.of(s.keys.text(i), type_for(s.kinds[i])) } for i in 0..s.keys.len()]
+    for x in overrides {
+        let i = s.keys.find(std.bytes.of_str(x.name))
+        if i != UNKNOWN { out[i] = x.clone() }
+    }
+    out
+}
+
+fn Scan.broken(s: Scan, text: str) -> base.Error { base.Error { class: "ParseError", text: "${base.show_path(s.path)}$text" } }
+
+/// Appends the bytes `at..at + n` of the file to `to`.
+fn Scan.read(s: Scan, src: base.Source, at: u64, n: u64, mut to: std.bytes.Bytes) needs { std.sys.Fs } fails { base.Error } {
+    to.reserve(n + 1 + TAIL)
+    let got = base.read_file(src, at, n, mut to) catch { base.Refused { errno } => fail base.os_error(errno, s.path) }
+    if got != n { fail s.broken(" became shorter while it was read") }
+}
+/// The first byte from `at` on that isn't white space, and where it is, or a zero at the end of the file.
+fn Scan.next_text(s: Scan, src: base.Source, at: u64) -> (u8, u64) needs { std.sys.Fs } fails { base.Error } {
+    let b = std.bytes.Bytes.new()
+    let p = at
+    while p < s.size {
+        let n = std.num.min(s.size - p, 65536)
+        b.clear()
+        s.read(src, p, n, mut b)?
+        for c in b.view_of() {
+            if !is_ws(c) { return (c, p) }
+            p += 1
+        }
+    }
+    (0, p)
+}
+
+/// Where byte `at` of the file is, as errors write it: the line from 1, and in an array the object from 1.
+fn Scan.place(s: Scan, src: base.Source, at: u64) -> str needs { std.sys.Fs } fails { base.Error } {
+    let b = std.bytes.Bytes.new()
+    let line: u64 = 1
+    let depth = Depth { carry: Carry { escaped: 0, inside: 0 }, depth: 0, commas: 0 }
+    let p = s.from
+    while p < at {
+        // Whole blocks of 64 bytes, so that what a block leaves to the next holds from one read to the next.
+        let n = std.num.min(at - p, UNIT)
+        b.clear()
+        s.read(src, p, std.num.min(n, s.size - p), mut b)?
+        for x in b.view_of() { if x == '\n' { line += 1 } }
+        if s.form is .Array {
+            let to = b.len()
+            b.resize(to + TAIL, 0)
+            let _ = follow(b, 0, to, mut depth, false)
+        }
+        p += n
+    }
+    if s.form is .Array { "line $line (object ${depth.commas + 1})" } else { "line $line" }
+}
+fn Scan.fault(s: Scan, src: base.Source, at: u64, text: str) -> base.Error needs { std.sys.Fs } fails { base.Error } { s.broken(", ${s.place(src, std.num.min(at, s.size))?}: $text") }
+
+/// Finds out what kind of file this is, without looking at its rows: for a query, whose plan has the columns already.
+pub fn Scan.assume(src: base.Source, path: [u8], o: Options) -> Scan needs { std.sys.Fs, base.Caller } fails { base.Error } {
+    let size = base.file_size(src) catch { base.Refused { errno } => fail base.os_error(errno, path) }
+    let s = Scan {
+        path: path.to_vec(), size, form: if o.array { .Array } else { .Lines }, from: 0, first: 0, empty: false, keys: Keys.new(base.Caller.seed()), kinds: []
+        any: false, fields: [], given: [], mean: 1.0, unit: UNIT, units_cut: 0, columns: [], slot: [], states: []
+    }
+    let head = std.bytes.Bytes.new()
+    s.read(src, 0, std.num.min(3, size), mut head)?
+    if head.view_of().starts_with("\u{FEFF}") { s.from = 3 }
+    s.first = s.from
+    let (c, at) = s.next_text(src, s.from)?
+    if at == size {
+        s.empty = true
+    } else if !o.array {
+        if c == '[' { fail s.fault(src, at, "the line is not a JSON object\n  the file is one JSON array: read it with pl.read_json")? }
+    } else if c == '[' {
+        s.first = at + 1
+    } else if c == '{' {
+        s.form = .Single
+        s.first = at
+    } else {
+        fail s.fault(src, at, "an array of objects, or one object, is expected")?
+    }
+    if !s.empty { s.measure(src)? }
+    s
+}
+/// Guesses the length of a row from the beginning of the file.
+fn Scan.measure(mut s: Scan, src: base.Source) needs { std.sys.Fs } fails { base.Error } {
+    let from = if s.form is .Array { s.first - 1 } else { s.first }
+    let n = std.num.min(s.size - from, MEASURE)
+    let b = std.bytes.Bytes.new()
+    s.read(src, from, n, mut b)?
+    let rows: u64 = 1
+    if s.form is .Lines {
+        for x in b.view_of() { if x == '\n' { rows += 1 } }
+    } else if s.form is .Array {
+        b.resize(n + TAIL, 0)
+        let depth = Depth { carry: Carry { escaped: 0, inside: 0 }, depth: 0, commas: 0 }
+        let _ = follow(b, 0, n, mut depth, false)
+        rows += depth.commas
+    }
+    s.mean = std.num.max(n, 1).to_f64() / rows.to_f64()
+}
+
+/// Opens a file and looks at samples of it for its columns. Without `o.infer` it looks at nothing: `look_all` does.
+pub fn Scan.open(src: base.Source, path: [u8], o: Options) -> Scan needs { std.sys.Fs, base.Caller } fails { base.Error } {
+    let s = Scan.assume(src, path, o)?
+    if o.infer is .Some(n) {
+        if !s.empty { s.sample(src, n)? }
+    }
+    s
+}
+
+/// Looks at `n` rows at least from the beginning, and for lines at places all over the file.
+fn Scan.sample(mut s: Scan, src: base.Source, n: u64) needs { std.sys.Fs, base.Caller } fails { base.Error } {
+    let keys = Keys.new(base.Caller.seed())
+    let learn = Learn.new()
+    let r = Reader.new()
+    // The byte before the first row, so that `[]` is seen for what it is.
+    r.reset(if s.form is .Array { s.first - 1 } else { s.from })
+    r.pos = s.first - r.base
+    let head = if s.form is .Lines { HEAD } else { ARRAY_HEAD }
+    let rows: u64 = 0
+    loop {
+        let short = rows < n
+        r.stop = if short { NONE } else if s.from + head > r.base { s.from + head - r.base } else { 0 }
+        let got = r.batch<Learn>(s, src, mut keys, mut learn, if short { std.num.min(n - rows, MOST) } else { MOST }, true)?
+        if learn.bad != NONE { fail s.not_json(src, r, keys, learn)? }
+        if got == 0 { break }
+        rows += got
+        learn.before = rows
+        // Many rows were asked for: what has been looked at needn't stay. After the array or the object
+        // is closed, `reset` would clear that and the next batch would read what follows as a row.
+        if !r.done && r.pos >= UNIT * 4 { r.reset(r.base + r.pos) }
+    }
+    s.any = rows > 0
+    if s.form is .Lines && !r.done && r.base + r.pos < s.size { s.sample_places(src, mut r, mut keys, mut learn)? }
+    s.take_keys(move keys, move learn.kinds)
+}
+
+/// The error for the first value that `learn` found to be no JSON.
+fn Scan.not_json(s: Scan, src: base.Source, r: Reader, keys: Keys, learn: Learn) -> base.Error needs { std.sys.Fs } fails { base.Error } {
+    let shown = std.text.from_utf8_lossy(r.bytes.view_of()[learn.bad..std.num.min(learn.bad_to, learn.bad + 60)])
+    s.broken(", ${s.place(src, r.base + learn.bad)?}, column \"${keys.text(learn.bad_key)}\": `$shown` is not a JSON value")
+}
+
+/// Looks at places all over a file of lines. Each begins behind a newline and ends at one, so that its rows are rows of the
+/// file; a broken one is left to the query, which finds out where the file goes wrong.
+fn Scan.sample_places(s: Scan, src: base.Source, mut r: Reader, mut keys: Keys, mut learn: Learn) needs { std.sys.Fs } fails { base.Error } {
+    // Past the numbers of the rows before, by which a key that a row has twice is told.
+    let apart = learn.before
+    for i in 1..=PLACES {
+        let at = if i == PLACES { std.num.max(s.from, s.size - std.num.min(s.size, SAMPLE)) } else { s.from + (s.size - s.from) / PLACES * i }
+        r.reset(at)
+        r.fill(s, src, SAMPLE)?
+        let b = r.bytes.view_of()
+        let from = b.find_byte(0, r.len, '\n') + 1
+        if from >= r.len { continue }
+        let to = r.len
+        while b[to - 1] != '\n' { to -= 1 }
+        base.grow(mut r.marks, to - from + SPARE, 0)
+        let _ = mark(b, from, to, true, r.len, mut r.marks.view_of_mut())
+        apart += SAMPLE
+        learn.before = apart
+        let _ = walk<Learn>(mut learn, mut keys, b, r.marks, 0, from, r.len, to, .Lines, NONE, true, mut r.stack, mut r.scratch)
+    }
+}
+
+fn Scan.take_keys(mut s: Scan, move keys: Keys, move kinds: Vec<u64>) {
+    while kinds.len() < keys.len() { kinds.push(0) }
+    s.fields = [base.Field.of(keys.text(i), type_for(kinds[i])) for i in 0..keys.len()]
+    s.given = Vec.filled(keys.len(), false)
+    s.keys = move keys
+    s.kinds = move kinds
+}
+
+/// Cuts the file into units.
+fn Scan.cut(mut s: Scan) {
+    let n: u64 = if s.empty { 0 } else if s.form is .Single { 1 } else { (s.size - s.from + s.unit - 1) / s.unit }
+    s.units_cut = n
+    s.states = Vec.zeroed_atomic_u64(if s.form is .Array { n } else { 0 })
+}
+
+/// What one unit of a file has shown.
+struct Shown { keys: Keys, kinds: Vec<u64>, any: bool }
+
+/// Reads every row of the files for keys and types, units side by side.
+pub fn look_all(mut files: Vec<Scan>, sources: [base.Source]) needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let pieces: Vec<(u64, u64)> = []
+    for k in 0..files.len() {
+        files[k].cut()
+        for u in 0..files[k].units_cut { pieces.push((k, u)) }
+    }
+    let q = base.Queue.of(pieces.len())
+    let shown = base.in_order(std.tasks.run_workers(q.width()) { _ => look_worker(files, sources, pieces, q) })?
+    let keys = [Keys.new(base.Caller.seed()) for _ in 0..files.len()]
+    let kinds: Vec<Vec<u64>> = [[] for _ in 0..files.len()]
+    for i in 0..shown.len() {
+        let k = pieces[i].0
+        merge(mut keys[k], mut kinds[k], shown[i].keys, shown[i].kinds)
+        files[k].any = files[k].any || shown[i].any
+    }
+    for k in 0..files.len() { files[k].take_keys(keys[k].duplicate(), kinds[k].clone()) }
+}
+/// Adds the keys of one part behind those there are, and what their values looked like.
+fn merge(mut keys: Keys, mut kinds: Vec<u64>, more: Keys, seen: [u64]) {
+    for j in 0..more.len() {
+        let i = keys.add(more.name(j))
+        if i == kinds.len() { kinds.push(0) }
+        if j < seen.len() { kinds[i] |= seen[j] }
+    }
+}
+fn look_worker(files: [Scan], sources: [base.Source], pieces: [(u64, u64)], q: base.Queue) -> base.Lot<Shown> needs { std.sys.Fs, base.Caller } {
+    let out = base.Lot.new<Shown>()
+    let r = Reader.new()
+    while q.take() is .Some(i) {
+        let (k, unit) = pieces[i]
+        out.put(q, i, try look_at(files[k], sources[k], unit, mut r))
+    }
+    out
+}
+fn look_at(s: Scan, src: base.Source, unit: u64, mut r: Reader) -> Shown needs { std.sys.Fs, base.Caller } fails { base.Error } {
+    if src.fd != base.CLOSED { return look_unit(s, src, unit, mut r)? }
+    let fd = base.open_file(s.path)?
+    let seen = try look_unit(s, base.Source { fd, bytes: [] }, unit, mut r)
+    base.close_file(fd)
+    (move seen)?
+}
+fn look_unit(s: Scan, src: base.Source, unit: u64, mut r: Reader) -> Shown needs { std.sys.Fs, base.Caller } fails { base.Error } {
+    let keys = Keys.new(base.Caller.seed())
+    let learn = Learn.new()
+    r.start(s, src, unit)?
+    let any = false
+    loop {
+        if base.Caller.stopped() { fail base.stopped() }
+        let got = r.batch<Learn>(s, src, mut keys, mut learn, MOST, true)?
+        if learn.bad != NONE { fail s.not_json(src, r, keys, learn)? }
+        if got == 0 { break }
+        any = true
+        learn.before += got
+    }
+    Shown { keys: move keys, kinds: learn.kinds.clone(), any }
+}
+
+/// Makes one list of columns for all files, in the order in which keys first appear, with the types that hold what any of
+/// them shows. `overrides` give columns their types; one that no file shows is added behind the others. Every file gets
+/// the list, which is also the answer.
+pub fn unite(mut files: Vec<Scan>, overrides: [base.Field]) -> Vec<base.Field> needs { base.Caller } fails { base.Error } {
+    for x in overrides {
+        let zone = x.ty is .Datetime && x.note != "" && x.note != "UTC"
+        if zone || x.ty is .Duration || x.ty is .Other { fail base.unsupported("column \"${x.name}\" can't be read from JSON as ${x.shown()}\n  read it as pl.String${if x.ty is .Duration { "" } else if zone { ", or as pl.Datetime in UTC" } else { "" }}") }
+    }
+    let keys = Keys.new(base.Caller.seed())
+    let kinds: Vec<u64> = []
+    let any = false
+    for k in 0..files.len() {
+        merge(mut keys, mut kinds, files[k].keys, files[k].kinds)
+        any = any || files[k].any
+    }
+    let fields: Vec<base.Field> = [base.Field.of(keys.text(i), type_for(kinds[i])) for i in 0..keys.len()]
+    for x in overrides {
+        let i = keys.add(std.bytes.of_str(x.name))
+        if i == fields.len() { fields.push(base.Field.of(x.name, x.ty)) }
+        fields[i].ty = x.ty
+        fields[i].note = x.note.clone()
+    }
+    if fields.len() == 0 && !any && files.len() > 0 {
+        fail files[0].broken(" has no rows, so nothing tells its columns\n  schema_overrides={\"id\": pl.Int64} names them")
+    }
+    for k in 0..files.len() { files[k].adopt(fields, overrides) }
+    fields
+}
+
+/// Gives a scan the columns of a plan. `overrides` are those whose types the caller chose, which errors then say.
+pub fn Scan.adopt(mut s: Scan, fields: [base.Field], overrides: [base.Field]) {
+    let keys = Keys.new(s.keys.seed)
+    for f in fields { let _ = keys.add(std.bytes.of_str(f.name)) }
+    s.given = Vec.filled(fields.len(), false)
+    for x in overrides {
+        let i = keys.find(std.bytes.of_str(x.name))
+        if i != UNKNOWN { s.given[i] = true }
+    }
+    s.fields = fields.to_vec()
+    s.keys = move keys
+}
+
+/// Chooses the columns to read, which lanes are then numbered by, and cuts units. There is nothing to skip rows by.
+pub fn Scan.project(mut s: Scan, columns: [u64]) {
+    s.columns = columns.to_vec()
+    s.slot = Vec.filled(s.fields.len(), NO_SLOT)
+    for i in 0..columns.len() { s.slot[columns[i]] = i.to_u32() }
+    s.cut()
+}
+pub fn Scan.units(s: Scan) -> u64 { s.units_cut }
+/// A guess from the length of the first rows.
+pub fn Scan.rows(s: Scan, unit: u64) -> u64 {
+    let bytes = if s.form is .Single { s.size } else { std.num.min(s.unit, s.size - s.from - unit * s.unit) }
+    (bytes.to_f64() / s.mean).to_u64() + 1
+}
+
+/// Whether an odd number of backslashes comes before byte `at`, so that it is escaped.
+fn Scan.escaped(s: Scan, src: base.Source, at: u64) -> u64 needs { std.sys.Fs } fails { base.Error } {
+    let b = std.bytes.Bytes.new()
+    let odd: u64 = 0
+    let p = at
+    while p > s.from {
+        let n = std.num.min(p - s.from, 64)
+        b.clear()
+        s.read(src, p - n, n, mut b)?
+        let k: u64 = 0
+        while k < n && b.view_of()[n - 1 - k] == '\\' { k += 1 }
+        odd ^= k & 1
+        if k < n { break }
+        p -= n
+    }
+    odd
+}
+/// Where the bytes of a unit of an array begin that its `summary` is about, and where they end: one before the unit, since
+/// a row belongs to the unit that has the byte before it.
+fn Scan.bounds(s: Scan, unit: u64) -> (u64, u64) {
+    let from = s.from + unit * s.unit
+    (if unit > 0 { from - 1 } else { from }, std.num.min(from + s.unit - 1, s.size))
+}
+fn Scan.tell(s: Scan, unit: u64, word: u64) {
+    let known: [Atomic<u64>] = s.states.view_of()
+    known[unit].store(word, .Release)
+}
+/// The state where the bytes of a unit begin, for which every unit before it has to be known. Other workers are reading
+/// those that aren't. If one takes too long, or gave up, we read its unit too.
+fn Scan.state(s: Scan, src: base.Source, unit: u64) -> Depth needs { std.sys.Fs } fails { base.Error } {
+    let at = Depth { carry: Carry { escaped: 0, inside: 0 }, depth: 0, commas: 0 }
+    let known: [Atomic<u64>] = s.states.view_of()
+    let patience: u64 = 100
+    for u in 0..unit {
+        let word = known[u].load(.Acquire)
+        while word == 0 && patience > 0 {
+            let _ = std.sync.WaitFlag.new().wait_timeout(200000)
+            patience -= 1
+            word = known[u].load(.Acquire)
+        }
+        if word == 0 {
+            let (from, to) = s.bounds(u)
+            let b = std.bytes.Bytes.new()
+            s.read(src, from, to - from, mut b)?
+            b.resize(to - from + TAIL, 0)
+            word = summary(b, 0, to - from, s.escaped(src, from)?)
+            s.tell(u, word)
+        }
+        at = at.after(word)
+    }
+    at
+}
+
+/// The bytes of a file that are being read, and where in them the rows are.
+struct Reader {
+    bytes: std.bytes.Bytes     // `len` bytes of the file from byte `base` on, and `TAIL` zeros
+    len: u64
+    base: u64
+    pos: u64                   // where the next row begins, in `bytes` as all that follow
+    stop: u64                  // rows that begin here or after belong to someone else
+    done: bool
+    marks: Vec<u32>            // of `marked..end`, unless `marked` is `NONE`
+    i: u64                     // the first mark of the row at `pos`
+    marked: u64
+    end: u64
+    bad: u64                   // where a control character is within a string, at or after `marked`, or `NONE`
+    window: u64
+    stack: Stack
+    scratch: Vec<u8>
+}
+
+fn Reader.new() -> Reader {
+    Reader { bytes: std.bytes.Bytes.new(), len: 0, base: 0, pos: 0, stop: 0, done: false, marks: [], i: 0, marked: NONE, end: 0, bad: NONE, window: WINDOW, stack: Stack.new(), scratch: [] }
+}
+/// Forgets what was read, to go on at byte `at` of the file.
+fn Reader.reset(mut r: Reader, at: u64) {
+    r.bytes.clear()
+    r.bytes.resize(TAIL, 0)
+    r.len = 0
+    r.base = at
+    r.pos = 0
+    r.done = false
+    r.marked = NONE
+    r.window = WINDOW
+}
+/// Reads on until there are `upto` bytes, or the file ends. A newline is added at the end of a file that has none.
+fn Reader.fill(mut r: Reader, s: Scan, src: base.Source, upto: u64) needs { std.sys.Fs } fails { base.Error } {
+    let at = r.base + r.len
+    if upto <= r.len || at >= s.size { return }
+    let n = std.num.min(upto - r.len, s.size - at)
+    r.bytes.truncate(r.len)
+    s.read(src, at, n, mut r.bytes)?
+    if at + n == s.size && r.bytes.view_of()[r.bytes.len() - 1] != '\n' { r.bytes.push_byte('\n') }
+    r.len = r.bytes.len()
+    r.bytes.resize(r.len + TAIL, 0)
+}
+
+/// Reads a unit and finds the first row that begins in it.
+fn Reader.start(mut r: Reader, s: Scan, src: base.Source, unit: u64) needs { std.sys.Fs } fails { base.Error } {
+    if s.form is .Single {
+        r.reset(s.from)
+        r.pos = s.first - s.from
+        r.stop = NONE
+        return
+    }
+    let (from, to) = s.bounds(unit)
+    r.reset(from)
+    r.fill(s, src, to - from + 1 + AHEAD)?
+    // A row begins behind the byte that separates it from the one before, which lies in `from..to`.
+    r.stop = s.from + (unit + 1) * s.unit - from
+    let n = to - from
+    if s.form is .Lines {
+        if unit > 0 {
+            let nl = r.bytes.view_of().find_byte(0, n, '\n')
+            r.pos = nl + 1
+            r.done = nl == n
+        }
+        return
+    }
+    s.tell(unit, summary(r.bytes, 0, n, s.escaped(src, from)?))
+    if s.first > from {
+        // The `[` comes before the first row. If it is the last byte of the file, the next row belongs
+        // to a unit that was never cut, and `done` would otherwise look like the array had ended.
+        r.pos = s.first - from
+        r.done = r.pos > n
+        if r.done && r.base + r.pos >= s.size { fail s.fault(src, s.size, "the array is not closed")? }
+        return
+    }
+    let at = s.state(src, unit)?
+    at.carry.escaped = s.escaped(src, from)?
+    let pos = follow(r.bytes, 0, n, mut at, true)
+    r.pos = pos
+    r.done = pos == NONE
+}
+
+/// Walks on to the next rows, `most` at most, of those that begin before `stop`. Answers how many there are, and 0 once
+/// there are none. With `learn` keys that the table lacks are added, else they are errors.
+fn Reader.batch<T: Takes>(mut r: Reader, s: Scan, src: base.Source, mut keys: Keys, mut t: T, most: u64, learn: bool) -> u64 needs { std.sys.Fs } fails { base.Error } {
+    loop {
+        if r.done { return 0 }
+        if r.pos >= r.stop {
+            // The next row begins in a unit that was not cut, because the file ended on the separator.
+            if s.form is .Array && r.base + r.pos >= s.size { fail s.fault(src, s.size, "the array is not closed")? }
+            return 0
+        }
+        if r.marked == NONE {
+            // A unit's last window needn't reach far past it, unless a row does.
+            let upto = r.pos + r.window
+            if r.window == WINDOW && r.stop < upto { upto = std.num.min(upto, r.stop + AHEAD) }
+            r.fill(s, src, upto)?
+            if r.pos >= r.len {
+                if s.form is .Array { fail s.fault(src, s.size, "the array is not closed")? }
+                r.done = true
+                return 0
+            }
+            let to = std.num.min(r.len, r.pos + r.window)
+            base.grow(mut r.marks, to - r.pos + SPARE, 0)
+            let (_, bad) = mark(r.bytes, r.pos, to, s.form is .Lines, r.len, mut r.marks.view_of_mut())
+            r.i = 0
+            r.marked = r.pos
+            r.end = to
+            r.bad = bad
+        }
+        let w = walk<T>(mut t, mut keys, r.bytes, r.marks, r.i, r.pos, r.len, r.stop, s.form, most, learn, mut r.stack, mut r.scratch)
+        r.pos = w.pos
+        r.i = w.i
+        match w.stop {
+            .Full => {},
+            .Closed => {
+                s.check_rest(src, r.base + w.pos)?
+                r.done = true
+                return w.rows
+            },
+            .Unknown => fail s.unknown(src, r, w)?,
+            .Bad => fail s.wrong(src, r, w)?,
+            .Out => {
+                // The marks end at a control character, or the row goes on after them.
+                if r.bad != NONE {
+                    let why = if r.bytes.view_of()[r.bad] == '\n' { "a string does not end on its line" } else { "a control character within a string" }
+                    fail s.fault(src, r.base + r.bad, why)?
+                }
+                if w.pos != r.marked { r.window = WINDOW }
+                else {
+                    if r.end == r.len && r.base + r.len >= s.size {
+                        fail s.fault(src, r.base + w.pos, if s.form is .Array { "the array, or an object in it, is not closed" } else { "the object is not closed" })?
+                    }
+                    if r.end - w.pos >= LONGEST { fail s.fault(src, r.base + w.pos, "the row is longer than 256 MiB")? }
+                    r.window *= 2
+                }
+                r.marked = NONE
+            },
+        }
+        if w.rows > 0 { return w.rows }
+    }
+}
+
+/// Only white space may follow the array, or the one object.
+fn Scan.check_rest(s: Scan, src: base.Source, at: u64) needs { std.sys.Fs } fails { base.Error } {
+    let (c, p) = s.next_text(src, std.num.min(at, s.size))?
+    if p >= s.size { return }
+    if s.form is .Array { fail s.fault(src, p, "there is text after the array")? }
+    let hint = if c == '{' { "\n  one object on each line is NDJSON: read it with pl.read_ndjson" } else { "" }
+    fail s.fault(src, p, "there is text after the object$hint")?
+}
+
+fn Scan.unknown(s: Scan, src: base.Source, r: Reader, w: Walked) -> base.Error needs { std.sys.Fs } fails { base.Error } {
+    let one = Keys.new(s.keys.seed)
+    let scratch: Vec<u8> = []
+    let _ = one.resolve(r.bytes, w.at, w.to, true, mut scratch)
+    let name = one.text(0)
+    s.fault(src, r.base + w.at, "the key \"$name\" is not among the columns, which samples of the file gave\n  schema_overrides={\"$name\": ..} adds it, and infer_schema_length=None looks at every row")?
+}
+fn Scan.wrong(s: Scan, src: base.Source, r: Reader, w: Walked) -> base.Error needs { std.sys.Fs } fails { base.Error } {
+    let text = match w.what {
+        .Object => if s.form is .Lines { "the line is not a JSON object" } else { "a JSON object is expected" },
+        .Key => "a key in double quotes and a colon are expected",
+        .Name => "the key is not a JSON string in UTF-8",
+        .Value => "a value is expected",
+        .Comma => "`,` or `}` is expected after the value",
+        .Bracket => "the brackets don't match",
+        .After => if s.form is .Lines { "there is text after the object" } else { "`,` or `]` is expected after the object" },
+        .Open => "the object is not closed",
+    }
+    s.fault(src, r.base + w.at, text)?
+}
+
+/// Where one worker is in the scan.
+pub struct Cursor {
+    reader: Reader
+    keys: Keys             // of the file, with this worker's guesses
+    spans: Spans
+    unit: u64
+    fresh: bool            // the unit isn't read yet
+    rows: u64
+    from: u64              // the bytes of the batch
+    to: u64
+    utf8: Utf8
+    parts: Vec<base.Register>
+}
+/// Whether the text of the batch is UTF-8. If not, the bad bytes may be in a column that no one reads.
+@derive(Copy, Eq)
+enum Utf8 { Unknown, Valid, Invalid }
+
+pub fn Cursor.new() -> Cursor {
+    Cursor { reader: Reader.new(), keys: Keys.new(base.Seed.of(0)), spans: Spans { at: [], slot: [], most: 1 }, unit: 0, fresh: false, rows: 0, from: 0, to: 0, utf8: .Unknown, parts: [] }
+}
+/// Goes on with another file.
+pub fn Cursor.enter(mut c: Cursor, s: Scan) {
+    c.keys = s.keys.duplicate()
+    c.spans.slot = s.slot.clone()
+    c.spans.most = std.num.clamp(VALUES / std.num.max(s.columns.len(), 1), 1, MOST)
+    base.grow(mut c.spans.at, c.spans.most * s.columns.len(), 0)
+    // The lanes and their length may be others than before.
+    for x in mut c.spans.at { x = 0 }
+    c.rows = 0
+    while c.parts.len() < s.columns.len() { c.parts.push(base.Register.new()) }
+}
+pub fn Cursor.open(mut c: Cursor, s: Scan, unit: u64) {
+    c.unit = unit
+    c.fresh = true
+}
+
+pub fn Cursor.next(mut c: Cursor, s: Scan, src: base.Source) -> u64 needs { std.sys.Fs } fails { base.Error } {
+    if c.fresh {
+        c.reader.start(s, src, c.unit)?
+        c.fresh = false
+    }
+    // Of the rows of the last batch, and of one more that the walk had to give up at the end of its marks. Rows may be so long that a batch has few.
+    let used = std.num.min(c.rows + 1, c.spans.most)
+    for i in 0..s.columns.len() { for k in 0..used { c.spans.at[i * c.spans.most + k] = 0 } }
+    c.from = c.reader.pos
+    c.rows = c.reader.batch<Spans>(s, src, mut c.keys, mut c.spans, c.spans.most, false)?
+    c.to = c.reader.pos
+    c.utf8 = .Unknown
+    c.rows
+}
+
+pub fn Cursor.load(mut c: Cursor, s: Scan, src: base.Source, i: u64) needs { std.sys.Fs } fails { base.Error } {
+    let field = s.fields[s.columns[i]]
+    c.parts[i].rows = c.rows
+    base.grow(mut c.parts[i].valid, base.words(base.BATCH), 0)
+    let spans = c.spans.at.view_of()[i * c.spans.most..i * c.spans.most + c.rows]
+    let nulls: u64 = 0
+    let bad: Option<(u64, Flaw)> = .None
+    if field.ty is .String {
+        if c.utf8 is .Unknown { c.utf8 = if c.reader.bytes.view_of()[c.from..std.num.min(c.to, c.reader.len)].is_valid_utf8() { .Valid } else { .Invalid } }
+        base.grow(mut c.parts[i].views, base.ROOM, base.NO_VIEW)
+        let n = c.reader.bytes.len()
+        bad = read_texts(mut c.reader.bytes.slice_mut(0, n), spans, c.utf8 is .Valid, mut c.parts[i].views.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls, mut c.reader.stack)
+    } else {
+        base.grow(mut c.parts[i].words, base.ROOM, 0)
+        let d: [u8] = c.reader.bytes
+        let found = match field.ty {
+            .Int64 => read_values<Ints>(Ints {}, d, spans, mut c.parts[i].words.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls),
+            .UInt64 => read_values<UInts>(UInts {}, d, spans, mut c.parts[i].words.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls),
+            .Float64 => read_values<Floats>(Floats {}, d, spans, mut c.parts[i].words.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls),
+            .Boolean => read_bools(d, spans, mut c.parts[i].words.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls),
+            _ => read_values<Others>(Others { ty: field.ty, utc: field.note == "UTC" }, d, spans, mut c.parts[i].words.view_of_mut(), mut c.parts[i].valid.view_of_mut(), mut nulls),
+        }
+        if found is .Some(row) { bad = .Some((row, .Json)) }
+    }
+    c.parts[i].nulls = nulls > 0
+    if bad is .Some(x) { fail s.unfit(src, c.reader, spans[x.0], x.1, s.columns[i])? }
+}
+
+/// The error for a value that can't be read as the column's type.
+fn Scan.unfit(s: Scan, src: base.Source, r: Reader, span: u64, flaw: Flaw, column: u64) -> base.Error needs { std.sys.Fs } fails { base.Error } {
+    let field = s.fields[column]
+    let from = span & 0xffffffff
+    let to = span >> 32
+    let d: [u8] = r.bytes
+    let place = "${s.place(src, r.base + from)?}, column \"${field.name}\""
+    let shown = std.text.from_utf8_lossy(d[from..std.num.min(to, from + 60)])
+    let stack = Stack.new()
+    let text = if flaw is .Utf8 { "the text is not UTF-8" }
+        else if flaw is .Quotes { "the string has a bad escape or a quote out of place" }
+        else if !d[from..to].is_valid_utf8() { "the text is not UTF-8" }
+        else if !well_formed(d, from, to, mut stack) { "`$shown` is not a JSON value" }
+        else {
+            let article = if field.ty is .Int8 || field.ty is .Int16 || field.ty is .Int32 || field.ty is .Int64 { "an" } else { "a" }
+            let why = "`$shown` is not $article ${field.ty.name()}, the type that"
+            if s.given[column] {
+                let zone = if !(field.ty is .Datetime) { "" } else if field.note == "UTC" { "\n  a time in UTC ends in Z or an offset such as +00:00" } else { "\n  a time without a zone has no offset" }
+                "$why schema_overrides gives the column$zone"
+            } else {
+                let whole = field.ty is .Int64 || field.ty is .UInt64
+                let other = if whole && looks(d, from, to) == .Some(FLOAT) { "Float64" } else { "String" }
+                "$why samples of the file showed\n  give the column another one: schema_overrides={\"${field.name}\": pl.$other}, or infer_schema_length=None looks at every row"
+            }
+        }
+    s.broken(", $place: $text")
+}
+
+pub fn Cursor.lane(c: Cursor, s: Scan, i: u64) -> base.Lane from { c } {
+    let ty = s.fields[s.columns[i]].ty
+    match ty {
+        .Boolean => c.parts[i].bits(),
+        .String => base.Lane { heap: c.reader.bytes, ..c.parts[i].lane(ty) },
+        _ => c.parts[i].lane(ty),
+    }
+}

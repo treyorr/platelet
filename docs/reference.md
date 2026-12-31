@@ -23,6 +23,7 @@ pl.scan_csv(
     has_header: bool = True,
     null_values: str | Iterable[str] | None = None,
     schema_overrides: Mapping[str, DataType] | None = None,
+    union_by_name: bool = False,
 ) -> DataFrame
 ```
 
@@ -31,7 +32,51 @@ A frame over CSV files. Only samples are read, to infer the types, until the que
 `schema_overrides` gives columns types that aren't to be inferred: `{"zip": pl.String, "price": pl.Float64}`. All types but `Duration` can be
 read, dates and times as `write_csv` writes them: `2024-01-02` and `2024-01-02 03:04:05.000000`. A value that isn't of its column's type is a `ParseError`.
 
+Many files must have the same columns, unless `union_by_name` is given: a column that some file has and others don't is null in those. Without a header,
+the columns go by their places.
+
 `pl.read_csv` is the same function.
+
+### `scan_json`
+
+```python
+pl.scan_json(
+    source: Source | Sequence[Source],
+    *,
+    schema_overrides: Mapping[str, DataType] | None = None,
+    infer_schema_length: int | None = 100,
+) -> DataFrame
+```
+
+A frame over JSON files: each one array of objects, or one object, which is one row. Only the beginning is read until the query runs.
+
+`source`, the columns and their types, `schema_overrides` and `infer_schema_length` are as for `scan_ndjson`; the samples are of the beginning only.
+
+`pl.read_json` is the same function.
+
+### `scan_ndjson`
+
+```python
+pl.scan_ndjson(
+    source: Source | Sequence[Source],
+    *,
+    schema_overrides: Mapping[str, DataType] | None = None,
+    infer_schema_length: int | None = 100,
+) -> DataFrame
+```
+
+A frame over NDJSON files: one object on each line. Only samples are read, to find the columns and their types, until the query runs.
+
+`source` is as for `scan_parquet`, but not a folder. Each key of the objects is a column, in the order in which keys first appear; a row without it is null
+there. True and false are `Boolean`, whole numbers `Int64` or `UInt64`, numbers with a point or exponent `Float64`, and strings `String`: dates stay text.
+Objects and arrays are `String` with their JSON text, as is a column whose values mix these. Many files are read as one, with the columns of all.
+
+The samples are the beginning of each file, `infer_schema_length` rows at least, and places further on; `None` looks at every row. A later row with another
+key, or a value that isn't of its column's type, is a `ParseError`. `schema_overrides` gives types that aren't to be inferred, and adds keys that no sample
+shows: `{"zip": pl.String, "note": pl.String}`. All types but `Duration` can be read, dates and times from ISO text. A row, and so a file that is one object,
+may be 256 MiB.
+
+`pl.read_ndjson` is the same function.
 
 ### `scan_parquet`
 
@@ -41,6 +86,7 @@ pl.scan_parquet(
     *,
     hive_partitioning: bool | None = None,
     hive_schema: Mapping[str, DataType] | None = None,
+    union_by_name: bool = False,
 ) -> DataFrame
 ```
 
@@ -48,13 +94,40 @@ A frame over Parquet files. Only their footers are read until the query runs.
 
 `source` is a path, which may have the wildcards `*`, `?`, `[..]` and `**`, a folder, the bytes of a file, an open file, or a list of these.
 Many files are read as if they were one, in the order of the list, or of their names for a folder or a path with wildcards. They must have
-the same columns. A folder holds only `.parquet` files; other names are a `ParseError`. Names that begin with `_` or `.` are skipped.
+the same columns, unless `union_by_name` is given. A folder holds only `.parquet` files; other names are a `ParseError`. Names that begin with `_` or `.`
+are skipped.
 
 `hive_partitioning` makes columns of folders such as `year=2026`, and a filter on them leaves out files without opening them. By default that is done if
 the source is a folder. Then only the footer of the first file is read until the query runs. `hive_schema` gives types that aren't to be inferred:
 `{"zip": pl.String}`.
 
+`union_by_name` reads files whose columns differ: those of the first file, then what further files add. A file without a column gives null for it, and
+numbers of several types get one that holds them all, as in `concat`. Types that none holds are a `ParseError`; `schema_diff` lists them. All
+footers are read at once, also below folders.
+
 `pl.read_parquet` is the same function.
+
+### `schema_diff`
+
+```python
+pl.schema_diff(
+    source: Source | Sequence[Source],
+    *,
+    format: str | None = None,
+    **options: Any,
+) -> DataFrame
+```
+
+The columns that aren't the same in all files: a row for each such column and each type that it has there.
+
+`column`, `type` (null in the files that lack the column), `union_type` (what `union_by_name` reads it as, null if no type holds all, so
+that it would refuse), `count` of files, and their names in `files`. Without a difference the frame has no rows. The order of columns
+doesn't count. Columns of folders such as `year=2026` are not looked at.
+
+`source` is as for `scan_parquet`. `format` is `"parquet"`, `"csv"`, `"ndjson"` or `"json"`, told by the endings `.parquet`, `.csv`, `.ndjson` or
+`.jsonl`, and `.json` if not given; a folder is Parquet. `options` are those of the format's scan: `separator`, `has_header`, `null_values` and
+`schema_overrides` for CSV, `schema_overrides` and `infer_schema_length` for JSON. CSV and JSON types are those that samples of each file show,
+and `Null` where all values of a sample are empty or null.
 
 ## Frames
 

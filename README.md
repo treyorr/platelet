@@ -44,11 +44,12 @@ Oslo        2     11.6
 |---|---|--:|--:|
 | **15x less memory** | group a 50M-row Parquet file | pandas 3,125 MiB | **Platelet 197 MiB** |
 | **10x less memory** | join a 60M-row Parquet file with a small one | Polars 844 MiB | **Platelet 78 MiB** |
+| **3x faster** | group 3M rows of an NDJSON file | Polars 162.2 ms | **Platelet 46.6 ms** |
 | **36x faster** | sort 10M rows | pandas 1,046.4 ms | **Platelet 28.7 ms** |
 | **5x faster** | filter a sorted column in a 10M-row Parquet file | Polars 6.4 ms | **Platelet 1.3 ms** |
 | **22x smaller** | download | Polars 46.6 MB | **Platelet 2.1 MB** |
 
-It beats Polars' streaming engine in all 25 queries, and pandas in all 18 that have a pandas version. The large memory savings are for queries on files: on data
+It beats Polars' streaming engine in all 25 queries of the main benchmark, and pandas in all 18 that have a pandas version. The large memory savings are for queries on files: on data
 that is in memory already, Platelet takes about as much as Polars, and often more than pandas. Measured on an Apple M4. [All results, the method and the caveats](https://github.com/treyorr/platelet/blob/main/docs/benchmarks.md)
 
 The 25 queries are scans, filters, group-bys, single joins and sorts on generated data, one or two tables at a time. On 22 analytics queries that join up to
@@ -60,6 +61,7 @@ listed](https://github.com/treyorr/platelet/blob/main/docs/benchmarks.md#22-anal
 ## What you get
 
 - **Lazy by default.** Files are read in pieces, and only the columns and row groups that a query needs.
+- **Parquet, CSV, NDJSON and JSON.** Files whose columns differ are one table with `union_by_name=True`, and `schema_diff` shows what differs. A JSON key that turns up late is an error that says so, not a column that is silently missing. [More](https://github.com/treyorr/platelet/blob/main/docs/start.md#read-files)
 - **Errors where you made them.** Types are checked at the line that builds the query, and the message says how to fix it.
 - **The same answer every time.** Row order and float sums don't depend on the number of threads.
 - **Data contracts.** Say what a table should be, and `split` sends the rows that aren't to a file of their own, with the reasons, in one pass over the data. Call it right on `scan_csv`: `N/A` in a declared price column rejects its row, not the job, and columns the contract doesn't name are read as text. Stop CI with `counts["rejected"]`. [How it works](https://github.com/treyorr/platelet/blob/main/docs/contracts.md)

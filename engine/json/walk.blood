@@ -1,0 +1,163 @@
+/// Objects from marks: which key each value has, and where it begins and ends.
+namespace platelet.json
+
+/// How the rows of a file lie in it.
+@derive(Copy, Eq)
+enum Form { Lines, Array, Single }
+
+/// What is wrong with the text.
+@derive(Copy, Eq)
+enum What { Object, Key, Name, Value, Comma, Bracket, After, Open }
+
+@derive(Copy, Eq)
+enum Stop {
+    Full      // as many rows as asked for, or the next one begins at `stop` or after
+    Out       // the marks ran out within the row at `pos`
+    Closed    // the array, or the one object, ends before `pos`
+    Unknown   // a key that the table lacks begins at `at`, before the colon at `to`
+    Bad       // `what` is wrong at `at`
+}
+@derive(Copy)
+struct Walked { rows: u64, pos: u64, i: u64, stop: Stop, what: What, at: u64, to: u64 }
+
+/// What takes the values that a walk finds.
+trait Takes { fn take(mut t: Self, d: [u8], key: u64, row: u64, from: u64, to: u64); }
+
+/// Which brackets are open, a bit each: set for `{`. Deeper than 64, they go to `more`.
+struct Stack { top: u64, depth: u64, more: Vec<u64> }
+fn Stack.new() -> Stack { Stack { top: 0, depth: 0, more: [] } }
+fn Stack.clear(mut s: Stack) {
+    s.depth = 0
+    s.more.clear()
+}
+@inline(always)
+@overflow(wrap)
+fn Stack.push(mut s: Stack, object: bool) {
+    if (s.depth & 63) == 0 && s.depth > 0 { s.more.push(s.top) }
+    s.top = (s.top << 1) | (if object { 1 } else { 0 })
+    s.depth += 1
+}
+/// Whether the innermost open bracket, of which there is one, is `{`.
+@inline(always)
+fn Stack.object(s: Stack) -> bool { (s.top & 1) == 1 }
+@inline(always)
+@overflow(wrap)
+fn Stack.pop(mut s: Stack) {
+    s.top >>= 1
+    s.depth -= 1
+    if (s.depth & 63) == 0 && s.depth > 0 { s.top = s.more.pop() catch { NotFound {} => 0 } }
+}
+
+/// Walks the rows from `from` on, `most` at most, that begin before `stop`. `marks[first]` is the first mark of them, and the
+/// marks end with `end`, where the data has a zero. With `learn`, keys that the table lacks are added.
+@inline(never)
+@overflow(wrap)
+fn walk<T: Takes>(mut t: T, mut keys: Keys, d: [u8], marks: [u32], first: u64, from: u64, end: u64, stop: u64, form: Form, most: u64, learn: bool, mut stack: Stack, mut scratch: Vec<u8>) -> Walked {
+    let i = first
+    let rows: u64 = 0
+    let pos = from
+    loop {
+        if pos >= stop || rows == most { return Walked { rows, pos, i, stop: .Full, what: .Object, at: pos, to: 0 } }
+        let open = marks[i].to_u64()
+        if d[open] != '{' {
+            if form is .Lines && d[open] == '\n' && blank(d, pos, open) {
+                pos = open + 1
+                i += 1
+                continue
+            }
+            // `[]`, which only here is a bracket that nothing comes before.
+            if form is .Array && d[open] == ']' && pos > 0 && d[pos - 1] == '[' && blank(d, pos, open) {
+                return Walked { rows, pos: open + 1, i: i + 1, stop: .Closed, what: .Object, at: open, to: 0 }
+            }
+            return broken(rows, pos, i, open, end, skip_ws(d, pos), .Object)
+        }
+        if !blank(d, pos, open) { return broken(rows, pos, i, open, end, skip_ws(d, pos), .Object) }
+        i += 1
+        let before: u64 = 0        // the key before in this row, plus one
+        loop {
+            let colon = marks[i].to_u64()
+            if d[colon] != ':' {
+                if before == 0 && d[colon] == '}' && blank(d, open + 1, colon) {
+                    i += 1
+                    break
+                }
+                return broken(rows, pos, i, colon, end, skip_ws(d, marks[i - 1].to_u64() + 1), if d[colon] == '\n' { .Open } else { .Key })
+            }
+            let q = skip_ws(d, marks[i - 1].to_u64() + 1)
+            let key = keys.next[before].to_u64()
+            if key >= keys.len() || !keys.is(key, d, q, if is_ws(d[colon - 1]) { trim_back(d, colon) } else { colon }) {
+                key = keys.resolve(d, q, colon, learn, mut scratch)
+                if key == GARBLED { return broken(rows, pos, i, colon, end, q, if d[q] == '"' { .Name } else { .Key }) }
+                if key == UNKNOWN { return Walked { rows, pos, i, stop: .Unknown, what: .Key, at: q, to: colon } }
+                keys.next[before] = key.to_u32()
+            }
+            before = key + 1
+            i += 1
+            let v = skip_ws(d, colon + 1)
+            let e = marks[i].to_u64()
+            let c = d[e]
+            let to = e
+            if c == ',' || c == '}' {
+                to = trim_back(d, e)
+                if to <= v { return broken(rows, pos, i, e, end, e, .Value) }
+            } else {
+                if (c != '{' && c != '[') || e != v {
+                    return broken(rows, pos, i, e, end, e, if c == ':' { .Comma } else if c == ']' { .Bracket } else if c == '\n' { .Open } else { .Value })
+                }
+                // Only the brackets of what is nested count here; the rest is checked when it is read.
+                stack.clear()
+                stack.push(c == '{')
+                while stack.depth > 0 {
+                    i += 1
+                    let p = marks[i].to_u64()
+                    let x = d[p]
+                    if x == '{' || x == '[' { stack.push(x == '{') }
+                    else if x == '}' || x == ']' {
+                        if stack.object() != (x == '}') { return broken(rows, pos, i, p, end, p, .Bracket) }
+                        stack.pop()
+                    } else if x != ',' && x != ':' { return broken(rows, pos, i, p, end, p, .Open) }
+                }
+                to = marks[i].to_u64() + 1
+                i += 1
+                e = marks[i].to_u64()
+                c = d[e]
+                if (c != ',' && c != '}') || !blank(d, to, e) { return broken(rows, pos, i, e, end, skip_ws(d, to), .Comma) }
+            }
+            Takes.take<T>(mut t, d, key, rows, v, to)
+            i += 1
+            if c == '}' { break }
+        }
+        // What follows the row.
+        let after = marks[i - 1].to_u64() + 1
+        if form is .Single { return Walked { rows: rows + 1, pos: after, i, stop: .Closed, what: .Object, at: after, to: 0 } }
+        let next = marks[i].to_u64()
+        let c = d[next]
+        if !blank(d, after, next) { return broken(rows, pos, i, next, end, skip_ws(d, after), .After) }
+        if form is .Array && c == ']' { return Walked { rows: rows + 1, pos: next + 1, i: i + 1, stop: .Closed, what: .Object, at: next, to: 0 } }
+        if c != (if form is .Lines { '\n' } else { ',' }) { return broken(rows, pos, i, next, end, next, .After) }
+        pos = next + 1
+        i += 1
+        rows += 1
+    }
+}
+
+/// What a walk answers at text that doesn't fit, which at the end of the marks only says that the row goes on.
+fn broken(rows: u64, pos: u64, i: u64, mark: u64, end: u64, at: u64, what: What) -> Walked {
+    Walked { rows, pos, i, stop: if mark == end { .Out } else { .Bad }, what, at, to: 0 }
+}
+
+/// Where the values of the projected columns of a batch are: `at[slot * most + row]` has the start in its low half and
+/// the end in its high one, and is 0 where the row lacks the key.
+struct Spans { at: Vec<u64>, slot: Vec<u32>, most: u64 }
+const NO_SLOT: u32 = 4294967295
+impl Takes for Spans {
+    @inline(always)
+    @overflow(wrap)
+    fn take(mut t: Spans, d: [u8], key: u64, row: u64, from: u64, to: u64) {
+        let s = t.slot[key]
+        if s == NO_SLOT { return }
+        let k = s.to_u64() * t.most + row
+        // Of a key that a row has twice, the first one counts.
+        if t.at[k] == 0 { t.at[k] = from | (to << 32) }
+    }
+}

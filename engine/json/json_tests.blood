@@ -1,0 +1,379 @@
+/// Tests of what the Python suite can't see: the marks against a plain version, and units cut anywhere.
+namespace platelet.json
+
+/// A splitmix step, for tests that need many different texts.
+@overflow(wrap)
+fn mix(x: u64) -> u64 {
+    let z = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+/// Text made of the bytes that matter to the marks.
+fn random_text(seed: u64, n: u64) -> Vec<u8> {
+    let pieces: [str; 16] = ["\\", "\\", "\"", "\"", "{", "}", "[", "]", ":", ",", "\n", "a", " ", "1", "\\\\\\\\\\", "xxxxxxxxxxxxxxxxxxxxxxxxxxxx"]
+    let out: Vec<u8> = []
+    let k: u64 = 0
+    while out.len() < n {
+        for b in std.bytes.of_str(pieces[mix(seed * 100000 + k) % 16]) { out.push(b) }
+        k += 1
+    }
+    out
+}
+
+/// What `mark` answers, one byte at a time.
+fn plain_marks(d: [u8], from: u64, to: u64, lines: bool) -> (Vec<u32>, u64) {
+    let out: Vec<u32> = []
+    let inside = false
+    let escaped = false
+    for p in from..to {
+        let c = d[p]
+        if c == '"' && !escaped { inside = !inside }
+        escaped = c == '\\' && !escaped
+        if inside && c < 32 { return (move out, p) }
+        if !inside && (c == '{' || c == '}' || c == '[' || c == ']' || c == ':' || c == ',' || (lines && c == '\n')) { out.push(p.to_u32()) }
+    }
+    (move out, NONE)
+}
+
+test "marks are those of a byte by byte reading" {
+    for seed in 0..1500u64 {
+        let d = random_text(seed, 1 + mix(seed) % 400)
+        let n = d.len()
+        let from = mix(seed + 7) % n
+        d.resize_u8(n + TAIL, 0)
+        let at: Vec<u32> = Vec.filled(n + SPARE, 0)
+        for lines in [false, true] {
+            let (k, bad) = mark(d, from, n, lines, n, mut at.view_of_mut())
+            let (want, stop) = plain_marks(d, from, n, lines)
+            assert bad == stop
+            assert k == want.len()
+            assert at.view_of()[0..k] == want.view_of()
+            assert at[k].to_u64() == n
+        }
+    }
+}
+
+test "units of an array add up to the state of the whole" {
+    for seed in 0..300u64 {
+        let d = random_text(seed + 5000, 500)
+        let n = d.len()
+        d.resize_u8(n + TAIL, 0)
+        let cut = mix(seed) % n
+        // The plain state at the cut.
+        let inside = false
+        let escaped = false
+        let depth: i64 = 0
+        for p in 0..cut {
+            let c = d[p]
+            if c == '"' && !escaped { inside = !inside }
+            escaped = c == '\\' && !escaped
+            if !inside && (c == '{' || c == '[') { depth += 1 }
+            if !inside && (c == '}' || c == ']') { depth -= 1 }
+        }
+        let zero = Depth { carry: Carry { escaped: 0, inside: 0 }, depth: 0, commas: 0 }
+        let first = mix(seed + 1) % (cut + 1)
+        let odd_at: u64 = 0
+        while odd_at < first && d[first - 1 - odd_at] == '\\' { odd_at += 1 }
+        let one: Vec<u8> = d.view_of()[0..first].to_vec()
+        one.resize_u8(first + TAIL, 0)
+        let two: Vec<u8> = d.view_of()[first..cut].to_vec()
+        two.resize_u8(cut - first + TAIL, 0)
+        let state = zero.after(summary(one, 0, first, 0)).after(summary(two, 0, cut - first, odd_at & 1))
+        assert (state.carry.inside != 0) == inside
+        assert state.depth == depth
+    }
+}
+
+/// One value of a lane as text.
+fn cell(l: base.Lane, row: u64) -> str {
+    if !base.has(l.valid, row) { return "null" }
+    match l.ty {
+        .Boolean => if base.has(l.words, row) { "true" } else { "false" },
+        .String => "'${l.views[row].text(l.heap)}'",
+        .Float64 => "${std.f64.from_bits(l.words[row])}",
+        _ => "${l.words[row].to_i64()}",
+    }
+}
+
+/// Every row of the text, read in units of `unit` bytes, or the error.
+fn read_all(text: [u8], array: bool, unit: u64) -> str needs { std.sys.Fs, base.Caller } fails { base.Error } {
+    let src = base.Source.of(text)
+    let files: Vec<Scan> = [Scan.open(src, std.bytes.of_str("t"), Options { array, infer: .Some(100) })?]
+    let fields = unite(mut files, [])?
+    files[0].unit = unit
+    files[0].project([i for i in 0..fields.len()])
+    let c = Cursor.new()
+    c.enter(files[0])
+    let out = ""
+    for u in 0..files[0].units() {
+        c.open(files[0], u)
+        loop {
+            let n = c.next(files[0], src)?
+            if n == 0 { break }
+            for i in 0..fields.len() { c.load(files[0], src, i)? }
+            for row in 0..n {
+                for i in 0..fields.len() { out.push("${fields[i].name}=${cell(c.lane(files[0], i), row)} ") }
+                out.push(";")
+            }
+        }
+    }
+    out
+}
+fn read(text: str, array: bool, unit: u64) -> str needs { std.sys.Fs, base.Caller } {
+    try { read_all(std.bytes.of_str(text), array, unit)? } catch { base.Error { text: why, .. } => why.clone() }
+}
+
+/// Every row without sampling, so a short truncated file is not refused by `open` before the units run.
+fn read_given(text: [u8], array: bool, unit: u64) -> str needs { std.sys.Fs, base.Caller } fails { base.Error } {
+    let src = base.Source.of(text)
+    let files: Vec<Scan> = [Scan.assume(src, std.bytes.of_str("t"), Options { array, infer: .None })?]
+    let fields: Vec<base.Field> = [base.Field.of("a", .Int64), base.Field.of("x", .Int64)]
+    files[0].adopt(fields, [])
+    files[0].unit = unit
+    files[0].project([i for i in 0..fields.len()])
+    let c = Cursor.new()
+    c.enter(files[0])
+    let out = ""
+    for u in 0..files[0].units() {
+        c.open(files[0], u)
+        loop {
+            let n = c.next(files[0], src)?
+            if n == 0 { break }
+            for i in 0..fields.len() { c.load(files[0], src, i)? }
+            for row in 0..n {
+                for i in 0..fields.len() { out.push("${fields[i].name}=${cell(c.lane(files[0], i), row)} ") }
+                out.push(";")
+            }
+        }
+    }
+    out
+}
+fn read_assumed(text: str, array: bool, unit: u64) -> str needs { std.sys.Fs, base.Caller } {
+    try { read_given(std.bytes.of_str(text), array, unit)? } catch { base.Error { text: why, .. } => why.clone() }
+}
+
+test "a unit of lines may be cut anywhere" {
+    let text = "{\"a\":1,\"b\":\"x\\ny\"}\n\n   \r\n{ \"b\" : \"\\\\\" , \"a\" : -2 }\r\n{}\n{\"a\":3,\"c\":[{\"d\":\"]}\"}],\"b\":null}"
+    provide { std.sys.MemFs, base.Alone(1) } {
+        let whole = read(text, false, UNIT)
+        assert whole == "a=1 b='x\ny' c=null ;a=-2 b='\\' c=null ;a=null b=null c=null ;a=3 b=null c='[{\"d\":\"]}\"}]' ;"
+        for unit in 1..=text.len() + 1 { assert read(text, false, unit) == whole }
+    }
+}
+
+test "a unit of an array may be cut anywhere" {
+    let text = " [ {\"a\":1,\"b\":\"x\\\"},{\\\\\"} ,\n{ \"b\" : \"\\\\\\\\\" , \"a\" : -2 },{},\n {\"a\":3,\"c\":[{\"d\":\"]}\\\"\"},[]],\"b\":null} ]  "
+    provide { std.sys.MemFs, base.Alone(1) } {
+        let whole = read(text, true, UNIT)
+        assert whole == "a=1 b='x\"},{\\' c=null ;a=-2 b='\\\\' c=null ;a=null b=null c=null ;a=3 b=null c='[{\"d\":\"]}\\\"\"},[]]' ;"
+        for unit in 1..=text.len() + 1 { assert read(text, true, unit) == whole }
+    }
+}
+
+test "one object, and arrays without rows" {
+    provide { std.sys.MemFs, base.Alone(1) } {
+        for unit in [1u64, 3, UNIT] {
+            assert read(" {\"a\": 1.5,\n\"b\": true}\n", true, unit) == "a=1.5 b=true ;"
+            assert read("\u{FEFF}[{\"a\":false}]", true, unit) == "a=false ;"
+        }
+        for text in ["[]", " [ \n ] ", ""] { assert read(text, true, 1).contains("has no rows") }
+    }
+}
+
+test "text that is wrong names its line" {
+    let lines: [(str, str); 16] = [
+        ("{\"a\":1}\n5\n", "line 2: the line is not a JSON object"), ("{\"a\":1}\n{\"a\":1}}\n", "line 2: there is text after"), ("{\"a\":1}{\"a\":2}\n", "line 1: there is text after")
+        ("{\"a\":1,}\n", "line 1: a key in double quotes"), ("{a:1}\n", "line 1: a key in double quotes"), ("{\"a\" 1}\n", "line 1: a key in double quotes"), ("{\"a\":}\n", "line 1: a value is expected")
+        ("{\"a\":1 \"b\":2}\n", "line 1: `,` or `}`"), ("{\"a\":[1}\n{\"a\":2}\n", "line 1: the brackets"), ("{\"a\":1\n{\"a\":2}\n", "line 1: the object is not closed")
+        ("{\"a\":1}\n{\"a\":\"x}\n", "line 2: a string does not end"), ("{\"a\":\"\t\"}\n", "line 1: a control character"), ("{\"a\":1}\n{\"a\":2", "line 2: the object is not closed")
+        ("{\"a\":1}\n{\"a\":1 2}\n", "line 2, column \"a\": `1 2`"), ("{\"a\":\"x\" \"y\"}\n", "line 1, column \"a\": the string"), ("{\"a\\q\":1}\n", "line 1: the key is not")
+    ]
+    let arrays: [(str, str); 7] = [
+        ("[1]", "line 1 (object 1): a JSON object is expected"), ("[{\"a\":1},\n]", "line 2 (object 2): a JSON object is expected"), ("[{\"a\":1}\n{\"a\":2}]", "line 2 (object 1): `,` or `]`")
+        ("[{\"a\":1},", "the array, or an object in it, is not closed"), ("[{\"a\":1}]\n[]", "line 2 (object 1): there is text after the array"), ("{\"a\":1}\n{\"a\":2}", "read it with pl.read_ndjson"), ("7", "an array of objects")
+    ]
+    provide { std.sys.MemFs, base.Alone(1) } {
+        for unit in [1u64, 5, UNIT] {
+            for (text, want) in lines { assert read(text, false, unit).contains(want) }
+            for (text, want) in arrays { assert read(text, true, unit).contains(want) }
+        }
+        assert read("[{}]", false, UNIT).contains("read it with pl.read_json")
+    }
+}
+
+test "escapes" {
+    for (text, want) in [("a\\tb\\/\\\"\\\\", "a\tb/\"\\"), ("\\u0041\\u00e9\\u20AC\\ud83d\\ude00", "Aé€😀")] {
+        let d = std.bytes.of_str(text)
+        let n = d.len()
+        d.resize_u8(n + TAIL, 0)
+        let first = special(d, 0, n)
+        let .Some(end) = unescape(mut d.view_of_mut(), first, n) else { assert false }
+        assert d.view_of()[0..end] == std.bytes.of_str(want).view_of()
+    }
+    for text in ["\\x", "\\u12", "\\u12g4", "\\ud800", "\\udc00", "\\ud800\\u0041", "\\", "a\"b"] {
+        let d = std.bytes.of_str(text)
+        let n = d.len()
+        d.resize_u8(n + TAIL, 0)
+        assert unescape(mut d.view_of_mut(), 0, n).is_none()
+    }
+}
+
+test "numbers are JSON's and floats round as they should" {
+    for text in ["0", "-0", "12", "1.5", "-1.25e-3", "1E+400", "123456789012345678901234567890.5", "0.000000000000000000000000001", "9007199254740993", "12345.678901234567"] {
+        let d = std.bytes.of_str(text)
+        let n = d.len()
+        d.resize_u8(n + TAIL, 0)
+        assert number(d, 0).0 == n
+        let got = Reads.read<Floats>(Floats {}, d, 0, n) catch { base.Unfit {} => 0 }
+        assert got == std.num.parse_f64_bytes(std.bytes.of_str(text))?.to_bits()
+    }
+    for seed in 0..3000u64 {
+        let text = "${mix(seed) % 1000000000}.${mix(seed + 1) % 100000000000}"
+        let d = std.bytes.of_str(text)
+        let n = d.len()
+        d.resize_u8(n + TAIL, 0)
+        let got = Reads.read<Floats>(Floats {}, d, 0, n) catch { base.Unfit {} => 0 }
+        assert got == std.num.parse_f64_bytes(std.bytes.of_str(text))?.to_bits()
+    }
+    for text in ["", "-", "+1", "01", ".5", "1.", "1.e5", "1e", "inf", "NaN", "-Infinity", "0x1", "1 2"] {
+        let d = std.bytes.of_str(text)
+        let n = d.len()
+        d.resize_u8(n + TAIL, 0)
+        assert number(d, 0).0 != n
+        assert (try Reads.read<Floats>(Floats {}, d, 0, n)).is_err()
+        assert (try Reads.read<Ints>(Ints {}, d, 0, n)).is_err()
+    }
+}
+
+test "what values look like" {
+    let all: [(str, u64); 9] = [
+        ("1", INT), ("-1", INT | NEG), ("-0", INT), ("9223372036854775808", BIG), ("-9223372036854775808", INT | NEG), ("-9223372036854775809", HUGE)
+        ("18446744073709551616", HUGE), ("1e5", FLOAT), ("null", 0)
+    ]
+    for (text, kind) in all {
+        let d = std.bytes.of_str(text)
+        let n = d.len()
+        d.resize_u8(n + TAIL, 0)
+        assert looks(d, 0, n) == .Some(kind)
+    }
+}
+
+test "nested values are checked to any depth" {
+    let deep = "${"[".repeat(1000)}${"]".repeat(1000)}"
+    let mixed = "{\"a\":[1,true,null,{\"b\":{}},\"\\u0041\"], \"c\" : -1.5e3}"
+    let stack = Stack.new()
+    for (text, good) in [(deep, true), (mixed, true), ("[ ]", true), ("[1,]", false), ("{\"a\"}", false), ("{\"a\":1,}", false), ("[1 2]", false), ("[tru]", false), ("[01]", false), ("[\"\\x\"]", false), ("{1:2}", false), ("[1]]", false), ("[[1]", false)] {
+        let d = std.bytes.of_str(text)
+        let n = d.len()
+        d.resize_u8(n + TAIL, 0)
+        assert well_formed(d, 0, n, mut stack) == good
+    }
+}
+
+test "any bytes give rows or an error" {
+    let pieces: [str; 24] = ["{", "}", "[", "]", ":", ",", "\n", " ", "\"", "\"a\"", "\"b\"", "1", "-2.5", "true", "null", "\\", "x", "{\"a\":", "{\"a\":1}", "\"a\":", "\u{FEFF}", "[{", "}]", "\t"]
+    provide { std.sys.MemFs, base.Alone(1) } {
+        for seed in 0..4000u64 {
+            let text = if seed % 2 == 0 { "" } else if seed % 4 == 1 { "[{\"a\":1}," } else { "{\"a\":1}\n" }
+            for k in 0..mix(seed) % 30 { text.push(pieces[mix(seed * 1000 + k) % 24]) }
+            let array = seed % 4 < 2
+            // Units of any size answer the same rows, and fail if the whole does.
+            let whole = read(text, array, UNIT)
+            let cut = read(text, array, 1 + mix(seed + 3) % 17)
+            if whole.ends_with(";") || whole.is_empty() { assert cut == whole } else { assert !(cut.ends_with(";") || cut.is_empty()) }
+        }
+    }
+}
+
+test "a truncated array that ends on a unit is an error" {
+    provide { std.sys.MemFs, base.Alone(1) } {
+        for text in ["[{\"x\":1},", "[", "[{\"x\":1},{\"x\":2},"] {
+            for unit in [1u64, text.len(), UNIT] {
+                assert read_assumed(text, true, unit).contains("not closed")
+            }
+        }
+        assert read_assumed("[{\"x\":1}]", true, 1) == "a=null x=1 ;"
+        assert read_assumed("[{\"x\":1}]", true, UNIT) == "a=null x=1 ;"
+    }
+}
+
+test "any bytes without samples give rows or an error" {
+    let pieces: [str; 24] = ["{", "}", "[", "]", ":", ",", "\n", " ", "\"", "\"a\"", "\"b\"", "1", "-2.5", "true", "null", "\\", "x", "{\"a\":", "{\"a\":1}", "\"a\":", "\u{FEFF}", "[{", "}]", "\t"]
+    provide { std.sys.MemFs, base.Alone(1) } {
+        for seed in 0..2000u64 {
+            let text = if seed % 2 == 0 { "" } else if seed % 4 == 1 { "[{\"a\":1}," } else { "{\"a\":1}\n" }
+            for k in 0..mix(seed) % 30 { text.push(pieces[mix(seed * 1000 + k) % 24]) }
+            let array = seed % 4 < 2
+            let whole = read_assumed(text, array, UNIT)
+            let cut = read_assumed(text, array, 1 + mix(seed + 3) % 17)
+            if whole.ends_with(";") || whole.is_empty() { assert cut == whole } else { assert !(cut.ends_with(";") || cut.is_empty()) }
+        }
+    }
+}
+
+/// The columns that samples show, or every row if `infer` is none, of two files, and then the rows of the second.
+fn two_files(one: str, two: str, infer: Option<u64>, overrides: [base.Field]) -> str needs { std.sys.Fs, std.tasks.Tasks, base.Caller } fails { base.Error } {
+    let a = std.bytes.of_str(one)
+    let b = std.bytes.of_str(two)
+    let sources = [base.Source.of(a), base.Source.of(b)]
+    let files: Vec<Scan> = []
+    for src in sources { files.push(Scan.open(src, std.bytes.of_str("t"), Options { array: false, infer })?) }
+    if infer.is_none() { look_all(mut files, sources)? }
+    let fields = unite(mut files, overrides)?
+    let out = ""
+    for f in fields { out.push("${f.name}:${f.ty.name()} ") }
+    // As a query does it: without samples.
+    let s = Scan.assume(sources[1], std.bytes.of_str("t"), Options { array: false, infer })?
+    s.adopt(fields, overrides)
+    s.project([i for i in 0..fields.len()])
+    let c = Cursor.new()
+    c.enter(s)
+    for u in 0..s.units() {
+        c.open(s, u)
+        loop {
+            let n = c.next(s, sources[1])?
+            if n == 0 { break }
+            for i in 0..fields.len() { c.load(s, sources[1], i)? }
+            for row in 0..n {
+                for i in 0..fields.len() { out.push("${cell(c.lane(s, i), row)} ") }
+                out.push(";")
+            }
+        }
+    }
+    out
+}
+
+test "files are united, and later rows can't change what they are" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, base.Alone(1) } {
+        let one = "{\"a\":1,\"a\":\"x\"}\n{\"b\":true}\n"
+        let two = "{}\n{\"c\":\"2024-01-02\",\"a\":2.5,\"b\":null}\n"
+        let given: Vec<base.Field> = [base.Field.of("d", .Int8), base.Field.of("c", .Date)]
+        let both: Vec<Option<u64>> = [.Some(100), .None]
+        for infer in both {
+            let got = try { two_files(one, two, infer, given)? } catch { base.Error { text, .. } => text.clone() }
+            assert got == "a:Float64 b:Boolean c:Date d:Int8 null null null null ;2.5 null 19724 null ;"
+        }
+        // Past the beginning that is looked at, and between two of the places.
+        let rows = "{\"a\":1}\n".repeat(35000)
+        let more = "{\"a\":1}\n".repeat(45000)
+        for (late, want) in [("{\"b\":1}", "line 35001: the key \"b\" is not among"), ("{\"a\":1.5}", "line 35001, column \"a\": `1.5` is not an Int64"), ("{\"a\":NaN}", "`NaN` is not a JSON value")] {
+            let got = try { two_files("{\"a\":1}\n", "${rows}$late\n$more", .Some(1), [])? } catch { base.Error { text, .. } => text.clone() }
+            assert got.contains(want)
+        }
+        let empty = try { two_files("{}\n{ }\n", "{}\n", .Some(100), [])? } catch { base.Error { text, .. } => text.clone() }
+        assert empty == ";"
+    }
+}
+
+test "a row may be longer than many windows" {
+    let long = "x".repeat(900000)
+    provide { std.sys.MemFs, base.Alone(1) } {
+        for array in [false, true] {
+            let text = if array { "[{\"a\":\"b\"},{\"a\":\"$long\"},{\"a\":\"c\"}]" } else { "{\"a\":\"b\"}\n{\"a\":\"$long\"}\n{\"a\":\"c\"}" }
+            for unit in [10000u64, UNIT] { assert read(text, array, unit) == "a='b' ;a='$long' ;a='c' ;" }
+            let torn = if array { "[{\"a\":1},{\"a\":\"$long" } else { "{\"a\":1}\n{\"a\":\"$long" }
+            assert read(torn, array, UNIT).contains("line ")
+        }
+    }
+}

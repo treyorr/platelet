@@ -76,6 +76,8 @@ push_float(mut to: Bytes, x, small: bool, mut raw: str)                         
 civil(day: i64) -> (i64, u64, u64)                      year, month, day of days from 1970
 day_of(y, m, d) -> i64   month_days(y, m) -> i64        the other way, and how long a month is
 iso_date(t: [u8]) -> Option<i64>                        a date as `push_date` writes it
+struct Unfit {}                                         the text isn't a value of the type
+natural(d: [u8], from, to) -> u64 fails { Unfit }       the whole number in digits; long_natural, eight, all_digits: its parts
 iso_time(t: [u8]) -> Option<Moment>                     ISO 8601. Moment { us, zoned, offset }: as shown, and how far ahead of UTC it says it is
 fraction(t: [u8], at) -> Option<(i64, u64)>             up to nine digits of a second, as microseconds, and where they end
 push_date(mut to: Bytes, day: i64)                     2024-01-02
@@ -214,6 +216,7 @@ Press.new(move file: base.NewFile, s: Write) -> Press needs T
 Press.begin(d, n)   .full(d, i) -> bool   .idle(d) -> bool   .give(d, i, move blocks: Vec<base.Block>)
 Press.work(d, failed: bool, mut e: Encoder) -> Result<bool, (u64, base.Error)> needs F
 Press.finish(move d, s: Write, failed: bool) -> base.Closed needs F
+Scan.skip_all(mut s)                                    skips every row group, after project
 ```
 
 ## platelet.csv
@@ -223,12 +226,14 @@ struct Options { separator: str, has_header: bool, nulls: Vec<str> }            
 struct Scan                                              opaque
 Scan.open(src: base.Source, path: [u8], o: Options) -> Scan needs F, C !        infers the types from samples
 Scan.project(mut s, columns: [u64], valued: [bool])     nothing to skip rows by
-declare(mut files: Vec<Scan>, types: [Field]) needs C ! the types of these columns, in place of inferred ones
+declare(mut files: Vec<Scan>, types: [Field]) needs C ! the types of these columns, in place of inferred ones; some file has to have each
 copy_texts(mut files: Vec<Scan>, judged: [Field], mark: str) needs C
                                                         appends the text of these columns as `{mark}t0`, ..; a value of one of
                                                         them that doesn't fit its type is then null and not an error
 Scan.fields(s) -> Vec<Field>   Scan.units(s) -> u64   Scan.rows(s, unit) -> u64
-agree(mut files: Vec<Scan>, to: [Vec<u64>])             gives files the same columns as the first
+agree(mut files: Vec<Scan>, to: [Vec<u64>])             gives files the same columns, of the types that hold what any of them shows; column i of the
+                                                        result is to[k][i] in file k, which lacks it if that is none of its columns
+Scan.seen(s) -> Vec<Field>                              the columns as this file alone shows them; Other "Null" if all sampled values are empty
 struct Cursor                                            opaque; Cursor as above, but next/load take only c, s, src (and i); lane is from { c }
                                                         Cursor.open keeps `s` so every source has the same cursor shape; csv reads nothing of it
 struct Write { fields, sep, header, awkward }           private
@@ -238,6 +243,26 @@ Write implements base.Sink<WriteWorker, Vec<Vec<u8>>>
 ```
 
 `Write` is a `base.Sink`; parquet's `Write` and `Press` are driven by `exec/write.blood`'s own ordered press.
+
+## platelet.json
+
+```
+struct Options { array: bool, infer: Option<u64> }      array: one array or one object, else a line each; infer: rows to look at
+                                                        at least, None: all
+struct Scan                                             opaque
+Scan.open(src: base.Source, path: [u8], o: Options) -> Scan needs F, C !        samples, unless infer is None
+Scan.assume(src, path, o) -> Scan needs F, C !          no samples, for a query, whose plan has the columns
+look_all(mut files: Vec<Scan>, sources: [base.Source]) needs F, T, C !          keys and types from every row; opens a closed source by path
+unite(mut files, overrides: [Field]) -> Vec<Field> needs C !                    one list of columns for all files, which each then has
+Scan.adopt(mut s, fields: [Field], overrides: [Field])  the columns of a plan; overrides: whose types errors say the caller gave
+Scan.fields(s) -> Vec<Field>
+Scan.seen(s, overrides: [Field]) -> Vec<Field>          as csv's: what this file alone shows, asked before unite
+Scan.project(mut s, columns: [u64])                     cuts units; nothing to skip rows by
+Scan.units(s) -> u64   Scan.rows(s, unit) -> u64
+struct Cursor                                           opaque; new, enter, open, next, load, lane as csv's
+```
+
+A text lane's heap is the worker's copy of the file, in which `load` undoes escapes, so a column is loaded once a batch.
 
 ## rows
 
@@ -364,7 +389,10 @@ be filtered out later in the batch, or `when` may choose another branch.
 
 ```
 struct Given { handle: u64, fields: Vec<Field>, rows: Vec<u64>, at: u64, full: u64 }    a frame; its columns are cols[at..], and it keeps `full` rows alive
-scan(source: [u8], given: [Given], cols: [ColumnView]) -> Schema needs F, T, C !   the schema of a file; source is one node
+scan(source: [u8], given: [Given], cols: [ColumnView]) -> Vec<u8> needs F, T, C !  the Schema of the files of one node, encoded. With a null
+                                                        option instead how they differ: the union, then each file, each as a u32 length
+                                                        and a name (empty for the union), and a u32 length and a Schema. An Other
+                                                        without a note in the union is a column that no type holds
 frames(plan: [u8]) -> Vec<u64> !                        the handles in a plan
 frames_of(source: [u8]) -> Vec<u64> !                   the handles of one source node
 check(schema: [u8], step: [u8]) -> Vec<u8> needs F, T, C !      the schema after a step; reads no file and starts no worker
@@ -420,10 +448,13 @@ What Python writes and `exec/functions.blood` answers. Arguments are nodes; what
 `x..` repeats. A name that isn't built yet fails with `UnsupportedError`.
 
 ```
-sources   scan_parquet(files..; schema, told)   frame(; handle)
-          scan_csv(files..; separator, has_header, types, judged, mark, null_texts.., schema, told)
+sources   scan_parquet(files..; union, folders.., schema, told)   frame(; handle)
+          scan_csv(files..; separator, has_header, types, judged, mark, union, null_texts.., schema, told)
+          scan_ndjson(files..; rows, types, schema)     scan_json the same. rows: how many to look at at least, or null for all
           shared(; place, schema)                       internal, written by shared.blood
           a file is a path as Bytes, or the handle of a frame of one UInt8 column that has its bytes.
+          folders: names of the columns that folders tell, for `scan`, which then lets files disagree about them.
+          union is true, or left out: the files may differ in their columns. A null in its place asks `scan` how they differ.
           schema is Bytes; told is the handle of a frame with a row for each file, whose columns the scan has too.
           types: a schema of the columns whose types aren't to be inferred. judged, mark: the columns for `copy_texts`, and the names of their texts.
           Returned frame handles come from `frames(plan)`.

@@ -14,7 +14,7 @@ SOURCE = DOCS.parent / "src" / "platelet"
 WIDTH = 72  # a signature that is longer gets a line for each parameter
 
 # Where the functions of a module go.
-MODULES = {"_io": "Reading", "_functions": "Functions", "_config": "Memory"}
+MODULES = {"_io": "Reading", "_diff": "Reading", "_functions": "Functions", "_config": "Memory"}
 # Functions that belong with something else than their module.
 MOVED = {"concat": "Frames"}
 SYMBOLS = {
