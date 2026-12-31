@@ -2,6 +2,7 @@
 
 import functools
 import gc
+import sys
 import threading
 
 import numpy as np
@@ -149,6 +150,11 @@ import ctypes, struct, subprocess, sys, time, numpy as np, platelet as pl
 def used():
     if sys.platform == "linux":
         return int(open("/proc/self/status").read().split("RssAnon:")[1].split()[0]) // 1000
+    if sys.platform == "win32":  # the private bytes: the ninth size after two DWORDs in PROCESS_MEMORY_COUNTERS_EX
+        k, counters = ctypes.WinDLL("kernel32"), (ctypes.c_size_t * 10)()
+        k.GetCurrentProcess.restype = ctypes.c_void_p
+        assert k.K32GetProcessMemoryInfo(ctypes.c_void_p(k.GetCurrentProcess()), counters, ctypes.sizeof(counters))
+        return counters[9] // 1_000_000
     lib, buf, n = ctypes.CDLL(None), (ctypes.c_uint32 * 93)(), ctypes.c_uint32(93)
     lib.task_info(ctypes.c_uint32.in_dll(lib, "mach_task_self_").value, 22, buf, ctypes.byref(n))
     return struct.unpack_from("=QiiQQQQQQQQQQQQQQQQQ", bytes(buf))[19] // 1_000_000
@@ -161,6 +167,7 @@ start = used()
 """
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no fork")
 def test_memory_goes_back_after_a_fork(limit):
     """The pages were the child's too, and then macOS takes them back in name only."""
     out = run(USED + """

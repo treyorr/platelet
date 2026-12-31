@@ -286,7 +286,8 @@ def test_a_file_can_replace_the_one_it_is_made_from(tmp_path):
     link.symlink_to(path)
     pl.read_parquet(link).filter(pl.col("a") < 10).write_parquet(link)
     assert pq.read_table(path)["a"].to_pylist() == list(range(10))
-    assert link.is_symlink() and stat.S_IMODE(path.stat().st_mode) == 0o640
+    # Windows has no mode bits to keep.
+    assert link.is_symlink() and (sys.platform == "win32" or stat.S_IMODE(path.stat().st_mode) == 0o640)
     assert len(list(tmp_path.iterdir())) == 2
 
 

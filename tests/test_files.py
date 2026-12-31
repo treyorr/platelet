@@ -263,6 +263,44 @@ def test_errors_of_files_in_memory():
         pl.scan_csv([b"a\n1\n", late]).collect()
 
 
+def test_names_that_are_not_ascii(tmp_path):
+    """Windows has its own encoding of names, and its own separator."""
+    folder = tmp_path / "é 日本"
+    folder.mkdir()
+    f = pl.DataFrame({"s": ["é", "日本"], "n": [1, 2]})
+    for end, scan in (("parquet", pl.scan_parquet), ("csv", pl.scan_csv)):
+        path = folder / f"ä.{end}"
+        getattr(f, f"write_{end}")(path)
+        assert scan(path).rows() == scan(str(folder / f"*.{end}")).rows() == f.rows()
+        getattr(scan(path), f"sink_{end}")(path)  # made from the file that it replaces
+        assert scan(path).rows() == f.rows()
+    missing = folder / "ö.parquet"
+    with pytest.raises(FileNotFoundError) as e:
+        pl.scan_parquet(missing)
+    assert e.value.filename == str(missing)
+    with pytest.raises(FileNotFoundError):
+        f.write_csv(folder / "none" / "x.csv")
+    with pytest.raises(IsADirectoryError):
+        f.write_csv(folder)
+    (folder / "t" / "k=ü").mkdir(parents=True)
+    f.write_parquet(folder / "t" / "k=ü" / "a.parquet")
+    assert pl.scan_parquet(folder / "t").rows() == [("é", 1, "ü"), ("日本", 2, "ü")]
+
+
+def test_replacing_a_file_that_is_open(tmp_path):
+    path = tmp_path / "x.csv"
+    path.write_text("a\n1\n")
+    f = pl.DataFrame({"a": [2]})
+    with open(path, "rb") as held:
+        if sys.platform == "win32":  # Python opens files so that nobody can replace them, and Windows holds to it
+            with pytest.raises(PermissionError):
+                f.write_csv(path)
+            assert [p.name for p in tmp_path.iterdir()] == ["x.csv"] and pl.scan_csv(path).to_dict() == {"a": [1]}
+        else:
+            f.write_csv(path)
+            assert held.read() == b"a\n1\n" and pl.scan_csv(path).to_dict() == {"a": [2]}
+
+
 @pytest.mark.parametrize("source, error, says", [
     ([], ValueError, "empty list"),
     (5, TypeError, "a path, the bytes of a file, an open file, or a list of these"),

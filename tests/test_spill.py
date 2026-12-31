@@ -1,7 +1,7 @@
 """What doesn't fit the memory goes to a file, and nobody can tell from the results. `--spill` runs the whole suite so."""
 
 import os
-import resource
+import sys
 import threading
 
 import numpy as np
@@ -188,7 +188,13 @@ def test_a_folder_that_takes_no_file(pl, tables, tmp_path):
             pl.set_memory_limit(None, spill=wrong)
     with pytest.raises(TypeError):
         pl.set_memory_limit(None, spill=3)
-    # One that lets files be only so long is as good as none.
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no limit on the size of a file that a process writes")
+def test_a_folder_whose_files_must_be_short_takes_none(pl, tables, tmp_path):
+    """It is as good as none."""
+    import resource
+
     pl.set_memory_limit(None, spill=False)
     before = resource.getrlimit(resource.RLIMIT_FSIZE)
     resource.setrlimit(resource.RLIMIT_FSIZE, (1 << 20, before[1]))
@@ -209,6 +215,7 @@ def test_analyze_says_what_went_to_disk(pl, tables):
     assert int(line.split(" MB written to disk")[0].split()[-1]) > 5
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no fork")
 def test_a_child_of_fork_reads_what_its_parent_spilled():
     code = """
 import os, numpy as np, platelet as pl
