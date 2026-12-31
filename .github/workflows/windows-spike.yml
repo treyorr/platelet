@@ -1,0 +1,66 @@
+# Temporary: to see what the Windows build does. It goes before this branch is done.
+name: windows spike
+on:
+  push:
+    branches: [feat/windows-csv-linux-bench]
+permissions:
+  contents: read
+concurrency:
+  group: spike-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - shell: bash
+        run: |
+          which clang lld-link llvm-nm; clang --version; "$BLOOD" --version
+          pip install -q -r .github/requirements-test.txt build==1.6.1 zopfli==0.4.3
+      - name: build
+        shell: bash
+        run: |
+          export _LINK_="/MAP:$(cygpath -m "$RUNNER_TEMP")/engine.map"
+          time python build_engine.py
+      - name: what it is
+        shell: bash
+        continue-on-error: true
+        run: |
+          ls -l src/platelet build
+          llvm-readobj --coff-imports src/platelet/_engine.pyd | grep -E 'Name:' | sort | uniq
+          llvm-readobj --coff-exports src/platelet/_engine.pyd | grep -E 'Name:'
+          llvm-readobj --sections src/platelet/_engine.pyd | grep -E 'Name:|RawDataSize'
+          grep -iE '_aligned|malloc|calloc|realloc|\.CRT\$|DllMain|tls_' "$RUNNER_TEMP/engine.map" | head -80
+          echo "--- undefined in Blood's objects"
+          find "$LOCALAPPDATA" "$PWD" "$USERPROFILE/.blood" -name '*.obj' -newer build_engine.py 2>/dev/null | head -5
+          find "$LOCALAPPDATA" "$PWD" -name '*.obj' -newer build_engine.py 2>/dev/null | while read -r f; do llvm-nm --undefined-only "$f"; done | awk '{print $NF}' | grep -vE '^(blood|pl_|\.|\?)' | sort | uniq -c | sort -rn | head -80
+      - name: wheel and guard
+        shell: bash
+        run: |
+          python -m build -w -o dist .
+          python .github/scripts/squeeze.py dist/*.whl
+          python -m pip install -q dist/*.whl
+          python tests/guard.py dist/*.whl
+      - name: suite
+        shell: bash
+        run: python tests/run.py -j 4 -rs --tb=short
+  engine:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+      - shell: bash
+        working-directory: engine
+        run: |
+          "$BLOOD" pkg fetch
+          "$BLOOD" test
