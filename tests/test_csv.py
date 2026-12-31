@@ -244,6 +244,8 @@ def dialect(rng):
     separator = rng.choice([",", ";", "\t", "|"])
     options = {"separator": separator, "quote_char": quote, "skip_rows": rng.choice([0, 0, 3]), "decimal_comma": rng.random() < 0.5,
                "truncate_ragged_lines": rng.random() < 0.5}
+    if quote is None and separator == ",":
+        options["decimal_comma"] = False  # nobody could tell the two apart
     writer = {"delimiter": separator, "lineterminator": rng.choice(["\n", "\r\n"]), "quoting": csv.QUOTE_NONE if quote is None else csv.QUOTE_MINIMAL}
     if quote:
         writer["quotechar"] = quote
