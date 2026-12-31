@@ -64,7 +64,7 @@ def queries(name):
     """{query: a function that runs it}"""
     if name == "duckdb":
         return duckdb_queries()
-    pl = library("now" if name == "platelet" else name)
+    pl = library(name)
     end = {} if name == "platelet" else {"engine": "streaming"}
     if name == "platelet":
         ndjson = pl.scan_ndjson
