@@ -22,6 +22,8 @@ curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v$ver
 if command -v sha256sum >/dev/null; then check=sha256sum; else check="shasum -a 256"; fi
 echo "$sum  $tmp/blood.$archive" | $check -c -
 mkdir -p "$dir"
-if [ $archive = zip ]; then unzip -qo "$tmp/blood.$archive" -d "$dir"; else tar -xzf "$tmp/blood.$archive" -C "$dir"; fi
+# Git Bash has no unzip, and its tar reads no zip. Windows has a tar that does.
+if [ $archive = zip ]; then tar="$SYSTEMROOT\\System32\\tar.exe"; else tar=tar; fi
+"$tar" -xf "$tmp/blood.$archive" -C "$dir"
 rm -rf "$tmp"
 "$blood" --version
