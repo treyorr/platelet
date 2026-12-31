@@ -16,9 +16,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {name: files, run: 'python -m pytest tests/test_hive.py tests/test_csv.py tests/test_judge.py tests/test_sort_texts.py tests/test_files.py --maxfail=40 -q --tb=short'}
-          - {name: spill, run: 'python .github/scripts/spike_spill.py; python -m pytest tests/test_spill.py tests/test_memory.py --maxfail=10 -q --tb=short --durations=15'}
           - {name: rest, run: 'python tests/run.py -j 4 -rs --tb=short'}
+          - {name: spilling, run: 'python tests/run.py -j 4 --spill --tb=short -k "join or sort or group or window or agg"'}
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
