@@ -145,18 +145,18 @@ def test_damage_shows_only_in_files_that_are_read(sales):
     polars.DataFrame({"x": ["text"], "s": ["a"]}).write_parquet(sales / "year=2025/month=03/part.parquet")
     (sales / "year=2026/month=01/part.parquet").unlink()
     assert f.filter(YEAR == 2024).height == 12 and f.filter(MONTH == 12).height == 9
-    with pytest.raises(pl.ParseError, match="year=2025/month=02/part.parquet"):
+    with pytest.raises(pl.ParseError, match=r"year=2025.month=02.part\.parquet"):
         f.filter(YEAR == 2025, MONTH == 2).collect()
-    with pytest.raises(pl.PlateletError, match="year=2025/month=03/part.parquet"):
+    with pytest.raises(pl.PlateletError, match=r"year=2025.month=03.part\.parquet"):
         f.filter(YEAR == 2025, MONTH == 3).collect()
-    with pytest.raises(FileNotFoundError, match="year=2026/month=01/part.parquet"):
+    with pytest.raises(FileNotFoundError, match=r"year=2026.month=01.part\.parquet"):
         f.filter(YEAR == 2026).collect()
 
 
 def test_a_file_that_changed_since_is_noticed(sales):
     f = pl.scan_parquet(sales).filter(YEAR == 2024)
     polars.DataFrame({"y": [1.5]}).write_parquet(sales / "year=2024/month=01/part.parquet")
-    with pytest.raises(pl.PlateletError, match="month=01/part.parquet"):
+    with pytest.raises(pl.PlateletError, match=r"month=01.part\.parquet"):
         f.collect()
 
 
@@ -282,20 +282,25 @@ def test_a_folder_that_cannot_be_read(sales, tmp_path):
         pl.scan_parquet(tmp_path / "empty")
     with pytest.raises(IsADirectoryError):
         pl.scan_csv(tmp_path / "empty")
-    if sys.platform == "win32" or os.getuid():  # root reads any folder
-        with unreadable(sales / "year=2025"), pytest.raises(PermissionError, match="year=2025"):
-            pl.scan_parquet(sales)
+    with unreadable(sales / "year=2025"), pytest.raises(PermissionError, match="year=2025"):
+        pl.scan_parquet(sales)
 
 
 @contextmanager
 def unreadable(folder):
-    """A folder that may not be listed. On Windows a rule that denies it to everyone does that, where a mode has no say."""
+    """A folder that may not be listed. On Windows a rule that denies it to everyone does that, where a mode has no say. Root, and on Windows an
+    account that holds the privilege to back up files, reads it all the same: then the test is skipped."""
     if sys.platform == "win32":
         subprocess.run(["icacls", str(folder), "/deny", "*S-1-1-0:(RD)"], check=True, capture_output=True)
     else:
         os.chmod(folder, 0)
     try:
-        yield
+        try:
+            os.listdir(folder)
+        except PermissionError:
+            yield
+        else:
+            pytest.skip("this account lists folders that it was denied")
     finally:
         if sys.platform == "win32":
             subprocess.run(["icacls", str(folder), "/remove:d", "*S-1-1-0"], check=True, capture_output=True)

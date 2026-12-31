@@ -73,7 +73,7 @@ def test_quotes_across_the_cuts(tmp_path, ends):
     texts = ["plain", "", "a,b", 'say "hi"', "two\nlines", "\n\n", '"', ",\n,", "é日本👍" * 9, "x" * 300, '"\n"', " "]
     rows = [[i, rng.choice(texts), rng.choice(["", rng.random()]), rng.choice(texts)] for i in range(200_000)]
     path = tmp_path / "quotes.csv"
-    with open(path, "w", newline="") as f:
+    with open(path, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f, lineterminator=ends)
         writer.writerow(["i", "s", "x", "t"])
         writer.writerows(rows)
@@ -89,7 +89,7 @@ def test_quotes_across_the_cuts(tmp_path, ends):
 def test_rows_longer_than_a_unit(tmp_path):
     path = tmp_path / "long.csv"
     long = ("line, with a comma\n" * 160_000, "y" * 5_000_000, "z\n")
-    path.write_text("a,b\n" + "".join(f'{i},"{t}"\n' for i, t in enumerate(long * 2)) + "9,end\n")
+    path.write_text("a,b\n" + "".join(f'{i},"{t}"\n' for i, t in enumerate(long * 2)) + "9,end\n", newline="")  # the quoted ones as they are
     got = read(path)
     assert got["a"].to_pylist() == [*range(6), 9]
     assert got["b"].to_pylist() == [*long * 2, "end"]

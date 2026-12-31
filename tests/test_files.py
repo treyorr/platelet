@@ -287,6 +287,28 @@ def test_names_that_are_not_ascii(tmp_path):
     assert pl.scan_parquet(folder / "t").rows() == [("é", 1, "ü"), ("日本", 2, "ü")]
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows lets one who opens a file shut others out")
+def test_a_file_that_another_program_has_to_itself(tmp_path):
+    """As a spreadsheet may, with whatever it has open."""
+    import ctypes
+
+    path = tmp_path / "x.parquet"
+    pl.DataFrame({"a": [1]}).write_parquet(path)
+    f = pl.scan_parquet(path)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.restype = ctypes.c_void_p
+    handle = kernel.CreateFileW(str(path), 0x80000000, 0, None, 3, 0, None)  # to read, sharing nothing, a file that exists
+    assert handle != ctypes.c_void_p(-1).value, ctypes.get_last_error()
+    try:
+        for read in (lambda: pl.scan_parquet(path), f.collect, lambda: pl.scan_csv(path)):
+            with pytest.raises(PermissionError) as e:
+                read()
+            assert e.value.filename == str(path)
+    finally:
+        kernel.CloseHandle(ctypes.c_void_p(handle))
+    assert f.rows() == [(1,)]
+
+
 def test_replacing_a_file_that_is_open(tmp_path):
     path = tmp_path / "x.csv"
     path.write_text("a\n1\n")
