@@ -28,8 +28,8 @@ def tree(name, *files, **columns) -> str:
 
 
 def named(name):
-    """A case as the name of a folder, which on Windows may not have some signs."""
-    return re.sub(r'[<>:"/\\|?]', " ", name).replace("*", "all")
+    """A case as the name of a folder, which on Windows may not have some signs, nor end in a space."""
+    return re.sub(r'[<>:"\\|?]', lambda m: f"({ord(m[0])})", name.replace("/", " ").replace("*", "all"))
 
 
 def hive(name, files, query=lambda pl, t: t, below="", options=None, **case_options):

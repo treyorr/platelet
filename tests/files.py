@@ -30,7 +30,12 @@ def kept(make, *args) -> str:
         KEPT.mkdir(parents=True, exist_ok=True)
         unfinished = path.with_suffix(f".{os.getpid()}")
         make(unfinished, *args)
-        unfinished.replace(path)
+        try:
+            unfinished.replace(path)
+        except PermissionError:  # Windows refuses while somebody reads: another shard made it first
+            if not path.exists():
+                raise
+            unfinished.unlink()
     return str(path)
 
 
