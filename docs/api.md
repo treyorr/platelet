@@ -132,7 +132,7 @@ Data contracts (`Contract`, `check`, `split` and `nullable`) are Platelet's own.
 
 ## Not there yet
 
-- Windows, Intel Macs and Linux with musl.
+- Windows on ARM, Intel Macs and Linux with musl.
 - Lists, structs, `Decimal` and `Categorical`. A Parquet file may have such columns as long as the query doesn't touch them. In JSON, lists and objects are read as text.
 - Writing JSON, and reading compressed JSON or CSV files by their path. Pass an open file instead, such as `gzip.open(path)`.
 - `filter` of an expression outside an aggregate, and `first()` or `last()` of one.

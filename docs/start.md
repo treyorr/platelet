@@ -12,6 +12,7 @@ It needs Python 3.10 or later, on:
 
 - macOS 15 or later on Apple silicon.
 - Linux with glibc 2.28 or later, on x86-64 (x86-64-v3: Intel Haswell, AMD Excavator or newer) and arm64 (ARMv8.2 with dot product). There is no build for musl, as in Alpine.
+- Windows 10 or later on x86-64 (x86-64-v3, as on Linux).
 
 It has no dependencies.
 
@@ -384,7 +385,7 @@ To get an error in place of a killed process when memory runs out, [set a limit]
 
 ## Not there yet
 
-Microsoft Windows, lists and structs, `Decimal` and cloud storage.
+Lists and structs, `Decimal` and cloud storage.
 The [full list](api.md#not-there-yet) has the rest.
 
 ## Next

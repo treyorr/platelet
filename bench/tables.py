@@ -95,6 +95,17 @@ def others(d):
     rows.append(['all'] + [tot(v) for v in vals])
     return table('| | pandas | DuckDB | Polars | Platelet |', rows)
 
+def readers(d):
+    data = load(d, 'readers.json')
+    if not data:
+        return []
+    rows = []
+    for query, v in data.items():
+        po, du, pl = (statistics.median(v[k]['ms']) for k in ('polars', 'duckdb', 'platelet'))
+        rows.append([query, *(f"{x:,.1f} ms" for x in (po, du, pl)), f"{po / pl:.2f}x", f"{du / pl:.2f}x",
+                     *(f"{v[k]['peak']:,.0f} MiB" for k in ('polars', 'duckdb', 'platelet'))])
+    return table('| | Polars | DuckDB | Platelet | vs. Polars | vs. DuckDB | Polars, peak | DuckDB, peak | Platelet, peak |', rows)
+
 def operators(d):
     data = load(d, 'operators.json')
     if not data:
@@ -112,5 +123,5 @@ def operators(d):
 if __name__ == '__main__':
     d = Path(sys.argv[1] if sys.argv[1:] else __file__).resolve()
     d = d if d.is_dir() else d.parent
-    blocks = [b for b in (core(d), pdsh(d), others(d), operators(d)) if b]
+    blocks = [b for b in (core(d), pdsh(d), others(d), readers(d), operators(d)) if b]
     print('\n\n'.join('\n'.join(b) for b in blocks))

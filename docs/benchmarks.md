@@ -1,10 +1,10 @@
 # Benchmarks
 
-Platelet is faster than Polars in all 25 queries, and faster than pandas in all 18 that have a pandas version.
+On an Apple M4, Platelet is faster than Polars in all 25 queries, and faster than pandas in all 18 that have a pandas version. [On Linux](#on-linux) it is faster in most, but not in all.
 
 The 25 queries are scans, filters, group-bys, single joins and sorts on generated data, one or two tables at a time, on one Apple M4. Queries that
 join many tables have [a section of their own](#22-analytics-queries-on-60-million-sales-rows), where it is faster in all 22, and so does [writing files](#writing-files). Taken one
-at a time, some [operators in memory](#single-operators-in-memory) are still faster in Polars. Nothing here was measured on Linux.
+at a time, some [operators in memory](#single-operators-in-memory) are still faster in Polars.
 
 Against pandas 3.1.2 and Polars 2.2.0 with its streaming engine, on an Apple M4 with 10 cores and 16 GB, macOS 27, Python 3.13, 10 threads each. A time is the
 median of 25 warm runs, five in each of five fresh processes that took turns, one process at a time. Memory is the most that the process ever held, its input
@@ -52,6 +52,19 @@ included. The pandas queries are the fastest spelling we found for each, and sev
   rows took Platelet about twice as long as Polars.
 - Polars computes the median in q6 outside its streaming engine.
 - It is one machine and one kind of data. The queries q1 to q10 and the joins are modelled on [db-benchmark](https://github.com/duckdblabs/db-benchmark).
+
+## On Linux
+
+The same benchmarks on rented machines with four processors. The numbers are Platelet's time as a share of Polars', in the geometric mean, and the queries in which Polars is faster.
+
+| | Apple M4, 10 cores | arm64 Linux, 4 processors | x86-64 Linux, 4 processors |
+|---|--:|--:|--:|
+| The 25 queries above | 0.50, none | 0.58, 2 of 25 | 0.61, 3 of 25 |
+| 22 analytics queries, 6 million rows | 0.67, none | 0.68, none | 0.89, 10 of 22 |
+| … 60 million rows | 0.60, none | 0.60, none | 0.78, 1 of 22 |
+| 84 single operators | 0.74, 37 of 84 | 0.77, 38 of 84 | 0.69, 30 of 84 |
+
+On x86-64 the lead is smaller, and in the shorter queries there Polars is faster by up to 15%. [Every number, the machines and the method](benchmarks-linux.md)
 
 ## 22 analytics queries on 60 million sales rows
 
