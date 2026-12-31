@@ -183,7 +183,7 @@ class Contract:
             if kinds[0] != kinds[1] or kinds[0] not in (b".parquet", b".csv"):
                 raise ValueError(f"split writes two .parquet files or two .csv files, not {os.fsdecode(paths[0])!r} and {os.fsdecode(paths[1])!r}")
             real = [os.path.realpath(p) for p in paths]
-            if real[0] == real[1] or sys.platform == "darwin" and os.fsdecode(real[0]).casefold() == os.fsdecode(real[1]).casefold():
+            if real[0] == real[1] or sys.platform in ("darwin", "win32") and os.fsdecode(real[0]).casefold() == os.fsdecode(real[1]).casefold():
                 raise ValueError(f"split needs two files, not {os.fsdecode(good)!r} twice")
             step, options, scan = ("write_parquet", [paths[0], "zstd", paths[1]], scan_parquet) if kinds[0] == b".parquet" else ("write_csv", [paths[0], ",", True, paths[1]], scan_csv)
         ruled = frame._then("with_columns", [_plan.call("alias", [node], [f"{mark}{i}"]) for i, (_, node) in enumerate(rules)]) if made else frame

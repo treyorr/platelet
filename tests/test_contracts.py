@@ -380,7 +380,7 @@ def test_two_files_or_none(tmp_path):
         assert {p.name: p.read_text() for p in tmp_path.iterdir()} == {good.name: "as it was", rejected.name: "as it was"}
         link = tmp_path / f"link{end}"
         link.symlink_to(good)
-        for a, b in ((good, good), (good, f"{tmp_path}/./good{end}"), (good, link), *([(good, tmp_path / f"GOOD{end}")] if sys.platform == "darwin" else [])):
+        for a, b in ((good, good), (good, f"{tmp_path}/./good{end}"), (good, link), *([(good, tmp_path / f"GOOD{end}")] if sys.platform in ("darwin", "win32") else [])):
             with pytest.raises(ValueError, match="needs two files"):
                 f.split(c, good=a, rejected=b)
         for path in (link, good, rejected):
