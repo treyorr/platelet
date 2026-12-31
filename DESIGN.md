@@ -250,27 +250,35 @@ Python composes the steps it has to: right joins, `unpivot`, `describe`, data co
 The engine still decides column names, types and results for every step.
 
 Blood builds to a static library, and clang links it with the C files into one
-`_engine.abi3.so`. There is one wheel per platform (`cp310-abi3`) and it links nothing but libc. We don't
+`_engine.abi3.so`. There is one wheel per platform (`cp310-abi3`) and it links nothing but what the system has. We don't
 use ctypes, because it is about seven times slower per call and has to import a module to start.
 
-**Platforms.** macOS 15 on arm64, and Linux with glibc 2.28 on x86-64 and arm64. CI builds each wheel and runs the whole suite on it. The Linux
+**Platforms.** macOS 15 on arm64, Linux with glibc 2.28 on x86-64 and arm64, and Windows on x86-64. CI builds each wheel and runs the whole suite on it. The Linux
 wheels are built in `manylinux_2_28` containers, since that sets the oldest glibc, and linked with LLD, which makes them smaller than GNU ld does.
+
+**Windows.** Blood builds no static library there, so its linker makes the extension itself, as `_engine.pyd`. `build_engine.py` compiles the C files
+with clang and passes the objects, and the folder of `python3.lib`, in `_LINK_`, which lld-link puts before its arguments: nothing stands between
+Blood and its linker. The C files need the header that this link writes, so a first link lets them be missing. Blood caches nothing that it has
+linked on Windows, so a change of a C file alone is linked too. Besides Windows' own libraries the result needs `python3.dll` and
+`VCRUNTIME140.dll`, which every CPython for Windows ships. CI installs the wheel on a second machine, with `uv` and with `pip`, and runs a query.
 
 **Size.** Blood has one level of optimization for a library, and the kernels need `-O3`. The C files are built with `-O3` too. Speed is preferred
 over squeezing the wheel: once-per-query functions are not marked `minsize`. `small_cc.py` still stands between Blood and Clang so that all checks of a
 function share one record of where they are. Blood makes one for each of 20,000, with file and line. So the message of a trap names the function and the
-values, but no line, and a wheel is 72 KB smaller. A build with `PLATELET_SYMBOLS=1` has the lines.
+values, but no line, and a wheel is 72 KB smaller. A build with `PLATELET_SYMBOLS=1` has the lines. Windows does without `small_cc.py`.
 
 `tests/guard.py` holds what a release must keep: a wheel that isn't bloated (8 MB is a tripwire, not a target), an import that adds little to starting Python (2 to 3 ms on a
-laptop; the limit is 10 ms on Linux and 25 ms on macOS, whose CI runners vary), and no library but the system's C library. Nothing is measured for speed on Linux yet.
+laptop; the limit is 10 ms on Linux, 20 ms on Windows and 25 ms on macOS, whose CI runners vary), and no library but the system's, and on Windows `python3.dll`. Speed on Linux is measured by hand, with the workflow `bench`.
 
 **Old processors.** Blood compiles for x86-64-v3, and on Linux arm64 for ARMv8.2 with dot product. An older processor would end Python with
 "Illegal instruction", so the import asks first and raises `ImportError`. The C files are built for the baseline of the architecture and the engine
 has no constructors, so nothing runs a newer instruction before that. CI tries it with QEMU on processors that lack the features. Rosetta, which
-runs x86-64 containers on a Mac, has AVX2 and BMI2 but leaves them out of CPUID, so it is recognised by name.
+runs x86-64 containers on a Mac, has AVX2 and BMI2 but leaves them out of CPUID, so it is recognised by name. Windows asks the same way; no
+test there runs an old processor.
 
 **Sanitizers.** `PLATELET_SANITIZE=1` builds the engine and the C files with AddressSanitizer, and the C files with UndefinedBehaviorSanitizer.
 It leaves out all of `memory.c` but three stubs, since the sanitizer has to see every block. So `memory.c` is the one file no sanitizer looks at.
+There is no such build on Windows.
 
 **Plans travel as calls.** A plan is a list of nodes: a source, then steps. A node is a column, a literal, or a call: a
 name, a list of argument nodes and a list of literal options. Functions, aggregates and steps all look like this
@@ -666,6 +674,15 @@ Without a limit in reach nothing changes: the core benchmarks take 1.00 times as
 
 There are eight files, because Linux lets one thread at a time write to one. They are written past the page cache there if the memory itself is the limit: a page that waits to be written is memory that nobody can take. The
 files have no names, so nothing is left behind however the process ends. They aren't encrypted.
+
+**On Windows** `memory.c` is the same pool, with the same sizes, lists, limit and counting. The engine gets its memory there from `_aligned_malloc` and
+`_aligned_free` alone, so `memory.c` defines both, and the linker takes them instead of the C runtime's. A block that is given back to the system is
+decommitted, and committed again when it is taken; that may fail, and then a new block is tried. One thing differs. Windows can't put a file where a
+block is while somebody reads it, as `MAP_FIXED` does, and every way around that leaves a moment in which a reader finds nothing there. So a finished
+block stays at its address and leaves the working set (`VirtualUnlock`): Windows writes it to its page file when the memory is wanted and reads it back
+when somebody does, which is what the file does elsewhere. Unlike a file of ours it stays committed, so this goes only as far as the system, or the job
+that we are in, can commit more; and it is the page file that takes it, not the spill folder. New blocks of 1 MB and more that don't fit the budget are
+files in the spill folder, as elsewhere. Their names are deleted as soon as they are mapped. `spill=False` turns both off.
 
 **The memory limit.** `set_memory_limit` is for a process that must survive a query that is too large. `memory.c` knows the bytes of all large buffers in use.
 Workers compare them with the limit where they ask about Ctrl-C, before each batch, and a query that is over unwinds in the same way, with a
