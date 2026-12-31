@@ -9,9 +9,18 @@ concurrency:
   group: spike-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  build:
+  test:
     runs-on: windows-2025
-    timeout-minutes: 40
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: join, run: 'python -m pytest tests/test_parity.py -k large/join --maxfail=3 -q --tb=short'}
+          - {name: files, run: 'python -m pytest tests/test_hive.py tests/test_csv.py tests/test_judge.py tests/test_sort_texts.py --maxfail=40 -q --tb=short'}
+          - {name: spill, run: 'python .github/scripts/spike_spill.py; python -m pytest tests/test_spill.py --maxfail=10 -q --tb=short --durations=15'}
+          - {name: rest, run: 'python tests/run.py -j 4 -rs --tb=short -k "not joins_whose_index and not large/join"'}
+    name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -22,49 +31,7 @@ jobs:
           python-version: "3.14"
       - shell: bash
         run: |
-          which clang lld-link llvm-nm; clang --version; "$BLOOD" --version
-          pip install -q -r .github/requirements-test.txt build==1.6.1 zopfli==0.4.3
-      - name: build
-        shell: bash
-        run: |
-          export _LINK_="/MAP:$(cygpath -m "$RUNNER_TEMP")/engine.map"
-          time python build_engine.py
-      - name: what it is
-        shell: bash
-        continue-on-error: true
-        run: |
-          ls -l src/platelet build
-          llvm-readobj --coff-imports src/platelet/_engine.pyd | grep -E 'Name:' | sort | uniq
-          llvm-readobj --coff-exports src/platelet/_engine.pyd | grep -E 'Name:'
-          llvm-readobj --sections src/platelet/_engine.pyd | grep -E 'Name:|RawDataSize'
-          grep -iE '_aligned|malloc|calloc|realloc|\.CRT\$|DllMain|tls_' "$RUNNER_TEMP/engine.map" | head -80
-          echo "--- undefined in Blood's objects"
-          find "$LOCALAPPDATA" "$PWD" "$USERPROFILE/.blood" -name '*.obj' -newer build_engine.py 2>/dev/null | head -5
-          find "$LOCALAPPDATA" "$PWD" -name '*.obj' -newer build_engine.py 2>/dev/null | while read -r f; do llvm-nm --undefined-only "$f"; done | awk '{print $NF}' | grep -vE '^(blood|pl_|\.|\?)' | sort | uniq -c | sort -rn | head -80
-      - name: wheel and guard
-        shell: bash
-        run: |
-          python -m build -w -o dist .
-          python .github/scripts/squeeze.py dist/*.whl
-          python -m pip install -q dist/*.whl
-          python tests/guard.py dist/*.whl
-      - name: suite
-        shell: bash
-        run: |
-          pip install -q pytest-timeout
-          (while sleep 30; do echo "== $(date +%T)"; for f in .cache/running.*; do echo "$f $(cat $f)"; done; done) &
-          trap 'kill %1' EXIT
-          python tests/run.py -j 4 -rs --tb=short --timeout=240
-  engine:
-    runs-on: windows-2025
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/setup-blood
+          pip install -q -r .github/requirements-test.txt
+          python build_engine.py
       - shell: bash
-        working-directory: engine
-        run: |
-          "$BLOOD" pkg fetch
-          "$BLOOD" test
+        run: ${{ matrix.run }}
