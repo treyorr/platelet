@@ -99,8 +99,19 @@ fn any_float(d: [u8], from: u64, to: u64) -> u64 fails { base.Unfit } {
 }
 impl Reads for CommaFloats {
     fn read(r: CommaFloats, d: [u8], from: u64, to: u64) -> u64 fails { base.Unfit } {
-        let text = dotted(d, from, to)?
-        any_float(text, 0, text.len())?
+        let n = to - from
+        if n >= 32 || from + 32 > d.len() {
+            let text = dotted(d, from, to)?
+            return any_float(text, 0, n)?
+        }
+        // Nearly all numbers are short, and need no memory of their own. A second comma stays, and is refused like any other text.
+        let v = std.simd.u8x32.load(d, from)
+        let known = base.low_bits(n)
+        if (v == '.').bitmask().to_u64() & known != 0 { fail base.Unfit {} }
+        let b: [u8; 32] = v.to_array()
+        let commas = (v == ',').bitmask().to_u64() & known
+        if commas != 0 { b[commas.trailing_zeros()] = '.' }
+        Reads.read<Floats>(Floats {}, b, 0, n)?
     }
 }
 impl Reads for Bools {

@@ -194,6 +194,12 @@ def test_a_file_that_is_not_in_its_encoding(tmp_path, content, encoding, says):
     assert "x.csv" in str(e.value)
 
 
+def test_a_missing_file_with_an_encoding(tmp_path):
+    with pytest.raises(FileNotFoundError) as e:
+        pl.scan_csv(tmp_path / "x.csv", encoding="cp1252")
+    assert e.value.filename == str(tmp_path / "x.csv")
+
+
 def test_an_encoding_across_the_pieces_in_which_it_is_decoded():
     text = "a\n" + "é€👍x\n" * 300_000
     for encoding in ("utf-16", "utf-32", "gb18030"):
@@ -217,6 +223,19 @@ def test_options_at_their_edges():
         pl.read_csv(b"a\n1\n", skip_rows=10**30)
     with pytest.raises(pl.ParseError, match="row 4"):
         pl.read_csv(b"T\nU\na\nx\n", skip_rows=2, schema_overrides={"a": pl.Int64}).collect()
+
+
+def test_decimal_commas_of_every_length():
+    """Short numbers and long ones, and those at the very end of the bytes, are read by different code."""
+    digits = "1234567890" * 7
+    values = [f"{sign}{digits[:n]},{digits[n : n + k]}" for sign in ("", "-") for n in range(1, 40) for k in (0, 1, 7, 30)] + ["1,5E-3", "0,1", ",5", "-,5", "+2,5"]
+    for order in (values, values[::-1]):
+        got = pl.read_csv(("a;b\n" + "".join(f"{v};x\n" for v in order)).encode(), separator=";", decimal_comma=True, schema_overrides={"a": pl.Float64})
+        assert got.to_dict()["a"] == [float(v.replace(",", ".")) for v in order]
+    for bad in ("1,5,5", "1.5", "1.234,5", "1,234.5", "1" * 40 + ",5,5", "1" * 40 + ".5"):
+        for after in ("", "1,5\n" * 100):
+            with pytest.raises(pl.ParseError, match="row 2"):
+                pl.read_csv(f"a\n{bad}\n{after}".encode(), separator=";", decimal_comma=True, schema_overrides={"a": pl.Float64}).collect()
 
 
 def dialect(rng):

@@ -147,7 +147,7 @@ pl.scan_csv(gzip.open("log.csv.gz"))                                      # comp
 
 `truncate_ragged_lines=True` drops the extra fields of rows that have too many. An `encoding` other than `"utf8"` decodes the whole file into memory when it is scanned.
 
-## Files whose columns differ
+### Files whose columns differ
 
 Files that are written over months gain a column, or a count becomes a decimal number. By default that is an error, and it names the files. `schema_diff` lists everything that differs:
 

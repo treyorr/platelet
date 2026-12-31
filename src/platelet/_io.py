@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from codecs import getincrementaldecoder, lookup
 from errno import ENOENT
-from os import PathLike, fsdecode
 from io import BytesIO, TextIOWrapper
+from os import PathLike, fsdecode
 from os.path import exists, isdir
 
 from . import _engine, _plan
@@ -35,8 +35,8 @@ def _files(name, source, hive=False, hive_schema=None, encoding=None):
                 paths += [(path, start) for path in found]
             else:
                 for path in found:
-                    with open(path, "rb") as file:
-                        holds.append(_held(_decoded(file.read, encoding, fsdecode(path))))
+                    with open(fsdecode(path), "rb") as file:
+                        holds.append(_held(_decoded(file.read, encoding, file.name)))
                     files.append(_plan.call("named", [_plan.constant(holds[-1].handle), _plan.constant(path)]))
                     paths.append((None, 0))
         else:
