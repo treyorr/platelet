@@ -1,0 +1,88 @@
+# The Linux numbers of docs/benchmarks.md: the same scripts as on the Mac, on runners that anyone can have. Run it by hand, or push a branch bench/<name>.
+# Each part has a machine for itself, and writes what machine that was into its results. The libraries of one part take turns on the same machine, so a ratio
+# compares like with like, while two parts may have had different processors.
+name: bench
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["bench/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  wheel:
+    name: wheel (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-blood
+      # The wheel that a release would have, and not a build for this very processor.
+      - run: |
+          mkdir dist
+          docker run --rm -v "$PWD:/src:ro" -v "$HOME/.blood-pinned:/blood:ro" -v "$PWD/dist:/out" \
+            "quay.io/pypa/manylinux_2_28_${{ matrix.arch }}" sh /src/.github/scripts/linux-wheel.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-${{ matrix.arch }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  measure:
+    name: ${{ matrix.part }} (${{ matrix.machine.arch }})
+    needs: wheel
+    runs-on: ${{ matrix.machine.runner }}
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        machine:
+          - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+        part: [core, pdsh-sf1, pdsh-sf10, readers, operators]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wheel-${{ matrix.machine.arch }}
+          path: dist
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: pip install -q -r .github/requirements-test.txt psutil==7.2.2 packaging==26.4 dist/*.whl
+      - name: Measure
+        run: |
+          mkdir out && lscpu > out/machine-${{ matrix.part }}.txt && free -m >> out/machine-${{ matrix.part }}.txt
+          case ${{ matrix.part }} in
+            core) python bench/run.py --json out/results.json ;;
+            readers) python bench/readers.py --rounds 5 --runs 5 --json out/readers.json ;;
+            operators) python bench/operators.py --json out/operators.json ;;
+            pdsh-sf1)
+              python bench/pdsh.py --sf 1 --rounds 3 --json out/pdsh-sf1.json
+              python bench/others.py --sf 1 --runs 6 --json out/others-sf1.json ;;
+            pdsh-sf10)
+              python bench/pdsh.py --sf 10 --rounds 3 --json out/pdsh-sf10.json
+              python bench/others.py --sf 10 --libraries duckdb --runs 6 --json out/others-sf10.json
+              python bench/others.py --sf 10 --libraries pandas --rounds 1 --runs 3 --json out/pandas-sf10.json ;;
+          esac 2>&1 | tee out/${{ matrix.part }}.txt
+          exit "${PIPESTATUS[0]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: bench-${{ matrix.part }}-${{ matrix.machine.arch }}
+          path: out/*
