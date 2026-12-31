@@ -457,21 +457,26 @@ def test_many_files_and_few_descriptors(tmp_path):
         query = (lambda pl, f: f) if name == "all" else (lambda pl, f: f.filter(pl.col("s") == "150").select("a", "x", "e3"))
         compare(want(query(polars, whole)), to_table(query(pl, union(paths))))
     code = """
-import os, resource, sys
+import os, sys
 sys.path.insert(0, sys.argv[1])
 from harness import import_platelet
 pl = import_platelet()
-resource.setrlimit(resource.RLIMIT_NOFILE, (100, 100))
+def limit():  # Windows has no limit on open files to set, and no folder that lists them
+    if sys.platform != "win32":
+        import resource
+        resource.setrlimit(resource.RLIMIT_NOFILE, (100, 100))
+def descriptors():
+    return 0 if sys.platform == "win32" else len(os.listdir("/dev/fd"))
+limit()
 f = pl.scan_parquet(sys.argv[2] + "/*.parquet", union_by_name=True)
-before = len(os.listdir("/dev/fd"))
+before = descriptors()
 for _ in range(2):
     assert f.select(pl.len(), pl.col("a").count()).rows() == [(900, int(sys.argv[3]))]
     assert f.filter(pl.col("e3")).height == 129
-assert len(os.listdir("/dev/fd")) == before
+assert descriptors() == before
 """
-    if sys.platform != "win32":
-        run = subprocess.run([sys.executable, "-c", code, os.path.dirname(__file__), str(tmp_path), str(whole["a"].count())], capture_output=True, text=True)
-        assert run.returncode == 0, run.stderr
+    run = subprocess.run([sys.executable, "-c", code, os.path.dirname(__file__), str(tmp_path), str(whole["a"].count())], capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
 
 
 def test_the_same_for_any_number_of_threads(tmp_path):

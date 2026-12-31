@@ -94,17 +94,22 @@ for kind, read in (("parquet", pl.scan_parquet), ("csv", pl.scan_csv)):
     assert len(runs[0].stdout) > 10_000_000 and len({r.stdout for r in runs}) == 1
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="has no such limit")
 def test_more_files_than_a_process_may_open(tmp_path):
     code = """
-import os, resource, sys
+import os, sys
 sys.path.insert(0, sys.argv[1])
 from harness import import_platelet
 pl = import_platelet()
-resource.setrlimit(resource.RLIMIT_NOFILE, (100, 100))
+def limit():  # Windows has no limit on open files to set, and no folder that lists them
+    if sys.platform != "win32":
+        import resource
+        resource.setrlimit(resource.RLIMIT_NOFILE, (100, 100))
+def descriptors():
+    return 0 if sys.platform == "win32" else len(os.listdir("/dev/fd"))
+limit()
 for read, end in ((pl.scan_parquet, "parquet"), (pl.scan_csv, "csv")):
     f = read(sys.argv[2] + "/*." + end)
-    before = len(os.listdir("/dev/fd"))
+    before = descriptors()
     for _ in range(3):
         assert f.select(pl.len(), pl.col("a").sum()).rows() == [(900, sum(range(900)))]
         assert f.filter(pl.col("s") == "299").to_dict() == {"a": [897, 898, 899], "s": ["299"] * 3}
@@ -115,7 +120,7 @@ for read, end in ((pl.scan_parquet, "parquet"), (pl.scan_csv, "csv")):
         assert e.filename.endswith("200." + end)
     else:
         raise AssertionError
-    assert len(os.listdir("/dev/fd")) == before
+    assert descriptors() == before
 """
     for i in range(300):
         t = pa.table({"a": [3 * i, 3 * i + 1, 3 * i + 2], "s": [f"{i:03}"] * 3})
