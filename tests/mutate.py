@@ -516,6 +516,8 @@ MUTATIONS = [
     Mutation("sort_parts", "columns that moved along are looked for in the old table", "        f.rel.parts = [move all]\n", "        f.rel.parts.push(move all)\n"),
     Mutation("shift_side", "a shift up puts the gap first",
              "let (first, second) = if down {", "let (first, second) = if down || lost > 0 {"),
+    Mutation("shift_null", "a shift of a constant fills the gap with that constant",
+             "if z.lit is .Some(.Null) { c = base.Column.nulls_of(field.ty, n) }", "if !(f.prog.ops[z.op].act is .Constant { .. }) { c = base.Column.nulls_of(field.ty, n) }"),
     Mutation("loose_ends", "a join mixes its rows up in front of an aggregate that asks for the first", "if r is .First || r is .Last { return false }", ""),
     Mutation("loose_ties", "a join mixes its rows up in front of a sort that leaves ties", "for x in keys { if !by.contains(x) { return false } }", ""),
     Mutation("loose_made", "a new column with a key's name passes for the key", "for a in args { if keys.contains(name_of(a)?) { return false } }", ""),
