@@ -11,7 +11,7 @@ concurrency:
 jobs:
   build:
     runs-on: windows-2025
-    timeout-minutes: 60
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -50,7 +50,11 @@ jobs:
           python tests/guard.py dist/*.whl
       - name: suite
         shell: bash
-        run: python tests/run.py -j 4 -rs --tb=short
+        run: |
+          pip install -q pytest-timeout
+          (while sleep 30; do echo "== $(date +%T)"; for f in .cache/running.*; do echo "$f $(cat $f)"; done; done) &
+          trap 'kill %1' EXIT
+          python tests/run.py -j 4 -rs --tb=short --timeout=240
   engine:
     runs-on: windows-2025
     timeout-minutes: 45
