@@ -93,11 +93,15 @@ def locked():
                 with contextlib.suppress(OSError):
                     msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
                     break
+            try:
+                yield
+            finally:  # closing the file unlocks it too, but not at once
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
         else:
             import fcntl
 
             fcntl.flock(f, fcntl.LOCK_EX)
-        yield
+            yield
 
 
 def command(*args, **options):
