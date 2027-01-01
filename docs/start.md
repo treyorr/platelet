@@ -12,6 +12,7 @@ It needs Python 3.10 or later, on:
 
 - macOS 15 or later on Apple silicon.
 - Linux with glibc 2.28 or later, on x86-64 (x86-64-v3: Intel Haswell, AMD Excavator or newer) and arm64 (ARMv8.2 with dot product). There is no build for musl, as in Alpine.
+- Windows 10 or later on x86-64 (x86-64-v3, as on Linux).
 
 It has no dependencies.
 
@@ -78,7 +79,7 @@ The query runs when the data is needed: by `collect()`, by `rows()`, `to_dict()`
 
 `read_parquet`, `read_csv`, `read_ndjson` and `read_json` are the same functions. All are lazy: they read the Parquet footers or samples of a text file for the schema, and then only the columns and row groups that the query needs.
 
-If `scan_csv` would guess a type wrong, give it: `pl.scan_csv("a.csv", schema_overrides={"zip": pl.String})`.
+If `scan_csv` would guess a type wrong, give it: `pl.scan_csv("a.csv", schema_overrides={"zip": pl.String})`. For files that aren't written as expected, see [messy CSV files](#messy-csv-files).
 
 Many files are read one after another as one table. Their columns must be the same, unless you [say otherwise](#files-whose-columns-differ). Paths that a wildcard matches are sorted by name.
 
@@ -121,6 +122,31 @@ pl.scan_parquet(data).select(pl.len()).collect().item()
 ```
 2
 ```
+
+### Messy CSV files
+
+`scan_csv` has Polars' options for the files that people and programs write:
+
+<!-- the files that the next block reads -->
+```python
+import gzip
+
+open("export.csv", "wb").write("name,price\nCafé,3.5\n".encode("cp1252"))
+open("preise.csv", "wb").write("Stück;Preis\n3;1,50\n".encode("cp1252"))
+open("report.csv", "w").write("Sales 2026\nprinted on Monday\n\ncity,total\nOslo,4\n")
+open("pipes.csv", "w").write('part,size\nA,5" long\n')
+gzip.open("log.csv.gz", "wt").write("id\n1\n")
+```
+
+```python
+pl.scan_csv("export.csv", encoding="cp1252")                              # from Excel on Windows
+pl.scan_csv("preise.csv", separator=";", decimal_comma=True, encoding="cp1252")  # a European file: 1,50
+pl.scan_csv("report.csv", skip_rows=3)                                    # a title above the header
+pl.scan_csv("pipes.csv", quote_char=None)                                 # quotes are text, as in inch marks
+pl.scan_csv(gzip.open("log.csv.gz"))                                      # compressed
+```
+
+`truncate_ragged_lines=True` drops the extra fields of rows that have too many. An `encoding` other than `"utf8"` decodes the whole file into memory when it is scanned.
 
 ### Files whose columns differ
 
@@ -359,7 +385,7 @@ To get an error in place of a killed process when memory runs out, [set a limit]
 
 ## Not there yet
 
-Microsoft Windows, lists and structs, `Decimal` and cloud storage.
+Lists and structs, `Decimal` and cloud storage.
 The [full list](api.md#not-there-yet) has the rest.
 
 ## Next

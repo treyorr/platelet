@@ -333,3 +333,18 @@ def test_more_steps_than_a_scan_are_judged_by_the_types_they_have(tmp_path):
     with pytest.raises(pl.ParseError, match="N/A"):
         pl.scan_csv(b"a\n1.5\nN/A\n", schema_overrides={"a": pl.Float64}).filter(pl.col("a") > 0).split(c)
     assert not os.listdir(tmp_path)
+
+
+@pytest.mark.parametrize("suffix", ["parquet", "csv", None])
+def test_a_contract_on_a_file_of_another_dialect(tmp_path, suffix):
+    """The options hold when the file is read again for the contract, and a rejected row keeps its text as it was."""
+    path = tmp_path / "eu.csv"
+    path.write_bytes("Bericht\n\nid;preis;maß\n1;1,5;5\" Rohr\n2;1.234,5;x;rest\n3;;y\nx;2,0;z\n".encode("cp1252"))
+    frame = pl.scan_csv(path, separator=";", skip_rows=2, decimal_comma=True, quote_char=None, truncate_ragged_lines=True, encoding="cp1252")
+    contract = pl.Contract({"id": pl.Int64, "preis": pl.Float64.nullable()})
+    checked = frame.check(contract).collect()
+    assert checked.select("_errors").to_dict()["_errors"] == [None, "preis must be Float64", None, "id must be Int64"]
+    names = () if suffix is None else (tmp_path / f"good.{suffix}", tmp_path / f"bad.{suffix}")
+    split = frame.split(contract, **dict(zip(("good", "rejected"), names)))
+    assert split.good.collect().rows() == [(1, 1.5, '5" Rohr'), (3, None, "y")]
+    assert [r[:3] for r in split.rejected.collect().rows()] == [("2", "1.234,5", "x"), ("x", "2,0", "z")]

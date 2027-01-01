@@ -1,5 +1,8 @@
 """Parquet files in folders such as `year=2026/month=1`: what the folders say, and filters on it."""
 
+import os
+import re
+
 import polars
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -24,9 +27,14 @@ def tree(name, *files, **columns) -> str:
     return str(root)
 
 
+def named(name):
+    """A case as the name of a folder, which on Windows may not have some signs, nor end in a space."""
+    return re.sub(r'[<>:"\\|?]', lambda m: f"({ord(m[0])})", name.replace("/", " ").replace("*", "all"))
+
+
 def hive(name, files, query=lambda pl, t: t, below="", options=None, **case_options):
     """`query(pl, t)` on a frame over these files."""
-    folder = name.replace("/", " ").replace("*", "all")
+    folder = named(name)
     case(f"hive/{name}", lambda pl, f: query(pl, pl.scan_parquet(tree(folder, *files) + below, **(options(pl) if options else {}))), tables={}, **case_options)
 
 
@@ -103,7 +111,9 @@ hive("hidden files", [*values(1, 2), ("k=1/.hidden.parquet", {"x": [100], "s": [
 
 
 def hive_error(name, files, cls, *says, options=None, **case_options):
-    folder = "error " + name
+    folder = named("error " + name)
+    # An error names a file with the separators of the system.
+    says = [re.sub(r"\S+\.parquet", lambda m: m[0].replace("/", os.sep), words) for words in says]
     error(f"hive/{name}", lambda pl, f: pl.scan_parquet(tree(folder, *files), **(options(pl) if options else {})), cls, *says, tables={}, **case_options)
 
 

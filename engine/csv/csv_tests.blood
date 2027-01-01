@@ -26,8 +26,8 @@ test "splitting even rows is splitting" {
         let stop = to - mix(seed) % 300
         let a: Vec<u32> = Vec.filled(400, 0)
         let b: Vec<u32> = Vec.filled(400, 0)
-        let slow = split_any(d, 0, to, stop, ',', 3, 30, mut b.view_of_mut())
-        let .Some(fast) = split_even(d, 0, to, stop, ',', 3, 30, mut a.view_of_mut()) else { continue }
+        let slow = split_any(d, 0, to, stop, ',', '"', 3, 30, false, mut b.view_of_mut())
+        let .Some(fast) = split_even(d, 0, to, stop, ',', '"', 3, 30, mut a.view_of_mut()) else { continue }
         even += 1
         assert fast.rows == slow.rows && fast.next == slow.next && fast.odd == slow.odd && fast.crs == slow.crs
         let n = fast.rows * 3 + 1
@@ -41,7 +41,7 @@ test "a row that is too long" {
     let to = d.len()
     d.resize_u8(to + TAIL, 0)
     let at: Vec<u32> = Vec.filled(100, 0)
-    let s = split(d, 0, to, to, ',', 2, 10, mut at.view_of_mut())
+    let s = split(d, 0, to, to, ',', '"', 2, 10, false, mut at.view_of_mut())
     assert s.stop is .Long && s.next == 4
 }
 
@@ -70,7 +70,7 @@ test "whole numbers of every length" {
 test "quotes in and out of place" {
     for (text, good) in [("\"a\"\"b\"\n", true), ("\"a\"b\n", false), ("\"\n", false), ("5\"6\"\n", true), ("5\" x,6\"\n", false), ("\"\"\r\n", true)] {
         let b = std.bytes.of_str(text)
-        assert sound(b, 0, b.len() - 1, ',') == good
+        assert sound(b, 0, b.len() - 1, ',', '"') == good
     }
 }
 
@@ -82,6 +82,41 @@ test "a carriage return after a closing quote ends the line or the quotes are wr
         let to = d.len()
         d.resize_u8(to + TAIL, 0)
         let at: Vec<u32> = Vec.filled(100, 0)
-        assert split(d, 0, to, to, ',', 1, 10, mut at.view_of_mut()).odd == odd
+        assert split(d, 0, to, to, ',', '"', 1, 10, false, mut at.view_of_mut()).odd == odd
     }
+}
+
+test "fields beyond the columns are dropped" {
+    let d = std.bytes.of_str("1,2,3,\"a\nb\"\n4\n5,6\n")
+    let to = d.len()
+    d.resize_u8(to + TAIL, 0)
+    let at: Vec<u32> = Vec.filled(100, 0)
+    let s = split(d, 0, to, to, ',', '"', 2, 10, true, mut at.view_of_mut())
+    assert s.rows == 3 && s.width == 3 && !s.odd
+    // The second field of the first row ends before the dropped ones, which end with the row.
+    assert at[1] == 2 && at[2] == 4 && at[3] == 12
+    assert sound_rest(d, 4, 11, ',', '"') && !sound_rest(std.bytes.of_str("x\"\n1\"\n"), 0, 5, ',', '"')
+}
+
+test "another quote, or none" {
+    let d = std.bytes.of_str("'a,b',5\"\n'c\nd',1\n")
+    let to = d.len()
+    d.resize_u8(to + TAIL, 0)
+    let at: Vec<u32> = Vec.filled(100, 0)
+    assert split(d, 0, to, to, ',', '\'', 2, 10, false, mut at.view_of_mut()).rows == 2
+    let none = split(d, 0, to, to, ',', NONE, 2, 10, false, mut at.view_of_mut())
+    assert none.stop is .Long && !none.odd
+    assert !odd_quotes(d, 0, to, NONE) && next_row(d, 0, to, false, NONE) == 9
+}
+
+test "a carriage return that nothing follows" {
+    for (text, lone) in [("a\rb\n", true), ("a\r\n", false), ("a\r\r\n", false), ("\"a\rb\"\n", false), ("a\r", false)] {
+        let b = std.bytes.of_str(text)
+        assert lone_cr(b, 0, b.len(), '"') == lone
+    }
+}
+
+test "what values with a decimal comma look like" {
+    let all: [(str, u64); 9] = [("1,5", FLOAT), (",5", FLOAT), ("5,", FLOAT), ("-1,5E-3", FLOAT), ("1.5", TEXT), ("1,5,5", TEXT), ("5", INT), ("007", TEXT), (",", TEXT)]
+    for (text, kind) in all { assert looks_comma(std.bytes.of_str(text)) == kind }
 }

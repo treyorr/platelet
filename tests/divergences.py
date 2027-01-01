@@ -161,6 +161,41 @@ DIVERGENCES = {
         "ParseError",
         "it isn't CSV, and may be a sign that rows are torn",
     ),
+    "csv-compressed": Divergence(
+        "gzip, zlib and zstd files are decompressed, and xz, bzip2 and zip files are read as text",
+        "a ParseError that says what the file is, and how to read it through an open file",
+        "Python decompresses, and the bytes of an archive aren't a table",
+    ),
+    "csv-not-text": Divergence(
+        "UTF-16 reads as text with zero bytes in it, and a column's name that isn't UTF-8 gets U+FFFD",
+        "a ParseError that names encoding=",
+        "no silent wrong names or values",
+    ),
+    "csv-skipped-quotes": Divergence(
+        "a quote in the middle of a line that skip_rows leaves out hides newlines, so the header and rows are left out with it",
+        "only a sound quoted value goes over several lines there",
+        "no row is lost without a word",
+    ),
+    "csv-cr-line-ends": Divergence(
+        "a file whose lines end in a carriage return alone gives a header of the whole file, and no rows",
+        "ParseError",
+        "it is no table with those columns",
+    ),
+    "csv-dropped-quotes": Divergence(
+        "with truncate_ragged_lines, a quote out of place in a field that is dropped may take the rows after it along",
+        "ParseError",
+        "no row is lost without a word",
+    ),
+    "csv-decimal-dots": Divergence(
+        "with decimal_comma and schema_overrides, 1.234 is read as 1.234",
+        "ParseError: such a number has no dots",
+        "where commas are decimal, a dot groups thousands",
+    ),
+    "csv-quote-char": Divergence(
+        "quote_char may be the separator or a line end, and then nothing is quoted",
+        "ValueError",
+        "it is a mistake in the call",
+    ),
     "csv-quotes-in-names": Divergence(
         'a doubled quote in a column\'s name stays doubled: "c""d" is called c""d',
         'the name is c"d',

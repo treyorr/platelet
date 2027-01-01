@@ -8,6 +8,9 @@ import io
 import os
 import random
 import re
+import subprocess
+import sys
+from contextlib import contextmanager
 
 import numpy as np
 import polars
@@ -35,17 +38,21 @@ def sales(tmp_path):
 
 
 def block(folder, but=()):
-    """Makes a pipe of each file whose path has none of `but`. Whoever opens one waits forever, so a query that ends has opened none of them."""
+    """Makes a pipe of each file whose path has none of `but`. Whoever opens one waits forever, so a query that ends has opened none of them.
+    Windows has no such pipe: there the file is emptied, so that a query that reads one fails."""
     for path in folder.rglob("*.parquet"):
-        if not any(b in str(path) for b in but):
+        if not any(b in path.as_posix() for b in but):
             path.unlink()
-            os.mkfifo(path)
+            if sys.platform == "win32":
+                path.write_bytes(b"")
+            else:
+                os.mkfifo(path)
 
 
 def hollow(folder, but=()):
     """Overwrites all but the footer of each file whose path has none of `but`. A query that gives the right result has read no data there."""
     for path in folder.rglob("*.parquet"):
-        if path.is_file() and not any(b in str(path) for b in but):
+        if path.is_file() and not any(b in path.as_posix() for b in but):
             data = path.read_bytes()
             footer = int.from_bytes(data[-8:-4], "little") + 8
             path.write_bytes(b"\xff" * (len(data) - footer) + data[-footer:])
@@ -85,7 +92,7 @@ OPENED = {  # what must be opened, and the sum of x there
 def test_only_files_that_may_have_rows_are_opened(sales, name):
     query, opened = OPENED[name]
     q = query(pl.scan_parquet(sales))
-    left = [p for p in sales.rglob("*.parquet") if any(o in str(p) for o in opened)]
+    left = [p for p in sales.rglob("*.parquet") if any(o in p.as_posix() for o in opened)]
     block(sales, opened or ["none"])
     if not opened:
         block(sales)
@@ -138,18 +145,18 @@ def test_damage_shows_only_in_files_that_are_read(sales):
     polars.DataFrame({"x": ["text"], "s": ["a"]}).write_parquet(sales / "year=2025/month=03/part.parquet")
     (sales / "year=2026/month=01/part.parquet").unlink()
     assert f.filter(YEAR == 2024).height == 12 and f.filter(MONTH == 12).height == 9
-    with pytest.raises(pl.ParseError, match="year=2025/month=02/part.parquet"):
+    with pytest.raises(pl.ParseError, match=r"year=2025.month=02.part\.parquet"):
         f.filter(YEAR == 2025, MONTH == 2).collect()
-    with pytest.raises(pl.PlateletError, match="year=2025/month=03/part.parquet"):
+    with pytest.raises(pl.PlateletError, match=r"year=2025.month=03.part\.parquet"):
         f.filter(YEAR == 2025, MONTH == 3).collect()
-    with pytest.raises(FileNotFoundError, match="year=2026/month=01/part.parquet"):
+    with pytest.raises(FileNotFoundError, match=r"year=2026[\\/]+month=01[\\/]+part\.parquet"):
         f.filter(YEAR == 2026).collect()
 
 
 def test_a_file_that_changed_since_is_noticed(sales):
     f = pl.scan_parquet(sales).filter(YEAR == 2024)
     polars.DataFrame({"y": [1.5]}).write_parquet(sales / "year=2024/month=01/part.parquet")
-    with pytest.raises(pl.PlateletError, match="month=01/part.parquet"):
+    with pytest.raises(pl.PlateletError, match=r"month=01.part\.parquet"):
         f.collect()
 
 
@@ -275,13 +282,30 @@ def test_a_folder_that_cannot_be_read(sales, tmp_path):
         pl.scan_parquet(tmp_path / "empty")
     with pytest.raises(IsADirectoryError):
         pl.scan_csv(tmp_path / "empty")
-    if os.getuid():
-        os.chmod(sales / "year=2025", 0)
+    with unreadable(sales / "year=2025"), pytest.raises(PermissionError, match="year=2025"):
+        pl.scan_parquet(sales)
+
+
+@contextmanager
+def unreadable(folder):
+    """A folder that may not be listed. On Windows a rule that denies it to everyone does that, where a mode has no say. Root, and on Windows an
+    account that holds the privilege to back up files, reads it all the same: then the test is skipped."""
+    if sys.platform == "win32":
+        subprocess.run(["icacls", str(folder), "/deny", "*S-1-1-0:(RD)"], check=True, capture_output=True)
+    else:
+        os.chmod(folder, 0)
+    try:
         try:
-            with pytest.raises(PermissionError, match="year=2025"):
-                pl.scan_parquet(sales)
-        finally:
-            os.chmod(sales / "year=2025", 0o755)
+            os.listdir(folder)
+        except PermissionError:
+            yield
+        else:
+            pytest.skip("this account lists folders that it was denied")
+    finally:
+        if sys.platform == "win32":
+            subprocess.run(["icacls", str(folder), "/remove:d", "*S-1-1-0"], check=True, capture_output=True)
+        else:
+            os.chmod(folder, 0o755)
 
 
 def test_a_folder_name_that_is_not_utf_8(tmp_path):

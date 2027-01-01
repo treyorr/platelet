@@ -57,8 +57,8 @@ def a_text(what: str, v, takes: str = "text") -> str:
     return v
 
 
-def a_separator(v) -> str:
-    if len(a_text("separator", v).encode()) != 1 or v in '"\r\n':
+def a_separator(v, quote: str = '"') -> str:
+    if len(a_text("separator", v).encode()) != 1 or v in quote + "\r\n":
         raise ValueError(f"separator must be one ASCII character other than a quote or a line end, not {v!r}")
     return v
 

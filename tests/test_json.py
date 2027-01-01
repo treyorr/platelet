@@ -1342,23 +1342,28 @@ def test_many_files_with_few_descriptors(tmp_path):
         (tmp_path / f"{i:03}.ndjson").write_text(f'{{"a": {i}, "k{i % 3}": 1}}\n', encoding="utf-8")
         (tmp_path / f"{i:03}.json").write_text(f'[{{"a": {i}, "k{i % 3}": 1}}]', encoding="utf-8")
     code = """
-import os, resource, sys
+import os, sys
 sys.path.insert(0, sys.argv[1])
 from harness import import_platelet
 pl = import_platelet()
-resource.setrlimit(resource.RLIMIT_NOFILE, (100, 100))
-before = len(os.listdir("/dev/fd"))
+def limit():  # Windows has no limit on open files to set, and no folder that lists them
+    if sys.platform != "win32":
+        import resource
+        resource.setrlimit(resource.RLIMIT_NOFILE, (100, 100))
+def descriptors():
+    return 0 if sys.platform == "win32" else len(os.listdir("/dev/fd"))
+limit()
+before = descriptors()
 for scan, ending in ((pl.scan_ndjson, "ndjson"), (pl.scan_json, "json")):
     for length in (100, None):
         f = scan([sys.argv[2] + "/*." + ending] * 2, infer_schema_length=length)
         assert f.columns == ["a", "k0", "k1", "k2"], f.columns
         assert f.select(pl.len(), pl.col("a").sum(), pl.col("k2").sum()).rows() == [(200, 9900, 66)]
     assert pl.schema_diff(sys.argv[2] + "/*." + ending).height == 6
-assert len(os.listdir("/dev/fd")) == before
+assert descriptors() == before
 """
-    if sys.platform != "win32":
-        run = subprocess.run([sys.executable, "-c", code, os.path.dirname(__file__), str(tmp_path)], capture_output=True, text=True)
-        assert run.returncode == 0, run.stderr
+    run = subprocess.run([sys.executable, "-c", code, os.path.dirname(__file__), str(tmp_path)], capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
 
 
 @pytest.mark.parametrize("kind", ["ndjson", "json"])

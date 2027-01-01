@@ -1,8 +1,8 @@
 /// Values from their text.
 namespace platelet.csv
 
-/// How a file is written.
-struct Format { sep: u8, nulls: Vec<Vec<u8>> }
+/// How a file is written. `comma`: a decimal comma. `cut`: fields beyond the columns are dropped.
+struct Format { sep: u8, quote: u8, comma: bool, cut: bool, nulls: Vec<Vec<u8>> }
 
 /// A field without its quotes.
 @derive(Copy)
@@ -18,7 +18,7 @@ fn value(d: [u8], from: u64, next: u64, how: Format, crs: bool) -> Value {
         v.to = trimmed(d, v.from, v.to)
         if v.from == v.to { return Value { null: true, ..v } }
     }
-    if d[from] == '"' {
+    if d[from] == how.quote {
         v.quoted = true
         v.from += 1
         v.to -= 1
@@ -41,9 +41,11 @@ trait Reads { fn read(r: Self, d: [u8], from: u64, to: u64) -> u64 fails { base.
 @derive(Copy) struct Ints {}
 @derive(Copy) struct UInts {}
 @derive(Copy) struct Floats {}
+/// Floats that are written with a decimal comma. A type of its own, so that the others don't pay for it.
+@derive(Copy) struct CommaFloats {}
 @derive(Copy) struct Bools {}
 /// The types that samples never show, which `schema_overrides` and contracts name. `utc`: a Datetime in that zone.
-@derive(Copy) struct Others { ty: base.Type, utc: bool }
+@derive(Copy) struct Others { ty: base.Type, utc: bool, comma: bool }
 
 /// Polars takes spaces before a number and a plus once it knows the type, though not to infer it, and so do we.
 fn number_from(d: [u8], from: u64, to: u64) -> u64 {
@@ -95,6 +97,23 @@ fn any_float(d: [u8], from: u64, to: u64) -> u64 fails { base.Unfit } {
     check_padding(d, p, to)?
     (std.num.parse_f64_bytes(d[p..to]) catch { _ => fail base.Unfit {} }).to_bits()
 }
+impl Reads for CommaFloats {
+    fn read(r: CommaFloats, d: [u8], from: u64, to: u64) -> u64 fails { base.Unfit } {
+        let n = to - from
+        if n >= 32 || from + 32 > d.len() {
+            let text = dotted(d, from, to)?
+            return any_float(text, 0, n)?
+        }
+        // Nearly all numbers are short, and need no memory of their own. A second comma stays, and is refused like any other text.
+        let v = std.simd.u8x32.load(d, from)
+        let known = base.low_bits(n)
+        if (v == '.').bitmask().to_u64() & known != 0 { fail base.Unfit {} }
+        let b: [u8; 32] = v.to_array()
+        let commas = (v == ',').bitmask().to_u64() & known
+        if commas != 0 { b[commas.trailing_zeros()] = '.' }
+        Reads.read<Floats>(Floats {}, b, 0, n)?
+    }
+}
 impl Reads for Bools {
     @inline(always)
     fn read(r: Bools, d: [u8], from: u64, to: u64) -> u64 fails { base.Unfit } {
@@ -124,11 +143,10 @@ impl Reads for Others {
                 x
             },
             // Parsed as what it is, since going through Float64 would round twice.
-            .Float32 => {
-                let p = number_from(d, from, to)
-                check_padding(d, p, to)?
-                (std.num.parse_f32_bytes(d[p..to]) catch { _ => fail base.Unfit {} }).to_f64().to_bits()
-            },
+            .Float32 => if r.comma {
+                let text = dotted(d, from, to)?
+                any_f32(text, 0, text.len())?
+            } else { any_f32(d, from, to)? },
             .Date => {
                 let .Some(day) = base.iso_date(d[from..to]) else { fail base.Unfit {} }
                 if day > std.i32.MAX.to_i64() || day < std.i32.MIN.to_i64() { fail base.Unfit {} }
@@ -142,6 +160,27 @@ impl Reads for Others {
             },
         }
     }
+}
+
+fn any_f32(d: [u8], from: u64, to: u64) -> u64 fails { base.Unfit } {
+    let p = number_from(d, from, to)
+    check_padding(d, p, to)?
+    (std.num.parse_f32_bytes(d[p..to]) catch { _ => fail base.Unfit {} }).to_f64().to_bits()
+}
+/// A number with its decimal comma written as a dot. A dot of its own is refused: it is where such a file groups thousands, so
+/// that 1.234 must not be read as a fraction.
+fn dotted(d: [u8], from: u64, to: u64) -> Vec<u8> fails { base.Unfit } {
+    let text = d[from..to].to_vec()
+    let comma = false
+    let b = text.view_of_mut()
+    for i in 0..b.len() {
+        if b[i] == '.' { fail base.Unfit {} }
+        if b[i] == ',' && !comma {
+            b[i] = '.'
+            comma = true
+        }
+    }
+    text
 }
 
 /// Which fields of a batch are the values of one column: field `column` of `rows` rows of `width` fields, which begin
@@ -200,7 +239,7 @@ fn read_texts(mut d: [u8], f: Fields, how: Format, checked: bool, copy: bool, mu
             nulls += 1
         } else {
             if !checked && !d[v.from..v.to].is_valid_utf8() { return .Some(row) }
-            if v.quoted { v.to = undouble(mut d, v.from, v.to) }
+            if v.quoted { v.to = undouble(mut d, v.from, v.to, how.quote) }
             out[row] = base.view_at(d, v.from, v.to - v.from)
             bits |= 1u64 << (row & 63)
         }

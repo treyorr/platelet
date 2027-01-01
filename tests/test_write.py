@@ -210,7 +210,7 @@ scan.filter(pl.col("k") < 3).write_csv(sys.argv[3] + ".csv")
         assert len({(tmp_path / f"{threads}.{kind}").read_bytes() for threads in ("1", "3", "10")}) == 1
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="Linux counts what the test itself had before the process began")
+@pytest.mark.skipif(sys.platform != "darwin", reason="only macOS measures it: Linux counts what the test itself had before the process began, and Windows has no resource module")
 @pytest.mark.parametrize("write", ["sink_parquet", "sink_csv"])
 def test_a_result_does_not_have_to_fit_in_memory(tmp_path, write):
     n = 1_000_000
@@ -286,7 +286,8 @@ def test_a_file_can_replace_the_one_it_is_made_from(tmp_path):
     link.symlink_to(path)
     pl.read_parquet(link).filter(pl.col("a") < 10).write_parquet(link)
     assert pq.read_table(path)["a"].to_pylist() == list(range(10))
-    assert link.is_symlink() and stat.S_IMODE(path.stat().st_mode) == 0o640
+    # Windows has no mode bits to keep.
+    assert link.is_symlink() and (sys.platform == "win32" or stat.S_IMODE(path.stat().st_mode) == 0o640)
     assert len(list(tmp_path.iterdir())) == 2
 
 

@@ -68,7 +68,7 @@ const ending = `<footer>
     <p class="line">Try it on <br>your data.</p>
     ${command}
     <nav aria-label="Links"><a href="/docs/">Docs</a> <a href="${GITHUB}">GitHub</a> <a href="${PYPI}">PyPI</a></nav>
-    <p class="about">macOS and Linux. Written in <a href="https://blood-lang.org">Blood</a>.</p>
+    <p class="about">macOS, Linux and Windows. Written in <a href="https://blood-lang.org">Blood</a>.</p>
   </div>
 </footer>`;
 
@@ -154,7 +154,7 @@ export const page = ({ css, js, code, output, contract, rows, large }) => `<!doc
   <section class="proof" aria-label="Benchmarks">
     <div class="races">${claims.map((claim) => race(claim, "h2")).join("\n")}
     </div>
-    <p class="say"><strong>22 analytics queries on 60 million sales rows.</strong> Each library had ${limit} of memory, and pandas ran out in ${failed} of them. <a href="/docs/benchmarks/">All benchmarks</a></p>
+    <p class="say"><strong>22 analytics queries on 60 million sales rows, on an Apple M4.</strong> Each library had ${limit} of memory, and pandas ran out in ${failed} of them. <a href="/docs/benchmarks/">All benchmarks</a></p>
   </section>
 
   <section class="pair" aria-labelledby="code">

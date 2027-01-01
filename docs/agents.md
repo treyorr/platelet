@@ -10,7 +10,7 @@ Point your agent at [llms.txt](https://platelet.dev/llms.txt), which holds the r
 uv add platelet        # or: pip install platelet
 ```
 
-It needs Python 3.10 or later, on macOS 15 or later with Apple silicon, or on Linux with glibc 2.28 or later (x86-64-v3 or arm64). There is no build for Windows, Intel Macs or Alpine. Platelet has no dependencies, and needs neither pyarrow nor NumPy.
+It needs Python 3.10 or later, on macOS 15 or later with Apple silicon, on Linux with glibc 2.28 or later (x86-64-v3 or arm64), or on Windows 10 or later (x86-64-v3). There is no build for Windows on ARM, Intel Macs or Alpine. Platelet has no dependencies, and needs neither pyarrow nor NumPy.
 
 ## A typical query
 

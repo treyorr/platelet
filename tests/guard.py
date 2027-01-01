@@ -6,6 +6,7 @@ that platelet supports.
 """
 
 import argparse
+import struct
 import subprocess
 import sys
 import tempfile
@@ -15,11 +16,14 @@ from pathlib import Path
 # Speed is preferred over squeezing the wheel. This is a bloat tripwire, not a target.
 WHEEL_BYTES = 8_000_000
 # About 2 ms on a laptop. The rest is room for a slow, shared CI runner: GitHub's Linux runners measure 2 to 5 ms, and
-# its macOS runners have measured 1 to 16 ms for the same wheel. An import of something heavy still shows.
-IMPORT_MS = 25.0 if sys.platform == "darwin" else 10.0
+# its macOS runners have measured 1 to 16 ms for the same wheel, and its Windows runners 7 to 10. An import of something heavy still shows.
+IMPORT_MS = {"darwin": 25.0, "win32": 20.0}.get(sys.platform, 10.0)
 IMPORTS = 40  # processes each, with and without platelet. The best one counts, since noise only adds.
 LINUX_LIBRARIES = ("libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "ld-linux")  # the last: glibc's loader
 MACOS_LIBRARIES = ("/usr/lib/libSystem.B.dylib",)
+# Windows has all of these, but for VCRUNTIME140.dll, which every CPython for Windows has beside python.exe. python3.dll, not python3XX.dll,
+# so that one module serves every Python from 3.10.
+WINDOWS_LIBRARIES = ("python3.dll", "vcruntime140.dll", "api-ms-win-", "kernel32.dll", "ntdll.dll", "bcrypt.dll", "ws2_32.dll")
 
 
 def smoke():
@@ -40,11 +44,40 @@ def smoke():
             pass
         else:
             raise AssertionError("a column that isn't there raised nothing")
-    return Path(pl.__file__).parent / "_engine.abi3.so"
+    return Path(pl.__file__).parent / ("_engine.pyd" if sys.platform == "win32" else "_engine.abi3.so")
+
+
+def pe_imports(library):
+    """The DLLs that a DLL for x86-64 names, to load with it or later."""
+    data = Path(library).read_bytes()
+
+    def number(at, kind="<I"):
+        return struct.unpack_from(kind, data, at)[0]
+
+    pe = number(0x3C)
+    optional = pe + 24
+    sections = [struct.unpack_from("<IIII", data, optional + number(pe + 20, "<H") + 40 * i + 8) for i in range(number(pe + 6, "<H"))]
+
+    def place(address):
+        return next(raw + address - virtual for size, virtual, stored, raw in sections if virtual <= address < virtual + max(size, stored))
+
+    names = []
+    # The two tables among the directories: its number, the size of its entries, and where in one the address of the name is.
+    for directory, entry, name in ((1, 20, 12), (13, 32, 4)):
+        if not (table := number(optional + 112 + 8 * directory)):
+            continue
+        at = place(table)
+        while address := number(at + name):
+            start = place(address)
+            names.append(data[start : data.index(0, start)].decode())
+            at += entry
+    return names
 
 
 def libraries(extension):
     """What the extension needs the loader to find."""
+    if sys.platform == "win32":
+        return pe_imports(extension)
     if sys.platform == "darwin":
         lines = subprocess.run(["otool", "-L", extension], capture_output=True, text=True, check=True).stdout.splitlines()
         return [line.split()[0] for line in lines[1:]]
@@ -84,8 +117,8 @@ def main():
     extension = smoke()
     check(True, f"the smoke test passed on Python {sys.version.split()[0]} with {extension}")
     needed = libraries(extension)
-    allowed = MACOS_LIBRARIES if sys.platform == "darwin" else LINUX_LIBRARIES
-    extra = [name for name in needed if not name.startswith(allowed)]
+    allowed = {"darwin": MACOS_LIBRARIES, "win32": WINDOWS_LIBRARIES}.get(sys.platform, LINUX_LIBRARIES)
+    extra = [name for name in needed if not (name.lower() if sys.platform == "win32" else name).startswith(allowed)]
     check(needed and not extra, f"it links {', '.join(needed)}" + (f"; not allowed: {', '.join(extra)}" if extra else ""))
     took = import_ms()
     check(took <= IMPORT_MS, f"importing it takes {took:.1f} ms more than starting Python (at most {IMPORT_MS:g})")

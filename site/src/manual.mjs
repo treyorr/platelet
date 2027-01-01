@@ -16,6 +16,7 @@ export const PAGES = [
   { file: "api.md", path: "overview/", group: "Reference", label: "API at a glance", description: "All names on one page, the differences from Polars, and what isn't there yet." },
   { file: "reference.md", path: "api/", group: "Reference", label: "API reference", description: "The signature and meaning of every public function, method, type and error." },
   { file: "benchmarks.md", path: "benchmarks/", group: "Reference", label: "Benchmarks", description: "Times and memory against Polars and pandas, with the method." },
+  { file: "benchmarks-linux.md", path: "benchmarks-linux/", group: "Reference", label: "Benchmarks on Linux", description: "The same benchmarks on x86-64 and arm64 machines with Linux." },
 ];
 const unlisted = readdirSync(new URL("docs/", ROOT)).filter((file) => file.endsWith(".md") && !PAGES.some((page) => page.file === file));
 if (unlisted.length) throw new Error(`docs/${unlisted.join(", ")}: not in PAGES of site/src/manual.mjs`);
@@ -57,7 +58,7 @@ export function llms(summary) {
   if (start < 0) throw new Error("docs/agents.md: no section Install");
   const head = `# Platelet\n\n> ${summary}\n\n${rules.slice(start)}`;
   const entry = (page) => `- [${page.label}](${SITE}${markdownOf(page)}): ${page.description}\n`;
-  const extra = (page) => page.file === "benchmarks.md", rest = PAGES.filter((page) => page !== guide);
+  const extra = (page) => page.file.startsWith("benchmarks"), rest = PAGES.filter((page) => page !== guide);
   return {
     "llms.txt": `${head}\n## Docs\n\n- [All of the docs in one file](${SITE}/llms-full.txt)\n${rest.filter((page) => !extra(page)).map(entry).join("")}\n## Optional\n\n${rest.filter(extra).map(entry).join("")}- [Source](${GITHUB})\n`,
     "llms-full.txt": `${head}${rest.filter((page) => !extra(page)).map((page) => `\n---\n\n${markdown(page)}`).join("")}`,

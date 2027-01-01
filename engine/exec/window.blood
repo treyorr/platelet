@@ -404,14 +404,15 @@ fn shift(mut f: Flow, mut st: Store, x: Val, with: Node, options: [base.Literal]
     part.picked = .Some(st.list(move list))
     f.attach(move part, 0, field)
 }
-/// So many rows of the constant `z`.
+/// So many rows of the constant `z`. A null without a type has no operation: its `op` is that of something else.
 fn gap_part(f: Flow, mut st: Store, z: Val, field: base.Field, rows: u64) -> Part needs { base.Caller } {
     let blocks: Vec<base.Block> = []
     let left = rows
     while left > 0 {
         let n = std.num.min(left, base.BLOCK)
         let c = base.Column.sized(field.ty, n)
-        if f.prog.ops[z.op].act is .Constant { word, text, null: false } {
+        if z.lit is .Some(.Null) { c = base.Column.nulls_of(field.ty, n) }
+        else if f.prog.ops[z.op].act is .Constant { word, text, null: false } {
             if field.ty.kind() is .Text {
                 let (v, heap) = base.view_of_text(text)
                 for i in 0..n { c.put_text(i, v, heap) }
@@ -420,7 +421,7 @@ fn gap_part(f: Flow, mut st: Store, z: Val, field: base.Field, rows: u64) -> Par
                 let places: Vec<u32> = [i.to_u32() for i in 0..n]
                 c.put(words, places)
             }
-        } else { for i in 0..n { c.set_null(i) } }
+        }
         blocks.push(base.Block { rows: n, cols: [move c] })
         left -= n
     }

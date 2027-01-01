@@ -94,28 +94,33 @@ for kind, read in (("parquet", pl.scan_parquet), ("csv", pl.scan_csv)):
     assert len(runs[0].stdout) > 10_000_000 and len({r.stdout for r in runs}) == 1
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="has no such limit")
 def test_more_files_than_a_process_may_open(tmp_path):
     code = """
-import os, resource, sys
+import os, sys
 sys.path.insert(0, sys.argv[1])
 from harness import import_platelet
 pl = import_platelet()
-resource.setrlimit(resource.RLIMIT_NOFILE, (100, 100))
+def limit():  # Windows has no limit on open files to set, and no folder that lists them
+    if sys.platform != "win32":
+        import resource
+        resource.setrlimit(resource.RLIMIT_NOFILE, (100, 100))
+def descriptors():
+    return 0 if sys.platform == "win32" else len(os.listdir("/dev/fd"))
+limit()
 for read, end in ((pl.scan_parquet, "parquet"), (pl.scan_csv, "csv")):
     f = read(sys.argv[2] + "/*." + end)
-    before = len(os.listdir("/dev/fd"))
+    before = descriptors()
     for _ in range(3):
         assert f.select(pl.len(), pl.col("a").sum()).rows() == [(900, sum(range(900)))]
         assert f.filter(pl.col("s") == "299").to_dict() == {"a": [897, 898, 899], "s": ["299"] * 3}
-    os.rename(sys.argv[2] + "/200." + end, sys.argv[2] + "/gone")
+    os.replace(sys.argv[2] + "/200." + end, sys.argv[2] + "/gone")  # where the last round left one
     try:
         f.collect()
     except FileNotFoundError as e:
         assert e.filename.endswith("200." + end)
     else:
         raise AssertionError
-    assert len(os.listdir("/dev/fd")) == before
+    assert descriptors() == before
 """
     for i in range(300):
         t = pa.table({"a": [3 * i, 3 * i + 1, 3 * i + 2], "s": [f"{i:03}"] * 3})
@@ -261,6 +266,75 @@ def test_errors_of_files_in_memory():
     late = b"a\n" + b"1\n" * 400_000 + b"oops\n" + b"1\n" * 400_000
     with pytest.raises(pl.ParseError, match="row 400002"):
         pl.scan_csv([b"a\n1\n", late]).collect()
+
+
+def test_names_that_are_not_ascii(tmp_path):
+    """Windows has its own encoding of names, and its own separator."""
+    folder = tmp_path / "é 日本"
+    folder.mkdir()
+    f = pl.DataFrame({"s": ["é", "日本"], "n": [1, 2]})
+    for end, scan in (("parquet", pl.scan_parquet), ("csv", pl.scan_csv)):
+        path = folder / f"ä.{end}"
+        getattr(f, f"write_{end}")(path)
+        assert scan(path).rows() == scan(str(folder / f"*.{end}")).rows() == f.rows()
+        getattr(scan(path), f"sink_{end}")(path)  # made from the file that it replaces
+        assert scan(path).rows() == f.rows()
+    missing = folder / "ö.parquet"
+    with pytest.raises(FileNotFoundError) as e:
+        pl.scan_parquet(missing)
+    assert e.value.filename == str(missing)
+    with pytest.raises(FileNotFoundError):
+        f.write_csv(folder / "none" / "x.csv")
+    with pytest.raises(IsADirectoryError):
+        f.write_csv(folder)
+    (folder / "t" / "k=ü").mkdir(parents=True)
+    f.write_parquet(folder / "t" / "k=ü" / "a.parquet")
+    assert pl.scan_parquet(folder / "t").rows() == [("é", 1, "ü"), ("日本", 2, "ü")]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="only Windows lets one who opens a file shut others out")
+def test_a_file_that_another_program_has_to_itself(tmp_path):
+    """As a spreadsheet may, with whatever it has open."""
+    import ctypes
+
+    path = tmp_path / "x.parquet"
+    pl.DataFrame({"a": [1]}).write_parquet(path)
+    f = pl.scan_parquet(path)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.restype = ctypes.c_void_p
+    handle = kernel.CreateFileW(str(path), 0x80000000, 0, None, 3, 0, None)  # to read, sharing nothing, a file that exists
+    assert handle != ctypes.c_void_p(-1).value, ctypes.get_last_error()
+    try:
+        for read in (lambda: pl.scan_parquet(path), f.collect, lambda: pl.scan_csv(path)):
+            with pytest.raises(PermissionError) as e:
+                read()
+            assert e.value.filename == str(path)
+    finally:
+        kernel.CloseHandle(ctypes.c_void_p(handle))
+    assert f.rows() == [(1,)]
+
+
+def test_files_of_several_folders_come_in_one_order_everywhere(tmp_path):
+    """`/` sorts before digits and letters, and Windows' separator after digits and capitals."""
+    names = ["a-b", "a", "a1", "aB", "ac"]
+    for i, name in enumerate(names):
+        (tmp_path / name).mkdir()
+        pl.DataFrame({"i": [i]}).write_csv(tmp_path / name / "x.csv")
+    assert pl.scan_csv(tmp_path / "*" / "x.csv").to_dict() == {"i": [0, 1, 2, 3, 4]}
+
+
+def test_replacing_a_file_that_is_open(tmp_path):
+    path = tmp_path / "x.csv"
+    path.write_text("a\n1\n")
+    f = pl.DataFrame({"a": [2]})
+    with open(path, "rb") as held:
+        if sys.platform == "win32":  # Python opens files so that nobody can replace them, and Windows holds to it
+            with pytest.raises(PermissionError):
+                f.write_csv(path)
+            assert [p.name for p in tmp_path.iterdir()] == ["x.csv"] and pl.scan_csv(path).to_dict() == {"a": [1]}
+        else:
+            f.write_csv(path)
+            assert held.read() == b"a\n1\n" and pl.scan_csv(path).to_dict() == {"a": [2]}
 
 
 @pytest.mark.parametrize("source, error, says", [

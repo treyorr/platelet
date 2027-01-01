@@ -204,6 +204,14 @@ for how in ("semi", "anti"):
 frame("join cross/filtered later", lambda pl, f: f.t.select("id", "k").join(f.r, how="cross").filter(pl.col("i") > 10, pl.col("id") > 5, pl.col("k") == pl.col("k_right")))
 frame("filter/moves through other steps", lambda pl, f: (
     f.t.select("id", "k", "i", "x").sort("i", "id").rename({"i": "k", "k": "i"}).with_columns(y=pl.col("k") + 1, z="i").drop("x").filter(pl.col("z") > 1, pl.col("k") < 5, pl.col("y") > 0)))
+# No column of the source is read, so the constants are the first operations there are.
+for name, value in {"an int": 1 << 40, "a float": 1.5, "a bool": True, "a text": "a text that is longer than a view"}.items():
+    frame(f"with_columns/shifts of {name} that is constant", lambda pl, f, value=value: (
+        pl.concat([f.t.select("id"), f.t.select("id").head(5)]).with_columns(c=pl.lit(value)).select(
+            down=pl.col("c").shift(3), up=pl.col("c").shift(-2), far=pl.col("c").shift(9999), filled=pl.col("c").shift(1, fill_value=value),
+            gone=pl.col("c").shift(1).is_null())), shapes=("0", "1", "65", "1025"))
+frame("with_columns/differences of a constant", lambda pl, f: (
+    pl.concat([f.t.select("id"), f.t.select("id").head(5)]).with_columns(c=pl.lit(1 << 40)).select(d=pl.col("c").diff(), p=pl.col("c").pct_change())), shapes=("1", "65", "1025"))
 frame("filter/behind a window", lambda pl, f: (
     f.t.select("id", "i").sort("id").with_columns(before=pl.col("i").shift(1)).sort("id").filter(pl.col("i") > 0)))
 frame("filter/behind a filter that needs all rows", lambda pl, f: (

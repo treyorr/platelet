@@ -10,7 +10,7 @@
 #include "platelet_ffi.h"
 #include "shim.h"
 
-enum { BOOLEAN, INT8, INT16, INT32, INT64, UINT8, UINT16, UINT32, UINT64, FLOAT32, FLOAT64, STRING, DATE, DATETIME, DURATION };
+enum { TY_BOOLEAN, TY_INT8, TY_INT16, TY_INT32, TY_INT64, TY_UINT8, TY_UINT16, TY_UINT32, TY_UINT64, TY_FLOAT32, TY_FLOAT64, TY_STRING, TY_DATE, TY_DATETIME, TY_DURATION };
 
 static int bit(const uint8_t *bits, uint64_t i) { return bits[i >> 3] >> (i & 7) & 1; }
 
@@ -26,17 +26,17 @@ static PyObject *value_at(const platelet_ffi_Place *p, uint64_t i) {
     const char *heap = (const char *)(uintptr_t)p->heap;
 #define NUMBER(T, make) { T x; memcpy(&x, b + i * sizeof x, sizeof x); return make(x); }
     switch (p->ty) {
-    case BOOLEAN: return PyBool_FromLong(bit((const uint8_t *)b, i + p->shift));
-    case INT8: NUMBER(int8_t, PyLong_FromLong)
-    case INT16: NUMBER(int16_t, PyLong_FromLong)
-    case INT32: case DATE: NUMBER(int32_t, PyLong_FromLong)
-    case UINT8: NUMBER(uint8_t, PyLong_FromLong)
-    case UINT16: NUMBER(uint16_t, PyLong_FromLong)
-    case UINT32: NUMBER(uint32_t, PyLong_FromUnsignedLong)
-    case UINT64: NUMBER(uint64_t, PyLong_FromUnsignedLongLong)
-    case FLOAT32: NUMBER(float, PyFloat_FromDouble)
-    case FLOAT64: NUMBER(double, PyFloat_FromDouble)
-    case STRING: {
+    case TY_BOOLEAN: return PyBool_FromLong(bit((const uint8_t *)b, i + p->shift));
+    case TY_INT8: NUMBER(int8_t, PyLong_FromLong)
+    case TY_INT16: NUMBER(int16_t, PyLong_FromLong)
+    case TY_INT32: case TY_DATE: NUMBER(int32_t, PyLong_FromLong)
+    case TY_UINT8: NUMBER(uint8_t, PyLong_FromLong)
+    case TY_UINT16: NUMBER(uint16_t, PyLong_FromLong)
+    case TY_UINT32: NUMBER(uint32_t, PyLong_FromUnsignedLong)
+    case TY_UINT64: NUMBER(uint64_t, PyLong_FromUnsignedLongLong)
+    case TY_FLOAT32: NUMBER(float, PyFloat_FromDouble)
+    case TY_FLOAT64: NUMBER(double, PyFloat_FromDouble)
+    case TY_STRING: {
         uint32_t view[4];
         memcpy(view, b + i * 16, 16);
         return PyUnicode_FromStringAndSize(view[0] > 12 ? heap + view[3] : b + i * 16 + 4, view[0]);
@@ -86,18 +86,18 @@ PyObject *plc_packed(uint64_t frame, uint64_t column) {
     PyObject *values = NULL, *nulls = NULL, *out = NULL;
     uint64_t at = 0;
     for (uint64_t block = 0; block < shape.blocks; block++, at += p.rows) {
-        if (pl_frame_place(frame, block, column, &p) != 1 || p.ty > DURATION || p.ty == STRING) {
+        if (pl_frame_place(frame, block, column, &p) != 1 || p.ty > TY_DURATION || p.ty == TY_STRING) {
             PyErr_SetString(PyExc_ValueError, "no such column of numbers");
             goto end;
         }
         const char *from = (const char *)(uintptr_t)p.values;
         const uint8_t *valid = (const uint8_t *)(uintptr_t)p.valid;
         if (!values) {
-            width = p.ty == BOOLEAN ? 1 : (size_t)plc_width((int)p.ty);
+            width = p.ty == TY_BOOLEAN ? 1 : (size_t)plc_width((int)p.ty);
             if (!(values = PyBytes_FromStringAndSize(NULL, (Py_ssize_t)(shape.rows * width)))) goto end;
         }
         char *to = PyBytes_AsString(values) + at * width;
-        if (p.ty == BOOLEAN) for (uint64_t i = 0; i < p.rows; i++) to[i] = (char)bit((const uint8_t *)from, i + p.shift);
+        if (p.ty == TY_BOOLEAN) for (uint64_t i = 0; i < p.rows; i++) to[i] = (char)bit((const uint8_t *)from, i + p.shift);
         else if (p.rows) memcpy(to, from, p.rows * width);
         if (!valid) continue;
         if (!nulls) {
@@ -131,32 +131,32 @@ int plc_has_nulls(uint64_t frame, uint64_t column) {
 
 static double load_f64(const char *from, uint64_t i, int ty, uint64_t shift) {
     switch (ty) {
-    case BOOLEAN: return bit((const uint8_t *)from, i + shift);
-    case INT8: { int8_t x; memcpy(&x, from + i, 1); return x; }
-    case INT16: { int16_t x; memcpy(&x, from + i * 2, 2); return x; }
-    case INT32: case DATE: { int32_t x; memcpy(&x, from + i * 4, 4); return x; }
-    case INT64: case DATETIME: case DURATION: { int64_t x; memcpy(&x, from + i * 8, 8); return (double)x; }
-    case UINT8: return (uint8_t)from[i];
-    case UINT16: { uint16_t x; memcpy(&x, from + i * 2, 2); return x; }
-    case UINT32: { uint32_t x; memcpy(&x, from + i * 4, 4); return x; }
-    case UINT64: { uint64_t x; memcpy(&x, from + i * 8, 8); return (double)x; }
-    case FLOAT32: { float x; memcpy(&x, from + i * 4, 4); return x; }
+    case TY_BOOLEAN: return bit((const uint8_t *)from, i + shift);
+    case TY_INT8: { int8_t x; memcpy(&x, from + i, 1); return x; }
+    case TY_INT16: { int16_t x; memcpy(&x, from + i * 2, 2); return x; }
+    case TY_INT32: case TY_DATE: { int32_t x; memcpy(&x, from + i * 4, 4); return x; }
+    case TY_INT64: case TY_DATETIME: case TY_DURATION: { int64_t x; memcpy(&x, from + i * 8, 8); return (double)x; }
+    case TY_UINT8: return (uint8_t)from[i];
+    case TY_UINT16: { uint16_t x; memcpy(&x, from + i * 2, 2); return x; }
+    case TY_UINT32: { uint32_t x; memcpy(&x, from + i * 4, 4); return x; }
+    case TY_UINT64: { uint64_t x; memcpy(&x, from + i * 8, 8); return (double)x; }
+    case TY_FLOAT32: { float x; memcpy(&x, from + i * 4, 4); return x; }
     default: { double x; memcpy(&x, from + i * 8, 8); return x; }
     }
 }
 
 static int64_t load_i64(const char *from, uint64_t i, int ty, uint64_t shift) {
     switch (ty) {
-    case BOOLEAN: return bit((const uint8_t *)from, i + shift);
-    case INT8: return (int8_t)from[i];
-    case INT16: { int16_t x; memcpy(&x, from + i * 2, 2); return x; }
-    case INT32: case DATE: { int32_t x; memcpy(&x, from + i * 4, 4); return x; }
-    case UINT8: return (uint8_t)from[i];
-    case UINT16: { uint16_t x; memcpy(&x, from + i * 2, 2); return x; }
-    case UINT32: { uint32_t x; memcpy(&x, from + i * 4, 4); return x; }
-    case UINT64: { uint64_t x; memcpy(&x, from + i * 8, 8); return (int64_t)x; }
-    case FLOAT32: { float x; memcpy(&x, from + i * 4, 4); return (int64_t)x; }
-    case FLOAT64: { double x; memcpy(&x, from + i * 8, 8); return (int64_t)x; }
+    case TY_BOOLEAN: return bit((const uint8_t *)from, i + shift);
+    case TY_INT8: return (int8_t)from[i];
+    case TY_INT16: { int16_t x; memcpy(&x, from + i * 2, 2); return x; }
+    case TY_INT32: case TY_DATE: { int32_t x; memcpy(&x, from + i * 4, 4); return x; }
+    case TY_UINT8: return (uint8_t)from[i];
+    case TY_UINT16: { uint16_t x; memcpy(&x, from + i * 2, 2); return x; }
+    case TY_UINT32: { uint32_t x; memcpy(&x, from + i * 4, 4); return x; }
+    case TY_UINT64: { uint64_t x; memcpy(&x, from + i * 8, 8); return (int64_t)x; }
+    case TY_FLOAT32: { float x; memcpy(&x, from + i * 4, 4); return (int64_t)x; }
+    case TY_FLOAT64: { double x; memcpy(&x, from + i * 8, 8); return (int64_t)x; }
     default: { int64_t x; memcpy(&x, from + i * 8, 8); return x; }
     }
 }
@@ -172,15 +172,15 @@ int plc_fill(uint64_t frame, uint64_t column, uint64_t dest, uint64_t n, uint64_
     }
     uint64_t at = 0;
     for (uint64_t block = 0; block < shape.blocks; block++, at += p.rows) {
-        if (pl_frame_place(frame, block, column, &p) != 1 || p.ty > DURATION || p.ty == STRING) {
+        if (pl_frame_place(frame, block, column, &p) != 1 || p.ty > TY_DURATION || p.ty == TY_STRING) {
             PyErr_SetString(PyExc_ValueError, "no such column of numbers");
             return -1;
         }
         const char *from = (const char *)(uintptr_t)p.values;
         const uint8_t *valid = (const uint8_t *)(uintptr_t)p.valid;
         char *to = (char *)(uintptr_t)dest + at * stride;
-        size_t width = p.ty == BOOLEAN ? 1 : (size_t)plc_width((int)p.ty);
-        if (mode == 0 && p.ty != BOOLEAN && stride == width && p.rows) {
+        size_t width = p.ty == TY_BOOLEAN ? 1 : (size_t)plc_width((int)p.ty);
+        if (mode == 0 && p.ty != TY_BOOLEAN && stride == width && p.rows) {
             memcpy(to, from, p.rows * width);
             continue;
         }
@@ -196,7 +196,7 @@ int plc_fill(uint64_t frame, uint64_t column, uint64_t dest, uint64_t n, uint64_
             } else if (mode == 3) {
                 int64_t x = gone ? 0 : load_i64(from, i, (int)p.ty, p.shift);
                 memcpy(cell, &x, 8);
-            } else if (p.ty == BOOLEAN) {
+            } else if (p.ty == TY_BOOLEAN) {
                 cell[0] = (char)bit((const uint8_t *)from, i + p.shift);
             } else {
                 memcpy(cell, from + i * width, width);
@@ -260,7 +260,7 @@ static void lists_release(struct ArrowArrayStream *s) {
 
 static int fits(long long x, int type) {
     static const long long low[] = {0, INT8_MIN, INT16_MIN, INT32_MIN, 0, 0, 0, 0}, high[] = {0, INT8_MAX, INT16_MAX, INT32_MAX, 0, UINT8_MAX, UINT16_MAX, UINT32_MAX};
-    return type == DATE ? x >= INT32_MIN && x <= INT32_MAX : type == INT64 || type > STRING || (x >= low[type] && x <= high[type]);
+    return type == TY_DATE ? x >= INT32_MIN && x <= INT32_MAX : type == TY_INT64 || type > TY_STRING || (x >= low[type] && x <= high[type]);
 }
 
 /* A text as a view: its length, then either all of it, or four bytes and its place in the heap. */
@@ -286,19 +286,19 @@ static int put_text(Kid *k, char *data, Py_ssize_t i, PyObject *v, size_t *room)
 }
 
 static int put(char *data, Py_ssize_t i, PyObject *v, int type) {
-    if (type == FLOAT64 || type == FLOAT32) {
+    if (type == TY_FLOAT64 || type == TY_FLOAT32) {
         double x = PyFloat_AsDouble(v);
         if (x == -1 && PyErr_Occurred()) return -1;
         float y = (float)x;
-        type == FLOAT64 ? memcpy(data + i * 8, &x, 8) : memcpy(data + i * 4, &y, 4);
+        type == TY_FLOAT64 ? memcpy(data + i * 8, &x, 8) : memcpy(data + i * 4, &y, 4);
         return 0;
     }
-    if (type == BOOLEAN) {
+    if (type == TY_BOOLEAN) {
         int yes = PyObject_IsTrue(v);
         if (yes > 0) data[i >> 3] |= (char)(1 << (i & 7));
         return yes < 0 ? -1 : 0;
     }
-    if (type == UINT64) {
+    if (type == TY_UINT64) {
         unsigned long long x = PyLong_AsUnsignedLongLong(v);
         if (x == (unsigned long long)-1 && PyErr_Occurred()) return -1;
         memcpy(data + i * 8, &x, 8);
@@ -313,7 +313,7 @@ static int put(char *data, Py_ssize_t i, PyObject *v, int type) {
 
 /* One column, from a list, or from bytes that are its values already. Those are used where they are. */
 static int fill(Kid *k, PyObject *values, int type, Py_ssize_t rows) {
-    size_t width = (size_t)plc_width(type), size = type == BOOLEAN ? (size_t)rows / 8 + 8 : ((size_t)rows + 1) * width;
+    size_t width = (size_t)plc_width(type), size = type == TY_BOOLEAN ? (size_t)rows / 8 + 8 : ((size_t)rows + 1) * width;
     int64_t nulls = 0;
     if (PyBytes_Check(values)) {
         char *from;
@@ -339,12 +339,12 @@ static int fill(Kid *k, PyObject *values, int type, Py_ssize_t rows) {
                 }
                 valid[i >> 3] &= (uint8_t)~(1 << (i & 7));
                 nulls++;
-            } else if (type == STRING ? put_text(k, data, i, v, &room) : put(data, i, v, type)) return -1;
+            } else if (type == TY_STRING ? put_text(k, data, i, v, &room) : put(data, i, v, type)) return -1;
         }
         for (int i = 0; i < 3; i++) plc_use(k->buffers[i], 0, 1, 0);
     }
     k->buffers[3] = &k->heap_len;
-    k->array = (struct ArrowArray){.length = rows, .null_count = nulls, .n_buffers = type == STRING ? 4 : 2, .buffers = k->buffers, .release = keep_quiet};
+    k->array = (struct ArrowArray){.length = rows, .null_count = nulls, .n_buffers = type == TY_STRING ? 4 : 2, .buffers = k->buffers, .release = keep_quiet};
     return 0;
 }
 

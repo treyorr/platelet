@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
     from ._io import Source
 
-_CSV = ("separator", "has_header", "null_values", "schema_overrides")
+_CSV = ("separator", "has_header", "null_values", "schema_overrides", "quote_char", "skip_rows", "decimal_comma", "truncate_ragged_lines", "encoding")
 _JSON = ("schema_overrides", "infer_schema_length")
 # The endings of each format, and the options of its scan.
 _FORMATS = {"parquet": ((b"parquet",), ()), "csv": ((b"csv",), _CSV), "ndjson": ((b"ndjson", b"jsonl"), _JSON), "json": ((b"json",), _JSON)}
@@ -34,16 +34,16 @@ def schema_diff(source: Source | Sequence[Source], *, format: str | None = None,
     doesn't count. Columns of folders such as `year=2026` are not looked at.
 
     `source` is as for `scan_parquet`. `format` is `"parquet"`, `"csv"`, `"ndjson"` or `"json"`, told by the endings `.parquet`, `.csv`, `.ndjson` or
-    `.jsonl`, and `.json` if not given; a folder is Parquet. `options` are those of the format's scan: `separator`, `has_header`, `null_values` and
-    `schema_overrides` for CSV, `schema_overrides` and `infer_schema_length` for JSON. CSV and JSON types are those that samples of each file show,
+    `.jsonl`, and `.json` if not given; a folder is Parquet. `options` are those of the format's scan: all but `union_by_name` of `scan_csv`, `schema_overrides` and `infer_schema_length` for JSON. CSV and JSON types are those that samples of each file show,
     and `Null` where all values of a sample are empty or null.
     """
     kind = _format(source, format)
     for name in options:
         if name not in _FORMATS[kind][1]:
             raise TypeError(f"schema_diff got {name!r}, which is not an option of scan_{kind}")
-    node = _csv_node(*_csv_args(**options)) if kind == "csv" else [] if kind == "parquet" else _json_node(**options)
-    files, _, holds, _ = _files(f"scan_{kind}", source)
+    given = _csv_args(**options) if kind == "csv" else {}
+    node = _csv_node(given) if kind == "csv" else [] if kind == "parquet" else _json_node(**options)
+    files, _, holds, _ = _files(f"scan_{kind}", source, encoding=given.get("encoding"))
     union, *each = _sections(_engine.scan(_plan.call(f"scan_{kind}", files, [*node, None])))
     rows = []
     for column, total in union[1].items():

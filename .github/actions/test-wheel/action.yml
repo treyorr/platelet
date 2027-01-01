@@ -21,11 +21,13 @@ runs:
         PLATELET_REQUIRE_PDSH: "1" # its queries and data are fetched and made here, and may not be skipped
       run: |
         python -m venv "$RUNNER_TEMP/newest"
-        "$RUNNER_TEMP/newest/bin/pip" install -q -r .github/requirements-test.txt "${{ inputs.dist }}"/*.whl
-        "$RUNNER_TEMP/newest/bin/python" tests/guard.py "${{ inputs.dist }}"/*.whl
-        "$RUNNER_TEMP/newest/bin/python" tests/run.py -j ${{ inputs.processes }} -rs
+        bin=bin; if [ "$RUNNER_OS" = Windows ]; then bin=Scripts; fi
+        python="$RUNNER_TEMP/newest/$bin/python"
+        "$python" -m pip install -q -r .github/requirements-test.txt "${{ inputs.dist }}"/*.whl
+        "$python" tests/guard.py "${{ inputs.dist }}"/*.whl
+        "$python" tests/run.py -j ${{ inputs.processes }} -rs
         # The joins, sorts, groups and windows again, with everything that is finished on disk.
-        "$RUNNER_TEMP/newest/bin/python" tests/run.py -j ${{ inputs.processes }} --spill -k "join or sort or group or window or agg"
+        "$python" tests/run.py -j ${{ inputs.processes }} --spill -k "join or sort or group or window or agg"
     - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: "3.10"
@@ -33,5 +35,6 @@ runs:
       shell: bash
       run: |
         python -m venv "$RUNNER_TEMP/oldest"
-        "$RUNNER_TEMP/oldest/bin/pip" install -q "${{ inputs.dist }}"/*.whl
-        "$RUNNER_TEMP/oldest/bin/python" tests/guard.py "${{ inputs.dist }}"/*.whl
+        bin=bin; if [ "$RUNNER_OS" = Windows ]; then bin=Scripts; fi
+        "$RUNNER_TEMP/oldest/$bin/python" -m pip install -q "${{ inputs.dist }}"/*.whl
+        "$RUNNER_TEMP/oldest/$bin/python" tests/guard.py "${{ inputs.dist }}"/*.whl

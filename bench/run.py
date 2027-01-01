@@ -26,13 +26,17 @@ import json
 import os
 import platform
 import re
-import resource
 import statistics
 import subprocess
 import sys
 import time
 import zipfile
 from pathlib import Path
+
+try:
+    import resource
+except ImportError:  # Windows, where only what the tests take from here runs
+    resource = None
 
 ROOT = Path(__file__).parent.parent
 sys.path[:0] = [str(ROOT / "tests"), str(ROOT / "bench")]
@@ -353,6 +357,9 @@ def machine():
     chip = platform.processor()
     if sys.platform == "darwin":
         chip = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip()
+    elif sys.platform == "linux":
+        lines = dict(re.findall(r"^(.+?): +(.+)$", subprocess.check_output(["lscpu"], text=True, env={**os.environ, "LC_ALL": "C"}), re.M))
+        chip = f"{lines.get('Vendor ID', '')} {lines.get('Model name', chip)} ({platform.machine()})".strip()
     return {
         "date": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
         "machine": f"{chip}, {os.cpu_count()} cores, {psutil.virtual_memory().total / 2**30:.0f} GB",

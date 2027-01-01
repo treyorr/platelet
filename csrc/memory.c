@@ -1,4 +1,4 @@
-/* Memory for large buffers on macOS and Linux. A result of 10M rows is a gigabyte, and what the C library does with one that was freed is
+/* Memory for large buffers on macOS, Linux and Windows. A result of 10M rows is a gigabyte, and what the C library does with one that was freed is
  * slow either way: it unmaps the block, and new pages cost more than the writing, or it keeps the block as if it were in use, and then the
  * kernel compresses garbage when memory gets short. Here a freed block stays mapped for the next query. After a second without one the kernel
  * is told that nobody needs what is in it. Then it isn't counted as memory of this process, and the kernel can have it for nothing. In a
@@ -15,11 +15,26 @@
  * There may be a limit on what is in use. `malloc` never refuses because of it: a query asks between batches, and gives up in good order.
  *
  * The engine and the glue are linked with these functions in place of the C library's. Python and everything else keep theirs. A sanitizer
- * has to see every block, so a build for one has none of this, and no limit. */
+ * has to see every block, so a build for one has none of this, and no limit.
+ *
+ * Windows can't put other pages under somebody who reads, so there a block that rests isn't written to a file of ours. It leaves the working set instead,
+ * and Windows writes it to its page file. And only Blood's blocks come from here, which it takes with `_aligned_malloc`; the glue has the C library's. */
 #define _GNU_SOURCE
 #include "shim.h"
 
-#if !defined(PLATELET_PLAIN_MALLOC) && (defined(__APPLE__) || defined(__linux__))
+#if !defined(PLATELET_PLAIN_MALLOC) && (defined(__APPLE__) || defined(__linux__) || defined(_WIN32))
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#define PSAPI_VERSION 2 /* what the system calls are in kernel32 */
+#include <windows.h>
+#include <psapi.h>
+#include <malloc.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#else
 #ifdef __linux__
 #include <dlfcn.h>
 #include <malloc.h>
@@ -44,6 +59,7 @@
 #include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
+#endif
 
 enum {
     LARGE = 1 << 17,   /* bytes; the C library has the rest */
@@ -54,7 +70,9 @@ enum {
     FILES = 8          /* whoever writes to a file locks it, so there are several */
 };
 static const size_t MOST = (size_t)1 << 36;
+#ifndef _WIN32
 static const off_t FILE_MOST = (off_t)1 << 43;
+#endif
 static const uint64_t IDLE = 1000000000ull, STALE = 10000000000ull, NEWS = 50000000ull;
 static const uint64_t SPARE = 1 << 26;  /* of the disk stays free for everybody else */
 
@@ -67,15 +85,18 @@ typedef struct {
     int32_t prev;      /* the same for the one before, if it rests */
     int8_t state;
     int8_t apart;      /* it will be read in pieces */
+#ifndef _WIN32
     int8_t nth;        /* which of the files has it, if FILED */
     uint32_t set;      /* and of which set of files: a child of fork has others than its parent. 0: one for itself */
     off_t place;       /* and where */
-    size_t span;       /* and how many bytes of it */
+#endif
+    size_t span;       /* how many bytes of a file it is, if FILED */
     uint32_t forks;    /* how often the process had forked when the pages were new */
     uint64_t freed;    /* when */
 } Slot;
 enum { GONE = 1 };
-enum { BUSY, RESTS, MOVES, FILED };  /* what a block in use is doing. MOVES: a thread is writing it to the file */
+/* What a block in use is doing. MOVES: a thread is writing it to the file. PAGED: Windows has it, out of the working set. */
+enum { BUSY, RESTS, MOVES, FILED, PAGED };
 
 static Slot slots[SLOTS];
 static size_t filled;                 /* slots that aren't free */
@@ -92,13 +113,15 @@ static _Atomic size_t spare;          /* what we may have in use by what the sys
 static _Atomic uint64_t asked;        /* when it was */
 static int32_t eldest, youngest;      /* 1 + the slots of the first and the last block that rests */
 static char *folder;                  /* where the file is; NULL: where temporary files are; empty: nowhere */
+#ifndef _WIN32
 static int file[FILES] = {-1, -1, -1, -1, -1, -1, -1, -1};  /* they have no names any more */
 static off_t file_end[FILES];         /* places are never used twice: what is freed becomes a hole */
 static int turn;                      /* the file whose turn it is */
 static uint32_t set = 1;
 static _Atomic size_t filed;          /* bytes in the files now */
-static size_t written;                       /* bytes that went to files since `plc_spilled` was called */
 static int moving;                    /* blocks that a thread is writing */
+#endif
+static size_t written;                       /* bytes that went to files since `plc_spilled` was called */
 static int refused;                   /* the file takes no more, until something in it is freed */
 static uint64_t last;                 /* when a large block was last taken or freed */
 static int waiting, forked;           /* whether `cool` is going to run, and whether it never can */
@@ -123,7 +146,44 @@ static void tell(void *p, size_t n, int advice) { while (madvise(p, n, advice) &
 static void release_pages(void *p, size_t n, int shared) {
     if (!shared || mmap(p, n, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0) == MAP_FAILED) tell(p, n, MADV_FREE_REUSABLE);
 }
-static void reclaim_pages(void *p, size_t n) { tell(p, n, MADV_FREE_REUSE); }
+static int reclaim_pages(void *p, size_t n) { tell(p, n, MADV_FREE_REUSE); return 1; }
+#elif defined(_WIN32)
+static SRWLOCK lock = SRWLOCK_INIT;
+static void lock_pool(void) { AcquireSRWLockExclusive(&lock); }
+static void unlock_pool(void) { ReleaseSRWLockExclusive(&lock); }
+static uint64_t now(void) {
+    LARGE_INTEGER t, per; /* a second has `per` of these */
+    QueryPerformanceFrequency(&per);
+    QueryPerformanceCounter(&t);
+    return (uint64_t)(t.QuadPart / per.QuadPart) * 1000000000ull + (uint64_t)(t.QuadPart % per.QuadPart) * 1000000000ull / (uint64_t)per.QuadPart;
+}
+static size_t page_size(void) { return 4096; }
+static size_t phys_mem(void) {
+    MEMORYSTATUSEX all = {.dwLength = sizeof all};
+    return GlobalMemoryStatusEx(&all) ? (size_t)all.ullTotalPhys : (size_t)1 << 32;
+}
+static void *new_pages(size_t n) { return VirtualAlloc(NULL, n, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE); }
+static void drop_pages(void *p, size_t n) { (void)n; VirtualFree(p, 0, MEM_RELEASE); }
+/* A cold block keeps its addresses and gives up the rest. Taken again it is all zeros, but the system may refuse, as it may refuse a new one. */
+static void release_pages(void *p, size_t n, int shared) {
+    (void)shared;
+    if (!VirtualFree(p, n, MEM_DECOMMIT)) memset(p, 0, n);
+}
+static int reclaim_pages(void *p, size_t n) { return VirtualAlloc(p, n, MEM_COMMIT, PAGE_READWRITE) != NULL; }
+static void sched_yield(void) { SwitchToThread(); }
+/* What the C library keeps of the small blocks that were freed. */
+static void trim(void) { _heapmin(); }
+/* The C library's own, which are asked by name, since ours have these names here. */
+static void *(*crt_malloc)(size_t, size_t);
+static void (*crt_free)(void *);
+static INIT_ONCE crt_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK load_crt(INIT_ONCE *once, void *arg, void **out) {
+    (void)once, (void)arg, (void)out;
+    HMODULE crt = GetModuleHandleW(L"ucrtbase.dll");
+    crt_malloc = (void *)GetProcAddress(crt, "_aligned_malloc");
+    crt_free = (void *)GetProcAddress(crt, "_aligned_free");
+    return crt_malloc && crt_free;
+}
 #else
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -154,7 +214,7 @@ static void release_pages(void *p, size_t n, int shared) {
     while ((failed = madvise(p, n, MADV_DONTNEED)) && errno == EAGAIN) {}
     if (failed) memset(p, 0, n);
 }
-static void reclaim_pages(void *p, size_t n) { (void)p; (void)n; }
+static int reclaim_pages(void *p, size_t n) { (void)p; (void)n; return 1; }
 
 #ifdef __GLIBC__
 /* What the C library keeps of the small blocks that were freed. */
@@ -205,6 +265,13 @@ static int sys_posix_memalign(void **out, size_t align, size_t n) { pthread_once
 static size_t sys_usable_size(void *p) { pthread_once(&sys_once, load_sys); return next_usable_size(p); }
 #endif
 #endif
+#ifndef _WIN32
+static void *new_pages(size_t n) {
+    void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+static void drop_pages(void *p, size_t n) { munmap(p, n); }
+#endif
 
 static size_t bytes_of(int class) { return (size_t)(4 + class % 4) << (15 + class / 4); }
 static int class_of(size_t n) {
@@ -235,7 +302,7 @@ static void push(int32_t *list, Slot *s) {
 static void sweep(void) {
     for (int c = 0; c < CLASSES; c++) {
         for (Slot *s; (s = pop(&hot[c])) || (s = pop(&cold[c]));) {
-            munmap((void *)s->at, bytes_of(c));
+            drop_pages((void *)s->at, bytes_of(c));
             s->at = GONE;
         }
     }
@@ -288,6 +355,23 @@ static void schedule_cool(void) {
     waiting = 1;
     dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)IDLE), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), NULL, cool_later);
 }
+#elif defined(_WIN32)
+static DWORD WINAPI cool_thread(void *unused) {
+    (void)unused;
+    for (int more = 1; more;) {
+        Sleep(1000);
+        lock_pool();
+        waiting = more = cool();
+        unlock_pool();
+    }
+    trim();
+    return 0;
+}
+static void schedule_cool(void) {
+    HANDLE th = CreateThread(NULL, 1 << 16, cool_thread, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+    waiting = th != NULL;
+    if (th) CloseHandle(th);
+}
 #else
 static void *cool_thread(void *unused) {
     (void)unused;
@@ -316,6 +400,7 @@ static void schedule_cool(void) {
 }
 #endif
 
+#ifndef _WIN32
 /* The next block starts new files. */
 static void forget_files(int shut) {
     for (int i = 0; i < FILES; i++) {
@@ -344,6 +429,7 @@ static void in_child(void) {
     forget_files(1);
 }
 __attribute__((constructor)) static void on_fork(void) { pthread_atfork(before_fork, after_fork, in_child); }
+#endif
 
 /* Unmaps hot blocks until all together are as few as they should be. Those smaller than class `c` go first, since what grows leaves them
  * behind. It is called with the lock, but lets go of it while the kernel works. */
@@ -364,7 +450,7 @@ static void fit(int c) {
         }
         if (!n) return;
         unlock_pool();
-        for (int i = 0; i < n; i++) munmap(old[i].at, old[i].n);
+        for (int i = 0; i < n; i++) drop_pages(old[i].at, old[i].n);
         lock_pool();
     }
 }
@@ -410,14 +496,14 @@ static int note(Slot s) {
 
 /* A new block, or nothing if the C library has to do it. */
 static void *map(size_t n, int c) {
-    void *p = mmap(NULL, bytes_of(c), PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
-    if (p == MAP_FAILED) return NULL;
+    void *p = new_pages(bytes_of(c));
+    if (!p) return NULL;
     lock_pool();
     int room = note((Slot){.at = (uintptr_t)p, .used = n, .class = c, .forks = forks});
     if (room) count(c);
     unlock_pool();
     if (room) return p;
-    munmap(p, bytes_of(c));
+    drop_pages(p, bytes_of(c));
     return NULL;
 }
 
@@ -446,10 +532,30 @@ static const char *const GROUPS[2][3] = {
     {"/sys/fs/cgroup/memory/memory.limit_in_bytes", "/sys/fs/cgroup/memory/memory.usage_in_bytes", "/sys/fs/cgroup/memory/memory.stat"},
 };
 #endif
+#ifdef _WIN32
+/* How much a job, such as a container, lets this process commit, or SIZE_MAX. */
+static size_t job_limit(void) {
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION job;
+    if (!QueryInformationJobObject(NULL, JobObjectExtendedLimitInformation, &job, sizeof job, NULL)) return SIZE_MAX;
+    DWORD set = job.BasicLimitInformation.LimitFlags;
+    size_t most = set & JOB_OBJECT_LIMIT_PROCESS_MEMORY ? job.ProcessMemoryLimit : SIZE_MAX;
+    if (set & JOB_OBJECT_LIMIT_JOB_MEMORY && job.JobMemoryLimit < most) most = job.JobMemoryLimit;
+    return most;
+}
+#endif
+#ifdef _WIN32
+/* What is left of that. Others in the same job take of it too, and Windows doesn't say how much. */
+static size_t job_room(size_t own) {
+    size_t most = job_limit();
+    return most == SIZE_MAX ? SIZE_MAX : own < most ? most - own : 0;
+}
+#endif
 /* What the machine has, or the container that we are in. */
 static size_t all_memory(void) {
     size_t most = phys_mem();
-#ifdef __linux__
+#ifdef _WIN32
+    if (job_limit() < most) most = job_limit();
+#elif defined(__linux__)
     for (int i = 0; i < 2; i++) {
         size_t n = told(GROUPS[i][0], "");
         if (n && n < most) most = n;
@@ -469,6 +575,15 @@ static int ask_system(size_t *left, size_t *ours) {
     if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &n) || task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&task, &k)) return 0;
     *left = ((size_t)vm.free_count + vm.inactive_count) * vm_kernel_page_size;
     *ours = (size_t)task.phys_footprint;
+    return 1;
+#elif defined(_WIN32)
+    /* Windows gives no more than it can keep, so what counts is what may still be committed, too. */
+    MEMORYSTATUSEX all = {.dwLength = sizeof all};
+    PROCESS_MEMORY_COUNTERS_EX own = {.cb = sizeof own};
+    if (!GlobalMemoryStatusEx(&all) || !GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&own, sizeof own)) return 0;
+    *left = (size_t)(all.ullAvailPhys < all.ullAvailPageFile ? all.ullAvailPhys : all.ullAvailPageFile);
+    *ours = own.PrivateUsage;
+    if (job_room(*ours) < *left) *left = job_room(*ours);
     return 1;
 #else
     size_t kb = told("/proc/meminfo", "MemAvailable:");
@@ -546,6 +661,7 @@ uint64_t plc_room(void) {
     return used < most / 2 ? most - used : most / 2;
 }
 
+#ifndef _WIN32
 /* A file of `size` bytes, or -1. It has no name, so that nothing is left when the process ends in any way. With `solid` it has its place on the disk
  * already, and otherwise it is one hole. It reads `folder`, so it is called with the lock. */
 static int new_file(off_t size, int solid) {
@@ -624,15 +740,14 @@ static void leave(uint32_t of, int nth, off_t at, size_t n) {
     }
     unlock_pool();
 }
+#endif
 
 /* With PLATELET_STRICT_REST, writing to a block that rests ends the process, which shows a buffer that isn't finished after all. */
-#ifdef PLATELET_STRICT_REST
-enum { FILED_PAGES = PROT_READ };
-#else
-enum { FILED_PAGES = PROT_READ | PROT_WRITE };
-#endif
 static void guard(Slot *s, int on) {
-#ifdef PLATELET_STRICT_REST
+#if defined(PLATELET_STRICT_REST) && defined(_WIN32)
+    DWORD before;
+    VirtualProtect((void *)s->at, bytes_of(s->class), on ? PAGE_READONLY : PAGE_READWRITE, &before);
+#elif defined(PLATELET_STRICT_REST)
     mprotect((void *)s->at, bytes_of(s->class), on ? PROT_READ : PROT_READ | PROT_WRITE);
 #else
     (void)s, (void)on;
@@ -657,6 +772,12 @@ static void part(Slot *s) {
     check();
     guard(s, 0);
 }
+#ifndef _WIN32
+#ifdef PLATELET_STRICT_REST
+enum { FILED_PAGES = PROT_READ };
+#else
+enum { FILED_PAGES = PROT_READ | PROT_WRITE };
+#endif
 static int write_all(int f, const char *p, size_t n, off_t at) {
     while (n) {
         ssize_t k = pwrite(f, p, n < 1 << 30 ? n : 1 << 30, at);
@@ -711,23 +832,96 @@ static void spill(size_t more) {
     }
     unlock_pool();
 }
-/* A new block that is pages of a file, if the memory has no room for it. It has a file for itself, whose place on the disk is there from the start:
- * a write to a page that the disk can't take ends the process, and macOS hangs for seconds when several threads write to pages of a hole. */
-static void *map_file(size_t n, int c) {
-    size_t all = bytes_of(c);
+/* Pages of a new file of `all` bytes, for `n` that the memory has no room for, or NULL. The file is the block's own, and its place on the disk
+ * is there from the start: a write to a page that the disk can't take ends the process, and macOS hangs for seconds when several threads write to
+ * pages of a hole. */
+static void *file_pages(size_t n, size_t all) {
     lock_pool();
     int f = live + n > allowed() && !refused ? new_file((off_t)all, 1) : -1;
     unlock_pool();
     if (f < 0) return NULL;
     void *p = mmap(NULL, all, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0);
     close(f);  /* the mapping keeps it */
-    if (p == MAP_FAILED) return NULL;
+    return p == MAP_FAILED ? NULL : p;
+}
+static void drop_file_pages(void *p, size_t n) { munmap(p, n); }
+#else
+/* As above. The files are temporary ones, which Windows keeps in memory while it can, and they are deleted when the process ends in any way. */
+static void *file_pages(size_t n, size_t all) {
+    static unsigned long long made;
+    wchar_t dir[4096], name[4096];
+    lock_pool();
+    int good = live + n > allowed() && !refused && !(folder && !*folder);
+    if (good && folder) good = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, folder, -1, dir, 4000) != 0;
+    else if (good) good = GetTempPathW(4000, dir) - 1 < 3999;
+    ULARGE_INTEGER room;
+    if (good && GetDiskFreeSpaceExW(dir, &room, NULL, NULL) && room.QuadPart < (uint64_t)all + SPARE) good = !(refused = 1);
+    if (good) swprintf(name, 4096, L"%ls\\platelet-%lu-%llu-%llu", dir, GetCurrentProcessId(), GetTickCount64(), ++made);
+    unlock_pool();
+    if (!good) return NULL;
+    HANDLE f = CreateFileW(name, GENERIC_READ | GENERIC_WRITE | DELETE, FILE_SHARE_DELETE, NULL, CREATE_NEW,
+                           FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    if (f == INVALID_HANDLE_VALUE) return NULL;
+    /* The mapping makes the file as long as it is, or fails if the disk is full. */
+    HANDLE m = CreateFileMappingW(f, NULL, PAGE_READWRITE, (DWORD)((uint64_t)all >> 32), (DWORD)all, NULL);
+    void *p = m ? MapViewOfFile(m, FILE_MAP_WRITE, 0, 0, all) : NULL;
+    if (m) CloseHandle(m);
+    /* Gone from the folder now, as an unlinked file is: the view keeps what is in it. A file system that can't do this keeps the name until then. */
+    FILE_DISPOSITION_INFO_EX gone = {FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS};
+    if (p) SetFileInformationByHandle(f, FileDispositionInfoEx, &gone, sizeof gone);
+    CloseHandle(f);
+    return p;
+}
+static void drop_file_pages(void *p, size_t n) {
+    (void)n;
+    UnmapViewOfFile(p);
+    lock_pool();
+    refused = 0;
+    unlock_pool();
+}
+/* What the process may still commit: what the system has, or less if a job says so. */
+static size_t commit_room(void) {
+    MEMORYSTATUSEX all = {.dwLength = sizeof all};
+    PROCESS_MEMORY_COUNTERS_EX own = {.cb = sizeof own};
+    if (!GlobalMemoryStatusEx(&all) || !GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&own, sizeof own)) return 0;
+    size_t room = (size_t)all.ullAvailPageFile, job = job_room(own.PrivateUsage);
+    return job < room ? job : room;
+}
+/* Windows can't put a file where a block is without a moment in which a reader finds nothing there. So a block that rests stays where it is, and leaves
+ * the working set: Windows writes it to its page file when the memory is wanted, and reads it back when somebody does. It stays committed, so this goes
+ * only as far as more can be committed. */
+static void spill(size_t more) {
+    static _Atomic size_t keep;
+    if (!keep) keep = all_memory() / 8;
+    size_t most = allowed();
+    lock_pool();
+    while (eldest && live + more > most && !(folder && !*folder) && commit_room() > more + keep) {
+        Slot *s = &slots[eldest - 1];
+        size_t all = bytes_of(s->class);
+        void *p = (void *)s->at;
+        part(s);
+        s->state = PAGED;
+        guard(s, 1);
+        live -= all;
+        written += all;
+        unlock_pool();
+        VirtualUnlock(p, all);  /* says that the pages weren't locked, and takes them out of the working set all the same */
+        lock_pool();
+    }
+    unlock_pool();
+}
+#endif
+/* A new block that is pages of a file, if the memory has no room for it. */
+static void *map_file(size_t n, int c) {
+    size_t all = bytes_of(c);
+    void *p = file_pages(n, all);
+    if (!p) return NULL;
     lock_pool();
     int room = note((Slot){.at = (uintptr_t)p, .used = n, .class = c, .state = FILED, .span = all});
     if (room) written += all;
     unlock_pool();
     if (room) return p;
-    munmap(p, all);
+    drop_file_pages(p, all);
     return NULL;
 }
 
@@ -755,7 +949,14 @@ static void wake(uintptr_t at) {
         lock_pool();
     }
     if (s && s->state == RESTS) part(s);
-#ifdef PLATELET_STRICT_REST
+#ifdef _WIN32
+    if (s && s->state == PAGED) {  /* it is written to, so it is memory again, and counted */
+        guard(s, 0);
+        s->state = BUSY;
+        live += bytes_of(s->class);
+        if (live > peak) peak = live;
+    }
+#elif defined(PLATELET_STRICT_REST)
     if (s && s->state == FILED) mprotect((void *)s->at, s->span, PROT_READ | PROT_WRITE);
 #endif
     unlock_pool();
@@ -765,14 +966,18 @@ static void read_apart(uintptr_t at) {
     lock_pool();
     Slot *s = find(at);
     if (s) s->apart = 1;
+#ifndef _WIN32
     if (s && s->state == FILED) madvise((void *)s->at, s->span, MADV_RANDOM);
+#endif
     unlock_pool();
 }
 void plc_use(const void *p, size_t n, uint64_t width, uint64_t how) {
     uintptr_t at = (uintptr_t)p, page = at & ~(page_size() - 1);
     if (how == 3) {
+#ifndef _WIN32
         /* For a few pages the call costs more than it saves: a sort of 60M rows would make millions. */
         if (filed && n * width >= SOON) madvise((void *)page, at + n * width - page, MADV_WILLNEED);
+#endif
     } else if (page == at) (how == 0 ? rest : how == 1 ? wake : read_apart)(at);
 }
 void plc_relieve(void) {
@@ -800,8 +1005,10 @@ int plc_set_folder(const char *path) {
     char *old = folder;
     folder = mine;
     refused = 0;
+#ifndef _WIN32
     /* The old files stay open if there is something in them, since a thread may be writing. */
     forget_files(!filed);
+#endif
     unlock_pool();
     free(old);
     return 1;
@@ -836,7 +1043,14 @@ static void *take(size_t n, int zeroed) {
     }
     unlock_pool();
     if (!p) return map(n, c);
-    if (!was_hot) reclaim_pages(p, bytes_of(c));
+    if (!was_hot && !reclaim_pages(p, bytes_of(c))) {
+        lock_pool();
+        live -= bytes_of(c);
+        s->at = GONE;
+        unlock_pool();
+        drop_pages(p, bytes_of(c));
+        return map(n, c);
+    }
 #ifdef __APPLE__
     if (zeroed) memset(p, 0, n);
 #else
@@ -864,15 +1078,27 @@ static int give(void *p) {
     if (s->state == RESTS) part(s);
     if (s->state == FILED) {
         size_t all = s->span;
+#ifndef _WIN32
         uint32_t of = s->set;
         int nth = s->nth;
         off_t at = s->place;
+#endif
         s->at = GONE;
         unlock_pool();
-        munmap(p, all);  /* what was behind it may be somebody else's by now */
+        drop_file_pages(p, all);  /* what was behind it may be somebody else's by now */
+#ifndef _WIN32
         leave(of, nth, at, all);
+#endif
         return 1;
     }
+#ifdef _WIN32
+    if (s->state == PAGED) {  /* to hand it out again would bring it back from the page file for nothing */
+        s->at = GONE;
+        unlock_pool();
+        drop_pages(p, n);
+        return 1;
+    }
+#endif
     live -= n;
     if (!most_hot) most_hot = phys_mem() / 8;
     if (!forked && hot_bytes + n <= most_hot) {
@@ -885,6 +1111,22 @@ static int give(void *p) {
     return 1;
 }
 
+#ifdef _WIN32
+/* Blood's runtime allocates with these two only. Its blocks are aligned to 64 bytes at most, and ours to 64 KiB. */
+void *plc_aligned_malloc(size_t n, size_t align) __asm__("_aligned_malloc");
+void *plc_aligned_malloc(size_t n, size_t align) {
+    void *p = align <= 1 << 16 ? take(n, 0) : NULL;
+    if (p) return p;
+    InitOnceExecuteOnce(&crt_once, load_crt, NULL, NULL);
+    return crt_malloc(n, align);
+}
+void plc_aligned_free(void *p) __asm__("_aligned_free");
+void plc_aligned_free(void *p) {
+    if (!p || give(p)) return;
+    InitOnceExecuteOnce(&crt_once, load_crt, NULL, NULL);
+    crt_free(p);
+}
+#else
 void *malloc(size_t n) {
     void *p = take(n, 0);
 #ifdef __APPLE__
@@ -960,6 +1202,7 @@ void *realloc(void *p, size_t n) {
     free(p);
     return q;
 }
+#endif
 #else
 size_t plc_in_use(void) { return 0; }
 size_t plc_limit(void) { return SIZE_MAX; }

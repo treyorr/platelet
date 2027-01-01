@@ -1,10 +1,10 @@
 # Benchmarks
 
-Platelet is faster than Polars in all 25 queries, and faster than pandas in all 18 that have a pandas version.
+On an Apple M4, Platelet is faster than Polars in all 25 queries, and faster than pandas in all 18 that have a pandas version. [On Linux](#on-linux) it is faster in most, but not in all.
 
 The 25 queries are scans, filters, group-bys, single joins and sorts on generated data, one or two tables at a time, on one Apple M4. Queries that
 join many tables have [a section of their own](#22-analytics-queries-on-60-million-sales-rows), where it is faster in all 22, and so does [writing files](#writing-files). Taken one
-at a time, some [operators in memory](#single-operators-in-memory) are still faster in Polars. Nothing here was measured on Linux.
+at a time, some [operators in memory](#single-operators-in-memory) are still faster in Polars.
 
 Against pandas 3.1.2 and Polars 2.2.0 with its streaming engine, on an Apple M4 with 10 cores and 16 GB, macOS 27, Python 3.13, 10 threads each. A time is the
 median of 25 warm runs, five in each of five fresh processes that took turns, one process at a time. Memory is the most that the process ever held, its input
@@ -52,6 +52,19 @@ included. The pandas queries are the fastest spelling we found for each, and sev
   rows took Platelet about twice as long as Polars.
 - Polars computes the median in q6 outside its streaming engine.
 - It is one machine and one kind of data. The queries q1 to q10 and the joins are modelled on [db-benchmark](https://github.com/duckdblabs/db-benchmark).
+
+## On Linux
+
+The same benchmarks on rented machines with four processors. The numbers are Platelet's time as a share of Polars', in the geometric mean, and the queries in which Polars is faster.
+
+| | Apple M4, 10 cores | arm64 Linux, 4 processors | x86-64 Linux, 4 processors |
+|---|--:|--:|--:|
+| The 25 queries above | 0.50, none | 0.58, 2 of 25 | 0.61, 3 of 25 |
+| 22 analytics queries, 6 million rows | 0.67, none | 0.68, none | 0.89, 10 of 22 |
+| … 60 million rows | 0.60, none | 0.60, none | 0.78, 1 of 22 |
+| 84 single operators | 0.72, 30 of 84 | 0.77, 38 of 84 | 0.69, 30 of 84 |
+
+On x86-64 the lead is smaller, and in the shorter queries there Polars is faster by up to 15%. [Every number, the machines and the method](benchmarks-linux.md)
 
 ## 22 analytics queries on 60 million sales rows
 
@@ -221,97 +234,97 @@ files go to a RAM disk, as the SSD of this machine is slower than either library
 ## Single operators in memory
 
 The time of a query is mostly that of a few operators, which hides the others. These are 84 of them alone, on 20 million rows that are in memory already, medians of 15 warm runs.
-Platelet takes 0.74 times as long as Polars in the geometric mean, but **Polars is faster in 37**. In 17 of those it is by 10% at most. It is
-furthest ahead in rolling extremes (3.3 times), medians and standard deviations of all rows (up to 2.6 and 2.1 times) and rounding (1.6 times), and in `first` and `last`, which take Platelet 0.2 ms: that is the
+Platelet takes 0.72 times as long as Polars in the geometric mean, but **Polars is faster in 30**. In 11 of those it is by 10% at most. It is
+furthest ahead in rolling extremes (3.3 times), medians and standard deviations of all rows (up to 2.6 and 2.1 times) and rounding (1.7 times), and in `first` and `last`, which take Platelet 0.2 ms: that is the
 start of its threads.
 
 | 20 million rows | Polars | Platelet | ratio |
 |---|--:|--:|--:|
-| sum of integers | 1.6 ms | 1.5 ms | 1.00 |
-| sum of integers with nulls | 3.0 ms | 1.5 ms | 0.52 |
-| sum of floats | 1.5 ms | 1.6 ms | **1.02** |
-| mean of integers | 1.5 ms | 1.5 ms | **1.02** |
-| mean of integers with nulls | 1.5 ms | 1.6 ms | **1.03** |
-| mean of floats | 1.5 ms | 1.6 ms | **1.03** |
-| min of integers | 1.5 ms | 1.6 ms | **1.03** |
+| sum of integers | 1.6 ms | 1.5 ms | 0.97 |
+| sum of integers with nulls | 3.0 ms | 1.5 ms | 0.51 |
+| sum of floats | 1.5 ms | 1.5 ms | **1.01** |
+| mean of integers | 1.5 ms | 1.5 ms | **1.01** |
+| mean of integers with nulls | 1.5 ms | 1.5 ms | **1.03** |
+| mean of floats | 1.5 ms | 1.5 ms | **1.03** |
+| min of integers | 1.5 ms | 1.5 ms | **1.03** |
 | min of integers with nulls | 1.5 ms | 1.6 ms | **1.04** |
-| min of floats | 1.5 ms | 1.5 ms | **1.03** |
-| max of integers | 1.5 ms | 1.5 ms | **1.03** |
-| max of integers with nulls | 1.5 ms | 1.6 ms | **1.05** |
-| max of floats | 1.5 ms | 1.6 ms | **1.05** |
-| std of integers | 1.8 ms | 3.8 ms | **2.09** |
-| std of integers with nulls | 2.6 ms | 4.5 ms | **1.71** |
-| std of floats | 1.6 ms | 2.1 ms | **1.27** |
-| first of integers | 0.1 ms | 0.2 ms | **2.24** |
-| first of integers with nulls | 0.1 ms | 0.2 ms | **3.19** |
-| first of floats | 0.1 ms | 0.2 ms | **2.32** |
-| last of integers | 0.1 ms | 0.2 ms | **2.53** |
-| last of integers with nulls | 0.1 ms | 0.2 ms | **3.29** |
-| last of floats | 0.1 ms | 0.2 ms | **2.57** |
-| median of integers | 2.6 ms | 5.4 ms | **2.07** |
-| median of integers with nulls | 3.3 ms | 8.5 ms | **2.59** |
-| median of floats | 2.7 ms | 6.0 ms | **2.22** |
-| n_unique of integers | 170.3 ms | 36.6 ms | 0.21 |
-| n_unique of integers with nulls | 171.2 ms | 39.0 ms | 0.23 |
-| n_unique of floats | 170.1 ms | 39.8 ms | 0.23 |
-| min of texts | 10.0 ms | 7.1 ms | 0.71 |
-| first of texts | 0.1 ms | 0.2 ms | **2.23** |
-| n_unique of texts | 19.4 ms | 8.3 ms | 0.43 |
-| sum of floats, 5 groups | 11.9 ms | 3.3 ms | 0.27 |
-| max of floats, 5 groups | 11.9 ms | 7.5 ms | 0.63 |
-| std of floats, 5 groups | 15.4 ms | 7.5 ms | 0.49 |
-| median of floats, 5 groups | 133.3 ms | 60.2 ms | 0.45 |
-| n_unique of floats, 5 groups | 254.0 ms | 50.7 ms | 0.20 |
-| sum of floats, 1,000 groups | 13.2 ms | 4.4 ms | 0.33 |
-| max of floats, 1,000 groups | 13.7 ms | 6.1 ms | 0.44 |
-| std of floats, 1,000 groups | 13.6 ms | 6.5 ms | 0.48 |
-| median of floats, 1,000 groups | 79.1 ms | 60.6 ms | 0.77 |
-| n_unique of floats, 1,000 groups | 157.9 ms | 47.9 ms | 0.30 |
-| sum of floats, n / 20 groups | 154.6 ms | 48.2 ms | 0.31 |
-| max of floats, n / 20 groups | 156.5 ms | 54.5 ms | 0.35 |
-| std of floats, n / 20 groups | 212.6 ms | 53.5 ms | 0.25 |
-| median of floats, n / 20 groups | 241.4 ms | 189.5 ms | 0.79 |
-| n_unique of floats, n / 20 groups | 486.6 ms | 156.0 ms | 0.32 |
-| i + 1 | 3.8 ms | 3.9 ms | **1.02** |
-| i * 2 | 3.8 ms | 3.5 ms | 0.93 |
-| i // 7 | 3.6 ms | 3.7 ms | **1.02** |
-| i % 7 | 10.2 ms | 3.9 ms | 0.38 |
-| i / 3 | 4.2 ms | 5.9 ms | **1.40** |
-| f * f | 3.7 ms | 3.8 ms | **1.02** |
-| f > 0.5 | 2.1 ms | 1.6 ms | 0.78 |
-| i == 3 | 1.7 ms | 1.6 ms | 0.97 |
-| is_null | 0.3 ms | 0.4 ms | **1.26** |
-| fill_null | 5.0 ms | 4.3 ms | 0.86 |
-| abs | 3.7 ms | 3.9 ms | **1.05** |
-| cast to Float64 | 3.6 ms | 3.9 ms | **1.09** |
-| round(2) | 3.8 ms | 6.2 ms | **1.63** |
-| when | 6.4 ms | 6.0 ms | 0.95 |
-| is_in 3 values | 1.7 ms | 2.1 ms | **1.24** |
-| is_between | 2.2 ms | 2.2 ms | **1.03** |
-| shift | 1.1 ms | 0.1 ms | 0.05 |
-| diff | 4.3 ms | 3.8 ms | 0.90 |
-| cum_sum | 10.9 ms | 11.1 ms | **1.01** |
-| rolling_mean(50) | 22.4 ms | 19.5 ms | 0.87 |
-| rolling_max(50) | 6.2 ms | 20.9 ms | **3.35** |
-| rank | 287.6 ms | 66.0 ms | 0.23 |
-| sum over 1,000 groups | 25.1 ms | 16.3 ms | 0.65 |
-| to_uppercase | 37.9 ms | 9.2 ms | 0.24 |
-| len_chars | 4.2 ms | 6.2 ms | **1.48** |
-| s + 'x' | 34.8 ms | 11.8 ms | 0.34 |
-| starts_with | 11.3 ms | 7.9 ms | 0.69 |
-| contains | 30.0 ms | 36.8 ms | **1.23** |
-| slice | 15.1 ms | 13.0 ms | 0.86 |
-| filter to half | 7.4 ms | 6.1 ms | 0.82 |
-| filter to 1% | 2.5 ms | 2.0 ms | 0.82 |
-| sort integers | 49.9 ms | 41.9 ms | 0.84 |
-| sort floats | 59.7 ms | 41.3 ms | 0.69 |
-| sort by 2 keys, 3 columns | 646.7 ms | 66.6 ms | 0.10 |
-| sort, first 10 | 8.1 ms | 2.2 ms | 0.28 |
-| sort, first 1,000 | 9.4 ms | 4.1 ms | 0.44 |
-| newest 10 of a log | 60.2 ms | 2.7 ms | 0.05 |
-| sort by 2 keys, first 10 | 17.4 ms | 7.3 ms | 0.42 |
-| unique | 112.9 ms | 96.2 ms | 0.85 |
-| all, geometric mean | | | 0.74 |
+| min of floats | 1.5 ms | 1.5 ms | **1.00** |
+| max of integers | 1.5 ms | 1.5 ms | **1.02** |
+| max of integers with nulls | 1.5 ms | 1.5 ms | **1.03** |
+| max of floats | 1.5 ms | 1.5 ms | **1.03** |
+| std of integers | 1.8 ms | 3.8 ms | **2.13** |
+| std of integers with nulls | 2.6 ms | 4.4 ms | **1.69** |
+| std of floats | 1.6 ms | 2.0 ms | **1.29** |
+| first of integers | 0.1 ms | 0.2 ms | **2.34** |
+| first of integers with nulls | 0.1 ms | 0.2 ms | **3.08** |
+| first of floats | 0.1 ms | 0.2 ms | **2.37** |
+| last of integers | 0.1 ms | 0.2 ms | **2.50** |
+| last of integers with nulls | 0.1 ms | 0.2 ms | **3.34** |
+| last of floats | 0.1 ms | 0.2 ms | **2.56** |
+| median of integers | 2.6 ms | 5.3 ms | **2.04** |
+| median of integers with nulls | 3.3 ms | 8.4 ms | **2.58** |
+| median of floats | 2.7 ms | 5.9 ms | **2.18** |
+| n_unique of integers | 165.9 ms | 33.5 ms | 0.20 |
+| n_unique of integers with nulls | 166.7 ms | 35.8 ms | 0.21 |
+| n_unique of floats | 165.7 ms | 33.5 ms | 0.20 |
+| min of texts | 10.0 ms | 6.9 ms | 0.69 |
+| first of texts | 0.1 ms | 0.2 ms | **2.24** |
+| n_unique of texts | 19.2 ms | 7.9 ms | 0.41 |
+| sum of floats, 5 groups | 11.7 ms | 3.3 ms | 0.28 |
+| max of floats, 5 groups | 11.8 ms | 7.5 ms | 0.64 |
+| std of floats, 5 groups | 15.0 ms | 7.2 ms | 0.48 |
+| median of floats, 5 groups | 128.6 ms | 57.1 ms | 0.44 |
+| n_unique of floats, 5 groups | 254.9 ms | 44.5 ms | 0.17 |
+| sum of floats, 1,000 groups | 12.9 ms | 4.3 ms | 0.33 |
+| max of floats, 1,000 groups | 13.8 ms | 6.0 ms | 0.44 |
+| std of floats, 1,000 groups | 13.6 ms | 6.5 ms | 0.47 |
+| median of floats, 1,000 groups | 78.3 ms | 59.0 ms | 0.75 |
+| n_unique of floats, 1,000 groups | 157.6 ms | 41.5 ms | 0.26 |
+| sum of floats, n / 20 groups | 150.5 ms | 45.1 ms | 0.30 |
+| max of floats, n / 20 groups | 153.1 ms | 51.8 ms | 0.34 |
+| std of floats, n / 20 groups | 210.7 ms | 50.2 ms | 0.24 |
+| median of floats, n / 20 groups | 234.5 ms | 181.4 ms | 0.77 |
+| n_unique of floats, n / 20 groups | 460.4 ms | 144.3 ms | 0.31 |
+| i + 1 | 3.7 ms | 3.4 ms | 0.92 |
+| i * 2 | 3.6 ms | 3.4 ms | 0.93 |
+| i // 7 | 3.6 ms | 3.5 ms | 0.97 |
+| i % 7 | 10.1 ms | 3.5 ms | 0.35 |
+| i / 3 | 4.2 ms | 5.7 ms | **1.35** |
+| f * f | 3.6 ms | 3.3 ms | 0.93 |
+| f > 0.5 | 1.8 ms | 1.6 ms | 0.87 |
+| i == 3 | 1.7 ms | 1.6 ms | 0.94 |
+| is_null | 0.2 ms | 0.4 ms | **1.67** |
+| fill_null | 4.9 ms | 4.2 ms | 0.86 |
+| abs | 3.6 ms | 3.6 ms | 0.99 |
+| cast to Float64 | 3.6 ms | 3.5 ms | 0.97 |
+| round(2) | 3.6 ms | 6.2 ms | **1.74** |
+| when | 6.5 ms | 5.7 ms | 0.87 |
+| is_in 3 values | 1.7 ms | 2.0 ms | **1.20** |
+| is_between | 2.2 ms | 2.2 ms | **1.01** |
+| shift | 1.2 ms | 0.1 ms | 0.04 |
+| diff | 4.2 ms | 3.4 ms | 0.80 |
+| cum_sum | 10.8 ms | 10.6 ms | 0.98 |
+| rolling_mean(50) | 22.0 ms | 18.5 ms | 0.84 |
+| rolling_max(50) | 6.0 ms | 19.8 ms | **3.28** |
+| rank | 282.3 ms | 61.5 ms | 0.22 |
+| sum over 1,000 groups | 24.2 ms | 15.7 ms | 0.65 |
+| to_uppercase | 37.3 ms | 8.5 ms | 0.23 |
+| len_chars | 4.2 ms | 5.9 ms | **1.42** |
+| s + 'x' | 34.0 ms | 10.3 ms | 0.30 |
+| starts_with | 11.2 ms | 7.3 ms | 0.65 |
+| contains | 29.7 ms | 21.6 ms | 0.73 |
+| slice | 14.8 ms | 12.6 ms | 0.85 |
+| filter to half | 7.5 ms | 5.6 ms | 0.75 |
+| filter to 1% | 2.3 ms | 2.0 ms | 0.86 |
+| sort integers | 48.8 ms | 40.3 ms | 0.82 |
+| sort floats | 57.7 ms | 39.3 ms | 0.68 |
+| sort by 2 keys, 3 columns | 620.5 ms | 63.5 ms | 0.10 |
+| sort, first 10 | 7.6 ms | 2.2 ms | 0.29 |
+| sort, first 1,000 | 9.2 ms | 4.8 ms | 0.53 |
+| newest 10 of a log | 58.9 ms | 3.0 ms | 0.05 |
+| sort by 2 keys, first 10 | 17.0 ms | 7.7 ms | 0.45 |
+| unique | 107.2 ms | 93.8 ms | 0.88 |
+| all, geometric mean | | | 0.72 |
 
 ## Size and import
 

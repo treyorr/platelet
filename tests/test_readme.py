@@ -2,6 +2,7 @@
 
 import ast
 import io
+import os
 import re
 import subprocess
 import sys
@@ -34,7 +35,9 @@ def run(page, capsys):
         except scope["pl"].PlateletError as e:
             got = f"platelet.{type(e).__name__}: {e}"
         if output:
-            assert got.strip() == output.strip()
+            # A plan names files with the separators of the system, and the pages show those of Unix.
+            same = (lambda s: s.strip().replace("\\", "/")) if os.sep == "\\" else str.strip
+            assert same(got) == same(output)
             shown += 1
     assert shown == PAGES[page]
     return scope

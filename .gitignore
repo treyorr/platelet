@@ -9,5 +9,6 @@ build/
 .cache/
 .DS_Store
 *.so
+*.pyd
 .blood/
 .wrangler/

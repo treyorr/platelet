@@ -300,7 +300,10 @@ def press():
     time.sleep(.08)
     global at
     at = time.perf_counter()
-    os.kill(os.getpid(), signal.SIGINT)
+    if os.name == "nt":  # kill ends the process there, whatever signal is named
+        signal.raise_signal(signal.SIGINT)
+    else:
+        os.kill(os.getpid(), signal.SIGINT)
 threading.Thread(target=press).start()
 try:
     f.group_by("k").agg(pl.len()).collect()

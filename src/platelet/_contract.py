@@ -139,14 +139,14 @@ class Contract:
             return frame, self._rules, self._split, {}
         from ._io import _csv
 
-        files, separator, has_header, nulls, overrides, union = frame._csv
+        files, options, union = frame._csv
         declared = {n: t.dtype if isinstance(t, Nullable) else t for n, t in self.columns.items() if n in frame.schema}
         judged = {n: t for n, t in declared.items() if t != String}
         extra = dict.fromkeys((n for n in frame.schema if n not in declared), String)
         mark = "_"
         while any(n.startswith(mark) for n in (*frame.columns, *self.reasons)):
             mark += "_"
-        frame = _csv(files, frame._holds, separator, has_header, nulls, {**overrides, **extra, **declared}, union, judged, mark)
+        frame = _csv(files, frame._holds, {**options, "overrides": {**options["overrides"], **extra, **declared}}, union, judged, mark)
         self._fits(frame)
         texts = {n: f"{mark}t{k}" for k, n in enumerate(judged)}
         typed, absent = [], {}
@@ -183,7 +183,7 @@ class Contract:
             if kinds[0] != kinds[1] or kinds[0] not in (b".parquet", b".csv"):
                 raise ValueError(f"split writes two .parquet files or two .csv files, not {os.fsdecode(paths[0])!r} and {os.fsdecode(paths[1])!r}")
             real = [os.path.realpath(p) for p in paths]
-            if real[0] == real[1] or sys.platform == "darwin" and os.fsdecode(real[0]).casefold() == os.fsdecode(real[1]).casefold():
+            if real[0] == real[1] or sys.platform in ("darwin", "win32") and os.fsdecode(real[0]).casefold() == os.fsdecode(real[1]).casefold():
                 raise ValueError(f"split needs two files, not {os.fsdecode(good)!r} twice")
             step, options, scan = ("write_parquet", [paths[0], "zstd", paths[1]], scan_parquet) if kinds[0] == b".parquet" else ("write_csv", [paths[0], ",", True, paths[1]], scan_csv)
         ruled = frame._then("with_columns", [_plan.call("alias", [node], [f"{mark}{i}"]) for i, (_, node) in enumerate(rules)]) if made else frame

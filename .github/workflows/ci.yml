@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
+        runner: [macos-15, ubuntu-24.04, ubuntu-24.04-arm, windows-2025]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -31,12 +31,68 @@ jobs:
       - uses: ./.github/actions/setup-blood
       - name: blood test
         working-directory: engine
+        shell: bash
         run: |
           "$BLOOD" pkg fetch
           "$BLOOD" test
       - name: The versions agree
         if: runner.os == 'Linux'
         run: python3 .github/scripts/check-version.py
+
+  # What a user of Windows gets, on a machine that has only the wheel: no checkout, no Blood and no build. Python looks for the DLLs
+  # of an extension in the system and beside itself, not on PATH, so the tools of the runner can't stand in for one that is missing.
+  clean-install:
+    name: clean install (windows)
+    needs: wheels
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-windows-x86_64
+          path: dist
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: oldest
+        with:
+          python-version: "3.10"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: newest
+        with:
+          python-version: "3.14"
+      - name: uv add and pip install, then a query
+        shell: bash
+        env:
+          OLDEST: ${{ steps.oldest.outputs.python-path }}
+          NEWEST: ${{ steps.newest.outputs.python-path }}
+        run: |
+          cat > query.py <<'EOF'
+          import os
+          import tempfile
+
+          import platelet as pl
+
+          folder = os.path.join(tempfile.mkdtemp(), "é 日本")
+          os.mkdir(folder)
+          frame = pl.DataFrame({"s": ["é", "日本", "é"], "n": [1, 2, 3]})
+          for end, write, read in (("parquet", frame.write_parquet, pl.read_parquet), ("csv", frame.write_csv, pl.read_csv)):
+              path = os.path.join(folder, "a." + end)
+              write(path)
+              got = read(path).group_by("s").agg(pl.col("n").sum()).sort("s").rows()
+              assert got == [("é", 4), ("日本", 2)], (end, got)
+          print("ok", pl.__file__)
+          EOF
+          python -m pip install -q uv==0.14.0
+          # uv brings its own Python, and pip gets those of python.org.
+          for version in 3.10 3.14; do
+            uv init -q --managed-python --python "$version" "uv-$version"
+            (cd "uv-$version" && uv add -q --no-index --find-links ../dist platelet && uv run --no-sync python ../query.py)
+          done
+          for python in "$OLDEST" "$NEWEST"; do
+            rm -rf venv
+            "$python" -m venv venv
+            venv/Scripts/python -m pip install -q --no-index --find-links dist platelet
+            venv/Scripts/python query.py
+          done
 
   site:
     name: site

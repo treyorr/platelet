@@ -2,12 +2,19 @@
 #define Py_LIMITED_API 0x030a0000
 #include <Python.h>
 #include <errno.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <bcrypt.h>
+#else
+#include <pthread.h>
 #include <time.h>
 #include <unistd.h>
 #include <sys/random.h>
+#endif
 #ifdef __linux__
 #include <sys/syscall.h>
 #endif
@@ -86,6 +93,26 @@ uint64_t plc_seed(void) { return seed; }
 #ifdef __APPLE__
 static uint64_t now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 static int is_main_thread(void) { return pthread_main_np(); }
+#elif defined(_WIN32)
+static uint64_t now(void) {
+    LARGE_INTEGER t, per; /* a second has `per` of these */
+    QueryPerformanceFrequency(&per);
+    QueryPerformanceCounter(&t);
+    return (uint64_t)(t.QuadPart / per.QuadPart) * 1000000000ull + (uint64_t)(t.QuadPart % per.QuadPart) * 1000000000ull / (uint64_t)per.QuadPart;
+}
+/* Windows doesn't say which thread is the first. Python does, if somebody imported `threading`; else there is only the main one to ask. It is
+ * not imported for this, which would make every import of platelet slower. It is called with the GIL. */
+static int is_main_thread(void) {
+    PyObject *threading = PyDict_GetItemString(PyImport_GetModuleDict(), "threading");
+    if (!threading) return 1;
+    PyObject *thread = PyObject_CallMethod(threading, "main_thread", NULL);
+    PyObject *ident = thread ? PyObject_GetAttrString(thread, "ident") : NULL;
+    int it_is = ident && PyLong_AsUnsignedLong(ident) == GetCurrentThreadId();
+    Py_XDECREF(ident);
+    Py_XDECREF(thread);
+    PyErr_Clear();
+    return it_is;
+}
 #else
 static uint64_t now(void) {
     struct timespec ts;
@@ -98,7 +125,11 @@ static int is_main_thread(void) { return (pid_t)syscall(SYS_gettid) == getpid();
 static int is_main_thread(void) { return 0; }
 #endif
 #endif
+#ifdef _WIN32
+static uint64_t me(void) { return GetCurrentThreadId(); }
+#else
 static uint64_t me(void) { return (uint64_t)(uintptr_t)pthread_self(); }
+#endif
 
 uint64_t plc_clock(void) { return now(); }
 int plc_listens(uint64_t call) { return ((Call *)(uintptr_t)call)->caller == me(); }
@@ -303,7 +334,11 @@ static PyObject *explain(PyObject *Py_UNUSED(module), PyObject *args) {
     return text(pl_explain(BYTES(view(plan)), TO(&r)), &r);
 }
 
-static Call begin(void) { return (Call){.looked = now(), .caller = is_main_thread() ? me() : 0, .thread = PyEval_SaveThread()}; }
+static Call begin(void) {
+    Call c = {.looked = now(), .caller = is_main_thread() ? me() : 0};
+    c.thread = PyEval_SaveThread(); /* last, since asking who we are may need the GIL */
+    return c;
+}
 
 /* Whether a query ran to its end. If not, an exception is set, and the reply is gone. */
 static int ended(Call *c, Reply *r) {
@@ -451,7 +486,11 @@ static PyMethodDef methods[] = {
 static void draw_seed(void) {
     const char *fixed = getenv("PLATELET_HASH_SEED");
     if (fixed && *fixed) seed = strtoull(fixed, NULL, 10);
+#ifdef _WIN32
+    else if (BCryptGenRandom(NULL, (PUCHAR)&seed, sizeof seed, BCRYPT_USE_SYSTEM_PREFERRED_RNG)) seed = now() ^ TO(&seed) ^ ((uint64_t)GetCurrentProcessId() << 40);
+#else
     else if (getentropy(&seed, sizeof seed)) seed = now() ^ TO(&seed) ^ ((uint64_t)getpid() << 40);
+#endif
 }
 
 static int exec_module(PyObject *module) {
@@ -466,7 +505,7 @@ static int exec_module(PyObject *module) {
 /* Blood compiles the engine for more than the oldest processor of its architecture, and on an older one the first such instruction would
  * end Python with "Illegal instruction". So the import asks first. Nothing that runs before has such an instruction: the C files are built
  * for the baseline, and the engine has no constructors. */
-#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#if (defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))) || (defined(_WIN32) && defined(__x86_64__))
 #define CHECKS_CPU
 /* Adds `name` to the list if the processor lacks it. The names are those of /proc/cpuinfo. */
 static void need(char *missing, int has, const char *name) {

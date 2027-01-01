@@ -20,7 +20,6 @@ import datetime
 import importlib
 import json
 import re
-import resource
 import statistics
 import subprocess
 import sys
@@ -111,7 +110,7 @@ def worker(library, query, sf, runs):
         start = time.perf_counter()
         result = found[0]()
         times.append(time.perf_counter() - start)
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024)
+    peak = pdsh.run.peak_rss()
     if sf == 1:
         check(query, result)
     print(json.dumps({"times": times, "peak_rss": peak}))
@@ -151,7 +150,7 @@ def main():
         total, peak = sum(r["median"] for r in ran), pdsh.geometric_mean([r["peak_rss"] / 2**20 for r in ran])
         print(f"{library} {version(library)}: {len(ran)} of {len(results)} queries, {total * 1000:,.0f} ms in total, {peak:,.0f} MiB in the geometric mean")
     if args.json:
-        environment = {"machine": "see bench/pdsh-sf1.json", **{library: version(library) for library in libraries}}
+        environment = {"machine": pdsh.run.machine()["machine"], **{library: version(library) for library in libraries}}
         args.json.write_text(json.dumps({"environment": environment, "sf": args.sf, "rounds": args.rounds, "runs": args.runs, "memory": args.memory, "queries": results}, indent=2) + "\n")
 
 

@@ -1,4 +1,4 @@
-"""Builds src/platelet/_engine.abi3.so. Run it as `python build_engine.py`; hatchling runs it for a wheel.
+"""Builds src/platelet/_engine.abi3.so, or _engine.pyd on Windows. Run it as `python build_engine.py`; hatchling runs it for a wheel.
 
 PLATELET_SANITIZE=1 builds it for tests of memory safety: engine and C files with AddressSanitizer, and the C files also with
 UndefinedBehaviorSanitizer (Blood takes one of the two). Python itself isn't built so, and the runtime has to be loaded first:
@@ -23,7 +23,8 @@ except ModuleNotFoundError:  # a development build needs only a compiler
     BuildHookInterface = object
 
 ROOT = Path(__file__).resolve().parent
-OUT = ROOT / "src/platelet/_engine.abi3.so"
+OUT = ROOT / "src/platelet" / ("_engine.pyd" if sys.platform == "win32" else "_engine.abi3.so")
+C_SOURCES = ("_engine.c", "values.c", "shim.c", "memory.c")
 MACOS = "15.0"  # Blood's floor
 
 
@@ -37,6 +38,8 @@ def _find_clang():
                 version = subprocess.run([path, "-dumpversion"], capture_output=True, text=True).stdout
                 if version.split(".")[0].isdigit() and int(version.split(".")[0]) >= 16:
                     return name
+    if sys.platform == "win32" and not shutil.which("clang"):  # LLVM's installer doesn't always add it to PATH
+        return str(Path(os.environ.get("ProgramFiles", r"C:\Program Files"), "LLVM", "bin", "clang.exe"))
     return "clang"
 
 
@@ -61,9 +64,45 @@ def _small_cc(work, cc):
     return script
 
 
+def _build_windows(blood, cc, env, work):
+    """Blood can't write a static library for Windows, so its own link of a DLL makes the extension, with our C files added to it.
+
+    lld-link reads more arguments from the variable _LINK_. The C files include the header that Blood writes while it links, so the engine is
+    linked twice: without them, and then with them. Blood keeps no linked library for Windows, so a change to a C file alone is linked too.
+    """
+    library, header = work / "_engine.dll", work / "platelet_ffi.h"
+    command = [blood, "build", "platelet.ffi", "--emit", "cdylib", "--emit-header", str(header), "-o", str(library)]
+    if os.environ.get("PLATELET_SYMBOLS") == "1":
+        command.append("--symbols")
+
+    def link(*more):
+        library.unlink(missing_ok=True)
+        # Forward slashes and quotes read the same however lld-link splits the text.
+        added = " ".join([env.get("_LINK_", ""), *(f'"{argument}"' for argument in more)])
+        subprocess.run(command, cwd=ROOT / "engine", env={**env, "_LINK_": added}, check=True)
+
+    link("/FORCE:UNRESOLVED")  # only for the header
+    # The C files are for any x86-64 processor: the import checks the processor first. /MD, as Python and its extensions have.
+    flags = ["-c", "-O3", "-march=x86-64", "-fms-runtime-lib=dll", "-Wall", "-Wextra", "-D_CRT_SECURE_NO_WARNINGS", "-D_CRT_NONSTDC_NO_WARNINGS",
+             f"-I{sysconfig.get_path('include')}", f"-I{work}"]
+    if os.environ.get("PLATELET_STRICT_REST") == "1":
+        flags.append("-DPLATELET_STRICT_REST")
+    objects = []
+    for name in C_SOURCES:
+        objects.append(work / f"{Path(name).stem}.obj")
+        subprocess.run([cc, *flags, str(ROOT / "csrc" / name), "-o", str(objects[-1])], env=env, check=True)
+    # python3.lib, which Python.h asks for when only the stable ABI is used. The module then runs on every Python 3 from 3.10.
+    link(*(path.as_posix() for path in objects), f"/LIBPATH:{Path(sys.base_prefix, 'libs').as_posix()}")
+    shutil.copyfile(library, OUT)
+    _drop_hashes(OUT)
+
+
 def build():
-    machine = os.uname().machine
-    if sys.platform == "darwin" and machine == "arm64":
+    machine = "x86_64" if sysconfig.get_platform() == "win-amd64" else "" if sys.platform == "win32" else os.uname().machine
+    if sys.platform == "win32" and machine:
+        if os.environ.get("PLATELET_SANITIZE") == "1":
+            raise SystemExit("platelet has no build with sanitizers on Windows")
+    elif sys.platform == "darwin" and machine == "arm64":
         pass
     elif sys.platform == "linux" and machine in ("x86_64", "aarch64"):
         pass
@@ -78,6 +117,9 @@ def build():
         env["MACOSX_DEPLOYMENT_TARGET"] = MACOS
     # The packages that Blood ships outside its std store, as engine/package.lock pins them. A machine that has them does nothing.
     subprocess.run([blood, "pkg", "fetch"], cwd=ROOT / "engine", env=env, check=True)
+    if sys.platform == "win32":
+        _build_windows(blood, cc, env, work)
+        return
     sanitize = os.environ.get("PLATELET_SANITIZE") == "1"
     if not sanitize:
         env["BLOOD_CC"] = str(_small_cc(work, cc))
@@ -85,7 +127,7 @@ def build():
         [blood, "build", "platelet.ffi", *(["--asan"] if sanitize else []), "--emit", "staticlib", "--emit-header", str(work / "platelet_ffi.h"), "-o", str(work / "libplatelet.a")],
         cwd=ROOT / "engine", env=env, check=True)
     _drop_hashes(work / "libplatelet.a")
-    c_sources = [str(ROOT / "csrc" / name) for name in ("_engine.c", "values.c", "shim.c", "memory.c")]
+    c_sources = [str(ROOT / "csrc" / name) for name in C_SOURCES]
     if sys.platform == "darwin":
         # -x drops local symbols while linking. Running strip afterwards would break the signature.
         cmd = [cc, "-O3", "-Wall", "-Wextra", "-bundle", "-undefined", "dynamic_lookup", "-fvisibility=hidden",
@@ -122,9 +164,12 @@ class EngineBuildHook(BuildHookInterface):
         build()
         build_data["pure_python"] = False
         # A wheel for PyPI needs a manylinux tag, which auditwheel gives it.
-        platform = f"macosx_{MACOS.replace('.', '_')}_arm64" if sys.platform == "darwin" else f"linux_{os.uname().machine}"
+        if sys.platform == "win32":
+            platform = "win_amd64"
+        else:
+            platform = f"macosx_{MACOS.replace('.', '_')}_arm64" if sys.platform == "darwin" else f"linux_{os.uname().machine}"
         build_data["tag"] = f"cp310-abi3-{platform}"
-        build_data["artifacts"].append("src/platelet/_engine.abi3.so")
+        build_data["artifacts"].append(OUT.relative_to(ROOT).as_posix())
 
 
 if __name__ == "__main__":

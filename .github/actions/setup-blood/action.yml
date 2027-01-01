@@ -10,4 +10,8 @@ runs:
     - shell: bash
       run: |
         sh .github/scripts/install-blood.sh "$HOME/.blood-pinned"
-        echo "BLOOD=$HOME/.blood-pinned/blood" >> "$GITHUB_ENV"
+        if [ "$RUNNER_OS" = Windows ]; then
+          echo "BLOOD=$(cygpath -w "$HOME/.blood-pinned/bin/blood.exe")" >> "$GITHUB_ENV"
+        else
+          echo "BLOOD=$HOME/.blood-pinned/blood" >> "$GITHUB_ENV"
+        fi

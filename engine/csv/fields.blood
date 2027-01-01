@@ -1,9 +1,16 @@
 /// Where rows and fields end. A separator or a newline counts unless an odd number of quotes comes before it, which
-/// is the only rule by which a file can be cut without reading it from the start.
+/// is the only rule by which a file can be cut without reading it from the start. A quote of `NONE` means that no byte is one.
 namespace platelet.csv
 
 /// Bytes that must be readable after those that `split` looks at.
 const TAIL: u64 = 64
+/// The quote of a file that has none. A newline can't be a quote, and no field begins with one.
+const NONE: u8 = '\n'
+
+@inline(always)
+fn quotes(b: u8, quote: u8) -> bool { b == quote && quote != NONE }
+/// All bits, or none for a file without quotes, to mask the places of its quotes with.
+fn quoting(quote: u8) -> u64 { if quote == NONE { 0 } else { std.u64.MAX } }
 
 @derive(Copy)
 enum Stop {
@@ -18,6 +25,7 @@ struct Split {
     stop: Stop
     crs: bool      // a carriage return comes before some newline
     odd: bool      // a quote opens or closes in the middle of something, so `sound` has to look at every field
+    width: u64     // how far apart the rows are in `at`: the columns, and one more for the fields that are dropped
 }
 
 /// What quotes mean from one block of 64 bytes to the next.
@@ -53,8 +61,10 @@ fn Quotes.take(mut s: Quotes, ends: u64, q: u64, cr: u64, known: u64) -> u64 {
 /// Splits the rows that begin in `from..stop`, `most` at most, of which all that ends before `to` is known. `at` gets
 /// where each field begins, and one more. So field `k` ends at `at[k + 1] - 1`, and one that a short row lacks ends
 /// before it begins.
-fn split(d: [u8], from: u64, to: u64, stop: u64, sep: u8, width: u64, most: u64, mut at: [u32]) -> Split requires to + TAIL <= d.len {
-    split_even(d, from, to, stop, sep, width, most, mut at) ?? split_any(d, from, to, stop, sep, width, most, mut at)
+///
+/// `cut`: fields beyond `width` are dropped. If a row has some, `at` gets one more field for each row, in which they are.
+fn split(d: [u8], from: u64, to: u64, stop: u64, sep: u8, quote: u8, width: u64, most: u64, cut: bool, mut at: [u32]) -> Split requires to + TAIL <= d.len {
+    split_even(d, from, to, stop, sep, quote, width, most, mut at) ?? split_any(d, from, to, stop, sep, quote, width + if cut { 1 } else { 0 }, most, cut, mut at)
 }
 /// Elements that `split` needs after the last one it writes for good.
 const SPARE: u64 = 80
@@ -63,8 +73,9 @@ const SPARE: u64 = 80
 /// it looks at which of them end a row, so the processor has no branch to guess wrong.
 @inline(never)
 @overflow(wrap)
-fn split_even(d: [u8], from: u64, to: u64, stop: u64, sep: u8, width: u64, most: u64, mut at: [u32]) -> Option<Split> {
+fn split_even(d: [u8], from: u64, to: u64, stop: u64, sep: u8, quote: u8, width: u64, most: u64, mut at: [u32]) -> Option<Split> {
     let all = most * width
+    let on = quoting(quote)
     let block = from
     let quotes = Quotes.new()
     let any = false
@@ -76,7 +87,7 @@ fn split_even(d: [u8], from: u64, to: u64, stop: u64, sep: u8, width: u64, most:
         let known = base.low_bits(to - block)
         let nl = (v == '\n').bitmask() & known
         let m = nl | ((v == sep).bitmask() & known)
-        let q = (v == '"').bitmask() & known
+        let q = (v == quote).bitmask() & known & on
         if any || q != 0 {
             if !any && block > from { quotes.fresh = if d[block - 1] == sep || d[block - 1] == '\n' { 1 } else { 0 } }
             any = true
@@ -113,7 +124,7 @@ fn split_even(d: [u8], from: u64, to: u64, stop: u64, sep: u8, width: u64, most:
         let mid = (lo + hi) / 2
         if at[mid * width].to_u64() >= stop { hi = mid } else { lo = mid + 1 }
     }
-    .Some(Split { rows: lo, next: at[lo * width].to_u64(), stop: .Full, crs: crs != 0, odd: quotes.odd })
+    .Some(Split { rows: lo, next: at[lo * width].to_u64(), stop: .Full, crs: crs != 0, odd: quotes.odd, width })
 }
 @inline(always)
 @overflow(wrap)
@@ -125,11 +136,12 @@ fn write_eight(mut at: [u32], after: u64, bits: u64) requires at.len == 8 {
     }
 }
 
-/// Splits any rows.
+/// Splits any rows. `cut`: the last of the `width` fields of a row takes all that are left.
 @inline(never)
 @overflow(wrap)
-fn split_any(d: [u8], from: u64, to: u64, stop: u64, sep: u8, width: u64, most: u64, mut at: [u32]) -> Split requires to + TAIL <= d.len {
-    let s = Split { rows: 0, next: from, stop: .Out, crs: false, odd: false }
+fn split_any(d: [u8], from: u64, to: u64, stop: u64, sep: u8, quote: u8, width: u64, most: u64, cut: bool, mut at: [u32]) -> Split requires to + TAIL <= d.len {
+    let s = Split { rows: 0, next: from, stop: .Out, crs: false, odd: false, width }
+    let on = quoting(quote)
     let block = from
     let quotes = Quotes.new()
     let k: u64 = 0
@@ -139,7 +151,7 @@ fn split_any(d: [u8], from: u64, to: u64, stop: u64, sep: u8, width: u64, most: 
         let v = std.simd.u8x64.load(d, block)
         let known = base.low_bits(to - block)
         let ends = ((v == '\n') | (v == sep)).bitmask() & known
-        let m = quotes.take(ends, (v == '"').bitmask() & known, line_crs(d, block, (v == '\r').bitmask()), known)
+        let m = quotes.take(ends, (v == quote).bitmask() & known & on, line_crs(d, block, (v == '\r').bitmask()), known)
         s.odd = quotes.odd
         while m != 0 {
             let p = block + m.trailing_zeros()
@@ -159,11 +171,12 @@ fn split_any(d: [u8], from: u64, to: u64, stop: u64, sep: u8, width: u64, most: 
                     return s
                 }
             } else {
-                if k == last {
+                if k != last { at[k] = (p + 1).to_u32() }
+                else if cut { k -= 1 }
+                else {
                     s.stop = .Long
                     return s
                 }
-                at[k] = (p + 1).to_u32()
             }
             m &= m - 1
         }
@@ -174,13 +187,13 @@ fn split_any(d: [u8], from: u64, to: u64, stop: u64, sep: u8, width: u64, most: 
 
 /// The row at `from`: where its fields begin, and one more, as `split` writes it. Answers where the next row begins, or
 /// nothing if this one doesn't end before `to`.
-fn row_at(d: [u8], from: u64, to: u64, sep: u8, mut at: Vec<u64>) -> Option<u64> {
+fn row_at(d: [u8], from: u64, to: u64, sep: u8, quote: u8, mut at: Vec<u64>) -> Option<u64> {
     at.clear()
     at.push(from)
     let inside = false
     for p in from..to {
         let b = d[p]
-        if b == '"' { inside = !inside }
+        if quotes(b, quote) { inside = !inside }
         if inside || (b != sep && b != '\n') { continue }
         at.push(p + 1)
         if b == '\n' { return .Some(p + 1) }
@@ -190,15 +203,16 @@ fn row_at(d: [u8], from: u64, to: u64, sep: u8, mut at: Vec<u64>) -> Option<u64>
 
 /// Whether an odd number of quotes lies in `d[from..to]`.
 @overflow(wrap)
-fn odd_quotes(d: [u8], from: u64, to: u64) -> bool {
+fn odd_quotes(d: [u8], from: u64, to: u64, quote: u8) -> bool {
+    if quote == NONE { return false }
     let n: u64 = 0
     let p = from
     while p + 64 <= to {
-        n += (std.simd.u8x64.load(d, p) == '"').bitmask().popcount()
+        n += (std.simd.u8x64.load(d, p) == quote).bitmask().popcount()
         p += 64
     }
     while p < to {
-        if d[p] == '"' { n += 1 }
+        if d[p] == quote { n += 1 }
         p += 1
     }
     (n & 1) == 1
@@ -206,10 +220,10 @@ fn odd_quotes(d: [u8], from: u64, to: u64) -> bool {
 
 /// The first row that begins at `from` or after, given whether `from` lies within quotes. At `to` or after if none does
 /// before it.
-fn next_row(d: [u8], from: u64, to: u64, quoted: bool) -> u64 {
+fn next_row(d: [u8], from: u64, to: u64, quoted: bool, quote: u8) -> u64 {
     let inside = quoted
     for p in from..to {
-        if d[p] == '"' { inside = !inside }
+        if quotes(d[p], quote) { inside = !inside }
         if d[p] == '\n' && !inside { return p + 1 }
     }
     to
@@ -222,24 +236,54 @@ fn trimmed(d: [u8], from: u64, to: u64) -> u64 { if to > from && d[to - 1] == '\
 
 /// Whether the quotes in a field are as they should be: around all of it, and doubled within, or none of them hides a
 /// separator or a newline.
-fn sound(d: [u8], from: u64, end: u64, sep: u8) -> bool {
+fn sound(d: [u8], from: u64, end: u64, sep: u8, quote: u8) -> bool {
     let to = trimmed(d, from, end)
     if from >= to { return true }
-    if d[from] != '"' {
-        let quote = false
+    if d[from] != quote {
+        let has = false
         let hides = false
         for p in from..to {
-            quote = quote || d[p] == '"'
+            has = has || d[p] == quote
             hides = hides || d[p] == sep || d[p] == '\n'
         }
-        return !(quote && hides)
+        return !(has && hides)
     }
     let p = from + 1
     while p < to {
-        if d[p] == '"' {
+        if d[p] == quote {
             if p + 1 == to { return true }
-            if d[p + 1] != '"' { return false }
+            if d[p + 1] != quote { return false }
             p += 1
+        }
+        p += 1
+    }
+    false
+}
+
+fn has(b: [u8], x: u8) -> bool {
+    for y in b { if y == x { return true } }
+    false
+}
+
+/// Whether the dropped fields of a row, in `d[from..end]`, hide a newline only within sound quotes. Otherwise rows would be lost
+/// among them.
+fn sound_rest(d: [u8], from: u64, end: u64, sep: u8, quote: u8) -> bool {
+    if from >= end || !has(d[from..end], '\n') { return true }
+    let at: Vec<u64> = []
+    if row_at(d, from, end + 1, sep, quote, mut at).is_none() { return false }
+    for k in 0..at.len() - 1 { if !sound(d, at[k], at[k + 1] - 1, sep, quote) { return false } }
+    true
+}
+
+/// Whether a carriage return without a newline behind it lies outside quotes in `d[from..to]`. `\r\r\n` ends a line.
+fn lone_cr(d: [u8], from: u64, to: u64, quote: u8) -> bool {
+    let inside = false
+    let p = from
+    while p < to {
+        if quotes(d[p], quote) { inside = !inside }
+        if d[p] == '\r' && !inside {
+            while p + 1 < to && d[p + 1] == '\r' { p += 1 }
+            if p + 1 < to && d[p + 1] != '\n' { return true }
         }
         p += 1
     }
@@ -248,12 +292,12 @@ fn sound(d: [u8], from: u64, end: u64, sep: u8) -> bool {
 
 /// Turns the doubled quotes in `d[from..to]` into single ones, in place. Answers where the text ends now.
 @overflow(wrap)
-fn undouble(mut d: [u8], from: u64, to: u64) -> u64 {
+fn undouble(mut d: [u8], from: u64, to: u64, quote: u8) -> u64 {
     let out = from
     let p = from
     while p < to {
         d[out] = d[p]
-        p += if d[p] == '"' { 2 } else { 1 }
+        p += if d[p] == quote { 2 } else { 1 }
         out += 1
     }
     out

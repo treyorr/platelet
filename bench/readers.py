@@ -13,13 +13,12 @@ parsing; DuckDB is given all JSON types, and so has nothing to infer. Polars' `r
 import argparse
 import json
 import random
-import resource
 import statistics
 import subprocess
 import sys
 import time
 
-from common import ROOT, library
+from common import ROOT, library, module
 
 DATA = ROOT / ".cache" / "data" / "readers"
 ROWS, FILES = 3_000_000, 200
@@ -65,7 +64,7 @@ def queries(name):
     """{query: a function that runs it}"""
     if name == "duckdb":
         return duckdb_queries()
-    pl = library("now" if name == "platelet" else name)
+    pl = library(name)
     end = {} if name == "platelet" else {"engine": "streaming"}
     if name == "platelet":
         ndjson = pl.scan_ndjson
@@ -123,7 +122,7 @@ def serve(name, query, runs):
         start = time.perf_counter()
         run()
         times.append((time.perf_counter() - start) * 1000)
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1 << 20 if sys.platform == "darwin" else 1 << 10)
+    peak = module("run").peak_rss() / (1 << 20)
     print(json.dumps([times[1:], peak]))
 
 
